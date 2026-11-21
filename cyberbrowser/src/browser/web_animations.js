@@ -30,9 +30,9 @@
             if (x <= 0) return x * startSlope;
             if (x >= 1) return 1 + (x - 1) * endSlope;
             var lo = 0, hi = 1, t = x;
-            for (var i = 0; i < 40; i++) {
+            for (var i = 0; i < 64; i++) {
                 var v = at(x1, x2, t);
-                if (Math.abs(v - x) < 1e-7) break;
+                if (Math.abs(v - x) < 1e-13) break;
                 if (v < x) lo = t; else hi = t;
                 t = (lo + hi) / 2;
             }
@@ -78,7 +78,11 @@
                   'ease-out': cubicBezier(0, 0, 0.58, 1), 'ease-in-out': cubicBezier(0.42, 0, 0.58, 1),
                   'step-start': stepsEasing(1, 'start'), 'step-end': stepsEasing(1, 'end') };
     function parseEasing(text) {
-        var s = String(text).trim().toLowerCase(), m;
+        /* (CSS's: comments gone, escapes decoded) */
+        var s = String(text).replace(/\/\*[\s\S]*?\*\//g, '').replace(/\\([0-9a-fA-F]{1,6})[ \t\n]?/g, function (q, h) { return String.fromCodePoint(parseInt(h, 16)); })
+                .trim().toLowerCase(), m;
+        if (s === 'step-start') return { text: 'steps(1, start)', fn: NAMED[s] || stepsEasing(1, 'start') };
+        if (s === 'step-end') return { text: 'steps(1)', fn: NAMED[s] || stepsEasing(1, 'end') };
         if (Object.prototype.hasOwnProperty.call(NAMED, s)) return { text: s, fn: NAMED[s] };
         if ((m = /^cubic-bezier\(([^)]*)\)$/.exec(s))) {
             var v = m[1].split(',').map(Number);
@@ -1294,7 +1298,7 @@
         return res.join(', ');
     }
     var RULE_LIST = /^(column|row)-rule-(width|color)$/;
-    var SHAPE_PROP = /^(clip-path|shape-outside|offset-path)$/;
+    var SHAPE_PROP = /^(clip-path|shape-outside|offset-path|d)$/;
     /* border-shape: one or two shapes, each with its box. */
     function borderShapes(v) {
         var out = [], s = String(v).trim(), i = 0;
@@ -1965,6 +1969,15 @@
             Object.keys(fv).forEach(function (k) { fu[k] = (fu[k] || 0) + fv[k]; });
             var fk = Object.keys(fu).sort();
             return fk.length ? fk.map(function (k) { return '"' + k + '" ' + fmt(fu[k]); }).join(', ') : 'normal';
+        }
+        /* (two colors: their premultiplied channels added, alpha at most 1; unclamped till the end, CSS Color 4 addition) */
+        if (COLORISH.test(prop) && typeof under === 'string' && typeof value === 'string' && !/[\s,]/.test(under.trim().replace(/\([^()]*\)/g, '')) && !/[\s,]/.test(value.trim().replace(/\([^()]*\)/g, ''))) {
+            var cu = rgbaOf(under) || rgbaOf(anyColorRgb(under)), cv = rgbaOf(value) || rgbaOf(anyColorRgb(value));
+            if (cu && cv) {
+                var A = Math.min(1, cu[3] + cv[3]);
+                var ch = function (k) { var p = cu[k] * cu[3] + cv[k] * cv[3]; return A > 0 ? +(p / A).toFixed(4) : 0; };
+                return A < 1 ? 'rgba(' + ch(0) + ', ' + ch(1) + ', ' + ch(2) + ', ' + fmt(A) + ')' : 'rgb(' + ch(0) + ', ' + ch(1) + ', ' + ch(2) + ')';
+            }
         }
         if (POS_PROP.test(prop)) { under = posNormal(under, prop); value = posNormal(value, prop); }
         /* (the lists repeated to the same length, each item added) */
@@ -2708,12 +2721,36 @@
         }
         return r;
     }
-    function computedTiming(effect) {
+    /* (a progress-based timeline's: the timing's times as percentages of it, the end time 100%; Web Animations 2
+     * "intrinsic iteration duration" and the conversion of specified times) */
+    function progressOf(anim) { return !!(anim && anim._timeline && anim._timeline._progress); }
+    function effTiming(effect) {
         var t = effect._t, anim = effect._anim;
+        if (!progressOf(anim)) return t;
+        var r = Object.assign({}, t);
+        if (t.duration === 'auto') {
+            r.delay = 0; r.endDelay = 0;
+            r.duration = t.iterations > 0 && isFinite(t.iterations) ? 100 / t.iterations : 0;
+            return r;
+        }
+        if (!isFinite(t.duration)) {
+            r.delay = 0; r.endDelay = 0;
+            r.duration = t.iterations > 0 && isFinite(t.iterations) ? 100 / t.iterations : 0;
+            return r;
+        }
+        var total = t.delay + (t.iterations === 0 || t.duration === 0 ? 0 : t.duration * t.iterations) + t.endDelay;
+        if (!(total > 0) || !isFinite(total)) { r.delay = 0; r.endDelay = 0; r.duration = 0; return r; }
+        var k = 100 / total;
+        r.delay = t.delay * k; r.endDelay = t.endDelay * k; r.duration = t.duration * k;
+        return r;
+    }
+    function computedTiming(effect) {
+        var anim = effect._anim, pg = !!(anim && anim._timeline && anim._timeline._progress);
+        var t = pg ? effTiming(effect) : effect._t;
         var dur = t.duration === 'auto' ? 0 : t.duration;
         var active = t.iterations === 0 || dur === 0 ? 0 : dur * t.iterations;
         var end = Math.max(t.delay + active + t.endDelay, 0);
-        var local = anim ? anim.currentTime : null;
+        var local = anim ? (pg ? currentOf(anim) : anim.currentTime) : null;
         var rate = anim ? anim._rate : 1;
         var c = { delay: t.delay, endDelay: t.endDelay, fill: t.fill, iterationStart: t.iterationStart, iterations: t.iterations,
                   duration: t.duration === 'auto' ? 0 : t.duration, direction: t.direction, easing: t.easing,
@@ -2758,6 +2795,15 @@
         return name.replace(/-([a-z])/g, function (all, c) { return c.toUpperCase(); });
     }
     var RESERVED = { offset: 1, easing: 1, composite: 1 };
+    /* (a keyframe's member that is a CSS property: its IDL attribute name, cssFloat / cssOffset, or a custom property) */
+    var kfProp = function (name) {
+        if (name.indexOf('--') === 0) return true;
+        if (name.indexOf('-') >= 0) return false;
+        if (name === 'cssFloat' || name === 'cssOffset') return true;
+        var P = global.CSSStyleDeclaration && global.CSSStyleDeclaration.prototype;
+        if (!P) return true;
+        return name in P || (global.document && global.document.documentElement && name in global.document.documentElement.style);
+    };
     function frameOffset(v) {
         if (v === null || v === undefined) return null;
         v = Number(v);
@@ -2765,7 +2811,7 @@
         return v;
     }
     function frameComposite(v) {
-        if (v === undefined || v === null || v === 'auto') return 'auto';
+        if (v === undefined || v === 'auto') return 'auto';
         v = String(v);
         if (['replace', 'add', 'accumulate'].indexOf(v) < 0) throw new TypeError('Invalid composite');
         return v;
@@ -2803,7 +2849,7 @@
                 var f = { offset: frameOffset(k.offset), easing: parseEasing(k.easing === undefined ? 'linear' : k.easing),
                           composite: frameComposite(k.composite), props: {} };
                 Object.keys(k).sort().forEach(function (name) {
-                    if (RESERVED[name] || (name.indexOf('-') >= 0 && name.indexOf('--') !== 0)) return;
+                    if (RESERVED[name] || !kfProp(name)) return;
                     f.props[cssName(name)] = String(k[name]);
                 });
                 frames.push(f);
@@ -2814,7 +2860,7 @@
         var byOffset = [];
         var offsets = input.offset, easings = input.easing, composites = input.composite;
         Object.keys(input).sort().forEach(function (name) {
-            if (RESERVED[name] || (name.indexOf('-') >= 0 && name.indexOf('--') !== 0)) return;
+            if (RESERVED[name] || !kfProp(name)) return;
             var values = input[name];
             values = Array.isArray(values) ? values : [values];
             values.forEach(function (v, i) {
@@ -2868,9 +2914,16 @@
             var c = computedTiming(this);
             delete c.phase;
             if (c.fill === 'auto') c.fill = 'none';
+            /* (a progress-based animation's times: percentages; its delays as specified) */
+            if (progressOf(this._anim)) {
+                c.delay = this._t.delay; c.endDelay = this._t.endDelay;
+                ['duration', 'activeDuration', 'endTime', 'localTime'].forEach(function (k) { if (c[k] !== null && c[k] !== undefined) c[k] = pct(c[k]); });
+            }
             return c;
         },
         updateTiming: function (input) {
+            if (progressOf(this._anim) && input && typeof input === 'object' && input.iterations === Infinity)
+                throw new TypeError('Effect iterations cannot be Infinity when used with a progress-based timeline');
             this._t = updateTiming(this._t, input);
             if (this._anim) changed(this._anim);
         }
@@ -3140,6 +3193,143 @@
     }
     DocumentTimeline.prototype = Object.create(AnimationTimeline.prototype, { constructor: { value: DocumentTimeline, writable: true, configurable: true } });
     var defaultTimeline = new DocumentTimeline();
+    Object.defineProperty(AnimationTimeline.prototype, 'duration', { enumerable: true, configurable: true,
+        get: function () { return this._progress ? pct(100) : null; } });
+    function pct(v) { return global.CSS && global.CSS.percent ? global.CSS.percent(v) : v; }
+    /* (a scroller's axis: vertical or not, by the axis and its writing mode) */
+    function vertAxis(el, axis) {
+        if (axis === 'y') return true;
+        if (axis === 'x') return false;
+        var wm = '';
+        try { wm = global.getComputedStyle(el).writingMode || ''; } catch (e) { }
+        var verticalWm = /^vertical|^sideways/.test(wm);
+        return axis === 'inline' ? verticalWm : !verticalWm;
+    }
+    function isScroller(el) {
+        var d = el.ownerDocument;
+        if (el === d.scrollingElement || el === d.documentElement) return true;
+        try {
+            var cs = global.getComputedStyle(el);
+            if (cs.display === 'none') return false;
+            return /auto|scroll|hidden/.test(cs.overflowX + ' ' + cs.overflowY);
+        } catch (e) { return false; }
+    }
+    function scrollRange(el, vert) {
+        var d = el.ownerDocument, root = el === d.scrollingElement || el === d.documentElement;
+        var max = vert ? el.scrollHeight - el.clientHeight : el.scrollWidth - el.clientWidth;
+        if (root) {
+            var se = d.scrollingElement || d.documentElement;
+            max = vert ? se.scrollHeight - (d.defaultView ? d.defaultView.innerHeight : se.clientHeight) : se.scrollWidth - (d.defaultView ? d.defaultView.innerWidth : se.clientWidth);
+            if (!(max > 0)) max = vert ? se.scrollHeight - se.clientHeight : se.scrollWidth - se.clientWidth;
+        }
+        var pos = root ? (vert ? (d.defaultView.scrollY || (d.scrollingElement || d.documentElement).scrollTop) : (d.defaultView.scrollX || (d.scrollingElement || d.documentElement).scrollLeft))
+                       : (vert ? el.scrollTop : el.scrollLeft);
+        return { max: max, pos: Math.abs(pos) };
+    }
+    function ScrollTimeline(options) {
+        if (!new.target) throw new TypeError("Failed to construct 'ScrollTimeline': Please use the 'new' operator");
+        if (options !== undefined && options !== null && typeof options !== 'object') throw new TypeError("Failed to construct 'ScrollTimeline': The provided value is not of type 'ScrollTimelineOptions'.");
+        options = options || {};
+        var src = options.source;
+        if (src === undefined) src = global.document ? global.document.scrollingElement : null;
+        if (src !== null && !(global.Element && src instanceof global.Element)) throw new TypeError("Failed to construct 'ScrollTimeline': Failed to read the 'source' property from 'ScrollTimelineOptions': The provided value is not of type 'Element'.");
+        var axis = options.axis === undefined ? 'block' : String(options.axis);
+        if (['block', 'inline', 'x', 'y'].indexOf(axis) < 0) throw new TypeError("Failed to construct 'ScrollTimeline': The provided value '" + axis + "' is not a valid enum value of type ScrollAxis.");
+        hide(this, '_source', src);
+        hide(this, '_axis', axis);
+        hide(this, '_progress', true);
+    }
+    ScrollTimeline.prototype = Object.create(AnimationTimeline.prototype, { constructor: { value: ScrollTimeline, writable: true, configurable: true } });
+    Object.defineProperty(ScrollTimeline.prototype, '_pct', { configurable: true, value: function () {
+        var el = this._source;
+        if (!el || !el.isConnected || !isScroller(el)) return null;
+        var r = scrollRange(el, vertAxis(el, this._axis));
+        if (!(r.max > 0)) return null;
+        return Math.min(Math.max(r.pos / r.max * 100, 0), 100);
+    } });
+    setAccessors(ScrollTimeline.prototype, {
+        source: [function () { if (!(this instanceof ScrollTimeline)) throw new TypeError('Illegal invocation'); return this._source; }, undefined],
+        axis: [function () { if (!(this instanceof ScrollTimeline)) throw new TypeError('Illegal invocation'); return this._axis; }, undefined],
+        currentTime: [function () { var v = this._pct(); return v === null ? null : pct(v); }, undefined]
+    });
+    Object.defineProperty(ScrollTimeline.prototype, Symbol.toStringTag, { value: 'ScrollTimeline', configurable: true });
+    /* (a view timeline: its subject's visibility in its nearest scroller, the cover range) */
+    function nearestScroller(el) {
+        var d = el.ownerDocument;
+        for (var p = el.parentElement; p; p = p.parentElement) {
+            if (p === d.documentElement || p === d.body) break;
+            if (isScroller(p)) return p;
+        }
+        return d.scrollingElement || d.documentElement;
+    }
+    function insetOf(v) {
+        if (v === undefined || v === 'auto') return [0, 0];
+        var parts = Array.isArray(v) ? v : String(v).trim().split(/s+/);
+        var px = function (x) {
+            if (x === 'auto' || x === undefined) return 0;
+            if (global.CSSUnitValue && x instanceof global.CSSUnitValue) return x.unit === 'px' ? x.value : 0;
+            var m = /^(-?[d.]+)px$/.exec(String(x));
+            if (m) return Number(m[1]);
+            if (/^0$/.test(String(x))) return 0;
+            throw new TypeError('Invalid inset');
+        };
+        return [px(parts[0]), px(parts.length > 1 ? parts[1] : parts[0])];
+    }
+    function ViewTimeline(options) {
+        if (!new.target) throw new TypeError("Failed to construct 'ViewTimeline': Please use the 'new' operator");
+        options = options || {};
+        var subj = options.subject;
+        if (subj !== undefined && subj !== null && !(global.Element && subj instanceof global.Element)) throw new TypeError("Failed to construct 'ViewTimeline': The provided value is not of type 'Element'.");
+        var axis = options.axis === undefined ? 'block' : String(options.axis);
+        if (['block', 'inline', 'x', 'y'].indexOf(axis) < 0) throw new TypeError("Failed to construct 'ViewTimeline': The provided value '" + axis + "' is not a valid enum value of type ScrollAxis.");
+        hide(this, '_subject', subj || null);
+        hide(this, '_axis', axis);
+        hide(this, '_inset', insetOf(options.inset));
+        hide(this, '_progress', true);
+    }
+    ViewTimeline.prototype = Object.create(ScrollTimeline.prototype, { constructor: { value: ViewTimeline, writable: true, configurable: true } });
+    Object.defineProperty(ViewTimeline.prototype, '_range', { configurable: true, value: function () {
+        var el = this._subject;
+        if (!el || !el.isConnected) return null;
+        var sc = nearestScroller(el), d = el.ownerDocument;
+        if (!sc) return null;
+        var vert = vertAxis(sc, this._axis), root = sc === d.scrollingElement || sc === d.documentElement;
+        var r = scrollRange(sc, vert);
+        var er = el.getBoundingClientRect(), sr = root ? { top: 0, left: 0 } : sc.getBoundingClientRect();
+        var off = vert ? er.top - sr.top - (root ? 0 : sc.clientTop) + r.pos : er.left - sr.left - (root ? 0 : sc.clientLeft) + r.pos;
+        var size = vert ? er.height : er.width;
+        var view = root ? (vert ? d.defaultView.innerHeight : d.defaultView.innerWidth) : (vert ? sc.clientHeight : sc.clientWidth);
+        var start = off - view + this._inset[1], end = off + size - this._inset[0];
+        return { start: start, end: end, pos: r.pos, max: r.max };
+    } });
+    Object.defineProperty(ViewTimeline.prototype, '_pct', { configurable: true, value: function () {
+        var g = this._range();
+        if (!g || !(g.end > g.start)) return null;
+        return (g.pos - g.start) / (g.end - g.start) * 100;
+    } });
+    setAccessors(ViewTimeline.prototype, {
+        subject: [function () { return this._subject; }, undefined],
+        source: [function () { return this._subject && this._subject.isConnected ? nearestScroller(this._subject) : null; }, undefined],
+        startOffset: [function () { var g = this._range(); return global.CSS.px(g ? g.start : 0); }, undefined],
+        endOffset: [function () { var g = this._range(); return global.CSS.px(g ? g.end : 0); }, undefined]
+    });
+    Object.defineProperty(ViewTimeline.prototype, Symbol.toStringTag, { value: 'ViewTimeline', configurable: true });
+    /* (a time given to an animation, a CSSNumberish: a progress-based one's a percentage, a document timeline's milliseconds) */
+    function timeIn(anim, v) {
+        if (v === null || v === undefined) return null;
+        var prog = progressOf(anim);
+        if (global.CSSNumericValue && v instanceof global.CSSNumericValue) {
+            var u = v.unit, x = v.value;
+            if (u === undefined) throw new TypeError('The time must be a single unit value');
+            if (prog) { if (u !== 'percent') throw new TypeError("CSSNumericValue must be a percentage for progress based animations."); return x; }
+            if (u === 'ms') return x;
+            if (u === 's') return x * 1000;
+            throw new TypeError("CSSNumericValue must be either a number or a time value for time based animations.");
+        }
+        if (prog) throw new TypeError("CSSNumericValue must be a percentage for progress based animations.");
+        return Number(v);
+    }
+    function timeOut(anim, v) { return v === null || v === undefined || !progressOf(anim) ? v : pct(v); }
 
     /* ---- Animation ---- */
     var ET = global.EventTarget;
@@ -3204,7 +3394,7 @@
     }
     function timelineTime(anim) {
         var t = anim._timeline;
-        return t ? t.currentTime : null;
+        return t ? (t._progress ? t._pct() : t.currentTime) : null;
     }
     function currentOf(anim) {
         if (anim._hold !== null) return anim._hold;
@@ -3214,7 +3404,7 @@
     }
     function endOf(anim) { return anim._effect ? computedEnd(anim._effect) : 0; }
     function computedEnd(effect) {
-        var t = effect._t, dur = t.duration === 'auto' ? 0 : t.duration;
+        var an = effect._anim, t = an && an._timeline && an._timeline._progress ? effTiming(effect) : effect._t, dur = t.duration === 'auto' ? 0 : t.duration;
         var active = t.iterations === 0 || dur === 0 ? 0 : dur * t.iterations;
         return Math.max(t.delay + active + t.endDelay, 0);
     }
@@ -3267,6 +3457,12 @@
         if (now === null) return;
         if (anim._pendingPlay) {
             if (anim._pendingRate !== null) { anim._rate = anim._pendingRate; anim._pendingRate = null; }
+            /* (a progress-based one's start: the start of its range, the end when reversed) */
+            if (anim._autoAlign) {
+                anim._autoAlign = false;
+                anim._hold = anim._rate === 0 ? anim._hold : null;
+                if (anim._rate !== 0) anim._start = anim._rate > 0 ? 0 : 100;
+            }
             if (anim._hold !== null) {
                 if (anim._rate !== 0) { anim._start = now - anim._hold / anim._rate; anim._hold = null; }
             } else if (anim._start !== null && anim._rate !== 0) {
@@ -3285,6 +3481,7 @@
         updateFinished(anim, false);
     }
     function silentlySetTime(anim, t) {
+        if (t !== null) anim._autoAlign = false;
         if (t === null) {
             if (anim._start !== null || anim._hold !== null) throw new TypeError('Cannot set the current time to null');
             return;
@@ -3313,8 +3510,9 @@
             if (wasTime !== null && this._start !== null) silentlySetTime(this, wasTime);
             changed(this);
         }],
-        startTime: [function () { return this._start; }, function (v) {
-            v = v === null || v === undefined ? null : Number(v);
+        startTime: [function () { return timeOut(this, this._start); }, function (v) {
+            v = timeIn(this, v);
+            this._autoAlign = false;
             var now = timelineTime(this), was = currentOf(this);
             if (now === null && v !== null) this._hold = null;
             this._start = v;
@@ -3327,8 +3525,8 @@
             updateFinished(this, true);
             changed(this);
         }],
-        currentTime: [function () { return currentOf(this); }, function (v) {
-            v = v === null || v === undefined ? null : Number(v);
+        currentTime: [function () { return timeOut(this, currentOf(this)); }, function (v) {
+            v = timeIn(this, v);
             if (v !== null && !isFinite(v)) throw new TypeError('Invalid current time');
             silentlySetTime(this, v);
             if (this._pendingPause) {
@@ -3363,6 +3561,22 @@
         finished: [function () { return this._finished.promise; }, undefined]
     });
     function playAnimation(anim, autoRewind) {
+        /* (a progress-based one: its start aligned with its range once the play is due) */
+        if (progressOf(anim)) {
+            var prate = anim._pendingRate !== null ? anim._pendingRate : anim._rate;
+            if (anim._pendingPause) anim._pendingPause = false;
+            if (prate !== 0 || currentOf(anim) === null) {
+                anim._autoAlign = true;
+                if (prate === 0 && anim._hold === null) anim._hold = 0;
+                else if (prate !== 0) anim._hold = null;
+                anim._start = null;
+            }
+            if (!anim._pendingPlay) newReady(anim);
+            anim._pendingPlay = true;
+            updateFinished(anim, false);
+            changed(anim);
+            return;
+        }
         var cur = currentOf(anim), rate = anim._pendingRate !== null ? anim._pendingRate : anim._rate, seek = false, end = endOf(anim), abortPause = false;
         if (rate > 0 && autoRewind && (cur === null || cur < 0 || cur >= end)) { anim._hold = 0; seek = true; }
         else if (rate < 0 && autoRewind && (cur === null || cur <= 0 || cur > end)) {
@@ -3386,6 +3600,8 @@
         pause: function () {
             if (this._pendingPause) return;
             var cur = currentOf(this);
+            if (this._autoAlign && cur === null) { this._autoAlign = false; this._hold = (this._pendingRate !== null ? this._pendingRate : this._rate) < 0 ? endOf(this) : 0; }
+            this._autoAlign = false;
             if (cur === null) {
                 if (this._rate >= 0) this._hold = 0;
                 else {
@@ -3419,6 +3635,7 @@
         },
         cancel: function () {
             var self = this;
+            self._autoAlign = false;
             if (self.playState !== 'idle') {
                 if (!self._ready.settled) {
                     self._ready.settled = true;
@@ -3780,19 +3997,32 @@
         });
     } });
 
-    function AnimationPlaybackEvent(type, init) {
-        var e = new global.Event(type, init);
-        Object.setPrototypeOf(e, (new.target || AnimationPlaybackEvent).prototype);
-        Object.defineProperty(e, 'currentTime', { value: init && init.currentTime !== undefined ? init.currentTime : null, enumerable: true, configurable: true });
-        Object.defineProperty(e, 'timelineTime', { value: init && init.timelineTime !== undefined ? init.timelineTime : null, enumerable: true, configurable: true });
-        return e;
-    }
-    AnimationPlaybackEvent.prototype = Object.create(global.Event.prototype, { constructor: { value: AnimationPlaybackEvent, writable: true, configurable: true } });
+    /* (AnimationPlaybackEvent: an Event subclass, its times kept per event) */
+    var APE = new WeakMap();
+    var AnimationPlaybackEvent = class AnimationPlaybackEvent extends global.Event {
+        constructor(type, init) {
+            if (arguments.length < 1) throw new TypeError("Failed to construct 'AnimationPlaybackEvent': 1 argument required, but only 0 present.");
+            super(type, init);
+            var num = function (v) { if (v === undefined || v === null) return null; var n = Number(v); if (!isFinite(n)) throw new TypeError('The provided double value is non-finite.'); return n; };
+            APE.set(this, { currentTime: num(init && init.currentTime), timelineTime: num(init && init.timelineTime) });
+        }
+        get currentTime() { var d = APE.get(this); if (!d) throw new TypeError('Illegal invocation'); return d.currentTime; }
+        get timelineTime() { var d = APE.get(this); if (!d) throw new TypeError('Illegal invocation'); return d.timelineTime; }
+    };
+    Object.defineProperty(AnimationPlaybackEvent, 'length', { value: 1 });
+    ['currentTime', 'timelineTime'].forEach(function (k) {
+        var d = Object.getOwnPropertyDescriptor(AnimationPlaybackEvent.prototype, k);
+        d.enumerable = true;
+        Object.defineProperty(AnimationPlaybackEvent.prototype, k, d);
+    });
+    Object.defineProperty(AnimationPlaybackEvent.prototype, Symbol.toStringTag, { value: 'AnimationPlaybackEvent', configurable: true });
 
     expose('AnimationEffect', AnimationEffect);
     expose('KeyframeEffect', KeyframeEffect);
     expose('AnimationTimeline', AnimationTimeline);
     expose('DocumentTimeline', DocumentTimeline);
+    expose('ScrollTimeline', ScrollTimeline);
+    expose('ViewTimeline', ViewTimeline);
     expose('Animation', Animation);
     expose('CSSAnimation', CSSAnimation);
     expose('CSSTransition', CSSTransition);

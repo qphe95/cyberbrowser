@@ -159,6 +159,13 @@
         }
         return null;
     }
+    /* (an accessor's functions named as WebIDL has them: get x, set x) */
+    function nameAccessor(a, prop) {
+        try {
+            if (a.get && a.get.name !== 'get ' + prop) Object.defineProperty(a.get, 'name', { value: 'get ' + prop, configurable: true });
+            if (a.set && a.set.name !== 'set ' + prop) Object.defineProperty(a.set, 'name', { value: 'set ' + prop, configurable: true });
+        } catch (e) { }
+    }
     function install(proto, tag, prop, d) {
         if (typeof d.type === 'object') { var inner = d.type; d = Object.assign({}, d, inner); }
         if (d.customGetter || SKIP[tag + '.' + prop]) return;
@@ -167,6 +174,7 @@
         var a = accessor(prop, d, attr, native);
         if (!a) return;
         if (KEEP_SET[prop] && native && native.set) a.set = native.set;
+        nameAccessor(a, prop);
         Object.defineProperty(proto, prop, { configurable: true, enumerable: true, get: a.get, set: a.set });
     }
     var done = {};
@@ -180,14 +188,86 @@
             install(C.prototype, tag, prop, TABLE[tag][prop]);
         });
     });
+    /* (ARIAMixin's element references: the element set (while it is in a tree the element can see), else the IDREF's;
+     * ariaNotify: there is no accessibility tree to speak to, so nothing) */
+    (function () {
+        var EP = Element.prototype, REF = new WeakMap();
+        var refs = function (el) { var m = REF.get(el); if (!m) { m = {}; REF.set(el, m); } return m; };
+        var visible = function (el, t) {
+            if (!t || !t.isConnected && !(t.getRootNode && el.getRootNode && t.getRootNode() === el.getRootNode())) return t && el.getRootNode && t.getRootNode() === el.getRootNode();
+            for (var r = el.getRootNode ? el.getRootNode() : null; r; r = r.host ? r.host.getRootNode() : null) if (t.getRootNode() === r) return true;
+            return false;
+        };
+        var byId = function (el, id) {
+            var r = el.getRootNode ? el.getRootNode() : null;
+            return r && typeof r.getElementById === 'function' ? r.getElementById(id) : null;
+        };
+        var one = function (prop, at) {
+            if (Object.getOwnPropertyDescriptor(EP, prop)) return;
+            var g = { [prop]: function () {
+                var m = REF.get(this), t = m && m[prop];
+                if (t) return visible(this, t) && this.hasAttribute(at) ? t : null;
+                var v = this.getAttribute(at);
+                return v === null ? null : byId(this, v.trim());
+            } }[prop], st = { [prop]: function (v) {
+                if (v === null || v === undefined) { refs(this)[prop] = null; this.removeAttribute(at); return; }
+                if (!(v instanceof Element)) throw new TypeError("Failed to set the '" + prop + "' property on 'Element': The provided value is not of type 'Element'.");
+                refs(this)[prop] = v;
+                this.setAttribute(at, '');
+            } }[prop];
+            Object.defineProperty(g, 'name', { value: 'get ' + prop });
+            Object.defineProperty(st, 'name', { value: 'set ' + prop });
+            Object.defineProperty(EP, prop, { get: g, set: st, enumerable: true, configurable: true });
+        };
+        var many = function (prop, at) {
+            if (Object.getOwnPropertyDescriptor(EP, prop)) return;
+            var g = { [prop]: function () {
+                var m = REF.get(this), t = m && m[prop], self = this;
+                var list;
+                if (t) list = this.hasAttribute(at) ? t.filter(function (e) { return visible(self, e); }) : null;
+                else {
+                    var v = this.getAttribute(at);
+                    list = v === null ? null : v.split(/[\t\n\f\r ]+/).filter(Boolean).map(function (id) { return byId(self, id); }).filter(Boolean);
+                }
+                if (list === null) return null;
+                var c = m && m['c_' + prop];
+                if (c && c.length === list.length && c.every(function (e, i) { return e === list[i]; })) return c;
+                c = Object.freeze(list);
+                refs(this)['c_' + prop] = c;
+                return c;
+            } }[prop], st = { [prop]: function (v) {
+                if (v === null || v === undefined) { refs(this)[prop] = null; this.removeAttribute(at); return; }
+                if (typeof v !== 'object' || typeof v[Symbol.iterator] !== 'function') throw new TypeError("Failed to set the '" + prop + "' property on 'Element': The provided value cannot be converted to a sequence.");
+                var arr = Array.from(v, function (e) { if (!(e instanceof Element)) throw new TypeError("Failed to set the '" + prop + "' property on 'Element': not an Element."); return e; });
+                refs(this)[prop] = arr;
+                this.setAttribute(at, '');
+            } }[prop];
+            Object.defineProperty(g, 'name', { value: 'get ' + prop });
+            Object.defineProperty(st, 'name', { value: 'set ' + prop });
+            Object.defineProperty(EP, prop, { get: g, set: st, enumerable: true, configurable: true });
+        };
+        one('ariaActiveDescendantElement', 'aria-activedescendant');
+        [['ariaControlsElements', 'aria-controls'], ['ariaDescribedByElements', 'aria-describedby'], ['ariaDetailsElements', 'aria-details'],
+         ['ariaErrorMessageElements', 'aria-errormessage'], ['ariaFlowToElements', 'aria-flowto'], ['ariaLabelledByElements', 'aria-labelledby'],
+         ['ariaOwnsElements', 'aria-owns']].forEach(function (p) { many(p[0], p[1]); });
+        var notify = function ariaNotify(announcement) {
+            if (arguments.length < 1) throw new TypeError("Failed to execute 'ariaNotify': 1 argument required, but only 0 present.");
+            String(announcement);
+        };
+        Object.defineProperty(notify, 'length', { value: 1 });
+        if (!EP.ariaNotify) Object.defineProperty(EP, 'ariaNotify', { value: notify, writable: true, enumerable: true, configurable: true });
+        var DP = global.Document && global.Document.prototype;
+        if (DP && !DP.ariaNotify) Object.defineProperty(DP, 'ariaNotify', { value: notify, writable: true, enumerable: true, configurable: true });
+    })();
     /* (ARIA's strings: null when absent) */
     ['ariaBrailleLabel', 'ariaBrailleRoleDescription', 'ariaColCount', 'ariaColIndex', 'ariaColIndexText', 'ariaColSpan', 'ariaDescription',
      'ariaKeyShortcuts', 'ariaLabel', 'ariaLevel', 'ariaPlaceholder', 'ariaPosInSet', 'ariaRoleDescription', 'ariaRowCount', 'ariaRowIndex',
-     'ariaRowIndexText', 'ariaRowSpan', 'ariaSetSize', 'ariaValueMax', 'ariaValueMin', 'ariaValueNow', 'ariaValueText', 'role'].forEach(function (p) {
+     'ariaRowIndexText', 'ariaRowSpan', 'ariaSetSize', 'ariaValueMax', 'ariaValueMin', 'ariaValueNow', 'ariaValueText', 'role', 'ariaRelevant'].forEach(function (p) {
         var at = p === 'role' ? 'role' : 'aria-' + p.slice(4).toLowerCase();
-        Object.defineProperty(Element.prototype, p, { configurable: true, enumerable: true,
-            get: function () { return get.call(this, at); },
-            set: function (v) { if (v === null || v === undefined) remove.call(this, at); else set.call(this, at, String(v)); } });
+        var ac = { get: function () { return get.call(this, at); },
+                   set: function (v) { if (v === null || v === undefined) remove.call(this, at); else set.call(this, at, String(v)); } };
+        nameAccessor(ac, p);
+        Object.defineProperty(Element.prototype, p, { configurable: true, enumerable: true, get: ac.get, set: ac.set });
     });
     /* popovertarget: the element, by id or as set; what the button does to it */
     var targets = new WeakMap();
@@ -310,6 +390,42 @@
                 if (r && r.attr === a) return r.v;
                 return a === null ? (r ? r.v : '') : a;
             },
-            set: function (v) { nonces.set(this, { v: String(v), attr: get.call(this, 'nonce') }); } });
+            set: function (v) { nonces.set(this, { v: String(v), attr: get.call(this, 'nonce') }); nonceSlots++; } });
     });
+    var nonceSlots = 0;     /* (slots set: none, and a clone has nothing to copy) */
+    /* (an element connected in a document with a header-delivered Content-Security-Policy: its nonce attribute
+     * emptied, the nonce kept, HTML 3.2.6; dom_api.c's insertion steps, csp.js for the parser's) */
+    var setA = global.Element && global.Element.prototype.setAttribute;
+    Object.defineProperty(global, '__cyberNonceHide', { configurable: true, writable: true, value: function (el) {
+        var a = get.call(el, 'nonce');
+        if (!a) return;
+        var r = nonces.get(el);
+        nonces.set(el, { v: r && r.attr === a ? r.v : a, attr: '' });
+        nonceSlots++;
+        setA.call(el, 'nonce', '');
+    } });
+    /* (a clone's nonce: its original's, HTML "nonce" cloning steps) */
+    function copyNonces(from, to) {
+        if (!from || !to) return;
+        var r = from.nodeType === 1 ? nonces.get(from) : null;
+        if (r) nonces.set(to, { v: r.v, attr: r.attr });
+        /* (the clone's elements with a nonce attribute are the original's, in the same order: native queries, no walk) */
+        if (typeof from.querySelectorAll !== 'function' || typeof to.querySelectorAll !== 'function') return;
+        var fa = from.querySelectorAll('[nonce]');
+        if (!fa.length) return;
+        var ta = to.querySelectorAll('[nonce]');
+        for (var i = 0; i < fa.length && i < ta.length; i++) { var q = nonces.get(fa[i]); if (q) nonces.set(ta[i], { v: q.v, attr: q.attr }); }
+    }
+    var NP = global.Node && global.Node.prototype, cloneD = NP && Object.getOwnPropertyDescriptor(NP, 'cloneNode');
+    if (cloneD && typeof cloneD.value === 'function') {
+        var clone0 = cloneD.value;
+        Object.defineProperty(NP, 'cloneNode', { configurable: true, enumerable: cloneD.enumerable, writable: true,
+            value: { cloneNode: function cloneNode() { var c = clone0.apply(this, arguments); if (nonceSlots) copyNonces(this, c); return c; } }.cloneNode });
+    }
+    var DP = global.Document && global.Document.prototype, impD = DP && Object.getOwnPropertyDescriptor(DP, 'importNode');
+    if (impD && typeof impD.value === 'function') {
+        var imp0 = impD.value;
+        Object.defineProperty(DP, 'importNode', { configurable: true, enumerable: impD.enumerable, writable: true,
+            value: { importNode: function importNode(n) { var c = imp0.apply(this, arguments); if (nonceSlots) copyNonces(n, c); return c; } }.importNode });
+    }
 })(typeof globalThis !== 'undefined' ? globalThis : this);

@@ -379,21 +379,45 @@ GCValue js_element_attach_shadow(JSContextHandle ctx, GCValue this_val, int argc
 
     const char *tag_name = dom_node_name(host_node);
 
-    GCValue existing_shadow = JS_GetPropertyStr(ctx, this_val, "__shadowRoot");
-    if (!JS_IsUndefined(existing_shadow) && !JS_IsNull(existing_shadow) && JS_IsObject(existing_shadow)) {
-        return JS_ThrowTypeError(ctx, "NotSupportedError: element already has a shadow root");
-    }
-    /* (__cyberUA: the browser's own shadow tree for a form control) */
-    bool ua_root = JS_ToBool(ctx, JS_GetPropertyStr(ctx, argv[0], "__cyberUA")) > 0;
-    if (!ua_root && !is_valid_shadow_host_local_name(tag_name)) {
-        return JS_ThrowTypeError(ctx, "NotSupportedError: element does not support shadow root");
-    }
-
-    // 2. Validate init options.
+    // 2. Validate init options (the dictionary is converted first: a bad mode is a TypeError).
     GCValue mode_val = JS_GetPropertyStr(ctx, argv[0], "mode");
     const char *mode = JS_ToCString(ctx, mode_val);
     if (!mode || (strcmp(mode, "open") != 0 && strcmp(mode, "closed") != 0)) {
         return JS_ThrowTypeError(ctx, "attachShadow init.mode must be 'open' or 'closed'");
+    }
+    /* (__cyberUA: the browser's own shadow tree for a form control) */
+    bool ua_root = JS_ToBool(ctx, JS_GetPropertyStr(ctx, argv[0], "__cyberUA")) > 0;
+    if (!ua_root && (dom_ns(host_node) != DOM_NS_HTML || !is_valid_shadow_host_local_name(tag_name)))
+        return throw_dom_exception(ctx, "NotSupportedError", "Failed to execute 'attachShadow' on 'Element': This element does not support attachShadow");
+
+    /* (a shadow host already: its declarative root, if of this mode, is the one, emptied; DOM 4.10.8 step 5) */
+    GCValue existing_shadow = JS_GetPropertyStr(ctx, this_val, "__shadowRoot");
+    bool has_existing = JS_IsObject(existing_shadow);
+    NodeId parsed_root = has_existing ? DOM_NULL : dom_shadow_root(host_node);
+    if (has_existing || parsed_root) {
+        bool declarative = parsed_root ? true : JS_ToBool(ctx, JS_GetPropertyStr(ctx, existing_shadow, "__cyber_declarative")) > 0;
+        if (!has_existing) {
+            bool closed = (dom_flags(parsed_root) & DOMF_SHADOW_CLOSED) != 0;
+            ShadowRootDataHandle psr = shadow_root_create(ctx, this_val, closed ? "closed" : "open", parsed_root);
+            if (SAFE_IS_NULL(psr)) return JS_ThrowInternalError(ctx, "attachShadow: failed to create ShadowRoot");
+            existing_shadow = shadow_root_wrap(ctx, this_val, psr);
+        }
+        ShadowRootDataHandle esr = JS_GetOpaqueHandle(existing_shadow, js_shadow_root_class_id);
+        bool same_mode = !SAFE_IS_NULL(esr) && shadow_root_is_closed(esr) == (strcmp(mode, "closed") == 0);
+        if (!declarative || !same_mode) {
+            JS_FreeCString(ctx, mode);
+            return throw_dom_exception(ctx, "NotSupportedError", "Failed to execute 'attachShadow' on 'Element': Shadow root cannot be created on a host which already hosts a shadow tree.");
+        }
+        JS_FreeCString(ctx, mode);
+        JS_DefinePropertyValueStr(ctx, existing_shadow, "__cyber_declarative", JS_FALSE, JS_PROP_CONFIGURABLE);
+        for (;;) {
+            GCValue c = js_node_get_firstChild(ctx, existing_shadow, 0, NULL);
+            if (!JS_IsObject(c)) break;
+            GCValue rm = JS_GetPropertyStr(ctx, existing_shadow, "removeChild");
+            GCValue r = JS_Call(ctx, rm, existing_shadow, 1, &c);
+            if (JS_IsException(r)) return r;
+        }
+        return existing_shadow;
     }
 
     GCValue delegates_focus_val = JS_GetPropertyStr(ctx, argv[0], "delegatesFocus");
@@ -514,6 +538,7 @@ GCValue js_element_get_shadow_root(JSContextHandle ctx, GCValue this_val, int ar
         ShadowRootDataHandle sr = shadow_root_create(ctx, this_val, closed ? "closed" : "open", f);
         if (SAFE_IS_NULL(sr)) return JS_NULL;
         shadow = shadow_root_wrap(ctx, this_val, sr);
+        JS_DefinePropertyValueStr(ctx, shadow, "__cyber_declarative", JS_TRUE, JS_PROP_CONFIGURABLE);
         return closed ? JS_NULL : shadow;
     }
     

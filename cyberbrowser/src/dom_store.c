@@ -10,6 +10,53 @@
 
 DomStore g_dom;
 DomScrolls g_dom_scrolls;
+int g_csp_style_blocked_n;
+static NodeId *g_csp_seen;
+static uint32_t g_csp_seen_cap, g_csp_seen_n;
+bool dom_csp_style_seen(NodeId id) {
+    if (!id) return true;
+    if (2 * (g_csp_seen_n + 1) > g_csp_seen_cap) {
+        uint32_t nc = g_csp_seen_cap ? g_csp_seen_cap * 2 : 256;
+        NodeId *nk = (NodeId *)calloc(nc, sizeof(NodeId));
+        if (!nk) return true;
+        for (uint32_t i = 0; i < g_csp_seen_cap; i++) {
+            if (!g_csp_seen[i]) continue;
+            uint32_t h = (g_csp_seen[i] * 2654435761u) & (nc - 1);
+            while (nk[h]) h = (h + 1) & (nc - 1);
+            nk[h] = g_csp_seen[i];
+        }
+        free(g_csp_seen);
+        g_csp_seen = nk;
+        g_csp_seen_cap = nc;
+    }
+    uint32_t h = (id * 2654435761u) & (g_csp_seen_cap - 1);
+    while (g_csp_seen[h]) {
+        if (g_csp_seen[h] == id) return true;
+        h = (h + 1) & (g_csp_seen_cap - 1);
+    }
+    g_csp_seen[h] = id;
+    g_csp_seen_n++;
+    return false;
+}
+static NodeId *g_csp_blk;
+static int g_csp_blk_cap;
+bool dom_csp_style_blocked(NodeId id) {
+    for (int i = 0; i < g_csp_style_blocked_n; i++) if (g_csp_blk[i] == id) return true;
+    return false;
+}
+void dom_csp_style_block(NodeId id, bool on) {
+    for (int i = 0; i < g_csp_style_blocked_n; i++) {
+        if (g_csp_blk[i] != id) continue;
+        if (!on) g_csp_blk[i] = g_csp_blk[--g_csp_style_blocked_n];
+        return;
+    }
+    if (!on || !id) return;
+    if (g_csp_style_blocked_n == g_csp_blk_cap) {
+        g_csp_blk_cap = g_csp_blk_cap ? g_csp_blk_cap * 2 : 16;
+        g_csp_blk = (NodeId *)realloc(g_csp_blk, (size_t)g_csp_blk_cap * sizeof(NodeId));
+    }
+    g_csp_blk[g_csp_style_blocked_n++] = id;
+}
 
 bool dom_scroll_get(NodeId id, float *x, float *y) {
     for (uint32_t i = 0; i < g_dom_scrolls.n; i++)
@@ -350,6 +397,9 @@ void dom_store_reset(void) {
     /* (the scroll offsets were the freed nodes': a node made in the same slot,
      * or the document an engine snapshot puts back, starts unscrolled) */
     g_dom_scrolls.n = 0;
+    g_csp_style_blocked_n = 0;
+    g_csp_seen_n = 0;
+    if (g_csp_seen) memset(g_csp_seen, 0, (size_t)g_csp_seen_cap * sizeof(NodeId));
     g_dom_scrolls.fixed = false;
     g_dom_scrolls.paint = true;
 }
@@ -689,6 +739,44 @@ void dom_set_attr(NodeId id, CssAtom name, const char *value, size_t n) {
     if (name == id_name || name == class_name) g_dom.class_version++;
     dom_note_mutation(s, DOMF_DIRTY_ATTR);
     g_dom.attr_version++;
+}
+
+/* (customized built-in elements: an element's is value, HTML 4.13 "is value": by NodeId, an open-addressed table; an
+ * element with one is a custom element candidate) */
+static NodeId *g_is_keys;
+static CssAtom *g_is_vals;
+static uint32_t g_is_cap, g_is_n;
+static uint32_t is_hash(NodeId id) { return (uint32_t)(id * 2654435761u); }
+const char *dom_ce_is(NodeId id) {
+    if (!g_is_n || !id) return NULL;
+    for (uint32_t i = is_hash(id) & (g_is_cap - 1), k = 0; k < g_is_cap; i = (i + 1) & (g_is_cap - 1), k++) {
+        if (!g_is_keys[i]) return NULL;
+        if (g_is_keys[i] == id) return g_is_vals[i] ? css_atom_str(g_is_vals[i]) : NULL;
+    }
+    return NULL;
+}
+void dom_set_ce_is(NodeId id, const char *v, size_t n) {
+    if (!dom_valid(id) || !v || !n) return;
+    if ((g_is_n + 1) * 2 > g_is_cap) {
+        uint32_t nc = g_is_cap ? g_is_cap * 2 : 64;
+        NodeId *nk = calloc(nc, sizeof *nk);
+        CssAtom *nv = calloc(nc, sizeof *nv);
+        if (!nk || !nv) { free(nk); free(nv); return; }
+        for (uint32_t i = 0; i < g_is_cap; i++) {
+            if (!g_is_keys[i]) continue;
+            uint32_t j = is_hash(g_is_keys[i]) & (nc - 1);
+            while (nk[j]) j = (j + 1) & (nc - 1);
+            nk[j] = g_is_keys[i]; nv[j] = g_is_vals[i];
+        }
+        free(g_is_keys); free(g_is_vals);
+        g_is_keys = nk; g_is_vals = nv; g_is_cap = nc;
+    }
+    uint32_t i = is_hash(id) & (g_is_cap - 1);
+    while (g_is_keys[i] && g_is_keys[i] != id) i = (i + 1) & (g_is_cap - 1);
+    if (!g_is_keys[i]) { g_is_keys[i] = id; g_is_n++; }
+    css_atom_reserve(1);
+    g_is_vals[i] = css_atom_intern(v, n);
+    g_dom.flags[dom_slot(id)] |= DOMF_CE_CANDIDATE;
 }
 
 void dom_set_attr_str(NodeId id, const char *name, const char *value) {

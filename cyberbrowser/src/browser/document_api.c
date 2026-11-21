@@ -321,7 +321,12 @@ static GCValue js_adopt_node(JSContextHandle ctx, GCValue this_val, int argc, GC
         GCValue r = js_node_removeChild_real(ctx, pj, 1, argv);
         if (JS_IsException(r)) return r;
     }
-    if (dom_owner(n) != d) dom_api_adopt(ctx, n, d);
+    if (dom_owner(n) != d) {
+        js_cyber_ce_push_stack(ctx);
+        dom_api_adopt(ctx, n, d);
+        js_cyber_ce_flush_reactions(ctx, JS_UNDEFINED, 0, NULL);
+        js_cyber_ce_pop_stack(ctx);
+    }
     return argv[0];
 }
 

@@ -3063,6 +3063,10 @@ void init_browser_api_impl(JSContextHandle ctx, GCValue global) {
     // ===== fetch API =====
     // fetch is set on global (which is window) - no need to duplicate
     JS_SetPropertyStr(ctx, global, "fetch", JS_NewCFunction(ctx, js_fetch, "fetch", 2));
+    {
+        extern GCValue js_cyber_http(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv);
+        JS_SetPropertyStr(ctx, global, "__cyberHttp", JS_NewCFunction(ctx, js_cyber_http, "__cyberHttp", 5));
+    }
     
     // ===== Event APIs =====
     // Event class

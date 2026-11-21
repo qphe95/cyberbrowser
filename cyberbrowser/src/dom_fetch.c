@@ -227,6 +227,16 @@ bool dom_fetch_ready(const char *url) {
     return ready;
 }
 
+/* (a prefetch of url: -1 none (never queued, or handed out and gone), 0 still going, 1 fetched, 2 failed) */
+int dom_fetch_outcome(const char *url) {
+    if (!url) return -1;
+    pthread_mutex_lock(&g_mu);
+    FetchEntry *e = find_entry(url);
+    int r = !e ? -1 : e->state < 2 ? 0 : e->ok ? 1 : 2;
+    pthread_mutex_unlock(&g_mu);
+    return r;
+}
+
 bool dom_fetch_in_flight(const char *url) {
     if (!url) return false;
     pthread_mutex_lock(&g_mu);

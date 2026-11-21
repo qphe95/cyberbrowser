@@ -49084,15 +49084,36 @@ static GCValue JS_EvalInternal(JSContextHandle ctx, GCValue this_obj,
     return ret;
 }
 
+/* (the embedder's say on compiling a string: eval, new Function; 0 refuses, with an exception thrown) */
+int (*js_host_can_compile)(JSContextHandle ctx, GCValue source);
+/* (the embedder's code-like objects, a TrustedScript: their string, else undefined; Dynamic Code Brand Checks) */
+GCValue (*js_host_code_like)(JSContextHandle ctx, GCValue obj);
+/* (whether the string js_host_can_compile is asked about came from code-like objects only: Trusted Types' isTrusted) */
+int js_host_compile_trusted;
+int js_host_compile_function;      /* (1: the string is a Function constructor's: the sink "Function") */
+static GCValue JS_EvalObject_t(JSContextHandle ctx, GCValue this_obj, GCValue val, int flags, int scope_idx, int trusted);
 static GCValue JS_EvalObject(JSContextHandle ctx, GCValue this_obj,
                              GCValue val, int flags, int scope_idx)
+{
+    return JS_EvalObject_t(ctx, this_obj, val, flags, scope_idx, 0);
+}
+static GCValue JS_EvalObject_t(JSContextHandle ctx, GCValue this_obj,
+                             GCValue val, int flags, int scope_idx, int trusted)
 {
     GCValue ret = GC_UNDEFINED;
     const char *str;
     size_t len;
 
-    if (!JS_IsString(val))
-        return val;
+    if (!JS_IsString(val)) {
+        GCValue s = js_host_code_like && JS_IsObject(val) ? js_host_code_like(ctx, val) : GC_UNDEFINED;
+        if (!JS_IsString(s))
+            return val;
+        val = s;
+        trusted = 1;
+    }
+    js_host_compile_trusted = trusted;
+    if (js_host_can_compile && !js_host_can_compile(ctx, val)) { js_host_compile_trusted = 0; return JS_EXCEPTION; }
+    js_host_compile_trusted = 0;
     str = JS_ToCStringLen(ctx, &len, val);
     if (!str)
         return JS_EXCEPTION;
@@ -53115,17 +53136,23 @@ static GCValue js_function_constructor(JSContextHandle ctx, GCValue new_target,
     }
     string_buffer_puts8(b, " anonymous(");
 
+    /* (each argument a code-like object's text where it is one, TrustedScript: all of them so, the source is trusted) */
+    int all_trusted = 1;
     n = argc - 1;
     for(i = 0; i < n; i++) {
         if (i != 0) {
             string_buffer_putc8(b, ',');
         }
-        if (string_buffer_concat_value(b, argv[i]))
+        GCValue cl = js_host_code_like && JS_IsObject(argv[i]) ? js_host_code_like(ctx, argv[i]) : GC_UNDEFINED;
+        if (!JS_IsString(cl)) all_trusted = 0;
+        if (string_buffer_concat_value(b, JS_IsString(cl) ? cl : argv[i]))
             goto fail;
     }
     string_buffer_puts8(b, "\n) {\n");
     if (n >= 0) {
-        if (string_buffer_concat_value(b, argv[n]))
+        GCValue cl = js_host_code_like && JS_IsObject(argv[n]) ? js_host_code_like(ctx, argv[n]) : GC_UNDEFINED;
+        if (!JS_IsString(cl)) all_trusted = 0;
+        if (string_buffer_concat_value(b, JS_IsString(cl) ? cl : argv[n]))
             goto fail;
     }
     string_buffer_puts8(b, "\n})");
@@ -53133,7 +53160,9 @@ static GCValue js_function_constructor(JSContextHandle ctx, GCValue new_target,
     if (JS_IsException(s))
         goto fail1;
 
-    obj = JS_EvalObject(ctx, SAFE_GET_OR(ctx, JSContextHandle, global_obj, GC_UNDEFINED), s, JS_EVAL_TYPE_INDIRECT, -1);
+    js_host_compile_function = 1;
+    obj = JS_EvalObject_t(ctx, SAFE_GET_OR(ctx, JSContextHandle, global_obj, GC_UNDEFINED), s, JS_EVAL_TYPE_INDIRECT, -1, all_trusted && argc > 0);
+    js_host_compile_function = 0;
     
     if (JS_IsException(obj))
         goto fail1;

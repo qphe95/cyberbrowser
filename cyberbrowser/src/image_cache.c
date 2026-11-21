@@ -920,6 +920,7 @@ static bool http_fetch(const char *url, uint8_t **out, size_t *len, ImageEntry *
             err[0] = '\0';
         }
         CP_SCOPE_CAT("image-download", "img");
+        http_next_destination("image");
         got = http_get_to_memory(url, &buf, err, sizeof(err));
         if (!got && strstr(err, "429") == NULL) break;
         const char *ra = strstr(err, "retry-after ");

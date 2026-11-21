@@ -18,6 +18,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+void dom_note_request(JSContextHandle ctx, GCValue el, const char *url, const char *dest);
 
 #include "dom_store.h"
 #include "dom_wrap.h"
@@ -182,6 +183,7 @@ static GCValue img_set_attr(JSContextHandle ctx, GCValue this_val, const char *n
         char *url = img_url_of(id);
         if (url) {
             int w, h;
+            if (image_cache_status(ic, url) == 0) dom_note_request(ctx, this_val, url, dom_get_attr_str(id, "crossorigin") ? "image:cors" : "image");
             image_cache_natural_size(ic, url, &w, &h);
             free(url);
         }
@@ -245,6 +247,7 @@ void image_api_install(JSContextHandle ctx, GCValue img_proto)
     if (JS_IsFunction(ctx, fn)) JS_Call(ctx, fn, JS_UNDEFINED, 1, &img_proto);
 }
 
+extern void dom_note_request(JSContextHandle ctx, GCValue el, const char *url, const char *dest);
 void image_api_scan(JSContextHandle ctx)
 {
     (void)ctx;
@@ -256,6 +259,7 @@ void image_api_scan(JSContextHandle ctx)
         char *url = img_url_of(id);
         if (url) {
             int w, h;
+            if (image_cache_status(ic, url) == 0) dom_note_request(ctx, dom_js(ctx, id), url, dom_get_attr_str(id, "crossorigin") ? "image:cors" : "image");
             image_cache_natural_size(ic, url, &w, &h);   /* starts the fetch */
             free(url);
         }
@@ -306,6 +310,42 @@ static void fire(JSContextHandle ctx, GCValue el, const char *type)
     GCValue ev = JS_CallConstructor(ctx, ctor, 1, &tv);
     if (JS_IsException(ev) || !JS_IsObject(ev)) return;
     js_event_target_dispatchEvent(ctx, el, 1, &ev);
+}
+
+/* <img> elements whose image is in flight: kept alive (their wrapper rooted) until it is in, HTML 4.8.4.3.4 (an
+ * element with a pending load is not collected, a script's `new Image()` dropped at once included) */
+static struct { NodeId id; char *url; GCValue el; } *g_pend;
+static int g_pend_n, g_pend_cap;
+static void pend_add(NodeId id, const char *url, GCValue el) {
+    for (int i = 0; i < g_pend_n; i++) if (g_pend[i].id == id && !strcmp(g_pend[i].url, url)) return;
+    if (!GC_IS_REFERENCE(el) || GC_VALUE_GET_HANDLE(el) == GC_HANDLE_NULL) return;
+    if (g_pend_n == g_pend_cap) {
+        int cap = g_pend_cap ? g_pend_cap * 2 : 16;
+        void *a = realloc(g_pend, (size_t)cap * sizeof *g_pend);
+        if (!a) return;
+        g_pend = a;
+        g_pend_cap = cap;
+    }
+    char *u = strdup(url);
+    if (!u) return;
+    gc_add_root(GC_VALUE_GET_HANDLE(el));
+    g_pend[g_pend_n].id = id;
+    g_pend[g_pend_n].url = u;
+    g_pend[g_pend_n].el = el;
+    g_pend_n++;
+}
+static void pend_release(const char *url) {
+    for (int i = 0; i < g_pend_n; ) {
+        if (strcmp(g_pend[i].url, url)) { i++; continue; }
+        gc_remove_root(GC_VALUE_GET_HANDLE(g_pend[i].el));
+        free(g_pend[i].url);
+        g_pend[i] = g_pend[--g_pend_n];
+    }
+}
+/* (the heap is going: its roots with it) */
+void image_api_reset_pending(void) {
+    for (int i = 0; i < g_pend_n; i++) free(g_pend[i].url);
+    g_pend_n = 0;
 }
 
 /* The <img> elements with a relevant mutation since the last turn. */
@@ -387,9 +427,10 @@ int image_api_tick(JSContextHandle ctx)
         if (!url || !ic) { free(url); continue; }
         int st = image_cache_status(ic, url);
         if (st == 0) {
-            /* (not here yet: its fetch's notify fires load) */
+            /* (not here yet: its fetch's notify fires load; the element kept till then) */
             int w, h;
             image_cache_natural_size(ic, url, &w, &h);
+            pend_add(id, url, el);
             free(url);
             continue;
         }
@@ -467,4 +508,5 @@ void image_api_notify(JSContextHandle ctx, const char *url)
     }
     if (dbg) fprintf(stderr, "[IMG] %s %.100s: imgs=%d match=%d fired=%d\n", type, url, nimg, nmatch, nfired);
     if (dbg == 1) dbg = 2;
+    pend_release(url);
 }

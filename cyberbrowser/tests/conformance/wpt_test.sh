@@ -40,6 +40,24 @@ export CYBER_ALLOW_POPUPS=1
 [ "$CYBER_TAB_REUSE" = 0 ] && unset CYBER_TAB_REUSE
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
+# WPT_REAL=<dir>: testharness pages from `wpt serve` (Python handlers, web-platform.test subdomains, https): the browser
+# maps web-platform.test to 127.0.0.1 and trusts WPT's test CA; wpt serve, started here if it isn't running, takes
+# testharnessreport.js and testdriver-vendor.js from <dir> (wpt_server.js writes them).
+if [ -n "$WPT_REAL" ]; then
+    mkdir -p "$WPT_REAL"
+    export WPT_REAL=$(cd "$WPT_REAL" && pwd)
+    export CYBER_HOST_MAP=web-platform.test,not-web-platform.test
+    export CYBER_EXTRA_CA=$(cygpath -m "$wpt/tools/certs/cacert.pem" 2>/dev/null || echo "$wpt/tools/certs/cacert.pem")
+    RW=$(cygpath -m "$WPT_REAL" 2>/dev/null || echo "$WPT_REAL")
+    # (a file alias names the directory the file is in)
+    printf '/resources/testharnessreport.js, %s\n/resources/testdriver-vendor.js, %s\n' "$RW" "$RW" > "$WPT_REAL/aliases.txt"
+    # (bound to 127.0.0.1 by address: the names resolve only in the browser, CYBER_HOST_MAP; no probe of them)
+    printf '{"server_host": "127.0.0.1", "check_subdomains": false}\n' > "$WPT_REAL/config.json"
+    if ! curl -s -o /dev/null --max-time 2 http://127.0.0.1:8000/; then
+        (cd "$wpt" && nohup py -3 wpt serve --config "$RW/config.json" --alias_file "$RW/aliases.txt" > "$WPT_REAL/serve.log" 2>&1 &)
+        for i in $(seq 120); do curl -s -o /dev/null --max-time 1 http://127.0.0.1:8000/ && break; sleep 0.5; done
+    fi
+fi
 rm -f "$out"/step-*.flag "$out"/end-*.flag "$out"/pages.txt
 # Old runs beside this one go, past the newest WPT_KEEP_RUNS (default 20; 0
 # keeps all): a full reftest run is ~0.7 GB.  Only folders a run made (with

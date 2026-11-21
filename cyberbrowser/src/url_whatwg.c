@@ -801,134 +801,198 @@ static int uts46_disallowed(uint32_t c)
         (c >= 0x2066 && c <= 0x2069);
 }
 
-/* domain to ASCII (UTS #46 ToASCII, beStrict = false), simplified */
+/* ---- UTS #46 (idna_table.inc, tools/gen_idna_table.js) ---- */
+#include "idna_table.inc"
+
+/* (a code point's row of the mapping table) */
+static const struct IdnaRange *idna_row(uint32_t c)
+{
+    size_t lo = 0, hi = sizeof k_idna / sizeof k_idna[0];
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        if (c < k_idna[mid].lo) hi = mid;
+        else if (c > k_idna[mid].hi) lo = mid + 1;
+        else return &k_idna[mid];
+    }
+    return NULL;
+}
+static int idna_status(uint32_t c) { const struct IdnaRange *r = idna_row(c); return r ? r->st : 4; }
+
+/* (General_Category=Mark: a label must not begin with one, UTS #46 V5) */
+static CharRange g_marks;
+static int g_marks_made;
+static int is_mark(uint32_t c)
+{
+    if (!g_marks_made) {
+        cr_init(&g_marks, NULL, unicode_libc_realloc);
+        if (unicode_general_category(&g_marks, "M") < 0) g_marks.len = 0;
+        g_marks_made = 1;
+    }
+    int lo = 0, hi = g_marks.len / 2;
+    while (lo < hi) {
+        int mid = (lo + hi) / 2;
+        if (c < g_marks.points[2 * mid]) hi = mid;
+        else if (c >= g_marks.points[2 * mid + 1]) lo = mid + 1;
+        else return 1;
+    }
+    return 0;
+}
+
+/* (Punycode decode, RFC 3492: the label's code points into out; -1 if it is not valid) */
+static int punycode_decode(const char *s, size_t n, CB *out)
+{
+    uint32_t cp = PC_INITIAL_N, i = 0, bias = PC_INITIAL_BIAS;
+    size_t b = 0, j;
+    int have_b = 0;
+    for (j = 0; j < n; j++)
+        if (s[j] == '-') { b = j; have_b = 1; }
+    if (have_b)
+        for (j = 0; j < b; j++) {
+            if ((uint8_t)s[j] >= 0x80) return -1;
+            cb_push(out, (uint8_t)s[j]);
+        }
+    for (size_t in = have_b ? b + 1 : 0; in < n;) {
+        uint32_t oldi = i, w = 1;
+        for (uint32_t k = PC_BASE;; k += PC_BASE) {
+            if (in >= n) return -1;
+            char c = s[in++];
+            uint32_t d;
+            if (c >= '0' && c <= '9') d = c - '0' + 26;
+            else if (c >= 'a' && c <= 'z') d = c - 'a';
+            else if (c >= 'A' && c <= 'Z') d = c - 'A';
+            else return -1;
+            if (d > (0xFFFFFFFFu - i) / w) return -1;
+            i += d * w;
+            uint32_t t = k <= bias ? PC_TMIN : k >= bias + PC_TMAX ? PC_TMAX : k - bias;
+            if (d < t) break;
+            if (w > 0xFFFFFFFFu / (PC_BASE - t)) return -1;
+            w *= PC_BASE - t;
+        }
+        uint32_t len = (uint32_t)out->len + 1;
+        bias = pc_adapt(i - oldi, len, oldi == 0);
+        if (i / len > 0x10FFFF - cp) return -1;
+        cp += i / len;
+        i %= len;
+        if (cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return -1;
+        /* (insert cp at position i) */
+        cb_push(out, 0);
+        memmove(out->c + i + 1, out->c + i, (size_t)(out->len - 1 - (int)i) * sizeof(uint32_t));
+        out->c[i] = cp;
+        i++;
+    }
+    return 0;
+}
+
+/* (a label's validity, UTS #46 4.1 with CheckHyphens false, CheckJoiners true, the URL Standard's; from_puny: it was an
+ * A-label, decoded) */
+static int idna_label_ok(const uint32_t *c, int n, int from_puny)
+{
+    if (n == 0) return 1;
+    /* (V1: in NFC) */
+    if (from_puny) {
+        uint32_t *norm = NULL;
+        int nn = unicode_normalize(&norm, c, n, UNICODE_NFC, NULL, unicode_libc_realloc);
+        int same = nn == n && !memcmp(norm, c, (size_t)n * sizeof(uint32_t));
+        unicode_libc_realloc(NULL, norm, 0);
+        if (!same) return 0;
+    }
+    /* (V4, CheckHyphens false: not beginning "xn--") */
+    if (n >= 4 && c[0] == 'x' && c[1] == 'n' && c[2] == '-' && c[3] == '-') return 0;
+    if (is_mark(c[0])) return 0;                        /* V5 */
+    int rtl = 0, ltr = 0;
+    for (int k = 0; k < n; k++) {
+        uint32_t x = c[k];
+        if (x == '.') return 0;                          /* V3 */
+        int st = idna_status(x);
+        if (st != 0 && st != 2) return 0;               /* V6 (V7: disallowed) */
+        if ((x >= 0x0590 && x <= 0x08FF) || (x >= 0xFB1D && x <= 0xFDFF) || (x >= 0xFE70 && x <= 0xFEFF)) rtl = 1;
+        else if ((x >= 'a' && x <= 'z') || (x >= 0xC0 && x <= 0x24F)) ltr = 1;
+        if (x == 0x200C || x == 0x200D) {
+            /* CheckJoiners (simplified): ZWJ/ZWNJ only after a virama, ZWNJ also between Arabic-script letters */
+            uint32_t prev = k > 0 ? c[k - 1] : 0, next = k + 1 < n ? c[k + 1] : 0;
+            int virama = prev == 0x094D || prev == 0x09CD || prev == 0x0A4D || prev == 0x0ACD || prev == 0x0B4D || prev == 0x0BCD ||
+                prev == 0x0C4D || prev == 0x0CCD || prev == 0x0D4D || prev == 0x0DCA || prev == 0x0E3A || prev == 0x1039 ||
+                prev == 0x17D2 || prev == 0x1B44 || prev == 0xA8C4;
+            int arabic = x == 0x200C && prev >= 0x0620 && prev <= 0x06FF && next >= 0x0620 && next <= 0x06FF;
+            if (!virama && !arabic) return 0;
+        }
+    }
+    if (rtl && ltr) return 0;                            /* (a simplified Bidi rule) */
+    return 1;
+}
+
+/* domain to ASCII: UTS #46 ToASCII as the URL Standard asks it (Transitional_Processing false, UseSTD3ASCIIRules false,
+ * CheckHyphens false, CheckBidi, CheckJoiners, VerifyDnsLength false); NULL on failure */
 static char *domain_to_ascii(const uint32_t *in, int n)
 {
-    int ascii = 1;
-    for (int i = 0; i < n; i++)
-        if (in[i] >= 0x80)
-            ascii = 0;
-    CB m = {0};
+    /* (all ASCII, no label an A-label: the domain lower-cased, the URL Standard's fast path) */
+    int ascii = 1, puny = 0;
+    for (int k = 0; k < n; k++)
+        if (in[k] >= 0x80) ascii = 0;
+    for (int k = 0; ascii && k + 3 < n; k++)
+        if ((k == 0 || in[k - 1] == '.') && (in[k] | 32) == 'x' && (in[k + 1] | 32) == 'n' && in[k + 2] == '-' && in[k + 3] == '-') puny = 1;
+    (void)puny;   /* (an all-ASCII domain keeps its A-labels as they are: the WPT IdnaTestV2 expectations) */
     if (ascii) {
-        for (int i = 0; i < n; i++)
-            cb_push(&m, (in[i] >= 'A' && in[i] <= 'Z') ? in[i] + 32 : in[i]);
-    } else {
-        CB folded = {0};
-        for (int i = 0; i < n; i++) {
-            uint32_t c = in[i];
-            if (uts46_ignored(c))
-                continue;
-            if (uts46_disallowed(c)) {
-                cb_free(&folded);
-                return NULL;
-            }
-            if (c == 0x3002 || c == 0xFF0E || c == 0xFF61) {
-                cb_push(&folded, '.');
-                continue;
-            }
-            uint32_t res[3];
-            /* lower-casing, not case folding: UTS #46 non-transitional
-               processing keeps deviations such as U+00DF and U+03C2 */
-            int k = lre_case_conv(res, c, 1);
-            for (int j = 0; j < k; j++)
-                cb_push(&folded, res[j]);
-        }
-        uint32_t *norm = NULL;
-        int nn = unicode_normalize(&norm, folded.c, folded.len, UNICODE_NFKC, NULL, unicode_libc_realloc);
-        cb_free(&folded);
-        if (nn < 0)
-            return NULL;
-        for (int i = 0; i < nn; i++) {
-            uint32_t c = norm[i];
-            if (c == 0x3002 || c == 0xFF0E || c == 0xFF61)
-                c = '.';
-            if (c >= 'A' && c <= 'Z')
-                c += 32;
-            cb_push(&m, c);
-        }
-        unicode_libc_realloc(NULL, norm, 0);
-    }
-    /* labels */
-    SB out = {0};
-    int start = 0;
-    for (int i = 0; i <= m.len; i++) {
-        if (i == m.len || m.c[i] == '.') {
-            int ln = i - start, non_ascii = 0;
-            for (int j = start; j < i; j++)
-                if (m.c[j] >= 0x80)
-                    non_ascii = 1;
-            if (non_ascii) {
-                int rtl = 0, ltr = 0;
-                if (ln >= 4 && m.c[start] == 'x' && m.c[start + 1] == 'n' &&
-                    m.c[start + 2] == '-' && m.c[start + 3] == '-')
-                    goto fail_label;  /* "xn--" label with non-ASCII */
-                for (int j = start; j < i; j++) {
-                    uint32_t c = m.c[j];
-                    if ((c >= 0x0590 && c <= 0x08FF) || (c >= 0xFB1D && c <= 0xFDFF) ||
-                        (c >= 0xFE70 && c <= 0xFEFF))
-                        rtl = 1;
-                    else if ((c >= 'a' && c <= 'z') || (c >= 0xC0 && c <= 0x24F))
-                        ltr = 1;
-                }
-                if (rtl && ltr)
-                    goto fail_label;  /* simplified Bidi rule */
-                for (int j = start; j < i; j++) {
-                    /* CheckJoiners (simplified): ZWJ/ZWNJ only after a
-                       virama, ZWNJ also between Arabic-script letters */
-                    uint32_t c = m.c[j];
-                    if (c != 0x200C && c != 0x200D)
-                        continue;
-                    uint32_t prev = j > start ? m.c[j - 1] : 0;
-                    uint32_t next = j + 1 < i ? m.c[j + 1] : 0;
-                    int virama = prev == 0x094D || prev == 0x09CD || prev == 0x0A4D ||
-                        prev == 0x0ACD || prev == 0x0B4D || prev == 0x0BCD ||
-                        prev == 0x0C4D || prev == 0x0CCD || prev == 0x0D4D ||
-                        prev == 0x0DCA || prev == 0x0E3A || prev == 0x1039 ||
-                        prev == 0x17D2 || prev == 0x1B44 || prev == 0xA8C4;
-                    int arabic = c == 0x200C && prev >= 0x0620 && prev <= 0x06FF &&
-                        next >= 0x0620 && next <= 0x06FF;
-                    if (!virama && !arabic)
-                        goto fail_label;
-                }
-                sb_puts(&out, "xn--");
-                if (punycode_encode(m.c + start, ln, &out)) {
-                    cb_free(&m);
-                    free(out.s);
-                    return NULL;
-                }
-            } else {
-                if (!ascii && ln >= 4 && m.c[start] == 'x' && m.c[start + 1] == 'n' &&
-                    m.c[start + 2] == '-' && m.c[start + 3] == '-') {
-                    /* full UTS #46 processing validates A-labels (the
-                       all-ASCII fast path of the URL Standard does not) */
-                    char tmp[256];
-                    int tl = 0;
-                    for (int j = start + 4; j < i && tl < 255; j++)
-                        tmp[tl++] = (char)m.c[j];
-                    if (ln - 4 > 255 || punycode_valid(tmp, tl))
-                        goto fail_label;
-                }
-                for (int j = start; j < i; j++)
-                    sb_putc(&out, (char)m.c[j]);
-            }
-            if (i < m.len)
-                sb_putc(&out, '.');
-            start = i + 1;
-        }
-    }
-    cb_free(&m);
-    {
+        SB out = {0};
+        for (int k = 0; k < n; k++) sb_putc(&out, (char)((in[k] >= 'A' && in[k] <= 'Z') ? in[k] + 32 : in[k]));
         char *r = sb_take(&out);
-        if (r && !r[0]) {
-            free(r);
-            return NULL;
-        }
+        if (r && !r[0]) { free(r); return NULL; }
         return r;
     }
- fail_label:
-    cb_free(&m);
-    free(out.s);
-    return NULL;
+    /* (1. map) */
+    CB mapped = {0};
+    for (int k = 0; k < n; k++) {
+        uint32_t c = in[k];
+        const struct IdnaRange *r = idna_row(c);
+        int st = r ? r->st : 4;
+        if (st == 3) continue;
+        if (st == 1 && r->mlen) { for (int q = 0; q < r->mlen; q++) cb_push(&mapped, k_idna_map[r->moff + q]); continue; }
+        if (st == 4) { cb_free(&mapped); return NULL; }   /* (V7: a disallowed code point) */
+        cb_push(&mapped, c);
+    }
+    /* (2. normalize: NFC) */
+    uint32_t *m = NULL;
+    int mn = unicode_normalize(&m, mapped.c, mapped.len, UNICODE_NFC, NULL, unicode_libc_realloc);
+    cb_free(&mapped);
+    if (mn < 0) return NULL;
+    /* (3-4. the labels, each converted or validated) */
+    SB out = {0};
+    int start = 0, ok = 1;
+    for (int k = 0; k <= mn && ok; k++) {
+        if (k < mn && m[k] != '.') continue;
+        const uint32_t *lab = m + start;
+        int ln = k - start, non_ascii = 0;
+        for (int q = 0; q < ln; q++) if (lab[q] >= 0x80) non_ascii = 1;
+        if (ln >= 4 && lab[0] == 'x' && lab[1] == 'n' && lab[2] == '-' && lab[3] == '-') {
+            /* (an A-label: ASCII, its Punycode decodes, to something not all ASCII, and that is a valid label) */
+            char tmp[1024];
+            int tl = 0;
+            if (non_ascii || ln - 4 >= (int)sizeof tmp) { ok = 0; break; }
+            for (int q = 4; q < ln; q++) tmp[tl++] = (char)lab[q];
+            CB dec = {0};
+            int all_ascii = 1;
+            if (tl == 0 || punycode_decode(tmp, (size_t)tl, &dec) < 0) ok = 0;
+            for (int q = 0; ok && q < dec.len; q++) if (dec.c[q] >= 0x80) all_ascii = 0;
+            if (ok && all_ascii) ok = 0;
+            if (ok && !idna_label_ok(dec.c, dec.len, 1)) ok = 0;
+            cb_free(&dec);
+            if (!ok) break;
+            for (int q = 0; q < ln; q++) sb_putc(&out, (char)lab[q]);
+        } else {
+            if (!idna_label_ok(lab, ln, 0)) { ok = 0; break; }
+            if (non_ascii) {
+                sb_puts(&out, "xn--");
+                if (punycode_encode(lab, ln, &out)) { ok = 0; break; }
+            } else for (int q = 0; q < ln; q++) sb_putc(&out, (char)lab[q]);
+        }
+        if (k < mn) sb_putc(&out, '.');
+        start = k + 1;
+    }
+    unicode_libc_realloc(NULL, m, 0);
+    if (!ok) { free(out.s); return NULL; }
+    char *r = sb_take(&out);
+    if (r && !r[0]) { free(r); return NULL; }
+    return r;
 }
 
 /* host parser: returns malloc'd serialized host or NULL on failure */

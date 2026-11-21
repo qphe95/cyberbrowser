@@ -53,6 +53,7 @@ bool tls_client_connect(TlsClient *client, const char *host, const char *port,
 /* Plain TCP connection (for http:// URLs); read/write/close work the same. */
 bool tcp_client_connect(TlsClient *client, const char *host, const char *port,
                         char *err, size_t errLen);
+bool tls_client_readable(TlsClient *client, unsigned ms);
 ssize_t tls_client_read(TlsClient *client, unsigned char *buf, size_t len);
 ssize_t tls_client_write(TlsClient *client, const unsigned char *buf, size_t len);
 void tls_client_close(TlsClient *client);

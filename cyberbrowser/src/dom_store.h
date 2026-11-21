@@ -35,6 +35,8 @@ extern "C" {
 #endif
 
 typedef uint32_t NodeId;
+const char *dom_ce_is(NodeId id);                       /* (an element's is value, or NULL) */
+void dom_set_ce_is(NodeId id, const char *v, size_t n);
 #define DOM_NULL 0u
 #define DOM_SLOT_BITS 24u
 #define DOM_SLOT_MASK ((1u << DOM_SLOT_BITS) - 1u)
@@ -277,6 +279,13 @@ void dom_media_forget(void);
 static inline int dom_kind(NodeId id) { return dom_valid(id) ? g_dom.kind[dom_slot(id)] : DOM_K_FREE; }
 static inline CssAtom dom_tag(NodeId id) { return dom_valid(id) ? g_dom.tag[dom_slot(id)] : CSS_ATOM_NONE; }
 static inline uint16_t dom_flags(NodeId id) { return dom_valid(id) ? g_dom.flags[dom_slot(id)] : 0; }
+/* (elements whose style attribute, or a <style> whose sheet, the document's Content-Security-Policy blocked: csp.js via
+ * dom_api.c; layout leaves them out) */
+extern int g_csp_style_blocked_n;
+void dom_csp_style_block(NodeId id, bool on);
+bool dom_csp_style_blocked(NodeId id);
+/* (whether id was asked about already: false the first time, which marks it) */
+bool dom_csp_style_seen(NodeId id);
 static inline NodeId dom_parent(NodeId id) { return dom_valid(id) ? dom_id_of(g_dom.parent[dom_slot(id)]) : DOM_NULL; }
 static inline NodeId dom_first_child(NodeId id) { return dom_valid(id) ? dom_id_of(g_dom.first[dom_slot(id)]) : DOM_NULL; }
 static inline NodeId dom_last_child(NodeId id) { return dom_valid(id) ? dom_id_of(g_dom.last[dom_slot(id)]) : DOM_NULL; }

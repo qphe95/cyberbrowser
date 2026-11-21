@@ -228,7 +228,62 @@ static void tf_identity(const TfFn *f, TfFn *o)
 static __thread char t_tf_ring[8][1536];
 static __thread int t_tf_at;
 
-/* (path()s of the same commands: their numbers between; NULL when not) */
+/* (a path's data as absolute commands: each segment's letter and numbers; -1 when it doesn't parse) */
+typedef struct { char c; double a[7]; } PathSeg;
+static int path_abs(const char *p, char quote, PathSeg *out, int cap)
+{
+    static const char *const cmds = "MLHVCSQTAZ";
+    static const int nargs[] = { 2, 2, 1, 1, 6, 4, 4, 2, 7, 0 };
+    int n = 0;
+    double cx = 0, cy = 0, sx = 0, sy = 0;
+    for (;;) {
+        while (*p && *p != quote && (isspace((unsigned char)*p) || *p == ',')) p++;
+        if (!*p || *p == quote) break;
+        if (!isalpha((unsigned char)*p)) return -1;
+        char c = *p++, up = (char)toupper((unsigned char)c);
+        const char *w = strchr(cmds, up);
+        if (!w) return -1;
+        int na = nargs[w - cmds];
+        bool rel = c != up, first = true;
+        if (!na) {
+            if (n >= cap) return -1;
+            out[n].c = 'Z'; n++;
+            cx = sx; cy = sy;
+            continue;
+        }
+        for (;;) {
+            while (*p && *p != quote && (isspace((unsigned char)*p) || *p == ',')) p++;
+            if (!first && (!*p || *p == quote || isalpha((unsigned char)*p))) break;
+            if (n >= cap) return -1;
+            PathSeg *sg = &out[n];
+            for (int k = 0; k < na; k++) {
+                while (*p && (isspace((unsigned char)*p) || *p == ',')) p++;
+                char *e = NULL;
+                double v = strtod(p, &e);
+                if (e == p) return -1;
+                sg->a[k] = v;
+                p = e;
+            }
+            char cmd = first ? up : (up == 'M' ? 'L' : up);
+            first = false;
+            if (rel) {
+                if (cmd == 'H') sg->a[0] += cx;
+                else if (cmd == 'V') sg->a[0] += cy;
+                else if (cmd == 'A') { sg->a[5] += cx; sg->a[6] += cy; }
+                else for (int k = 0; k + 1 < na; k += 2) { sg->a[k] += cx; sg->a[k + 1] += cy; }
+            }
+            if (cmd == 'H') cx = sg->a[0];
+            else if (cmd == 'V') cy = sg->a[0];
+            else { cx = sg->a[na - 2]; cy = sg->a[na - 1]; }
+            if (cmd == 'M') { sx = cx; sy = cy; }
+            sg->c = cmd;
+            n++;
+        }
+    }
+    return n;
+}
+static int path_nargs(char c) { switch (c) { case 'M': case 'L': case 'T': return 2; case 'H': case 'V': return 1; case 'C': return 6; case 'S': case 'Q': return 4; case 'A': return 7; default: return 0; } }
+/* (path()s of the same commands: as absolute ones, their numbers between; NULL when not, CSS Shapes path() interpolation) */
 static const char *path_mix_text(const char *a, const char *b, double t)
 {
     const char *pa = strchr(a, '('), *pb = strchr(b, '(');
@@ -243,25 +298,25 @@ static const char *path_mix_text(const char *a, const char *b, double t)
     if (strcasecmp(ra[0] ? ra : "nonzero", rb[0] ? rb : "nonzero")) return NULL;
     if ((*pa != '"' && *pa != '\'') || (*pb != '"' && *pb != '\'')) return NULL;
     char qa = *pa++, qb = *pb++;
+    static __thread PathSeg sa[160], sb[160];
+    int na = path_abs(pa, qa, sa, 160), nb = path_abs(pb, qb, sb, 160);
+    if (na < 0 || nb < 0 || na != nb) return NULL;
     char *o = t_tf_ring[t_tf_at++ & 7];
     size_t at = 0, cap = sizeof t_tf_ring[0];
+    if (ra[0] && !strcasecmp(ra, "nonzero")) ra[0] = 0;
+    for (char *q = ra; *q; q++) *q = (char)tolower((unsigned char)*q);
     at += (size_t)snprintf(o, cap, "path(%s%s\"", ra, ra[0] ? ", " : "");
-    for (;;) {
-        while (*pa && *pa != qa && (isspace((unsigned char)*pa) || *pa == ',')) pa++;
-        while (*pb && *pb != qb && (isspace((unsigned char)*pb) || *pb == ',')) pb++;
-        bool ea = !*pa || *pa == qa, eb = !*pb || *pb == qb;
-        if (ea || eb) { if (ea != eb) return NULL; break; }
-        if (isalpha((unsigned char)*pa) || isalpha((unsigned char)*pb)) {
-            if (*pa != *pb) return NULL;
-            at += (size_t)snprintf(o + at, at < cap ? cap - at : 0, "%c ", *pa);
-            pa++; pb++;
-            continue;
+    for (int i = 0; i < na; i++) {
+        if (sa[i].c != sb[i].c) return NULL;
+        at += (size_t)snprintf(o + at, at < cap ? cap - at : 0, "%s%c", i ? " " : "", sa[i].c);
+        int k = path_nargs(sa[i].c);
+        for (int j = 0; j < k; j++) {
+            double v = sa[i].a[j] + (sb[i].a[j] - sa[i].a[j]) * t;
+            /* (an arc's flags: set where they aren't both clear) */
+            if (sa[i].c == 'A' && (j == 3 || j == 4)) v = v > 0 ? 1 : 0;
+            if (fabs(v) < 5e-7) v = 0;
+            at += (size_t)snprintf(o + at, at < cap ? cap - at : 0, " %.6g", v);
         }
-        char *e1 = NULL, *e2 = NULL;
-        double x = strtod(pa, &e1), y = strtod(pb, &e2);
-        if (e1 == pa || e2 == pb) return NULL;
-        pa = e1; pb = e2;
-        at += (size_t)snprintf(o + at, at < cap ? cap - at : 0, "%.6g ", x + (y - x) * t);
         if (at >= cap) return NULL;
     }
     at += (size_t)snprintf(o + at, at < cap ? cap - at : 0, "\")");
@@ -744,9 +799,9 @@ static double ease_apply(uint8_t kind, const float p[4], double x)
     if (x <= 0 || x >= 1) return x <= 0 ? 0 : 1;
     /* t for x by bisection, then y at it */
     double lo = 0, hi = 1, t = x;
-    for (int i = 0; i < 40; i++) {
+    for (int i = 0; i < 64; i++) {
         double bx = bezier(p[0], p[2], t);
-        if (fabs(bx - x) < 1e-7) break;
+        if (fabs(bx - x) < 1e-13) break;
         if (bx < x) lo = t;
         else hi = t;
         t = (lo + hi) / 2;

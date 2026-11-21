@@ -421,6 +421,24 @@ void js_cyber_ce_enqueue_callback(JSContextHandle ctx, GCValue elem, const char 
     JS_SetPropertyUint32(ctx, queue, len, entry);
 }
 
+/* (a callback reaction with its arguments: adoptedCallback(oldDocument, newDocument)) */
+void js_cyber_ce_enqueue_callback_args(JSContextHandle ctx, GCValue elem, const char *name, int argc, GCValue *argv) {
+    if (!JS_IsObject(elem) || !name) return;
+    GCValue cb = JS_GetPropertyStr(ctx, elem, name);
+    if (!JS_IsFunction(ctx, cb)) return;
+    GCValue entry = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, entry, "elem", elem);
+    JS_SetPropertyStr(ctx, entry, "name", JS_NewString(ctx, name));
+    GCValue a = JS_NewArray(ctx);
+    for (int i = 0; i < argc; i++) JS_SetPropertyUint32(ctx, a, (uint32_t)i, argv[i]);
+    JS_SetPropertyStr(ctx, entry, "args", a);
+    GCValue queue = cyber_ce_callback_queue(ctx);
+    GCValue len_val = JS_GetPropertyStr(ctx, queue, "length");
+    uint32_t len = 0;
+    JS_ToUint32(ctx, &len, len_val);
+    JS_SetPropertyUint32(ctx, queue, len, entry);
+}
+
 GCValue js_cyber_ce_enqueue_upgrade(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
     (void)this_val;
     if (argc < 1) return JS_UNDEFINED;
@@ -437,7 +455,8 @@ GCValue js_cyber_ce_enqueue_upgrade(JSContextHandle ctx, GCValue this_val, int a
     if (!tag) return JS_UNDEFINED;
     bool has_hyphen = (strchr(tag, '-') != NULL);
     JS_FreeCString(ctx, tag);
-    if (has_hyphen) {
+    /* (a customized built-in: an element with an is value) */
+    if (has_hyphen || dom_ce_is(dom_node_of(el))) {
         cyber_ce_reaction_queue_push(ctx, el);
     }
     return JS_UNDEFINED;
@@ -519,7 +538,15 @@ GCValue js_cyber_ce_flush_reactions(JSContextHandle ctx, GCValue this_val, int a
         if (name) {
             GCValue cb = JS_GetPropertyStr(ctx, elem, name);
             if (JS_IsFunction(ctx, cb)) {
-                GCValue ret = JS_Call(ctx, cb, elem, 0, NULL);
+                GCValue av = JS_GetPropertyStr(ctx, entry, "args");
+                GCValue cargs[4] = { JS_UNDEFINED, JS_UNDEFINED, JS_UNDEFINED, JS_UNDEFINED };
+                uint32_t cn = 0;
+                if (JS_IsArray(ctx, av)) {
+                    JS_ToUint32(ctx, &cn, JS_GetPropertyStr(ctx, av, "length"));
+                    if (cn > 4) cn = 4;
+                    for (uint32_t ai = 0; ai < cn; ai++) cargs[ai] = JS_GetPropertyUint32(ctx, av, ai);
+                }
+                GCValue ret = JS_Call(ctx, cb, elem, (int)cn, cargs);
                 if (JS_IsException(ret)) {
                     GCValue exc = JS_GetException(ctx);
                     GCValue exc_msg = JS_GetPropertyStr(ctx, exc, "message");
@@ -707,13 +734,19 @@ GCValue js_html_element_constructor(JSContextHandle ctx, GCValue new_target, int
         const char *name = JS_IsString(name_v) ? JS_ToCStringLen(ctx, &nlen, name_v) : NULL;
         GCValue doc = JS_GetPropertyStr(ctx, JS_GetGlobalObject(ctx), "document");
         NodeId owner = dom_node_of(doc);
+        GCValue ext_v = JS_IsString(name_v) ? JS_GetPropertyStr(ctx, new_target, "__cyber_ce_extends") : JS_UNDEFINED;
+        size_t elen = 0;
+        const char *ext = JS_IsString(ext_v) ? JS_ToCStringLen(ctx, &elen, ext_v) : NULL;
         if (name && nlen && owner) {
-            NodeId el = dom_create_element_str(name, nlen, owner);
+            NodeId el = ext && elen ? dom_create_element_str(ext, elen, owner) : dom_create_element_str(name, nlen, owner);
             if (el) {
+                if (ext && elen) dom_set_ce_is(el, name, nlen);
                 dom_bind(ctx, el, obj);
                 dom_element_setup_wrapper(ctx, el, obj);
+                if (ext && elen) JS_SetPropertyStr(ctx, obj, "__CE_upgraded", JS_TRUE);
             }
         }
+        if (ext) JS_FreeCString(ctx, ext);
     }
     return obj;
 }
@@ -1701,6 +1734,30 @@ GCValue js_cyber_upgrade_element(JSContextHandle ctx, GCValue this_val, int argc
     GCValue tag_val = JS_GetPropertyStr(ctx, el, "tagName");
     const char *tag = JS_ToCString(ctx, tag_val);
     if (!tag) return JS_UNDEFINED;
+    /* (a customized built-in: its is value names the definition, which must extend its local name) */
+    NodeId is_node = dom_node_of(el);
+    const char *is_val = is_node ? dom_ce_is(is_node) : NULL;
+    if (is_val) {
+        const char *ln_ = dom_local_name(is_node);
+        bool have_ctor = false;
+        GCValue ce_ = JS_GetPropertyStr(ctx, JS_GetGlobalObject(ctx), "customElements");
+        GCValue gf_ = JS_IsObject(ce_) ? JS_GetPropertyStr(ctx, ce_, "get") : JS_UNDEFINED;
+        if (JS_IsFunction(ctx, gf_)) {
+            GCValue a_ = JS_NewString(ctx, is_val);
+            GCValue c_ = JS_Call(ctx, gf_, ce_, 1, &a_);
+            if (JS_IsException(c_)) JS_GetException(ctx);
+            else if (JS_IsFunction(ctx, c_)) {
+                GCValue ex_ = JS_GetPropertyStr(ctx, c_, "__cyber_ce_extends");
+                const char *exs = JS_IsString(ex_) ? JS_ToCString(ctx, ex_) : NULL;
+                have_ctor = exs && ln_ && !strcmp(exs, ln_);
+                if (exs) JS_FreeCString(ctx, exs);
+            }
+        }
+        if (!have_ctor) { JS_FreeCString(ctx, tag); return JS_UNDEFINED; }
+        JS_FreeCString(ctx, tag);
+        tag = JS_ToCString(ctx, JS_NewString(ctx, is_val));
+        if (!tag) return JS_UNDEFINED;
+    } else if (!strchr(tag, '-')) { JS_FreeCString(ctx, tag); return JS_UNDEFINED; }
 
     char name_lc[128];
     size_t len = strlen(tag);
@@ -2303,6 +2360,12 @@ static GCValue js_fonts_queued(JSContextHandle ctx, GCValue this_val, int argc, 
 // FontFaceSet.ready getter: settled once no web face asked for is still loading (at most 3 s)
 GCValue js_font_face_set_get_ready(JSContextHandle ctx, GCValue this_val) {
     extern int font_registry_queued_count(void);
+    /* (style up to date first: a <style> just inserted has its @font-face faces, and the loads their text asks for, queued) */
+    {
+        static const char flush[] = "void (globalThis.document && document.documentElement && document.documentElement.offsetWidth)";
+        GCValue fr = JS_Eval(ctx, flush, sizeof flush - 1, "<fonts.ready flush>", JS_EVAL_TYPE_GLOBAL);
+        if (JS_IsException(fr)) JS_GetException(ctx);
+    }
     if (font_registry_queued_count() <= 0) return js_create_empty_resolved_promise(ctx);
     GCValue global = JS_GetGlobalObject(ctx);
     JS_SetPropertyStr(ctx, global, "__cyberFontsQueued", JS_NewCFunction(ctx, js_fonts_queued, "__cyberFontsQueued", 0));

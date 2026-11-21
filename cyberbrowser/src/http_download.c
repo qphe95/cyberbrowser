@@ -180,16 +180,19 @@ static bool parse_url(const char *url, char *host, size_t host_len,
  * ============================================================================ */
 
 typedef struct HttpCookie {
-    char name[256];
-    char value[4096];
+    char name[4100];    /* (name and value: 4096 bytes together at most) */
+    char value[4100];
     char domain[256];
     char path[1024];
     time_t expires;   /* 0 = session cookie */
     bool http_only;
     bool secure;
     bool host_only;   /* true if no Domain attribute was given */
+    int samesite;     /* 0 unset, 1 Lax, 2 Strict, 3 None */
+    uint64_t created; /* (its creation, for the order cookies are listed in: kept when it is replaced) */
     struct HttpCookie *next;
 } HttpCookie;
+static uint64_t g_cookie_seq;
 
 /* A jar: the process's, or (in the network process) one per site, chosen
  * per thread by http_cookie_jar_use. */
@@ -204,7 +207,7 @@ static __thread HttpCookieJar *t_jar;
  * guarded by a mutex and each thread builds its Cookie header in its own
  * buffer. */
 static pthread_mutex_t g_cookie_mutex = PTHREAD_MUTEX_INITIALIZER;
-static _Thread_local char g_cookie_buffer[8192];
+static _Thread_local char g_cookie_buffer[20000];
 
 static void cookie_trim(char *s) {
     char *start = s;
@@ -236,12 +239,17 @@ static bool cookie_path_match(const char *request_path, const char *cookie_path)
     return next == '\0' || next == '/';
 }
 
+/* (RFC 6265bis 5.1.4 default-path: up to, not including, the path's last "/"; "/" when that is its first) */
 static void cookie_default_path(const char *request_path, char *out, size_t out_len) {
+    char pb[2048];
+    snprintf(pb, sizeof pb, "%s", request_path);
+    pb[strcspn(pb, "?#")] = 0;
+    request_path = pb;
     const char *last_slash = strrchr(request_path, '/');
-    if (!last_slash) {
+    if (!last_slash || last_slash == request_path || request_path[0] != '/') {
         strncpy(out, "/", out_len - 1);
     } else {
-        size_t len = (size_t)(last_slash - request_path) + 1;
+        size_t len = (size_t)(last_slash - request_path);
         if (len >= out_len) len = out_len - 1;
         memcpy(out, request_path, len);
         out[len] = '\0';
@@ -335,14 +343,14 @@ static void cookie_set_internal_unlocked(const char *url, const char *header, bo
     char host[256] = {0}, path[2048] = {0}, port[8] = {0};
     if (!parse_url(url, host, sizeof(host), path, sizeof(path), port, sizeof(port))) return;
 
-    char header_copy[4096];
+    char header_copy[12288];
     strncpy(header_copy, header, sizeof(header_copy) - 1);
     header_copy[sizeof(header_copy) - 1] = '\0';
     char *p = header_copy;
     cookie_trim(p);
 
     char *first_semi = strchr(p, ';');
-    char nv[4096] = {0};
+    char nv[8400] = {0};
     if (first_semi) {
         size_t len = (size_t)(first_semi - p);
         if (len >= sizeof(nv)) len = sizeof(nv) - 1;
@@ -353,16 +361,23 @@ static void cookie_set_internal_unlocked(const char *url, const char *header, bo
     }
     cookie_trim(nv);
 
-    char name[256] = {0}, value[4096] = {0};
+    /* (RFC 6265bis 5.7: no "=": a nameless cookie of that value; name and value trimmed, both empty or together over
+     * 4096 bytes: ignored) */
+    char name[4100] = {0}, value[4100] = {0};
     char *eq = strchr(nv, '=');
     if (eq) {
         *eq = '\0';
-        strncpy(name, nv, sizeof(name) - 1);
-        strncpy(value, eq + 1, sizeof(value) - 1);
+        if (strlen(nv) > 4096 || strlen(eq + 1) > 4096) return;
+        strcpy(name, nv);
+        strcpy(value, eq + 1);
+        cookie_trim(name);
+        cookie_trim(value);
     } else {
-        strncpy(name, nv, sizeof(name) - 1);
+        if (strlen(nv) > 4096) return;
+        strcpy(value, nv);
     }
-    if (!name[0]) return;
+    bool nameless_empty = !name[0] && !value[0];   /* (only to expire one: the Cookie Store API's delete of a nameless one) */
+    if (strlen(name) + strlen(value) > 4096) return;
 
     char domain[256] = {0};
     char path_attr[1024] = {0};
@@ -370,6 +385,7 @@ static void cookie_set_internal_unlocked(const char *url, const char *header, bo
     bool has_max_age = false;
     bool secure = false, http_only = false;
     bool has_domain = false, has_path = false;
+    int samesite = 0;
 
     char *attr_start = first_semi ? first_semi + 1 : NULL;
     while (attr_start && *attr_start) {
@@ -404,7 +420,10 @@ static void cookie_set_internal_unlocked(const char *url, const char *header, bo
         } else if (strcasecmp(attr_name, "Secure") == 0) {
             secure = true;
         } else if (strcasecmp(attr_name, "HttpOnly") == 0) {
-            if (!from_document) http_only = true;
+            if (from_document) return;      /* (RFC 6265bis 5.7 step 21: script may not set one) */
+            http_only = true;
+        } else if (strcasecmp(attr_name, "SameSite") == 0) {
+            samesite = !strcasecmp(attr_val, "Strict") ? 2 : !strcasecmp(attr_val, "Lax") ? 1 : !strcasecmp(attr_val, "None") ? 3 : 0;
         }
         if (!next_semi) break;
         attr_start = next_semi + 1;
@@ -434,13 +453,22 @@ static void cookie_set_internal_unlocked(const char *url, const char *header, bo
     }
 
     cookie_remove_expired();
+    /* (an expiry at most 400 days on, RFC 6265bis 5.6.1-2) */
+    if (expires > 0 && expires > time(NULL) + 400 * 86400) expires = time(NULL) + 400 * 86400;
+    if (nameless_empty && !(expires > 0 && expires <= time(NULL))) return;
+
+    /* (the one it replaces: same name, domain, host-only flag and path, RFC 6265bis 5.7 step 23; an HttpOnly one not from
+     * script) */
+    for (HttpCookie *o = g_cookie_jar; o; o = o->next)
+        if (strcmp(o->name, name) == 0 && strcasecmp(o->domain, cookie_domain) == 0 && o->host_only == host_only_flag &&
+            strcmp(o->path, cookie_path) == 0 && o->http_only && from_document) return;
 
     /* If the cookie is already expired, delete it instead of storing. */
     if (expires > 0 && expires <= time(NULL)) {
         HttpCookie **pp = &g_cookie_jar;
         while (*pp) {
             HttpCookie *c = *pp;
-            if (strcasecmp(c->name, name) == 0 &&
+            if (strcmp(c->name, name) == 0 && c->host_only == host_only_flag &&
                 strcasecmp(c->domain, cookie_domain) == 0 &&
                 strcmp(c->path, cookie_path) == 0) {
                 *pp = c->next;
@@ -455,10 +483,12 @@ static void cookie_set_internal_unlocked(const char *url, const char *header, bo
     /* Update existing cookie if same name/domain/path. */
     HttpCookie *c = g_cookie_jar;
     while (c) {
-        if (strcasecmp(c->name, name) == 0 &&
+        if (strcmp(c->name, name) == 0 && c->host_only == host_only_flag &&
             strcasecmp(c->domain, cookie_domain) == 0 &&
             strcmp(c->path, cookie_path) == 0) {
             strncpy(c->value, value, sizeof(c->value) - 1);
+            c->value[sizeof(c->value) - 1] = 0;
+            c->samesite = samesite;
             c->expires = expires;
             c->secure = secure;
             c->http_only = http_only;
@@ -478,11 +508,16 @@ static void cookie_set_internal_unlocked(const char *url, const char *header, bo
     newc->secure = secure;
     newc->http_only = http_only;
     newc->host_only = host_only_flag;
+    newc->samesite = samesite;
+    newc->created = ++g_cookie_seq;
     newc->next = g_cookie_jar;
     g_cookie_jar = newc;
 }
 
 static void cookie_set_internal(const char *url, const char *header, bool from_document) {
+    /* (RFC 6265bis 5.6 step 1: a control character other than tab, anywhere: the whole cookie ignored) */
+    for (const unsigned char *p = (const unsigned char *)header; *p; p++)
+        if ((*p < 0x20 && *p != '\t') || *p == 0x7f) return;
     pthread_mutex_lock(&g_cookie_mutex);
     cookie_set_internal_unlocked(url, header, from_document);
     (t_jar ? t_jar : &g_process_jar)->version++;
@@ -494,6 +529,17 @@ static void cookie_set_internal(const char *url, const char *header, bool from_d
  * network code refuses to run. */
 static const HttpRemote *g_remote;
 
+static const HttpWsRemote *g_ws_remote;
+static volatile int g_ws_live;
+static volatile double g_ws_last;      /* (wall ms of the sockets' last open, send or event) */
+static double wall_ms(void);
+void http_ws_touch(void) { g_ws_last = wall_ms(); }
+void http_ws_live_add(int d) { __atomic_add_fetch(&g_ws_live, d, __ATOMIC_SEQ_CST); http_ws_touch(); }
+int http_ws_live(void) { return __atomic_load_n(&g_ws_live, __ATOMIC_SEQ_CST); }
+/* (open sockets as pending work only while they were busy lately: one left open and quiet holds no clock back) */
+int http_ws_pending(void) { int n = http_ws_live(); return n > 0 && wall_ms() - g_ws_last < 1500.0 ? n : 0; }
+void http_set_ws_remote(const HttpWsRemote *ws) { g_ws_remote = ws; }
+const HttpWsRemote *http_ws_remote(void) { return g_ws_remote; }
 void http_set_remote(const HttpRemote *remote) {
     g_remote = remote;
 }
@@ -544,7 +590,20 @@ void http_set_last_content_type(const char *type) {
 }
 
 /* t_last_type from a response's header block. */
+/* (the last response's header block, as noted with its content type: a streamed page's, before its body is observed) */
+static __thread char *t_last_headers;
+static __thread size_t t_last_headers_n;
+const char *http_last_headers(size_t *n) { *n = t_last_headers ? t_last_headers_n : 0; return t_last_headers; }
+/* (from another process: proc/tab_main.c) */
+void http_set_last_headers(const char *h, size_t n) {
+    free(t_last_headers);
+    t_last_headers = (char *)malloc(n + 1);
+    if (t_last_headers) { memcpy(t_last_headers, h, n); t_last_headers[n] = 0; t_last_headers_n = n; }
+}
 static void note_content_type(const char *hdrs, size_t len) {
+    free(t_last_headers);
+    t_last_headers = (char *)malloc(len + 1);
+    if (t_last_headers) { memcpy(t_last_headers, hdrs, len); t_last_headers[len] = 0; t_last_headers_n = len; }
     t_last_type[0] = 0;
     t_last_lang[0] = 0;
     t_last_charset[0] = 0;
@@ -591,6 +650,10 @@ void http_set_last_url(const char *url) {
 
 #define HTTP_REDIRECTS_MAX 20
 static __thread int t_redirects;            /* hops followed so far in this request */
+static __thread char t_hop_ref[2100];       /* (the referrer as the last hop left it, "" none: a redirect can only strip it further) */
+static int fetch_site_rank(const char *origin, const char *url);
+static bool url_trustworthy(const char *url);
+static __thread int t_fetch_rank;           /* (Fetch Metadata: the worst site of the hops so far) */
 static __thread HttpRedirectFilter t_redirect_filter;
 static __thread void *t_redirect_filter_user;
 
@@ -611,6 +674,10 @@ void http_cookie_set_for_document(const char *url, const char *cookie_line) {
 }
 
 static const char* cookie_build_string_unlocked(const char *url, bool for_http) {
+    /* ("cyber-detail:" before the URL: every field of each, for the Cookie Store API, cookie_store.js: records split by
+     * 0x1e, fields by 0x1f: name value domain path expires secure host-only samesite) */
+    bool detail = !strncmp(url, "cyber-detail:", 13);
+    if (detail) url += 13;
     char host[256] = {0}, path[2048] = {0}, port[8] = {0};
     if (!parse_url(url, host, sizeof(host), path, sizeof(path), port, sizeof(port))) return NULL;
     bool is_https = (strncasecmp(url, "https://", 8) == 0);
@@ -629,10 +696,11 @@ static const char* cookie_build_string_unlocked(const char *url, bool for_http) 
         matches[count++] = c;
     }
 
-    /* Sort by path length descending (longest first). */
+    /* Sort by path length descending (longest first), then by creation (earliest first). */
     for (int i = 0; i < count; i++) {
         for (int j = i + 1; j < count; j++) {
-            if (strlen(matches[j]->path) > strlen(matches[i]->path)) {
+            size_t li = strlen(matches[i]->path), lj = strlen(matches[j]->path);
+            if (lj > li || (lj == li && matches[j]->created < matches[i]->created)) {
                 HttpCookie *tmp = matches[i];
                 matches[i] = matches[j];
                 matches[j] = tmp;
@@ -642,6 +710,17 @@ static const char* cookie_build_string_unlocked(const char *url, bool for_http) 
 
     g_cookie_buffer[0] = '\0';
     size_t len = 0;
+    if (detail) {
+        for (int i = 0; i < count; i++) {
+            const HttpCookie *c = matches[i];
+            int w = snprintf(g_cookie_buffer + len, sizeof(g_cookie_buffer) - len, "%s%s\x1f%s\x1f%s\x1f%s\x1f%lld\x1f%d\x1f%d\x1f%d",
+                             len ? "\x1e" : "", c->name, c->value, c->domain, c->path, (long long)c->expires, c->secure,
+                             c->host_only, c->samesite);
+            if (w < 0 || len + (size_t)w >= sizeof(g_cookie_buffer)) { g_cookie_buffer[len] = 0; break; }
+            len += (size_t)w;
+        }
+        return g_cookie_buffer[0] ? g_cookie_buffer : NULL;
+    }
     for (int i = 0; i < count; i++) {
         if (len > 0) {
             strncat(g_cookie_buffer, "; ", sizeof(g_cookie_buffer) - len - 1);
@@ -653,10 +732,13 @@ static const char* cookie_build_string_unlocked(const char *url, bool for_http) 
         if (len > 0) {
             /* already added separator above */
         }
-        strncat(g_cookie_buffer, matches[i]->name, sizeof(g_cookie_buffer) - len - 1);
-        len += nl;
-        strncat(g_cookie_buffer, "=", sizeof(g_cookie_buffer) - len - 1);
-        len += 1;
+        /* (a nameless cookie: its value alone) */
+        if (nl) {
+            strncat(g_cookie_buffer, matches[i]->name, sizeof(g_cookie_buffer) - len - 1);
+            len += nl;
+            strncat(g_cookie_buffer, "=", sizeof(g_cookie_buffer) - len - 1);
+            len += 1;
+        }
         strncat(g_cookie_buffer, matches[i]->value, sizeof(g_cookie_buffer) - len - 1);
         len += vl;
     }
@@ -748,7 +830,7 @@ void http_cookie_jar_load(HttpCookieJar *jar, const char *data, size_t len) {
                 q = t + 1;
             }
             long long exp = nf == 6 ? atoll(f[4]) : 0;
-            if (nf == 6 && f[0][0] && exp > now && strlen(f[0]) < 256 && strlen(f[1]) < 4096 &&
+            if (nf == 6 && (f[0][0] || f[1][0]) && exp > now && strlen(f[0]) < 4100 && strlen(f[1]) < 4100 &&
                 strlen(f[2]) < 256 && strlen(f[3]) < 1024) {
                 HttpCookie *c = (HttpCookie *)calloc(1, sizeof(HttpCookie));
                 if (c) {
@@ -760,6 +842,7 @@ void http_cookie_jar_load(HttpCookieJar *jar, const char *data, size_t len) {
                     c->http_only = strchr(f[5], 'h') != NULL;
                     c->secure = strchr(f[5], 's') != NULL;
                     c->host_only = strchr(f[5], 'o') != NULL;
+                    c->created = ++g_cookie_seq;
                     c->next = jar->head;
                     jar->head = c;
                 }
@@ -1264,7 +1347,49 @@ static void body_obs_end(BodyObs *o) {
     o->on = false;
 }
 
+/* X-Cyber-Flags: <flag>, ... (the engine's own fetch, browser/fetch.js; never sent): "manual-redirect" answers with
+ * a redirect response as it is, not following it; "keep-errors" keeps a non-2xx response's body and headers. */
+#define HTTP_FLAG_MANUAL_REDIRECT 1
+#define HTTP_FLAG_KEEP_ERRORS 2
+static __thread int t_http_flags;
+static bool http_request_with_method_internal0(const char *url, const char *method,
+                                               const char *postData, size_t postDataLen,
+                                               const char **custom_headers, size_t custom_header_count,
+                                               HttpBuffer *outBuffer, int *outStatus,
+                                               char *err, size_t errLen, const char *cookies,
+                                               DownloadState *state,
+                                               FILE *bodyStream, size_t *outTotalSize);
 static bool http_request_with_method_internal(const char *url, const char *method,
+                                               const char *postData, size_t postDataLen,
+                                               const char **custom_headers, size_t custom_header_count,
+                                               HttpBuffer *outBuffer, int *outStatus,
+                                               char *err, size_t errLen, const char *cookies,
+                                               DownloadState *state,
+                                               FILE *bodyStream, size_t *outTotalSize) {
+    int flags = 0;
+    const char *kept[64];
+    size_t nk = 0;
+    bool any = false;
+    for (size_t i = 0; i < custom_header_count; i++) {
+        const char *h = custom_headers[i];
+        if (h && !strncasecmp(h, "X-Cyber-Flags:", 14)) {
+            any = true;
+            if (strstr(h, "manual-redirect")) flags |= HTTP_FLAG_MANUAL_REDIRECT;
+            if (strstr(h, "keep-errors")) flags |= HTTP_FLAG_KEEP_ERRORS;
+        } else if (nk < 64) kept[nk++] = h;
+    }
+    if (!any)
+        return http_request_with_method_internal0(url, method, postData, postDataLen, custom_headers, custom_header_count,
+                                                  outBuffer, outStatus, err, errLen, cookies, state, bodyStream, outTotalSize);
+    int was = t_http_flags;
+    t_http_flags = flags;
+    bool ok = http_request_with_method_internal0(url, method, postData, postDataLen, kept, nk,
+                                                 outBuffer, outStatus, err, errLen, cookies, state, bodyStream, outTotalSize);
+    t_http_flags = was;
+    return ok;
+}
+static bool url_trustworthy(const char *url);
+static bool http_request_with_method_internal0(const char *url, const char *method,
                                                const char *postData, size_t postDataLen,
                                                const char **custom_headers, size_t custom_header_count,
                                                HttpBuffer *outBuffer, int *outStatus,
@@ -1274,6 +1399,26 @@ static bool http_request_with_method_internal(const char *url, const char *metho
     if (g_remote) {
         if (err && errLen) snprintf(err, errLen, "this process has no network");
         return false;
+    }
+    /* (Mixed Content 2: each hop of a request an https document makes; an http one: an image's, audio's or video's
+     * (no-cors) upgraded to https, anything else's blocked.  X-Cyber-Fetch says what it is and whose: "dest mode origin ...") */
+    if (url && !strncmp(url, "http://", 7) && !url_trustworthy(url)) {
+        for (size_t i = 0; i < custom_header_count; i++) {
+            if (!custom_headers[i] || strncasecmp(custom_headers[i], "X-Cyber-Fetch:", 14)) continue;
+            char fd[24] = "", fm[24] = "", fo[520] = "";
+            sscanf(custom_headers[i] + 14, " %23s %23s %519s", fd, fm, fo);
+            if (strncmp(fo, "https://", 8) || !strcmp(fd, "document")) break;
+            bool upgradeable = (!strcmp(fd, "image") || !strcmp(fd, "audio") || !strcmp(fd, "video")) && strcmp(fm, "cors");
+            if (!upgradeable) {
+                if (err && errLen) snprintf(err, errLen, "blocked: mixed content (%s)", url);
+                if (outStatus) *outStatus = 0;
+                return false;
+            }
+            char up[8192];
+            snprintf(up, sizeof up, "https://%s", url + 7);
+            return http_request_with_method_internal0(up, method, postData, postDataLen, custom_headers, custom_header_count, outBuffer,
+                                                      outStatus, err, errLen, cookies, state, bodyStream, outTotalSize);
+        }
     }
     bool in_memory = outBuffer && !bodyStream && url && method;
     if (url) snprintf(t_last_url, sizeof(t_last_url), "%s", url);       /* each hop of a redirect */
@@ -1347,10 +1492,12 @@ static bool http_request_net(const char *url, const char *method,
                                   strncasecmp(custom_headers[i], "Accept-Encoding:", 16) == 0))
             want_coding = false;
     }
-    bool own_coding = false, own_accept = false;
+    bool own_coding = false, own_accept = false, own_lang = false, own_ua = false;
     for (size_t i = 0; i < custom_header_count; i++) {
         if (custom_headers[i] && strncasecmp(custom_headers[i], "Accept-Encoding:", 16) == 0) own_coding = true;
         if (custom_headers[i] && strncasecmp(custom_headers[i], "Accept:", 7) == 0) own_accept = true;
+        if (custom_headers[i] && strncasecmp(custom_headers[i], "Accept-Language:", 16) == 0) own_lang = true;
+        if (custom_headers[i] && strncasecmp(custom_headers[i], "User-Agent:", 11) == 0) own_ua = true;
     }
 
     /* Build HTTP request */
@@ -1358,20 +1505,80 @@ static bool http_request_net(const char *url, const char *method,
     int req_len = snprintf(request, sizeof(request),
              "%s %s HTTP/1.1\r\n"
              "Host: %s\r\n"
-             "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36\r\n"
              "%s"
-             "Accept-Language: en-US,en;q=0.9\r\n"
+             "%s"
+             "%s"
              "%s"
              "Connection: keep-alive\r\n",
              method, path, host_hdr,
+             own_ua ? "" : "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36\r\n",
              own_accept ? "" : "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/apng,image/*,*/*;q=0.8\r\n",
+             own_lang ? "" : "Accept-Language: en-US,en;q=0.9\r\n",
              own_coding ? "" : want_coding ? "Accept-Encoding: gzip, deflate, br\r\n" : "Accept-Encoding: identity\r\n");
     
     /* Add custom headers */
+    const char *xfetch = NULL;
+    bool own_sfd = false, own_sfm = false, own_sfs = false, own_referer = false;
     for (size_t i = 0; i < custom_header_count; i++) {
         if (custom_headers[i]) {
+            if (!strncasecmp(custom_headers[i], "X-Cyber-Fetch:", 14)) { xfetch = custom_headers[i] + 14; continue; }
+            /* (Fetch Metadata goes to potentially trustworthy URLs only, whoever wrote it) */
+            if (!strncasecmp(custom_headers[i], "Sec-Fetch-", 10) && !url_trustworthy(url)) continue;
+            if (!strncasecmp(custom_headers[i], "Sec-Fetch-Dest:", 15)) own_sfd = true;
+            if (!strncasecmp(custom_headers[i], "Sec-Fetch-Mode:", 15)) own_sfm = true;
+            if (!strncasecmp(custom_headers[i], "Sec-Fetch-Site:", 15)) own_sfs = true;
+            if (!strncasecmp(custom_headers[i], "Referer:", 8)) own_referer = true;
             req_len += snprintf(request + req_len, sizeof(request) - req_len,
                                "%s\r\n", custom_headers[i]);
+        }
+    }
+    /* (Fetch Metadata: X-Cyber-Fetch's, at http_request_with_method) */
+    if (xfetch) {
+        char fd[24] = "", fm[24] = "", fo[520] = "", fp[40] = "", fr[2100] = "";
+        sscanf(xfetch, " %23s %23s %519s %39s %2099s", fd, fm, fo, fp, fr);
+        /* (Referer, Referrer Policy 8.3 "determine request's referrer", this hop's URL against the referrer) */
+        /* (each hop after the first starts from what the one before made of it, Fetch "main fetch" step 8 again) */
+        if (t_redirects > 0 && fr[0] && strcmp(fr, "-")) snprintf(fr, sizeof fr, "%s", t_hop_ref[0] ? t_hop_ref : "-");
+        if (!own_referer && fr[0] && strcmp(fr, "-")) {
+            char ro[520];
+            const char *se = strstr(fr, "://"), *pe = se ? se + 3 : NULL;
+            while (pe && *pe && *pe != '/' && *pe != '?' && *pe != '#') pe++;
+            size_t ol = pe ? (size_t)(pe - fr) : 0;
+            if (ol >= sizeof ro - 1) ol = 0;
+            memcpy(ro, fr, ol);
+            ro[ol] = '/';
+            ro[ol + 1] = 0;
+            /* (no user info in either) */
+            const char *at = se ? strchr(se + 3, '@') : NULL;
+            char full[2100];
+            if (at && at < pe) { snprintf(full, sizeof full, "%.*s%s", (int)(se + 3 - fr), fr, at + 1); }
+            else snprintf(full, sizeof full, "%s", fr);
+            if (at && at < pe) { char t[520]; snprintf(t, sizeof t, "%.*s%.*s/", (int)(se + 3 - fr), fr, (int)(pe - at - 1), at + 1); snprintf(ro, sizeof ro, "%s", t); }
+            if (strlen(full) > 4096) snprintf(full, sizeof full, "%s", ro);
+            bool same = ol && fetch_site_rank(ro, url) == 0;
+            bool down = url_trustworthy(fr) && !url_trustworthy(url);
+            const char *val = NULL;
+            if (!strcmp(fp, "no-referrer")) val = NULL;
+            else if (!strcmp(fp, "no-referrer-when-downgrade")) val = down ? NULL : full;
+            else if (!strcmp(fp, "same-origin")) val = same ? full : NULL;
+            else if (!strcmp(fp, "origin")) val = ro;
+            else if (!strcmp(fp, "strict-origin")) val = down ? NULL : ro;
+            else if (!strcmp(fp, "origin-when-cross-origin")) val = same ? full : ro;
+            else if (!strcmp(fp, "unsafe-url")) val = full;
+            else val = same ? full : down ? NULL : ro;
+            if (val && ol && (!strncmp(fr, "http", 4)))
+                req_len += snprintf(request + req_len, sizeof(request) - req_len, "Referer: %s\r\n", val);
+            snprintf(t_hop_ref, sizeof t_hop_ref, "%s", val && ol ? val : "");
+        }
+        int r = fetch_site_rank(fo, url);
+        if (t_redirects == 0 || r > t_fetch_rank) t_fetch_rank = r;
+        if (url_trustworthy(url) && fd[0]) {
+            if (!own_sfd) req_len += snprintf(request + req_len, sizeof(request) - req_len, "Sec-Fetch-Dest: %s\r\n", fd);
+            if (!own_sfm && fm[0] && strcmp(fm, "-"))
+                req_len += snprintf(request + req_len, sizeof(request) - req_len, "Sec-Fetch-Mode: %s\r\n", fm);
+            if (!own_sfs)
+                req_len += snprintf(request + req_len, sizeof(request) - req_len, "Sec-Fetch-Site: %s\r\n",
+                                    t_fetch_rank == 0 ? "same-origin" : t_fetch_rank == 1 ? "same-site" : "cross-site");
         }
     }
     
@@ -1535,9 +1742,7 @@ retry_connection:
             if (!header_end) header_end = strstr(outBuffer->data, "\n\n");
             if (header_end) {
                 size_t delimiter_len = 4;
-                if (header_end >= outBuffer->data + 1 &&
-                    header_end[-1] == '\n' &&
-                    (header_end == outBuffer->data || header_end[-2] != '\r')) {
+                if (strncmp(header_end, "\r\n\r\n", 4) != 0) {   /* (a bare "\n\n" ends the headers: 2 bytes) */
                     delimiter_len = 2;
                 }
                 header_len_val = (size_t)(header_end - outBuffer->data) + delimiter_len;
@@ -1716,13 +1921,14 @@ retry_connection:
         ? NULL : find_response_header(outBuffer->data, outBuffer->data, header_end, "set-cookie:");
     while (set_cookie) {
 
-        char *line_end = strchr(set_cookie, '\r');
-        if (!line_end) line_end = strchr(set_cookie, '\n');
-        if (!line_end) line_end = set_cookie + strlen(set_cookie);
+        /* (to the line's end by bytes: a NUL in the value doesn't end it) */
+        char *line_end = set_cookie;
+        while (line_end < header_end && *line_end != '\r' && *line_end != '\n') line_end++;
 
         size_t val_len = (size_t)(line_end - set_cookie);
         char val[4096];
-        if (val_len > 0 && val_len < sizeof(val)) {
+        /* (a NUL in it: the cookie ignored, as one with any control character is) */
+        if (val_len > 0 && val_len < sizeof(val) && !memchr(set_cookie, 0, val_len)) {
             memcpy(val, set_cookie, val_len);
             val[val_len] = '\0';
             http_cookie_set_for_request(url, val);
@@ -1732,7 +1938,7 @@ retry_connection:
     }
     
     /* Handle redirects */
-    if (status >= 300 && status < 400) {
+    if (status >= 300 && status < 400 && !(t_http_flags & HTTP_FLAG_MANUAL_REDIRECT)) {
         char *location = find_response_header(outBuffer->data, outBuffer->data, header_end, "location:");
         if (location) {
             char redirect_url[2048];
@@ -1797,7 +2003,7 @@ retry_connection:
     }
     
     size_t delimiter_len = 4;
-    if (status < 200 || status >= 300) {
+    if ((status < 200 || status >= 300) && !(t_http_flags & HTTP_FLAG_KEEP_ERRORS)) {
         /* Rate limits name when to come back (seconds form): callers that
          * retry read it from the message ("retry-after N"). */
         char *ra = (status == 429 || status == 503)
@@ -1817,9 +2023,7 @@ retry_connection:
     /* Capture response headers for callers that need them (CORS, etc.) */
     {
         size_t delimiter_len = 4;
-        if (header_end >= outBuffer->data + 1 &&
-            header_end[-1] == '\n' &&
-            (header_end == outBuffer->data || header_end[-2] != '\r')) {
+        if (strncmp(header_end, "\r\n\r\n", 4) != 0) {   /* (a bare "\n\n" ends the headers: 2 bytes) */
             delimiter_len = 2;
         }
         size_t header_len = (size_t)(header_end - outBuffer->data) + delimiter_len;
@@ -1841,12 +2045,11 @@ retry_connection:
         return true;
     }
     
-    if (header_end >= outBuffer->data + 1 && 
-        header_end[-1] == '\n' && 
-        (header_end == outBuffer->data || header_end[-2] != '\r')) {
+    if (strncmp(header_end, "\r\n\r\n", 4) != 0) {   /* (a bare "\n\n" ends the headers: 2 bytes) */
         delimiter_len = 2;
     }
     size_t header_len = (size_t)(header_end - outBuffer->data) + delimiter_len;
+    if (header_len > outBuffer->size) header_len = outBuffer->size;
     size_t body_len = outBuffer->size - header_len;
     
     char *te_header = find_response_header(outBuffer->data, outBuffer->data, header_end, "transfer-encoding:");
@@ -1994,6 +2197,132 @@ static bool url_map_serve(const char *path, HttpBuffer *out, int *outStatus, cha
     return true;
 }
 
+/* ---- Fetch Metadata (Sec-Fetch-Dest, -Mode, -Site): what a request is for goes with it as
+ * "X-Cyber-Fetch: <destination> <mode or -> <initiator origin>" (never sent); each hop writes the headers
+ * (http_request_net), to a potentially trustworthy URL only, the site the worst of the hops so far. ---- */
+static char g_http_page_origin[512];
+static char g_http_page_url[2048];      /* (the document's URL, a subresource request's referrer; no fragment) */
+static char g_http_page_refpol[40];     /* (its referrer policy, "" the default) */
+void http_set_page_referrer_policy(const char *p) { snprintf(g_http_page_refpol, sizeof g_http_page_refpol, "%s", p ? p : ""); }
+/* (upgrade-insecure-requests, CSP: the origins whose documents' policies have it; the page's set anew with each page) */
+static char g_uir_origins[16][256];
+static int g_uir_n;
+void http_note_uir_origin(const char *origin) {
+    if (!origin || !origin[0]) return;
+    for (int i = 0; i < g_uir_n; i++) if (!strcmp(g_uir_origins[i], origin)) return;
+    if (g_uir_n < 16) snprintf(g_uir_origins[g_uir_n++], sizeof g_uir_origins[0], "%s", origin);
+}
+void http_note_uir_page(void) { http_note_uir_origin(g_http_page_origin); }
+const char *http_page_origin(void) { return g_http_page_origin; }
+static bool uir_applies(void) {
+    const char *o = t_req_ctx.initiator[0] ? t_req_ctx.initiator : g_http_page_origin;
+    for (int i = 0; i < g_uir_n; i++) if (!strcmp(g_uir_origins[i], o)) return true;
+    return false;
+}
+void http_set_page_origin(const char *url) {
+    g_uir_n = 0;
+    const char *se = url ? strstr(url, "://") : NULL;
+    if (!se) { g_http_page_origin[0] = 0; g_http_page_url[0] = 0; return; }
+    snprintf(g_http_page_url, sizeof g_http_page_url, "%s", url);
+    g_http_page_url[strcspn(g_http_page_url, "#")] = 0;
+    const char *pe = se + 3;
+    while (*pe && *pe != '/' && *pe != '?' && *pe != '#') pe++;
+    size_t n = (size_t)(pe - url);
+    if (n >= sizeof g_http_page_origin) n = sizeof g_http_page_origin - 1;
+    memcpy(g_http_page_origin, url, n);
+    g_http_page_origin[n] = 0;
+}
+static struct { char url[600]; char dest[2400]; } g_dest_notes[256];
+static unsigned g_dest_next;
+static void res_lock(void);
+static void res_unlock(void);
+void http_note_url_destination(const char *url, const char *dest) {
+    if (!url || !dest || strlen(url) >= sizeof g_dest_notes[0].url) return;
+    res_lock();
+    unsigned i = g_dest_next++ % (sizeof g_dest_notes / sizeof g_dest_notes[0]);
+    snprintf(g_dest_notes[i].url, sizeof g_dest_notes[i].url, "%s", url);
+    snprintf(g_dest_notes[i].dest, sizeof g_dest_notes[i].dest, "%s", dest);
+    res_unlock();
+}
+static bool dest_lookup(const char *url, char *out, size_t cap) {
+    bool got = false;
+    res_lock();
+    unsigned n = g_dest_next < 256 ? g_dest_next : 256;
+    for (unsigned k = 0; k < n && !got; k++) {
+        unsigned i = (g_dest_next - 1 - k) % 256;
+        if (!strcmp(g_dest_notes[i].url, url)) { snprintf(out, cap, "%s", g_dest_notes[i].dest); got = true; }
+    }
+    res_unlock();
+    return got;
+}
+static __thread const char *t_next_dest;
+void http_next_destination(const char *d) { t_next_dest = d; }
+static bool hdr_has(const char **h, size_t n, const char *name) {
+    size_t l = strlen(name);
+    for (size_t i = 0; i < n; i++) if (h[i] && !strncasecmp(h[i], name, l)) return true;
+    return false;
+}
+/* (scheme, host, port of an origin or URL; false when it has none) */
+static bool url_parts(const char *u, char *scheme, size_t sc, char *host, size_t hc, int *port) {
+    const char *se = u ? strstr(u, "://") : NULL;
+    if (!se || (size_t)(se - u) >= sc) return false;
+    memcpy(scheme, u, (size_t)(se - u));
+    scheme[se - u] = 0;
+    for (char *p = scheme; *p; p++) *p = (char)tolower((unsigned char)*p);
+    const char *h = se + 3, *at = h;
+    while (*at && *at != '/' && *at != '?' && *at != '#') { if (*at == '@') h = at + 1; at++; }
+    const char *he = h, *pp = NULL;
+    if (*he == '[') { while (*he && *he != ']') he++; if (*he) he++; }
+    else while (*he && *he != ':' && *he != '/' && *he != '?' && *he != '#') he++;
+    if (*he == ':') pp = he + 1;
+    size_t hl = (size_t)(he - h);
+    if (hl >= hc) return false;
+    for (size_t i = 0; i < hl; i++) host[i] = (char)tolower((unsigned char)h[i]);
+    host[hl] = 0;
+    *port = pp && isdigit((unsigned char)*pp) ? atoi(pp) : (!strcmp(scheme, "https") || !strcmp(scheme, "wss") ? 443 : 80);
+    return true;
+}
+static const char *site_of(const char *host) {
+    /* (the registrable domain, as its last two labels; an IP address is its own) */
+    size_t n = strlen(host);
+    if (!n || host[0] == '[' || isdigit((unsigned char)host[n - 1])) return host;
+    const char *last = strrchr(host, '.');
+    if (!last) return host;
+    const char *p = last;
+    while (p > host && p[-1] != '.') p--;
+    return p == host ? host : p;
+    (void)last;
+}
+/* 0 same-origin, 1 same-site, 2 cross-site (Fetch Metadata's, schemeful) */
+static int fetch_site_rank(const char *origin, const char *url) {
+    char s1[16], h1[256], s2[16], h2[256];
+    int p1, p2;
+    if (!url_parts(origin, s1, sizeof s1, h1, sizeof h1, &p1) || !url_parts(url, s2, sizeof s2, h2, sizeof h2, &p2)) return 2;
+    if (!strcmp(s1, s2) && !strcmp(h1, h2) && p1 == p2) return 0;
+    if (strcmp(s1, s2)) return 2;
+    return !strcmp(site_of(h1), site_of(h2)) ? 1 : 2;
+}
+static bool url_trustworthy(const char *url) {
+    char s[16], h[256];
+    int p;
+    if (!url_parts(url, s, sizeof s, h, sizeof h, &p)) return false;
+    if (!strcmp(s, "https") || !strcmp(s, "wss")) return true;
+    size_t hl = strlen(h);
+    return !strcmp(h, "127.0.0.1") || !strcmp(h, "[::1]") || !strcmp(h, "localhost") ||
+           (hl > 10 && !strcmp(h + hl - 10, ".localhost"));
+}
+
+static bool http_request_with_method0(const char *url, const char *method,
+                                      const char *postData, size_t postDataLen,
+                                      const char **custom_headers, size_t custom_header_count,
+                                      HttpBuffer *outBuffer, int *outStatus,
+                                      char *err, size_t errLen, const char *cookies,
+                                      DownloadState *state,
+                                      FILE *bodyStream);
+static __thread int t_res_depth;
+static double wall_ms(void);
+static __thread char t_res_dest[24];
+static bool raw_header(const char *headers, const char *name, char *out, size_t cap);
 static bool http_request_with_method(const char *url, const char *method,
                                      const char *postData, size_t postDataLen,
                                      const char **custom_headers, size_t custom_header_count,
@@ -2001,6 +2330,93 @@ static bool http_request_with_method(const char *url, const char *method,
                                      char *err, size_t errLen, const char *cookies,
                                      DownloadState *state,
                                      FILE *bodyStream) {
+    /* (upgrade-insecure-requests: an http request of such a document's, not its own navigation, made https first) */
+    char uir_url[8192];
+    /* (fetch.js's one-hop requests (X-Cyber-Flags) upgraded there, each hop) */
+    if (t_res_depth == 0 && url && !strncmp(url, "http://", 7) && t_req_ctx.mode != HTTP_MODE_NAVIGATE && g_uir_n && uir_applies() &&
+        !hdr_has(custom_headers, custom_header_count, "X-Cyber-Flags:")) {
+        snprintf(uir_url, sizeof uir_url, "https://%s", url + 7);
+        url = uir_url;
+    }
+    bool outer = t_res_depth == 0 && url && (!strncmp(url, "http", 4)) && t_redirects == 0 &&
+                 !hdr_has(custom_headers, custom_header_count, "X-Cyber-Flags:") && t_req_ctx.mode != HTTP_MODE_NAVIGATE;
+    double t0 = outer ? wall_ms() : 0;
+    int st_ = 0;
+    if (outer) t_res_dest[0] = 0;
+    t_res_depth++;
+    bool ok = http_request_with_method0(url, method, postData, postDataLen, custom_headers, custom_header_count, outBuffer,
+                                        outStatus ? outStatus : &st_, err, errLen, cookies, state, bodyStream);
+    t_res_depth--;
+    if (outer) {
+        int status = outStatus ? *outStatus : st_;
+        const char *h = outBuffer ? outBuffer->headers : NULL;
+        if (!status && h && !strncmp(h, "HTTP/", 5)) { const char *sp = strchr(h, ' '); if (sp) status = atoi(sp + 1); }
+        char mime[64] = "", tao_v[320] = "";
+        if (h && raw_header(h, "Content-Type", mime, sizeof mime)) { char *semi = strchr(mime, ';'); if (semi) *semi = 0; for (char *q = mime; *q; q++) *q = (char)tolower((unsigned char)*q); }
+        size_t olen = strlen(g_http_page_origin);
+        bool same = olen && !strncmp(url, g_http_page_origin, olen) && (url[olen] == '/' || !url[olen]);
+        bool tao = same || (h && raw_header(h, "Timing-Allow-Origin", tao_v, sizeof tao_v) && (strstr(tao_v, "*") || (olen && strstr(tao_v, g_http_page_origin))));
+        const char *dest = t_res_dest[0] ? t_res_dest : t_req_ctx.mode == HTTP_MODE_FRAME ? "iframe" : "other";
+        http_resource_log_add(url, t0, wall_ms(), ok ? status : 0, ok && outBuffer ? outBuffer->size : 0, mime, dest, tao);
+    }
+    return ok;
+}
+static bool http_request_with_method0(const char *url, const char *method,
+                                      const char *postData, size_t postDataLen,
+                                      const char **custom_headers, size_t custom_header_count,
+                                      HttpBuffer *outBuffer, int *outStatus,
+                                      char *err, size_t errLen, const char *cookies,
+                                      DownloadState *state,
+                                      FILE *bodyStream) {
+    /* (what the request is for, unless it says itself: Fetch Metadata) */
+    const char *dest_ = t_next_dest;
+    t_next_dest = NULL;
+    if (url && t_redirects == 0 && custom_header_count < 60 && !hdr_has(custom_headers, custom_header_count, "X-Cyber-Fetch:") &&
+        !hdr_has(custom_headers, custom_header_count, "Sec-Fetch-Dest:") && !hdr_has(custom_headers, custom_header_count, "X-Cyber-Flags:") &&
+        (!strncmp(url, "http", 4) || !strncmp(url, "ws", 2))) {
+        char d[2400];
+        bool cors_note = false;
+        const char *el_pol = NULL, *el_ref = NULL;
+        if (dest_lookup(url, d, sizeof d)) {
+            /* ("<dest>[:cors]|<referrer policy>|<referrer URL or ->": the element's document's, dom_note_request) */
+            char *bar = strchr(d, '|');
+            if (bar) {
+                *bar = 0;
+                el_pol = bar + 1;
+                char *b2 = strchr(el_pol, '|');
+                if (b2) { *b2 = 0; el_ref = b2[1] ? b2 + 1 : NULL; }
+            }
+            static const char *const pols[] = { "no-referrer", "no-referrer-when-downgrade", "same-origin", "origin", "strict-origin",
+                                                "origin-when-cross-origin", "strict-origin-when-cross-origin", "unsafe-url" };
+            bool known = false;
+            for (int q = 0; el_pol && q < 8; q++) if (!strcasecmp(el_pol, pols[q])) { el_pol = pols[q]; known = true; }
+            if (!known) el_pol = NULL;
+            if (dest_) goto have_dest;
+            /* ("<dest>:cors": a cors-mode request, a module script's or one with crossorigin) */
+            char *c_ = strchr(d, ':');
+            if (c_) { *c_ = 0; cors_note = !strcmp(c_ + 1, "cors"); }
+            dest_ = d;
+        }
+        have_dest:;
+        int mode = t_req_ctx.mode;
+        if (!dest_) dest_ = mode == HTTP_MODE_NAVIGATE ? "document" : mode == HTTP_MODE_FRAME ? "iframe" : "empty";
+        snprintf(t_res_dest, sizeof t_res_dest, "%s", dest_);
+        const char *m = hdr_has(custom_headers, custom_header_count, "Sec-Fetch-Mode:") ? "-" :
+                        (mode == HTTP_MODE_NAVIGATE || mode == HTTP_MODE_FRAME) ? "navigate" : mode == HTTP_MODE_CORS || cors_note ? "cors" : "no-cors";
+        const char *origin = t_req_ctx.initiator[0] ? t_req_ctx.initiator : g_http_page_origin[0] ? g_http_page_origin : "null";
+        /* (the referrer, for each hop to make its Referer of: a subresource's, the document's URL by its policy) */
+        bool own_ref = hdr_has(custom_headers, custom_header_count, "Referer:");
+        bool nav = mode == HTTP_MODE_NAVIGATE || mode == HTTP_MODE_FRAME;
+        const char *pol = el_pol ? el_pol : g_http_page_refpol[0] ? g_http_page_refpol : "strict-origin-when-cross-origin";
+        const char *ref = !own_ref && !nav && el_ref ? el_ref : "-";
+        char xf[2900];
+        snprintf(xf, sizeof xf, "X-Cyber-Fetch: %s %s %s %s %s", dest_, m, origin, pol, ref);
+        const char *hs2[64];
+        for (size_t i = 0; i < custom_header_count; i++) hs2[i] = custom_headers[i];
+        hs2[custom_header_count] = xf;
+        return http_request_with_method(url, method, postData, postDataLen, hs2, custom_header_count + 1, outBuffer, outStatus,
+                                        err, errLen, cookies, state, bodyStream);
+    }
     if (g_remote) {
         if (!outBuffer || bodyStream || !url) {
             if (err && errLen) snprintf(err, errLen, "not available through the network process");
@@ -2041,7 +2457,8 @@ static bool http_request(const char *url, HttpBuffer *outBuffer,
 /* ---- Resource Timing's log, and URLs fetched in cors mode (any thread) ---- */
 #define HTTP_RES_MAX 4096
 #define HTTP_CORS_MAX 256
-static struct { char *url; double start, end; } g_res_log[HTTP_RES_MAX];
+typedef struct { char *url; double start, end; int status; size_t size; char mime[64], dest[24]; bool tao; } HttpResRec;
+static HttpResRec g_res_log[HTTP_RES_MAX];
 static size_t g_res_n;
 static char *g_cors_urls[HTTP_CORS_MAX];
 static size_t g_cors_n;
@@ -2066,6 +2483,11 @@ size_t http_resource_log_count(void)
 
 bool http_resource_log_read(size_t index, char *url, size_t url_cap, double *start, double *end)
 {
+    return http_resource_log_read2(index, url, url_cap, start, end, NULL, NULL, NULL, 0, NULL, 0, NULL);
+}
+bool http_resource_log_read2(size_t index, char *url, size_t url_cap, double *start, double *end, int *status, size_t *size,
+                             char *mime, size_t mime_cap, char *dest, size_t dest_cap, bool *tao)
+{
     res_lock();
     bool ok = index < g_res_n && index + HTTP_RES_MAX >= g_res_n;
     if (ok) {
@@ -2073,9 +2495,60 @@ bool http_resource_log_read(size_t index, char *url, size_t url_cap, double *sta
         snprintf(url, url_cap, "%s", g_res_log[k].url);
         *start = g_res_log[k].start;
         *end = g_res_log[k].end;
+        if (status) *status = g_res_log[k].status;
+        if (size) *size = g_res_log[k].size;
+        if (mime) snprintf(mime, mime_cap, "%s", g_res_log[k].mime);
+        if (dest) snprintf(dest, dest_cap, "%s", g_res_log[k].dest);
+        if (tao) *tao = g_res_log[k].tao;
     }
     res_unlock();
     return ok;
+}
+/* (a fetched resource for Resource Timing: its URL, times (ms since the epoch), status, body size, content type,
+ * destination (or the initiator, "fetch"), and whether its timing is the page's to see) */
+/* (preloads: a URL <link rel=preload> fetched; its consumer's fetch of it is the same one for Resource Timing, one entry) */
+#define HTTP_PRELOAD_MAX 64
+static struct { char *url; int logged; } g_preloads[HTTP_PRELOAD_MAX];
+void http_mark_preload(const char *url)
+{
+    if (!url) return;
+    res_lock();
+    int k = -1;
+    for (int i = 0; i < HTTP_PRELOAD_MAX && k < 0; i++) if (!g_preloads[i].url) k = i;
+    if (k < 0) { k = 0; free(g_preloads[0].url); memmove(&g_preloads[0], &g_preloads[1], sizeof g_preloads[0] * (HTTP_PRELOAD_MAX - 1)); k = HTTP_PRELOAD_MAX - 1; }
+    g_preloads[k].url = strdup(url);
+    g_preloads[k].logged = 0;
+    res_unlock();
+}
+void http_resource_log_add(const char *url, double t0, double t1, int status, size_t size, const char *mime, const char *dest, bool tao)
+{
+    char *c = url ? strdup(url) : NULL;
+    if (!c) return;
+    res_lock();
+    for (int i = 0; i < HTTP_PRELOAD_MAX; i++) {
+        if (!g_preloads[i].url || strcmp(g_preloads[i].url, url)) continue;
+        if (g_preloads[i].logged++) {
+            /* (the consumer's: the preload's entry stands for it) */
+            free(g_preloads[i].url);
+            g_preloads[i].url = NULL;
+            res_unlock();
+            free(c);
+            return;
+        }
+        break;
+    }
+    size_t k = g_res_n++ % HTTP_RES_MAX;
+    char *old = g_res_log[k].url;
+    g_res_log[k].url = c;
+    g_res_log[k].start = t0;
+    g_res_log[k].end = t1;
+    g_res_log[k].status = status;
+    g_res_log[k].size = size;
+    snprintf(g_res_log[k].mime, sizeof g_res_log[k].mime, "%s", mime ? mime : "");
+    snprintf(g_res_log[k].dest, sizeof g_res_log[k].dest, "%s", dest ? dest : "");
+    g_res_log[k].tao = tao;
+    res_unlock();
+    free(old);
 }
 
 void http_mark_cors_url(const char *url)
@@ -2207,9 +2680,10 @@ bool http_get_to_memory(const char *url, HttpBuffer *outBuffer,
         if (n->referer && n->referer[0]) { snprintf(h_ref, sizeof h_ref, "Referer: %s", n->referer); hs[hn++] = h_ref; }
     }
     res_unlock();
-    /* (cors across origins only) */
+    /* (cors across origins only; its mode cors whichever) */
+    bool cors_mode = cors || n_cors;
     if (n_cors && (!n_origin[0] || (!strncmp(url, n_origin, strlen(n_origin)) && url[strlen(n_origin)] == '/'))) n_cors = 0;
-    if (cors || n_cors) hs[hn++] = "Sec-Fetch-Mode: cors";
+    if (cors_mode) hs[hn++] = "Sec-Fetch-Mode: cors";
     if (n_cors) { snprintf(h_origin, sizeof h_origin, "Origin: %s", n_origin); hs[hn++] = h_origin; }
     if (acc_) hs[hn++] = acc_;
     bool ok = hn ? http_get_to_memory_with_headers(url, hs, hn, outBuffer, err, errLen)
@@ -2231,18 +2705,7 @@ bool http_get_to_memory(const char *url, HttpBuffer *outBuffer,
             ok = false;
         }
     }
-    char *c = strdup(url);
-    if (c) {
-        double t1 = wall_ms();
-        res_lock();
-        size_t k = g_res_n++ % HTTP_RES_MAX;
-        char *old = g_res_log[k].url;
-        g_res_log[k].url = c;
-        g_res_log[k].start = t0;
-        g_res_log[k].end = t1;
-        res_unlock();
-        free(old);
-    }
+    (void)t0;
     return ok;
 }
 

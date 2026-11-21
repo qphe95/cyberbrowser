@@ -794,9 +794,17 @@ int timer_has_pending(void) {
 
 // setTimeout(callback, delay, ...args)
 /* setTimeout / setInterval with a string: a function that runs it, by indirect eval (a classic script's global scope) */
-static GCValue timer_string_callback(JSContextHandle ctx, GCValue v) {
-    static const char mk[] = "(function (c) { return function () { (0, eval)(c); }; })";
-    GCValue code = JS_ToString(ctx, v);
+/* (Trusted Types first, trusted_types.js __cyberTTTimer: a TrustedScript's text, or a string the default policy passes, for
+ * the sink "Window setTimeout" and the like; then run without a second check) */
+static GCValue timer_string_callback(JSContextHandle ctx, GCValue v, bool interval) {
+    static const char mk[] = "(function (c) { return function () { var t = globalThis.__cyberTTTimerRun; if (t) t(c); else (0, eval)(c); }; })";
+    GCValue code = GC_UNDEFINED;
+    GCValue tf = JS_GetPropertyStr(ctx, JS_GetGlobalObject(ctx), "__cyberTTTimer");
+    if (JS_IsFunction(ctx, tf)) {
+        GCValue a[2] = { v, JS_NewBool(ctx, interval) };
+        code = JS_Call(ctx, tf, JS_UNDEFINED, 2, a);
+        if (JS_IsException(code)) return JS_EXCEPTION;
+    } else code = JS_ToString(ctx, v);
     if (JS_IsException(code)) { JS_GetException(ctx); return JS_UNDEFINED; }
     GCValue f = JS_Eval(ctx, mk, sizeof mk - 1, "<timer-string>", JS_EVAL_TYPE_GLOBAL);
     if (!JS_IsFunction(ctx, f)) { JS_GetException(ctx); return JS_UNDEFINED; }
@@ -805,6 +813,17 @@ static GCValue timer_string_callback(JSContextHandle ctx, GCValue v) {
     return r;
 }
 
+/* (a TrustedScript: code, as a string is) */
+static bool timer_code_like(JSContextHandle ctx, GCValue v) {
+    GCValue tt = JS_GetPropertyStr(ctx, JS_GetGlobalObject(ctx), "__cyberTrustedTypes");
+    GCValue f = JS_IsObject(tt) ? JS_GetPropertyStr(ctx, tt, "typeOf") : JS_UNDEFINED;
+    if (!JS_IsFunction(ctx, f)) return false;
+    GCValue r = JS_Call(ctx, f, tt, 1, &v);
+    if (JS_IsException(r)) { JS_GetException(ctx); return false; }
+    bool yes = false;
+    if (JS_IsString(r)) { const char *s = JS_ToCString(ctx, r); yes = s && !strcmp(s, "TrustedScript"); if (s) JS_FreeCString(ctx, s); }
+    return yes;
+}
 GCValue js_set_timeout(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
     (void)this_val;
     
@@ -821,8 +840,9 @@ GCValue js_set_timeout(JSContextHandle ctx, GCValue this_val, int argc, GCValue 
     // The actual call will fail gracefully if not callable
     /* (a string: its code, run as a script in the global scope when the timer fires) */
     GCValue cb0 = argv[0];
-    if (!JS_IsObject(argv[0]) && !JS_IsFunction(ctx, argv[0])) {
-        cb0 = timer_string_callback(ctx, argv[0]);
+    if ((!JS_IsObject(argv[0]) || timer_code_like(ctx, argv[0])) && !JS_IsFunction(ctx, argv[0])) {
+        cb0 = timer_string_callback(ctx, argv[0], false);
+        if (JS_IsException(cb0)) return cb0;
         if (!JS_IsFunction(ctx, cb0)) return JS_NewInt32(ctx, 0);
     }
     
@@ -866,7 +886,7 @@ GCValue js_set_interval(JSContextHandle ctx, GCValue this_val, int argc, GCValue
     
     if (argc < 1) return JS_NewInt32(ctx, 0);
     GCValue cbi = argv[0];
-    if (!JS_IsFunction(ctx, argv[0])) { cbi = timer_string_callback(ctx, argv[0]); if (!JS_IsFunction(ctx, cbi)) return JS_NewInt32(ctx, 0); }
+    if (!JS_IsFunction(ctx, argv[0])) { cbi = timer_string_callback(ctx, argv[0], true); if (JS_IsException(cbi)) return cbi; if (!JS_IsFunction(ctx, cbi)) return JS_NewInt32(ctx, 0); }
     
     // Parse delay (default 0 if not specified, but spec says at least 4ms for intervals)
     unsigned long long delay = 4;  // Minimum 4ms per HTML spec

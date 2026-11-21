@@ -1020,6 +1020,14 @@ static uint32_t build_element(Builder *b, DomTok *t, uint32_t parent, bool paren
             }
         }
     }
+    /* (an HTML element's is attribute as the parser creates it: its is value) */
+    if (g_dom.ns[s] == DOM_NS_HTML && g_dom.attrs[s].n) {
+        static CssAtom is_name;
+        if (!is_name) { css_atom_reserve(1); is_name = css_atom_intern("is", 2); }
+        DomAttrList *il = &g_dom.attrs[s];
+        for (int i = 0; i < il->n; i++)
+            if (il->a[i].name == is_name && !il->a[i].ns && il->a[i].value.len) { dom_set_ce_is(dom_id_of(s), il->a[i].value.s, il->a[i].value.len); break; }
+    }
     parent = stream_parent(b, parent, parent_fresh, s);
     link_child(parent, s);
     if (g_dom.flags[s] & DOMF_CE_CANDIDATE) {

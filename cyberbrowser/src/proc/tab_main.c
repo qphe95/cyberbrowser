@@ -616,6 +616,7 @@ typedef struct Part {
     struct Part *next;
     char url[PROTO_URL_MAX + 1];        /* where it came from, after redirects */
     char type[128];                     /* its content type */
+    char *heads;                        /* (the first piece's: the response's header block) */
     uint32_t len;
     char data[];
 } Part;
@@ -633,6 +634,48 @@ static volatile LONG g_net_id;
 static volatile bool g_net_broken;
 static char g_elsewhere[PROTO_URL_MAX + 1];     /* our document went to another site: there */
 
+/* ---- WebSockets (the network process's, net_main.c): events queued by the receiver, taken by the page's poll ---- */
+typedef struct WsEv { uint32_t id; int kind, code, clean; uint8_t *data; size_t n; struct WsEv *next; } WsEv;
+static CRITICAL_SECTION g_ws_lock;
+static WsEv *g_ws_head, **g_ws_tail = &g_ws_head;
+static volatile LONG g_ws_next;
+static volatile LONG g_ws_arrived;      /* (events came since the loop last delivered them) */
+static uint32_t ws_open_(const char *url, const char *protocols, const char *origin) {
+    uint32_t id = (uint32_t)InterlockedIncrement(&g_ws_next);
+    size_t ul = strlen(url) + 1, pl = strlen(protocols) + 1, ol = strlen(origin) + 1;
+    char *m = (char *)malloc(ul + pl + ol);
+    if (!m) return 0;
+    memcpy(m, url, ul); memcpy(m + ul, protocols, pl); memcpy(m + ul + pl, origin, ol);
+    EnterCriticalSection(&g_net_send);
+    bool sent = !g_net_broken && big_send(&g_net, TN_WS_OPEN, &id, 4, m, (uint32_t)(ul + pl + ol), NULL, 0, 30000);
+    LeaveCriticalSection(&g_net_send);
+    free(m);
+    return sent ? id : 0;
+}
+static void ws_send_(uint32_t id, int opcode, const void *data, size_t n) {
+    uint32_t h[2] = { id, (uint32_t)opcode };
+    EnterCriticalSection(&g_net_send);
+    if (!g_net_broken) big_send(&g_net, TN_WS_SEND, h, 8, data, (uint32_t)n, NULL, 0, 30000);
+    LeaveCriticalSection(&g_net_send);
+}
+static void ws_close_(uint32_t id, int code, const char *reason, size_t n) {
+    int32_t h[2] = { (int32_t)id, code };
+    EnterCriticalSection(&g_net_send);
+    if (!g_net_broken) big_send(&g_net, TN_WS_CLOSE, h, 8, reason, (uint32_t)n, NULL, 0, 30000);
+    LeaveCriticalSection(&g_net_send);
+}
+static bool ws_poll_(uint32_t id, int *kind, int *code, int *clean, uint8_t **data, size_t *n) {
+    EnterCriticalSection(&g_ws_lock);
+    WsEv **pp = &g_ws_head, *e = NULL;
+    for (; *pp; pp = &(*pp)->next) if ((*pp)->id == id) { e = *pp; *pp = e->next; if (g_ws_tail == &e->next) g_ws_tail = pp; break; }
+    LeaveCriticalSection(&g_ws_lock);
+    if (!e) return false;
+    *kind = e->kind; *code = e->code; *clean = e->clean; *data = e->data; *n = e->n;
+    free(e);
+    return true;
+}
+static const HttpWsRemote g_ws_remote = { ws_open_, ws_send_, ws_close_, ws_poll_ };
+
 static DWORD WINAPI net_receiver(void *arg) {
     (void)arg;
     BigRx rx = { 0 };
@@ -640,21 +683,51 @@ static DWORD WINAPI net_receiver(void *arg) {
         int r = big_recv(&g_net, &rx);
         if (r < 0) break;
         if (r == 0) { chan_wait(&g_net, 1000); continue; }
+        if (rx.type == NT_WS_EVENT && rx.total >= 16) {
+            WsEv *e = (WsEv *)calloc(1, sizeof *e);
+            if (!e) continue;
+            uint32_t kind, clean; int32_t code;
+            memcpy(&e->id, rx.buf, 4); memcpy(&kind, rx.buf + 4, 4); memcpy(&code, rx.buf + 8, 4); memcpy(&clean, rx.buf + 12, 4);
+            e->kind = (int)kind; e->code = code; e->clean = (int)clean;
+            e->n = rx.total - 16;
+            e->data = (uint8_t *)malloc(e->n + 1);
+            if (!e->data) { free(e); continue; }
+            memcpy(e->data, rx.buf + 16, e->n);
+            e->data[e->n] = 0;
+            EnterCriticalSection(&g_ws_lock);
+            *g_ws_tail = e;
+            g_ws_tail = &e->next;
+            LeaveCriticalSection(&g_ws_lock);
+            InterlockedExchange(&g_ws_arrived, 1);
+            http_ws_touch();
+            continue;
+        }
         if (rx.type == NT_PART && rx.total > 12) {
             uint32_t id, ulen, tlen;
             memcpy(&id, rx.buf, 4);
             memcpy(&ulen, rx.buf + 4, 4);
             if (ulen > PROTO_URL_MAX || ulen + 12 > rx.total) continue;
             memcpy(&tlen, rx.buf + 8 + ulen, 4);
-            if (tlen >= sizeof(((Part *)0)->type) || 12 + ulen + tlen > rx.total) continue;
+            if (tlen > 40000 || 12 + ulen + tlen > rx.total) continue;
             uint32_t head = 12 + ulen + tlen;
             Part *part = (Part *)malloc(sizeof(Part) + rx.total - head);
             if (!part) continue;
             part->next = NULL;
             memcpy(part->url, rx.buf + 8, ulen);
             part->url[ulen] = 0;
-            memcpy(part->type, rx.buf + 12 + ulen, tlen);
-            part->type[tlen] = 0;
+            {
+                const char *tp = (const char *)rx.buf + 12 + ulen;
+                const char *nlp = memchr(tp, '\n', tlen);
+                uint32_t t0 = nlp ? (uint32_t)(nlp - tp) : tlen;
+                if (t0 >= sizeof part->type) t0 = sizeof part->type - 1;
+                memcpy(part->type, tp, t0);
+                part->type[t0] = 0;
+                part->heads = NULL;
+                if (nlp) {
+                    size_t hn = tlen - (uint32_t)(nlp - tp) - 1;
+                    if ((part->heads = (char *)malloc(hn + 1))) { memcpy(part->heads, nlp + 1, hn); part->heads[hn] = 0; }
+                }
+            }
             part->len = rx.total - head;
             memcpy(part->data, rx.buf + head, part->len);
             EnterCriticalSection(&g_net_lock);
@@ -666,7 +739,7 @@ static DWORD WINAPI net_receiver(void *arg) {
                 WakeAllConditionVariable(&g_net_cv);
             }
             LeaveCriticalSection(&g_net_lock);
-            if (!p) free(part);
+            if (!p) { free(part->heads); free(part); }
             continue;
         }
         if (rx.type != NT_RESPONSE || rx.total < sizeof(NetResponse)) continue;
@@ -739,6 +812,11 @@ static uint8_t *net_call(uint16_t type, uint32_t id, const void *a, uint32_t ale
                 /* (The document's URL: page_observe takes it from here.) */
                 if (q->url[0]) http_set_last_url(q->url);
                 http_set_last_content_type(q->type);
+                if (q->heads) {
+                    extern void http_set_last_headers(const char *h, size_t n);
+                    http_set_last_headers(q->heads, strlen(q->heads));
+                    free(q->heads);
+                }
                 http_body_observe(q->data, q->len);
                 free(q);
             }
@@ -761,6 +839,7 @@ static uint8_t *net_call(uint16_t type, uint32_t id, const void *a, uint32_t ale
         if (*pp == &p) { *pp = p.next; break; }
     for (Part *q = p.parts, *n; q; q = n) {
         n = q->next;
+        free(q->heads);
         free(q);
     }
     LeaveCriticalSection(&g_net_lock);
@@ -787,6 +866,8 @@ static bool net_request(const char *url, const char *method, const char *body, s
     size_t mlen = strlen(method) + 1, ulen = strlen(url) + 1;
     HttpRequestContext rc;
     http_request_context_get(&rc);
+    /* (a subresource with no initiator of its own: the page's, so the network process judges it by origin (ORB), not by site) */
+    { extern const char *http_page_origin(void); if (!rc.initiator[0] && rc.mode == HTTP_MODE_NO_CORS && http_page_origin()[0]) snprintf(rc.initiator, sizeof rc.initiator, "%s", http_page_origin()); }
     size_t ilen = strlen(rc.initiator) + 1;
     char *strs = (char *)malloc(mlen + ulen + hlen + ilen);
     if (!strs) return false;
@@ -1132,6 +1213,8 @@ int main(int argc, char **argv) {
     CloseHandle(CreateThread(NULL, 0, net_receiver, NULL, 0, NULL));
     /* No network or files of our own. */
     http_set_remote(&g_remote);
+    InitializeCriticalSection(&g_ws_lock);
+    http_set_ws_remote(&g_ws_remote);
     image_cache_allow_local_files(false);
     const char *url = unhex(url_hex);
     {
@@ -1271,6 +1354,19 @@ load:
             video_started = true;
         }
         bool virtual_time = page_clock_virtual();
+        /* (WebSocket events the receiver queued: to the page's sockets, platform_api.js __cyberWsDeliver) */
+        if (InterlockedExchange(&g_ws_arrived, 0)) {
+            JSContextHandle wctx = page_engine_context();
+            if (SAFE_VALID(wctx)) {
+                GCValue gl = JS_GetGlobalObject(wctx);
+                GCValue fn = JS_GetPropertyStr(wctx, gl, "__cyberWsDeliver");
+                if (JS_IsFunction(wctx, fn)) {
+                    GCValue r = JS_Call(wctx, fn, gl, 0, NULL);
+                    if (JS_IsException(r)) JS_GetException(wctx);
+                    { extern void timer_microtask_checkpoint(JSContextHandle ctx); timer_microtask_checkpoint(wctx); }
+                }
+            }
+        }
         if (g_need_paint && !g_in_flight && !g_hidden) paint();
         if (!settled && GetTickCount64() - content_at > 3000) {
             page_frame_stats(&frames, &frames_wall, &frames_cpu);

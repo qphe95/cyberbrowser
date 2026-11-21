@@ -223,7 +223,15 @@ void loop_client_close_id(int id) {
 
 static void lb_close(int id) { loop_client_close_id(id); }
 
-static const TlsLoopback g_lb = { lb_connect, lb_send, lb_recv, lb_readable, lb_close };
+static bool lb_wait(int id, unsigned timeout_ms) {
+    EnterCriticalSection(&g_lock);
+    LConn *c = find((uint32_t)id);
+    if (c) WAIT_UNTIL(c->off < c->len || c->eof, timeout_ms);
+    bool r = !c || c->off < c->len || c->eof;
+    LeaveCriticalSection(&g_lock);
+    return r;
+}
+static const TlsLoopback g_lb = { lb_connect, lb_send, lb_recv, lb_readable, lb_close, lb_wait };
 
 bool loop_client_start(HANDLE section, HANDLE ev0, HANDLE ev1) {
     static bool started;

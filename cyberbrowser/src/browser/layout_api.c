@@ -2702,15 +2702,39 @@ static GCValue js_resource_entries(JSContextHandle ctx, GCValue this_val, int ar
     /* (no argument: how many so far) */
     if (argc == 0) return JS_NewFloat64(ctx, (double)http_resource_log_count());
     GCValue out = JS_NewArray(ctx);
-    char url[2048];
+    char url[2048], mime[64], dest[24];
     double s, e;
+    int status = 0;
+    size_t size = 0;
+    bool tao = false;
     uint32_t k = 0;
-    for (size_t i = from < 0 ? 0 : (size_t)from; http_resource_log_read(i, url, sizeof url, &s, &e); i++) {
+    /* (7 a record: url, start, end, status, size, content type, destination, timing allowed) */
+    for (size_t i = from < 0 ? 0 : (size_t)from; http_resource_log_read2(i, url, sizeof url, &s, &e, &status, &size, mime, sizeof mime, dest, sizeof dest, &tao); i++) {
         JS_SetPropertyUint32(ctx, out, k++, JS_NewString(ctx, url));
         JS_SetPropertyUint32(ctx, out, k++, JS_NewFloat64(ctx, s));
         JS_SetPropertyUint32(ctx, out, k++, JS_NewFloat64(ctx, e));
+        JS_SetPropertyUint32(ctx, out, k++, JS_NewInt32(ctx, status));
+        JS_SetPropertyUint32(ctx, out, k++, JS_NewFloat64(ctx, (double)size));
+        JS_SetPropertyUint32(ctx, out, k++, JS_NewString(ctx, mime));
+        JS_SetPropertyUint32(ctx, out, k++, JS_NewString(ctx, dest));
+        JS_SetPropertyUint32(ctx, out, k++, JS_NewBool(ctx, tao));
     }
     return out;
+}
+/* __cyberResourceAdd(url, start, end, status, size, type, initiator, tao): fetch.js's own requests, into the log */
+static GCValue js_resource_add(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv)
+{
+    (void)this_val;
+    if (argc < 8) return JS_UNDEFINED;
+    const char *url = JS_ToCString(ctx, argv[0]), *mime = JS_ToCString(ctx, argv[5]), *ini = JS_ToCString(ctx, argv[6]);
+    double s = 0, e = 0, size = 0;
+    int32_t status = 0;
+    JS_ToFloat64(ctx, &s, argv[1]); JS_ToFloat64(ctx, &e, argv[2]); JS_ToInt32(ctx, &status, argv[3]); JS_ToFloat64(ctx, &size, argv[4]);
+    if (url) http_resource_log_add(url, s, e, status, size > 0 ? (size_t)size : 0, mime, ini, JS_ToBool(ctx, argv[7]));
+    if (url) JS_FreeCString(ctx, url);
+    if (mime) JS_FreeCString(ctx, mime);
+    if (ini) JS_FreeCString(ctx, ini);
+    return JS_UNDEFINED;
 }
 
 /* __cyberScrollPseudoAt(x, y): the ::scroll-marker or ::scroll-button at a
@@ -2861,6 +2885,8 @@ void layout_api_install(JSContextHandle ctx, GCValue element_proto)
     if (!JS_IsObject(element_proto)) return;
     JS_DefinePropertyValueStr(ctx, JS_GetGlobalObject(ctx), "__cyberResourceEntries",
                               JS_NewCFunction(ctx, js_resource_entries, "__cyberResourceEntries", 1), JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, JS_GetGlobalObject(ctx), "__cyberResourceAdd",
+                              JS_NewCFunction(ctx, js_resource_add, "__cyberResourceAdd", 8), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, JS_GetGlobalObject(ctx), "__cyberScrollPseudoAt",
                               JS_NewCFunction(ctx, js_scroll_pseudo_at, "__cyberScrollPseudoAt", 2), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, JS_GetGlobalObject(ctx), "__cyberScrollMarkerTargets",

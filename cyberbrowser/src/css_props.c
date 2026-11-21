@@ -467,8 +467,8 @@ static GNode *g_term(GParse *P) {
         g = g_alt(P);
         gws(P);
         if (s[P->i] == ']') P->i++; else P->err = true;
-        if (g && g->min == 1 && g->max == 1 && !g->comma && g->kind != G_KW) {
-            /* wrap so the group's own multipliers apply to the whole */
+        if (g && ((g->min == 1 && g->max == 1 && !g->comma && g->kind != G_KW) || g->min != 1 || g->max != 1 || g->comma)) {
+            /* wrap so the group's own multipliers apply to the whole (and an inner one's, [ a+ ]#, stay its) */
             GNode *w = gnode(G_SEQ);
             gadd(w, g);
             g = w;
@@ -6908,7 +6908,18 @@ static char *range_side(char (*w)[128], int nw, int *pos, const char *longhand, 
     return ok;
 }
 
+/* (the range longhands of animation-range and the trigger ranges: 1 a start, 2 an end, 0 neither) */
+static int range_prop_side(const char *n) {
+    static const char *const s[] = { "animation-range-start", "timeline-trigger-activation-range-start", "timeline-trigger-active-range-start" };
+    static const char *const e[] = { "animation-range-end", "timeline-trigger-activation-range-end", "timeline-trigger-active-range-end" };
+    for (int i = 0; i < 3; i++) { if (!strcmp(n, s[i])) return 1; if (!strcmp(n, e[i])) return 2; }
+    return 0;
+}
+static int expand_range_pair(const char *v, char **out, const char *start_name, const char *end_name);
 static int expand_animation_range(const char *v, char **out) {
+    return expand_range_pair(v, out, "animation-range-start", "animation-range-end");
+}
+static int expand_range_pair(const char *v, char **out, const char *start_name, const char *end_name) {
     char **parts = NULL;
     int np = split_commas(v, &parts);
     if (np <= 0) return -1;
@@ -6931,16 +6942,17 @@ static int expand_animation_range(const char *v, char **out) {
             w[nw++][len] = 0;
         }
         int at = 0;
-        char *a = range_side(w, nw, &at, "animation-range-start", "0%");
+        char *a = range_side(w, nw, &at, start_name, "0%");
         char *b = NULL;
         if (a && at < nw) {
-            b = range_side(w, nw, &at, "animation-range-end", "100%");
+            b = range_side(w, nw, &at, end_name, "100%");
             if (b && !strcmp(b, "100%")) { free(b); b = strdup("normal"); }
+            (void)0;
         } else if (a) {
             /* (only a start: a range's end is its own) */
             bool named = !(isdigit((unsigned char)a[0]) || a[0] == '.' || a[0] == '-' || a[0] == '+' || strchr(a, '(') == a) && strcasecmp(a, "normal");
             if (named) { size_t l = strcspn(a, " "); b = strndup(a, l); }
-            else b = strdup("normal");
+            else b = strdup(strstr(end_name, "active-range") ? "auto" : "normal");
         }
         if (!a || !b || at < nw) bad = true;
         else {
@@ -6960,6 +6972,124 @@ static int expand_animation_range(const char *v, char **out) {
 }
 
 static int canon_words(const char *v, char (*w)[160], int max);
+
+/* timeline-trigger (CSS Animations 2): [ none | <dashed-ident> <'timeline-trigger-source'>
+ * <'timeline-trigger-activation-range'>? [ / <'timeline-trigger-active-range'> ]? ]# */
+static int expand_timeline_trigger(const char *v, char **out) {
+    char **parts = NULL;
+    int np = split_commas(v, &parts);
+    if (np <= 0) return -1;
+    Buf b[6] = { { 0 } };
+    bool bad = false;
+    const CssPropDef *pn = css_prop_find("timeline-trigger-name", 21), *ps = css_prop_find("timeline-trigger-source", 23);
+    for (int k = 0; k < np && !bad; k++) {
+        char *t = parts[k];
+        while (isspace((unsigned char)*t)) t++;
+        /* (the words, a function one word) */
+        char w[12][160];
+        int nw = 0;
+        for (const char *p = t; *p && nw < 12; ) {
+            while (isspace((unsigned char)*p)) p++;
+            if (!*p) break;
+            size_t l = 0;
+            int d = 0;
+            if (*p == '/') { w[nw][0] = '/'; w[nw++][1] = 0; p++; continue; }
+            while (*p && (d || (!isspace((unsigned char)*p) && *p != '/'))) { if (*p == '(') d++; else if (*p == ')') d--; if (l < 159) w[nw][l++] = *p; p++; }
+            w[nw++][l] = 0;
+        }
+        char *vals[6] = { NULL };
+        if (nw == 1 && !strcasecmp(w[0], "none")) {
+            vals[0] = strdup("none"); vals[1] = strdup("auto");
+            vals[2] = strdup("normal"); vals[3] = strdup("normal"); vals[4] = strdup("auto"); vals[5] = strdup("auto");
+        } else if (nw >= 1 && pn && ps && strncmp(w[0], "--", 2) == 0) {
+            vals[0] = css_prop_parse(pn, w[0]);
+            /* (its source: auto unsaid) */
+            int first = 1;
+            char *src_ = nw >= 2 && strcmp(w[1], "/") ? css_prop_parse(ps, w[1]) : NULL;
+            if (src_) first = 2;
+            vals[1] = src_ ? src_ : strdup("auto");
+            Buf a = { 0 }, c = { 0 };
+            bool slash = false;
+            for (int i = first; i < nw; i++) {
+                if (!strcmp(w[i], "/")) { if (slash) bad = true; slash = true; continue; }
+                Buf *x = slash ? &c : &a;
+                if (x->n) buf_ch(x, ' ');
+                buf_str(x, w[i]);
+            }
+            buf_ch(&a, 0); buf_ch(&c, 0);
+            char *r1[2] = { NULL, NULL }, *r2[2] = { NULL, NULL };
+            if (a.n > 1) { if (expand_range_pair(a.s, r1, "timeline-trigger-activation-range-start", "timeline-trigger-activation-range-end") < 0) bad = true; }
+            else { r1[0] = strdup("normal"); r1[1] = strdup("normal"); }
+            if (slash && c.n <= 1) bad = true;
+            if (c.n > 1) { if (expand_range_pair(c.s, r2, "timeline-trigger-active-range-start", "timeline-trigger-active-range-end") < 0) bad = true; }
+            else { r2[0] = strdup("auto"); r2[1] = strdup("auto"); }
+            free(a.s); free(c.s);
+            vals[2] = r1[0]; vals[3] = r1[1]; vals[4] = r2[0]; vals[5] = r2[1];
+        } else bad = true;
+        for (int i = 0; i < 6; i++) {
+            if (!vals[i]) bad = true;
+            else if (!bad) { if (k) buf_str(&b[i], ", "); buf_str(&b[i], vals[i]); }
+            free(vals[i]);
+        }
+    }
+    for (int k = 0; k < np; k++) free(parts[k]);
+    free(parts);
+    if (bad) { for (int i = 0; i < 6; i++) free(b[i].s); return -1; }
+    for (int i = 0; i < 6; i++) { buf_ch(&b[i], 0); out[i] = b[i].s; }
+    return 0;
+}
+
+/* scroll-timeline and view-timeline: [ name [ axis || inset ]? ]#, each item's axis block and inset auto unless said */
+static int expand_named_timeline(const char *v, char **out, bool view) {
+    char **parts = NULL;
+    int np = split_commas(v, &parts);
+    if (np <= 0) return -1;
+    Buf b[3] = { { 0 } };
+    bool bad = false;
+    const CssPropDef *pn = css_prop_find(view ? "view-timeline-name" : "scroll-timeline-name", view ? 18 : 20);
+    const CssPropDef *pi = view ? css_prop_find("view-timeline-inset", 19) : NULL;
+    for (int k = 0; k < np && !bad; k++) {
+        char w[6][160];
+        int nw = canon_words(parts[k], w, 6);
+        if (nw < 1 || !pn) { bad = true; break; }
+        char *name = css_prop_parse(pn, w[0]);
+        const char *axis = NULL;
+        Buf in = { 0 };
+        int nin = 0;
+        bool axis_seen_after_inset = false;
+        for (int i = 1; i < nw; i++) {
+            bool ax = !strcasecmp(w[i], "block") || !strcasecmp(w[i], "inline") || !strcasecmp(w[i], "x") || !strcasecmp(w[i], "y");
+            if (ax) { if (axis) bad = true; axis = w[i]; if (nin) axis_seen_after_inset = true; continue; }
+            if (!view || axis_seen_after_inset || nin >= 2) { bad = true; continue; }
+            if (axis && nin == 0 && i > 2) { }
+            if (in.n) buf_ch(&in, ' ');
+            buf_str(&in, w[i]);
+            nin++;
+        }
+        (void)axis_seen_after_inset;
+        buf_ch(&in, 0);
+        char *inset = NULL;
+        if (view) inset = nin ? css_prop_parse(pi, in.s) : strdup("auto");
+        free(in.s);
+        if (!name || (view && !inset)) bad = true;
+        if (!bad) {
+            char lax[16];
+            snprintf(lax, sizeof lax, "%s", axis ? axis : "block");
+            for (char *c = lax; *c; c++) *c = (char)tolower((unsigned char)*c);
+            if (k) { for (int i = 0; i < (view ? 3 : 2); i++) buf_str(&b[i], ", "); }
+            buf_str(&b[0], name);
+            buf_str(&b[1], lax);
+            if (view) buf_str(&b[2], inset);
+        }
+        free(name);
+        free(inset);
+    }
+    for (int k = 0; k < np; k++) free(parts[k]);
+    free(parts);
+    if (bad) { for (int i = 0; i < 3; i++) free(b[i].s); return -1; }
+    for (int i = 0; i < (view ? 3 : 2); i++) { buf_ch(&b[i], 0); out[i] = b[i].s; }
+    return 0;
+}
 
 /* text-box: normal, or a trim and an edge, either left to its default. */
 static int expand_text_box(const char *v, char **out) {
@@ -7056,6 +7186,13 @@ static int expand_special(const CssPropDef *p, const char *v, char **out, const 
         return -1;
     }
     if (!strcmp(nm, "animation-range")) return expand_animation_range(v, out);
+    if (!strcmp(nm, "timeline-trigger")) return expand_timeline_trigger(v, out);
+    if (!strcmp(nm, "scroll-timeline")) return expand_named_timeline(v, out, false);
+    if (!strcmp(nm, "view-timeline")) return expand_named_timeline(v, out, true);
+    if (!strcmp(nm, "timeline-trigger-activation-range"))
+        return expand_range_pair(v, out, "timeline-trigger-activation-range-start", "timeline-trigger-activation-range-end");
+    if (!strcmp(nm, "timeline-trigger-active-range"))
+        return expand_range_pair(v, out, "timeline-trigger-active-range-start", "timeline-trigger-active-range-end");
     if (!strcmp(nm, "text-box")) return expand_text_box(v, out);
     if (!strcmp(nm, "container")) {
         const char *sl = strchr(v, '/');
@@ -7280,17 +7417,58 @@ static int serialize_special(const CssPropDef *p, const char *const *vals, const
         #undef OFF_PUT
         return 0;
     }
-    if (!strcmp(nm, "animation-range")) {
+    if ((!strcmp(nm, "scroll-timeline") && n == 2) || (!strcmp(nm, "view-timeline") && n == 3)) {
+        char **pp[3] = { NULL, NULL, NULL };
+        int cnt[3] = { 0, 0, 0 }, r = 0;
+        for (int i = 0; i < n; i++) { cnt[i] = split_commas(vals[i], &pp[i]); if (cnt[i] != cnt[0]) r = -1; }
+        for (int k = 0; r == 0 && k < cnt[0]; k++) {
+            if (k) buf_str(b, ", ");
+            buf_str(b, pp[0][k]);
+            if (strcmp(pp[1][k], "block")) { buf_ch(b, ' '); buf_str(b, pp[1][k]); }
+            if (n == 3 && strcmp(pp[2][k], "auto")) { buf_ch(b, ' '); buf_str(b, pp[2][k]); }
+        }
+        for (int i = 0; i < n; i++) { for (int k = 0; k < cnt[i]; k++) free(pp[i][k]); free(pp[i]); }
+        return r;
+    }
+    if (!strcmp(nm, "timeline-trigger") && n == 6) {
+        char **pp[6];
+        int cnt[6];
+        int r = 0;
+        for (int i = 0; i < 6; i++) { pp[i] = NULL; cnt[i] = split_commas(vals[i], &pp[i]); if (cnt[i] != cnt[0]) r = -1; }
+        for (int k = 0; r == 0 && k < cnt[0]; k++) {
+            if (k) buf_str(b, ", ");
+            const char *nmv = pp[0][k], *src = pp[1][k], *as = pp[2][k], *ae = pp[3][k], *xs = pp[4][k], *xe = pp[5][k];
+            bool dflt_rest = !strcmp(src, "auto") && !strcmp(as, "normal") && !strcmp(ae, "normal") && !strcmp(xs, "auto") && !strcmp(xe, "auto");
+            if (!strcmp(nmv, "none")) { if (!dflt_rest) { r = -1; break; } buf_str(b, "none"); continue; }
+            buf_str(b, nmv);
+            if (strcmp(src, "auto")) { buf_ch(b, ' '); buf_str(b, src); }
+            /* (a pair as animation-range serializes one: its end unsaid when it is its start's) */
+            for (int q = 0; q < 2; q++) {
+                const char *s = q ? xs : as, *e = q ? xe : ae, *dfl = q ? "auto" : "normal";
+                if (!strcmp(s, dfl) && !strcmp(e, dfl)) continue;
+                buf_str(b, q ? " / " : " ");
+                buf_str(b, s);
+                bool named = !(isdigit((unsigned char)s[0]) || s[0] == '.' || s[0] == '-' || s[0] == '+' || strchr(s, '(') == s) && strcasecmp(s, "normal") && strcasecmp(s, "auto");
+                size_t l = strcspn(s, " ");
+                bool same = named ? strlen(e) == l && !strncmp(s, e, l) : !strcmp(e, dfl);
+                if (!same) { buf_ch(b, ' '); buf_str(b, e); }
+            }
+        }
+        for (int i = 0; i < 6; i++) { for (int k = 0; k < cnt[i]; k++) free(pp[i][k]); free(pp[i]); }
+        return r;
+    }
+    if (!strcmp(nm, "animation-range") || !strcmp(nm, "timeline-trigger-activation-range") || !strcmp(nm, "timeline-trigger-active-range")) {
         char **ps = NULL, **pe = NULL;
         int ns = split_commas(vals[0], &ps), ne = split_commas(vals[1], &pe);
         int r = ns == ne ? 0 : -1;
+        const char *dend = !strcmp(nm, "timeline-trigger-active-range") ? "auto" : "normal";
         for (int k = 0; r == 0 && k < ns; k++) {
             const char *s = ps[k], *e = pe[k];
             if (k) buf_str(b, ", ");
             buf_str(b, s);
             bool named = !(isdigit((unsigned char)s[0]) || s[0] == '.' || s[0] == '-' || s[0] == '+' || strchr(s, '(') == s) && strcasecmp(s, "normal");
             size_t l = strcspn(s, " ");
-            bool same = named ? strlen(e) == l && !strncmp(s, e, l) : !strcmp(e, "normal");
+            bool same = named && strcasecmp(s, "auto") ? strlen(e) == l && !strncmp(s, e, l) : !strcmp(e, dend);
             if (!same) { buf_ch(b, ' '); buf_str(b, e); }
         }
         for (int k = 0; k < ns; k++) free(ps[k]);
@@ -9086,10 +9264,70 @@ static char *css_prop_canon(const CssPropDef *p, const char *v)
     if (pre) { if (!r) return pre; free(pre); }
     return r;
 }
+/* (scroll() and view() as serialized: their defaults unsaid (nearest, block; view()'s auto inset, an end inset
+ * equal to its start), the axis before view()'s insets; Scroll-driven Animations 2.2.1, 3.3.1) */
+static char *canon_timeline(const char *v) {
+    if (!strstr(v, "scroll(") && !strstr(v, "view(")) return NULL;
+    Buf o = { 0 };
+    bool changed = false;
+    const char *q = v;
+    while (*q) {
+        bool sc = !strncmp(q, "scroll(", 7), vw = !strncmp(q, "view(", 5);
+        if (!sc && !vw) { buf_ch(&o, *q++); continue; }
+        const char *a = q + (sc ? 7 : 5), *e = a;
+        int depth = 0;
+        while (*e && !(*e == ')' && !depth)) { if (*e == '(') depth++; else if (*e == ')') depth--; e++; }
+        if (!*e) { buf_str(&o, q); break; }
+        char w[6][160];
+        int nw = 0;
+        for (const char *p = a; p < e && nw < 6; ) {
+            while (p < e && isspace((unsigned char)*p)) p++;
+            if (p >= e) break;
+            size_t l = 0;
+            int d = 0;
+            while (p < e && (d || !isspace((unsigned char)*p))) { if (*p == '(') d++; else if (*p == ')') d--; if (l < 159) w[nw][l++] = *p; p++; }
+            w[nw++][l] = 0;
+        }
+        Buf f = { 0 };
+        buf_str(&f, sc ? "scroll(" : "view(");
+        if (sc) {
+            const char *scroller = NULL, *axis = NULL;
+            for (int i = 0; i < nw; i++) {
+                if (!strcasecmp(w[i], "root") || !strcasecmp(w[i], "nearest") || !strcasecmp(w[i], "self")) scroller = w[i];
+                else axis = w[i];
+            }
+            bool sp = false;
+            if (scroller && strcasecmp(scroller, "nearest")) { buf_str(&f, scroller); sp = true; }
+            if (axis && strcasecmp(axis, "block")) { if (sp) buf_ch(&f, ' '); buf_str(&f, axis); }
+        } else {
+            const char *axis = NULL, *in[2] = { NULL, NULL };
+            int ni = 0;
+            for (int i = 0; i < nw; i++) {
+                if (!strcasecmp(w[i], "block") || !strcasecmp(w[i], "inline") || !strcasecmp(w[i], "x") || !strcasecmp(w[i], "y")) axis = w[i];
+                else if (ni < 2) in[ni++] = w[i];
+            }
+            if (ni == 2 && !strcasecmp(in[0], in[1])) ni = 1;
+            if (ni == 1 && !strcasecmp(in[0], "auto")) ni = 0;
+            bool sp = false;
+            if (axis && strcasecmp(axis, "block")) { buf_str(&f, axis); sp = true; }
+            for (int i = 0; i < ni; i++) { if (sp) buf_ch(&f, ' '); buf_str(&f, in[i]); sp = true; }
+        }
+        buf_ch(&f, ')');
+        buf_ch(&f, 0);
+        if (strncmp(q, f.s, (size_t)(e + 1 - q)) || strlen(f.s) != (size_t)(e + 1 - q)) changed = true;
+        buf_str(&o, f.s);
+        free(f.s);
+        q = e + 1;
+    }
+    buf_ch(&o, 0);
+    if (!changed) { free(o.s); return NULL; }
+    return o.s;
+}
 static char *css_prop_canon_in(const CssPropDef *p, const char *v)
 {
     const char *n = p->name;
     if (!strcmp(n, "display")) return canon_display(v);
+    if (!strcmp(n, "animation-timeline") || !strcmp(n, "timeline-trigger-source")) return canon_timeline(v);
     if (!strcmp(n, "aspect-ratio")) {
         /* (auto first; a lone number is that number over 1) */
         char w[4][160];
@@ -9491,8 +9729,8 @@ static char *css_prop_canon_in(const CssPropDef *p, const char *v)
         return NULL;
     }
     /* (an animation range's offset that's the default for its end: unsaid; a calc() of a percentage, the percentage) */
-    if (!strcmp(n, "animation-range-start") || !strcmp(n, "animation-range-end")) {
-        bool start = n[16] == 's';
+    if (range_prop_side(n)) {
+        bool start = range_prop_side(n) == 1;
         Buf o = { 0 };
         bool changed = false;
         const char *p = v;
@@ -9808,9 +10046,9 @@ static char *css_prop_canon_in(const CssPropDef *p, const char *v)
         if (!changed) { free(s.s); return NULL; }
         return s.s;
     }
-    if ((!strcmp(n, "animation-range-start") || !strcmp(n, "animation-range-end")) && g_canon_computed) {
+    if (range_prop_side(n) && g_canon_computed) {
         /* (a range name at its own start or end: the name alone) */
-        const char *dflt = !strcmp(n, "animation-range-start") ? " 0%" : " 100%";
+        const char *dflt = range_prop_side(n) == 1 ? " 0%" : " 100%";
         char **parts = NULL;
         int np = split_commas(v, &parts);
         Buf s = { 0 };

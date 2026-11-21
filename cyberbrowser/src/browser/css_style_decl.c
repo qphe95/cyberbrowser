@@ -319,6 +319,8 @@ static void block_changed(JSContextHandle ctx, GCValue obj, StyleBlock *b) {
         char *old = was_style ? strdup(was_style) : NULL;
         bool changed = !old || strcmp(old, text) != 0;
         if (text[0] || was_style) dom_set_attr_str(b->owner, "style", text);
+        /* (the CSSOM's: no policy stops it) */
+        if (g_csp_style_blocked_n) dom_csp_style_block(b->owner, false);
         /* (the attribute changed: an observer hears of it, and a custom element that watches it) */
         if (changed && (text[0] || old)) {
             extern void dom_api_attribute_changed(JSContextHandle ctx, GCValue elem, const char *name, const char *old_val, const char *new_val);

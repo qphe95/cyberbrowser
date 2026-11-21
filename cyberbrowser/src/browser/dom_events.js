@@ -209,9 +209,50 @@
         s.ctrlKey = !!ctrl; s.altKey = !!alt; s.shiftKey = !!shift; s.metaKey = !!meta;
         s.button = button | 0; s.relatedTarget = related === undefined ? null : related;
     });
+    /* (Pointer Events 3: tilt and azimuth/altitude, each from the other when only one pair is given) */
+    function tiltToSpherical(tx, ty) {
+        var r = Math.PI / 180, az = 0, alt = Math.PI / 2;
+        if (tx === 0 && ty === 0) return [0, Math.PI / 2];
+        if (Math.abs(tx) === 90 || Math.abs(ty) === 90) {
+            alt = 0;
+            if (tx === 90) az = 0; else if (tx === -90) az = Math.PI; else if (ty === 90) az = Math.PI / 2; else az = 3 * Math.PI / 2;
+            if (Math.abs(tx) === 90 && Math.abs(ty) === 90) az = 0;
+            return [az, alt];
+        }
+        if (tx === 0) return [ty > 0 ? Math.PI / 2 : 3 * Math.PI / 2, Math.PI / 2 - Math.abs(ty) * r];
+        if (ty === 0) return [tx < 0 ? Math.PI : 0, Math.PI / 2 - Math.abs(tx) * r];
+        {
+            var tanX = Math.tan(tx * r), tanY = Math.tan(ty * r);
+            az = Math.atan2(tanY, tanX);
+            if (az < 0) az += 2 * Math.PI;
+        }
+        var tX = Math.tan(tx * r), tY = Math.tan(ty * r);
+        alt = Math.atan(1 / Math.sqrt(tX * tX + tY * tY));
+        return [az, alt];
+    }
+    function sphericalToTilt(az, alt) {
+        var d = 180 / Math.PI;
+        if (alt === 0) {
+            if (az === 0 || az === 2 * Math.PI) return [90, 0];
+            if (az === Math.PI / 2) return [0, 90];
+            if (az === Math.PI) return [-90, 0];
+            if (az === 3 * Math.PI / 2) return [0, -90];
+            if (az > 0 && az < Math.PI / 2) return [90, 90];
+            if (az > Math.PI / 2 && az < Math.PI) return [-90, 90];
+            if (az > Math.PI && az < 3 * Math.PI / 2) return [-90, -90];
+            return [90, -90];
+        }
+        var tanAlt = Math.tan(alt);
+        return [Math.round(Math.atan(Math.cos(az) / tanAlt) * d), Math.round(Math.atan(Math.sin(az) / tanAlt) * d)];
+    }
     eventClass('PointerEvent', MouseEvent, {
         pointerId: int(0), width: num(1), height: num(1), pressure: num(0), tangentialPressure: num(0),
-        tiltX: int(0), tiltY: int(0), twist: int(0), pointerType: str(''), isPrimary: bool(false)
+        tiltX: int(0), tiltY: int(0), twist: int(0), pointerType: str(''), isPrimary: bool(false),
+        azimuthAngle: num(0), altitudeAngle: num(Math.PI / 2)
+    }, function (s, init) {
+        var hasTilt = init.tiltX !== undefined || init.tiltY !== undefined, hasSph = init.azimuthAngle !== undefined || init.altitudeAngle !== undefined;
+        if (hasTilt && !hasSph) { var sp = tiltToSpherical(s.tiltX, s.tiltY); s.azimuthAngle = sp[0]; s.altitudeAngle = sp[1]; }
+        else if (hasSph && !hasTilt) { var t = sphericalToTilt(s.azimuthAngle, s.altitudeAngle); s.tiltX = t[0]; s.tiltY = t[1]; }
     });
     define(global.PointerEvent.prototype, 'getCoalescedEvents', function () { return []; });
     define(global.PointerEvent.prototype, 'getPredictedEvents', function () { return []; });
@@ -244,7 +285,9 @@
     });
     eventClass('InputEvent', UIEvent, { data: nul(), inputType: str(''), isComposing: bool(false),
                                          dataTransfer: nul() });
-    define(global.InputEvent.prototype, 'getTargetRanges', function () { return []; });
+    /* (the ranges an edit will change: beforeinput's, set by the editor (__cyberTargetRanges), or the init dictionary's) */
+    var TR = Symbol.for('cyber.targetRanges');
+    define(global.InputEvent.prototype, 'getTargetRanges', function getTargetRanges() { var r = this[TR]; return r ? r.slice() : []; });
     eventClass('CompositionEvent', UIEvent, { data: str('') });
     eventClass('TouchEvent', UIEvent, withModifiers({ touches: function (v) { return arguments.length ? v : []; },
         targetTouches: function (v) { return arguments.length ? v : []; },
@@ -261,6 +304,9 @@
         if (init.promise === undefined) throw new TypeError("Failed to construct 'PromiseRejectionEvent': required member promise is undefined.");
     });
     eventClass('HashChangeEvent', Event, { oldURL: str(''), newURL: str('') });
+    eventClass('CloseEvent', Event, { wasClean: bool(false),
+        code: function (v) { return arguments.length ? (Number(v) >>> 0) & 0xFFFF : 0; },
+        reason: function (v) { return arguments.length ? String(v).toWellFormed() : ''; } });
     eventClass('MediaQueryListEvent', Event, { media: str(''), matches: bool(false) });
     eventClass('NavigateEvent', Event, { navigationType: str('push'), destination: nul(), canIntercept: bool(false),
         userInitiated: bool(false), hashChange: bool(false), signal: nul(), formData: nul(), downloadRequest: nul(), sourceElement: nul(),
@@ -500,11 +546,24 @@
         reporting = true;
         try {
             var msg, isErr = isErrorObject(err);
-            try { msg = 'Uncaught ' + (isErr ? (err.name ? err.name + ': ' : '') + err.message : typeof err === 'object' && err !== null ? 'exception' : String(err)); }
+            /* (a DOMException: its name and message too) */
+            var isDE = false;
+            try { isDE = !isErr && typeof global.DOMException === 'function' && err instanceof global.DOMException; } catch (e) { }
+            try { msg = 'Uncaught ' + (isErr || isDE ? (err.name ? err.name + ': ' : '') + err.message : typeof err === 'object' && err !== null ? 'exception' : String(err)); }
             catch (e) { msg = 'Uncaught exception'; }
             var line = 0, file = '', col = 0;
             try { if (isErr && !where) { line = +err.lineNumber || 0; file = String(err.fileName || ''); } } catch (e) { /* (getters) */ }
             if (where) { file = where.file; line = where.line; col = where.col; }
+            /* (no fileName on the error: its stack's first frame with a URL) */
+            if (!file && isErr && !where) {
+                try {
+                    var sl = String(err.stack || '').split('\n');
+                    for (var si = 0; si < sl.length; si++) {
+                        var sm_ = /\(?((?:https?|file|blob|data):[^\s()]*?):(\d+)(?::(\d+))?\)?\s*$/.exec(sl[si]);
+                        if (sm_) { file = sm_[1]; line = +sm_[2] || 0; col = +sm_[3] || 0; break; }
+                    }
+                } catch (e) { }
+            }
             /* (a parser-run script's name: its URL, or the document's and where its text starts) */
             try {
                 var smap = global.__cyberScriptMap, sm = /^<script_\d+>$/.test(file) && smap ? smap[file] : null;
@@ -512,8 +571,11 @@
             } catch (e) { }
             var ev = new global.ErrorEvent('error', { message: msg, filename: file, lineno: line, colno: col || (line ? 1 : 0),
                                                        error: err, cancelable: true });
-            if (global.dispatchEvent(ev) && global.console)
-                global.console.error(msg + (err && err.stack ? '\n' + err.stack : ''));
+            if (global.dispatchEvent(ev)) {
+                /* (a worker's, not handled there: to its Worker object, HTML "runtime script errors" in workers) */
+                var toWorker = typeof global.__cyberWorkerOutError === 'function' && global.__cyberWorkerOutError(msg, file, line, col || (line ? 1 : 0));
+                if (!toWorker && global.console) global.console.error(msg + (err && err.stack ? '\n' + err.stack : ''));
+            }
         } catch (e) { /* the report itself failed */ }
         reporting = false;
     }
@@ -907,10 +969,13 @@
         beforeunloadevent: global.BeforeUnloadEvent, devicemotionevent: global.DeviceMotionEvent,
         deviceorientationevent: global.DeviceOrientationEvent, textevent: global.TextEvent
     };
+    var LIVE_EVENTS = { touchevent: 'TouchEvent', devicemotionevent: 'DeviceMotionEvent', deviceorientationevent: 'DeviceOrientationEvent' };
     function createEvent(iface) {
         if (!this || this.nodeType !== 9) throw new TypeError('Illegal invocation');
         if (arguments.length < 1) throw new TypeError("Failed to execute 'createEvent' on 'Document': 1 argument required.");
-        var C = createEventMap[String(iface).toLowerCase()];
+        var key = String(iface).toLowerCase(), C = createEventMap[key];
+        /* (an interface a lazily installed bundle defines, TouchEvent's: the global's now) */
+        if (LIVE_EVENTS[key] && typeof global[LIVE_EVENTS[key]] === 'function') C = global[LIVE_EVENTS[key]];
         if (!C) throw DOMExceptionOr("Failed to execute 'createEvent': The provided event type ('" + iface + "') is invalid.", 'NotSupportedError');
         var e = new C('');
         st(e).initialized = false;
@@ -983,7 +1048,14 @@
     }
     /* Whether a node has activation behavior (HTML: input, button, a and
      * area with href, label, a details element's summary). */
+    /* (SVG's <a> and a MathML element with href are links too) */
+    function foreignLink(n) {
+        if (!n || n.nodeType !== 1) return false;
+        if (n.namespaceURI === 'http://www.w3.org/2000/svg') return n.localName === 'a' && (n.hasAttribute('href') || n.hasAttributeNS('http://www.w3.org/1999/xlink', 'href'));
+        return n.namespaceURI === 'http://www.w3.org/1998/Math/MathML' && n.hasAttribute('href');
+    }
     function hasActivation(n) {
+        if (foreignLink(n)) return true;
         if (!n || n.nodeType !== 1 || n.namespaceURI !== HTML_NS) return false;
         switch (n.localName) {
         case 'input': return ACTIVATING_INPUT[inputType(n)] === 1;
@@ -1016,6 +1088,7 @@
         return false;
     }
     function hasActivationNow(n) {
+        if (foreignLink(n)) return true;
         if (!n || n.nodeType !== 1 || n.namespaceURI !== HTML_NS) return false;
         return n.localName === 'input' || hasActivation(n);
     }
@@ -1128,6 +1201,7 @@
     }
     function followHyperlink(a, view) {
         var href = a.getAttribute('href');
+        if (href === null && a.namespaceURI === 'http://www.w3.org/2000/svg') href = a.getAttributeNS('http://www.w3.org/1999/xlink', 'href');
         if (href === null) return;
         /* (a javascript: URL runs, in a task of its own) */
         if (/^\s*javascript:/i.test(href)) {
@@ -1380,15 +1454,18 @@
                         var fn = null;
                         /* (its source text as HTML's "getting the current value of the event handler" makes it: function onX(params) { body }) */
                         var params = type === 'error' && (t === global || fw) ? 'event, source, lineno, colno, error' : 'event';
-                        try {
-                            fn = (0, eval)('(function ' + name + '(' + params + ') {\n' + code + '\n})');
+                        /* (Content Security Policy: an inline handler its script-src-attr refuses is null, csp.js) */
+                        var cspOk = typeof global.__cyberCspInline !== 'function' || global.__cyberCspInline(holder, code, 'script-attr');
+                        var tEval = global.__cyberTrustedEval || eval, tFn = global.__cyberFunction || Function;
+                        if (cspOk) try {
+                            fn = tEval('(function ' + name + '(' + params + ') {\n' + code + '\n})');
                             if (typeof fn !== 'function') throw new SyntaxError('Invalid event handler');
                         } catch (e) {
                             fn = null;
                             /* (a body that only parses on its own lines: as the Function constructor takes it) */
                             if (!(e instanceof SyntaxError)) report(e);
                             else {
-                                try { fn = params === 'event' ? new Function('event', code) : new Function('event', 'source', 'lineno', 'colno', 'error', code); }
+                                try { fn = params === 'event' ? tFn('event', code) : tFn('event', 'source', 'lineno', 'colno', 'error', code); }
                                 catch (e2) { report(e2); }
                             }
                         }
@@ -1463,6 +1540,14 @@
         else if (!q[type]) q[type] = ++listenerSeq;
     }
     var HANDLER_SEQ = Symbol('cyber.handlerSeq');
+    /* (an interface of the IDL bundles' handler attribute set: its place among the listeners, as setHandler keeps it; dispatch runs it) */
+    Object.defineProperty(global, '__cyberHandlerSeq', { configurable: true, value: function (target, type, v) {
+        listenerChanges++;
+        var q = target[HANDLER_SEQ];
+        if (!q) { q = Object.create(null); Object.defineProperty(target, HANDLER_SEQ, { value: q, configurable: true }); }
+        if (v === null || v === undefined) delete q[type];
+        else if (!q[type]) q[type] = ++listenerSeq;
+    } });
     /* (a content attribute set: the handler's value its uncompiled script, compiled when read; activated if it wasn't;
      * removed: deactivated) */
     /* (a details element's open attribute added or removed: its toggle event in a task, one for the changes before it runs,
@@ -1698,6 +1783,8 @@
         var target = this == null ? global : this;
         /* (from who called: a parent posting to its frame calls the frame's own function) */
         var source = global.__cyberCallerGlobal() || global;
+        /* (a popup that has navigated: the window its opener holds) */
+        if (source.__cyberSelfAlias && target !== source) source = source.__cyberSelfAlias;
         var targetOrigin = typeof options === 'object' && options !== null ? options.targetOrigin : options;
         if (targetOrigin === undefined) targetOrigin = '/';
         var tl = typeof options === 'object' && options !== null ? transferOf(options) : transferOf(arguments[2]);
@@ -2236,6 +2323,8 @@
     define(AbortController.prototype, 'abort', function abort(reason) { signalAbort(controllerSignal(this), reason); });
     Object.defineProperty(AbortController.prototype, Symbol.toStringTag, { value: 'AbortController', configurable: true });
     expose('AbortController', AbortController);
+    /* (the engine's own: fetch's "add an algorithm" to a signal; it runs before the abort event) */
+    Object.defineProperty(global, '__cyberAbortAdd', { configurable: true, value: function (s, f) { var a = abortState(s); if (!a.aborted) a.algorithms.push(f); } });
 
     /* ---- input: pointer, wheel and keys as the browser gets them (the tab's
      * wheel and clicks, and testdriver in the WPT runs) ---- */
@@ -3092,7 +3181,7 @@
                 var t = e.replace(/(\d*\.?\d+)\s*(?:dppx|x)\b/gi, '$1');
                 if (!/^[\d.\s+\-*\/()]+$/.test(t)) return all;
                 var v;
-                try { v = Function('return (' + t + ')')(); } catch (er) { return all; }
+                try { v = (global.__cyberFunction || Function)('return (' + t + ')')(); } catch (er) { return all; }
                 return typeof v === 'number' && isFinite(v) ? 'calc(' + v + 'dppx)' : all;
             });
             MQL_PRIVATE.set(mql, { query: q, media: global.__cyberMediaText ? global.__cyberMediaText(q) : evalMedia.call(global, q).media, last: false, onchange: null });

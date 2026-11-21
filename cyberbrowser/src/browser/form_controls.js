@@ -702,11 +702,13 @@
             for (var up = scs[q].parentNode; up && up !== sel && !inOpt; up = up.parentNode) inOpt = up.localName === 'option';
             if (inOpt) continue;
             var want = o ? o.innerHTML : '';
-            if (scs[q].innerHTML !== want) scs[q].innerHTML = want;
+            if (scs[q].innerHTML !== want) (globalThis.__cyberTTBypass || function (f) { return f(); })(function () { scs[q].innerHTML = want; });
         }
     }
     global.__cyberSelectedContent = updateSelectedContent;
+    var prevBeforeFC = global.__cyberBeforeParserScript;
     global.__cyberBeforeParserScript = function () {
+        if (typeof prevBeforeFC === 'function') prevBeforeFC.apply(this, arguments);
         var d = global.document;
         if (!d) return;
         var sc = d.getElementsByTagName('selectedcontent');
@@ -1556,7 +1558,7 @@
             }
             if (sel[UAKEY] !== key) {
                 Object.defineProperty(sel, UAKEY, { value: key, configurable: true, writable: true });
-                root.innerHTML = html;
+                (globalThis.__cyberTTBypass || function (f) { return f(); })(function () { root.innerHTML = html; });
                 if (sel[ICONSTY]) iconStyle(sel);
                 if (base && sel[UAOPEN]) {
                     var pk = root.querySelector('.picker');
@@ -1645,7 +1647,7 @@
                         var dr = de.attachShadow({ mode: 'closed', __cyberUA: true });
                         Object.defineProperty(de, DETUA, { value: dr, configurable: true });
                         de.setAttribute('data-cyber-dua', '');   /* (its closed state the UA tree's, not the light-tree rule's) */
-                        dr.innerHTML = '<style>[part~=cbdetailscontent] { display: block; } :host(:not([open])) [part~=cbdetailscontent] { content-visibility: hidden; } ::slotted(summary) { display: list-item; counter-increment: list-item 0; list-style: disclosure-closed inside; } :host([open]) ::slotted(summary) { list-style-type: disclosure-open; }</style><slot name="-cb-summary"></slot><div part="cbdetailscontent"><slot name="-cb-rest"></slot></div>';
+                        (globalThis.__cyberTTBypass || function (f) { return f(); })(function () { dr.innerHTML = '<style>[part~=cbdetailscontent] { display: block; } :host(:not([open])) [part~=cbdetailscontent] { content-visibility: hidden; } ::slotted(summary) { display: list-item; counter-increment: list-item 0; list-style: disclosure-closed inside; } :host([open]) ::slotted(summary) { list-style-type: disclosure-open; }</style><slot name="-cb-summary"></slot><div part="cbdetailscontent"><slot name="-cb-rest"></slot></div>'; });
                     } catch (e) { }
                 }
             }
@@ -1711,7 +1713,7 @@
             }
             if (el[PERMKEY] !== k) {
                 Object.defineProperty(el, PERMKEY, { value: k, configurable: true, writable: true });
-                root.innerHTML = '<style>' + PERM_CSS + '</style><style class="b"></style><svg class="i" part="cbpermicon" viewBox="0 0 24 24" height="1em" fill="currentColor" fill-rule="evenodd" aria-hidden="true"><path d="' + PERM_ICON[k] + '"/></svg>';
+                (globalThis.__cyberTTBypass || function (f) { return f(); })(function () { root.innerHTML = '<style>' + PERM_CSS + '</style><style class="b"></style><svg class="i" part="cbpermicon" viewBox="0 0 24 24" height="1em" fill="currentColor" fill-rule="evenodd" aria-hidden="true"><path d="' + PERM_ICON[k] + '"/></svg>'; });
             }
             permBounds(el, root);
         }
@@ -2723,6 +2725,48 @@
         if (FP0) Object.defineProperty(FP0, 'autocomplete', { configurable: true, enumerable: true,
             get: function autocomplete() { var v = this.getAttribute('autocomplete'); return v !== null && String(v).toLowerCase() === 'off' ? 'off' : 'on'; },
             set: function autocomplete(v) { this.setAttribute('autocomplete', String(v)); } });
+    })();
+    /* (a text control's selection changed by script: one selectionchange queued at it, HTML 4.10.18 "schedule a
+     * selectionchange event", however many changes the task makes) */
+    (function () {
+        var PENDING = new WeakSet();
+        var snap = function (el) { try { return el.selectionStart + ',' + el.selectionEnd + ',' + el.selectionDirection; } catch (e) { return null; } };
+        var schedule = function (el) {
+            if (PENDING.has(el)) return;
+            PENDING.add(el);
+            global.setTimeout(function () {
+                PENDING.delete(el);
+                try { el.dispatchEvent(new global.Event('selectionchange', { bubbles: true })); } catch (e) { }
+            }, 0);
+        };
+        var around = function (el, f, self, args) {
+            var before = snap(self);
+            var r = f.apply(self, args);
+            if (before !== null && snap(self) !== before) schedule(self);
+            return r;
+        };
+        [global.HTMLInputElement, global.HTMLTextAreaElement].forEach(function (C) {
+            var P = C && C.prototype;
+            if (!P) return;
+            ['selectionStart', 'selectionEnd', 'selectionDirection'].forEach(function (k) {
+                var d = Object.getOwnPropertyDescriptor(P, k);
+                if (!d || !d.set || d.set.__cyberSelChange) return;
+                var set0 = d.set;
+                var set = { [k]: function (v) { return around(this, set0, this, [v]); } }[k];
+                Object.defineProperty(set, 'name', { value: 'set ' + k });
+                set.__cyberSelChange = true;
+                Object.defineProperty(P, k, { get: d.get, set: set, enumerable: d.enumerable, configurable: true });
+            });
+            ['setSelectionRange', 'select', 'setRangeText'].forEach(function (k) {
+                var f0 = P[k];
+                if (typeof f0 !== 'function' || f0.__cyberSelChange) return;
+                var f = { [k]: function () { return around(this, f0, this, arguments); } }[k];
+                Object.defineProperty(f, 'length', { value: f0.length });
+                f.__cyberSelChange = true;
+                var d = Object.getOwnPropertyDescriptor(P, k) || { writable: true, enumerable: true };
+                Object.defineProperty(P, k, { value: f, writable: d.writable !== false, enumerable: d.enumerable !== false, configurable: true });
+            });
+        });
     })();
     if (typeof global.__cyberActivationListen === 'function') global.__cyberActivationListen();
     if (typeof global.__cyberAfterEvents === 'function') global.__cyberAfterEvents();

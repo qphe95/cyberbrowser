@@ -78,6 +78,8 @@ static void page_mark(const char *what) {
 static char *cyber_module_resolve(const char *base, const char *specifier)
 {
     if (!specifier || !specifier[0]) return NULL;
+    /* (a data: URL script: the document's URL is the base, a data: URL being no base for a path) */
+    if (base && !strncasecmp(base, "data:", 5)) base = g_cyber_start_url;
 
     /* The page's <script type="importmap"> mappings come first. */
     char *mapped = import_map_resolve(specifier, (base && url_has_scheme(base)) ? base : g_cyber_start_url);
@@ -190,6 +192,8 @@ static BOOL cyber_module_check_attrs(JSContextHandle ctx, const char *json)
 }
 
 static JSModuleDefHandle cyber_module_loader(JSContextHandle ctx, const char *module_name, void *opaque);
+int dom_csp_check(JSContextHandle ctx, const char *kind, const char *url, GCValue el, int flags);
+bool dom_csp_fetch(JSContextHandle ctx, const char *kind, GCValue el, int flags, const char *url, HttpBuffer *out, char *err, size_t errlen);
 
 /* (an HTTP token code point) */
 static bool mime_token_char(unsigned char c)
@@ -298,8 +302,20 @@ static JSModuleDefHandle cyber_module_loader2(JSContextHandle ctx, const char *m
     const char *acc = !strcmp(ty, "json") ? "Accept: application/json,*/*;q=0.5" : !strcmp(ty, "css") ? "Accept: text/css,*/*;q=0.1" :
                       "Accept: text/plain,*/*;q=0.5";
     extern void http_next_accept(const char *a);
-    if (!blob_) http_next_accept(acc);
-    if (!blob_ && (!http_get_to_memory(url, &buffer, err, sizeof(err)) || !buffer.data)) {
+    /* (Content Security Policy: a JSON module is connect-src's, a CSS one style-src's) */
+    int csp = blob_ ? 1 : dom_csp_check(ctx, !strcmp(ty, "css") ? "style" : !strcmp(ty, "json") ? "connect" : "script", url, JS_NULL, 0);
+    if (!csp) {
+        JS_ThrowTypeError(ctx, "Failed to fetch module '%s': blocked by Content Security Policy", url);
+        return (JSModuleDefHandle)(GC_HANDLE_NULL);
+    }
+    if (!blob_) { http_next_accept(acc); http_note_url_destination(url, !strcmp(ty, "css") ? "style:cors" : !strcmp(ty, "json") ? "json:cors" : "script:cors"); }
+    if (!blob_ && csp == 2) {
+        if (!dom_csp_fetch(ctx, !strcmp(ty, "css") ? "style" : !strcmp(ty, "json") ? "connect" : "script", JS_NULL, 0, url, &buffer, err, sizeof err) || !buffer.data) {
+            http_free_buffer(&buffer);
+            JS_ThrowTypeError(ctx, "could not fetch module '%s'", url);
+            return (JSModuleDefHandle)(GC_HANDLE_NULL);
+        }
+    } else if (!blob_ && (!http_get_to_memory(url, &buffer, err, sizeof(err)) || !buffer.data)) {
         if (buffer.data) free(buffer.data);
         JS_ThrowTypeError(ctx, "could not fetch module '%s'", url);
         return (JSModuleDefHandle)(GC_HANDLE_NULL);
@@ -359,8 +375,18 @@ static JSModuleDefHandle cyber_module_loader(JSContextHandle ctx, const char *mo
         return (JSModuleDefHandle)(GC_HANDLE_NULL);
     }
 
-    bool ok = blob_ || http_get_to_memory(url, &buffer, err, sizeof(err));
-    if (!ok || !buffer.data || buffer.size == 0) {
+    /* (Content Security Policy: a URL it blocks is not fetched, a TypeError as a failed fetch) */
+    int csp = blob_ ? 1 : dom_csp_check(ctx, "script", url, JS_NULL, 0);
+    if (!csp) {
+        JS_ThrowTypeError(ctx, "Failed to fetch module '%s': blocked by Content Security Policy", url);
+        return (JSModuleDefHandle)(GC_HANDLE_NULL);
+    }
+    if (!blob_) http_note_url_destination(url, "script:cors");
+    bool ok = blob_ || (csp == 2 ? dom_csp_fetch(ctx, "script", JS_NULL, 0, url, &buffer, err, sizeof err)
+                                 : http_get_to_memory(url, &buffer, err, sizeof(err)));
+    /* (an empty module is one) */
+    if (ok && !buffer.data) { buffer.data = (char *)calloc(1, 1); buffer.size = 0; }
+    if (!ok || !buffer.data) {
         platform_log(LOG_LEVEL_WARN, "module_loader", "Failed to fetch module %s: %s",
                      url, err[0] ? err : "unknown");
         if (buffer.data) free(buffer.data);
@@ -462,6 +488,7 @@ static struct {
     GCValue global;
     NodeId doc, index_root, main_doc;
     int needs_layout;
+    GCValue shared;             /* (platform_api.c: the realms' shared store) */
 } g_esnap;
 
 static bool snap_enabled(void) {
@@ -499,6 +526,7 @@ static void engine_snap_take(void) {
     g_esnap.index_root = g_dom_index_root;
     g_esnap.main_doc = frame_api_main_doc();
     g_esnap.needs_layout = g_dom_needs_layout;
+    { extern GCValue platform_api_shared_get(void); g_esnap.shared = platform_api_shared_get(); }
     snprintf(g_snap_origin, sizeof g_snap_origin, "%s", g_next_origin);
     g_esnap.have = true;
     if (getenv("CYBER_TAB_CPU")) fprintf(stderr, "[engine] snapshot kept for %s\n", g_snap_origin);
@@ -519,6 +547,7 @@ static void engine_snap_restored(JSRuntimeHandle rt, JSContextHandle ctx) {
     g_dom_index_root = g_esnap.index_root;
     frame_api_set_main_doc(g_esnap.main_doc);
     g_dom_needs_layout = g_esnap.needs_layout;
+    { extern void platform_api_shared_set(GCValue v); platform_api_shared_set(g_esnap.shared); }
     g_dom_layout_requests++;
     display_list_highlights_set(NULL, NULL, 0, NULL, 0);
     html_mirror_forget();   /* (its root's id may be the last document's) */
@@ -644,6 +673,8 @@ static void set_document_url(const char *url) {
     if (!u) return;
     printf("Redirected to %s\n", u);
     g_cyber_start_url = u;
+    extern void http_set_page_origin(const char *url);
+    http_set_page_origin(u);
     reflect_location(u);
 }
 
@@ -675,6 +706,14 @@ static void page_observe(void *user, const char *data, size_t len) {
         o->url_set = true;
         set_document_url(http_last_url());
         http_set_doc_language(http_last_content_language());
+        /* (its policies (COOP, Referrer-Policy, CSP: frame_api.c) before its scripts run) */
+        {
+            extern const char *http_last_headers(size_t *n);
+            extern void frame_api_set_page_coop(const char *headers, size_t n);
+            size_t hn = 0;
+            const char *hh = http_last_headers(&hn);
+            frame_api_set_page_coop(hh, hn);
+        }
         /* An XML document (XHTML, SVG, ...) is parsed whole, as XML. */
         const char *type = http_last_content_type();
         size_t tl = strlen(type);
@@ -724,6 +763,8 @@ static char *fetch_start_page(const char *url, size_t *out_size, HtmlPageStream 
     http_request_context_get(&was);
     obs.outer = was;
     http_request_context_set(HTTP_MODE_NAVIGATE, "");
+    /* (the headers page_observe reads are this response's, not a previous one's) */
+    { extern void http_set_last_headers(const char *h, size_t n); http_set_last_headers("", 0); }
     bool ok = obs.scan || obs.page
         ? http_get_to_memory_observed(url, headers, nheaders, &buffer, error, sizeof(error), page_observe, &obs)
         : http_get_to_memory_with_headers(url, headers, nheaders, &buffer, error, sizeof(error));
@@ -939,6 +980,14 @@ static bool pump_event_loop(JSContextHandle ctx, bool wait) {
                 page_clock_wait_end(begun);
                 continue;
             }
+            /* (an image loading, nothing else due: its load event is this loop's next task) */
+            if (g_loop_images && image_cache_has_work(g_loop_images) && page_time_ms() - pump_start <= 3000) {
+                loop_log_wait("images (no timer)", 50);
+                unsigned long long begun = page_clock_wait_begin();
+                image_cache_wait_progress(g_loop_images, 50);
+                page_clock_wait_end(begun);
+                continue;
+            }
             break;
         }
         did_work = true;
@@ -993,6 +1042,8 @@ static void dispatch_page_lifecycle_events(JSContextHandle ctx) {
     {
         extern void dom_fire_parsed_preloads(JSContextHandle ctx);
         dom_fire_parsed_preloads(ctx);
+        extern void dom_csp_parsed_styles(JSContextHandle ctx);
+        dom_csp_parsed_styles(ctx);
         pump_due_work(ctx);
     }
     const char *load_js =
@@ -1354,6 +1405,7 @@ void page_prepare(const char *url) {
     const char *start_url = url;
     /* Make the start URL available to the DOM / URL resolution code. */
     g_cyber_start_url = start_url;
+    { extern void http_set_page_origin(const char *url); http_set_page_origin(start_url); }
     g_page_is_youtube = strstr(start_url, "youtube.") != NULL;
 
     /* The image cache exists from the start so scripts reading
@@ -1898,6 +1950,8 @@ bool page_engine_reset(void) {
         extern void worker_api_reset(void);
         js_quickjs_net_forget();
         worker_api_reset();
+        { extern void image_api_reset_pending(void); image_api_reset_pending(); }
+        { extern void platform_api_reset_shared(void); platform_api_reset_shared(); }
         anim_reset();
     }
     timer_api_reset();

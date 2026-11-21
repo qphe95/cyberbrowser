@@ -2065,6 +2065,7 @@ typedef struct NetReq {
     void *done_user;
     bool background;    /* not in g_net_inflight */
     unsigned gen;       /* g_net_gen when it started */
+    bool raw;           /* __cyberHttp's: one hop, settled with a plain record */
 } NetReq;
 
 static pthread_mutex_t g_net_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -2186,6 +2187,25 @@ static void net_req_settle(JSContextHandle ctx, NetReq *r)
     }
     GCValue value;
     bool ok = false;
+    if (r->raw) {
+        /* (any answer at all: the record; else a network error) */
+        if (r->status >= 100 && r->status < 600 && (r->ok || r->resp.headers)) {
+            value = JS_NewObject(ctx);
+            JS_SetPropertyStr(ctx, value, "status", JS_NewInt32(ctx, r->status));
+            JS_SetPropertyStr(ctx, value, "url", JS_NewString(ctx, r->url));
+            JS_SetPropertyStr(ctx, value, "head",
+                              JS_NewArrayBufferCopy(ctx, (const uint8_t *)(r->resp.headers ? r->resp.headers : ""), r->resp.headers ? r->resp.headers_size : 0));
+            JS_SetPropertyStr(ctx, value, "body",
+                              JS_NewArrayBufferCopy(ctx, (const uint8_t *)(r->resp.data ? r->resp.data : ""), r->resp.data ? r->resp.size : 0));
+            ok = true;
+        } else {
+            value = net_type_error(ctx, r->err[0] ? r->err : "Failed to fetch");
+        }
+        JS_Call(ctx, ok ? r->resolve : r->reject, JS_UNDEFINED, 1, &value);
+        net_root(r->resolve, false);
+        net_root(r->reject, false);
+        return;
+    }
     if (r->preflight_failed) {
         platform_log(LOG_LEVEL_WARN, "js_fetch", "CORS preflight failed: %s", r->err);
         value = net_type_error(ctx, r->err);
@@ -2287,7 +2307,7 @@ int js_quickjs_network_pending(void)
     pthread_mutex_lock(&g_net_mutex);
     int n = g_net_inflight;
     pthread_mutex_unlock(&g_net_mutex);
-    return n + dom_pending_stylesheet_loads();
+    return n + dom_pending_stylesheet_loads() + http_ws_pending();
 }
 
 /* The heap is about to go: requests still out are left to finish unheard. */
@@ -2363,6 +2383,96 @@ bool js_quickjs_net_wait_all(unsigned int ms)
         pthread_mutex_lock(&g_net_mutex);
 #endif
     }
+}
+
+/* __cyberHttp(url, method, headers, body, opts): one HTTP request, for browser/fetch.js (which is Fetch: redirects,
+ * CORS, preflights, the Request and Response objects).  headers: ["Name: value", ...]; body: an ArrayBuffer or
+ * view, or null; opts: { cors: the network process checks it as a cors read, origin: the requesting origin }.
+ * Redirects are not followed and every status is an answer: a promise of { status, url, headers (the raw head),
+ * body (ArrayBuffer) }, rejected (TypeError) for a network error. */
+GCValue js_cyber_http(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    (void)this_val;
+    if (argc < 2) return reject_type_error(ctx, "__cyberHttp: arguments");
+    const char *url = JS_ToCString(ctx, argv[0]);
+    const char *method = JS_ToCString(ctx, argv[1]);
+    if (!url || !method) return reject_type_error(ctx, "__cyberHttp: arguments");
+    record_captured_url(url);
+    enum { MAXH = 60 };
+    const char *hs[MAXH + 1];
+    char *own[MAXH];
+    int nh = 0;
+    if (argc > 2 && JS_IsObject(argv[2])) {
+        GCValue lenv = JS_GetPropertyStr(ctx, argv[2], "length");
+        int32_t n = 0;
+        JS_ToInt32(ctx, &n, lenv);
+        for (int32_t i = 0; i < n && nh < MAXH; i++) {
+            const char *h = JS_ToCString(ctx, JS_GetPropertyUint32(ctx, argv[2], (uint32_t)i));
+            if (!h) continue;
+            /* (a ByteString: each character one byte, here UTF-8 that is taken back to them) */
+            size_t hl = strlen(h);
+            own[nh] = malloc(hl + 1);
+            if (own[nh]) {
+                size_t o = 0;
+                for (size_t k = 0; k < hl; k++) {
+                    unsigned char ch = (unsigned char)h[k];
+                    if ((ch == 0xC2 || ch == 0xC3) && k + 1 < hl && ((unsigned char)h[k + 1] & 0xC0) == 0x80) {
+                        own[nh][o++] = (char)(((ch & 0x03) << 6) | ((unsigned char)h[k + 1] & 0x3F));
+                        k++;
+                    } else own[nh][o++] = (char)ch;
+                }
+                own[nh][o] = 0;
+            }
+            JS_FreeCString(ctx, h);
+            if (own[nh]) { hs[nh] = own[nh]; nh++; }
+        }
+    }
+    static const char flags[] = "X-Cyber-Flags: manual-redirect, keep-errors";
+    hs[nh] = flags;
+    size_t blen = 0;
+    const uint8_t *bytes = NULL;
+    if (argc > 3 && JS_IsObject(argv[3])) {
+        bytes = JS_GetArrayBuffer(ctx, &blen, argv[3]);
+        if (!bytes) {
+            size_t off = 0, l = 0, el = 0;
+            GCValue ab = JS_GetTypedArrayBuffer(ctx, argv[3], &off, &l, &el);
+            if (!JS_IsException(ab)) {
+                size_t all = 0;
+                const uint8_t *p = JS_GetArrayBuffer(ctx, &all, ab);
+                if (p && off + l <= all) { bytes = p + off; blen = l; }
+            } else JS_GetException(ctx);
+        }
+    }
+    NetReq *req = net_req_new(url, method, (const char *)bytes, blen, hs, nh + 1);
+    for (int i = 0; i < nh; i++) free(own[i]);
+    if (!req) return reject_type_error(ctx, "Failed to fetch");
+    req->raw = true;
+    if (argc > 4 && JS_IsObject(argv[4])) {
+        req->cors_check = JS_ToBool(ctx, JS_GetPropertyStr(ctx, argv[4], "cors"));
+        const char *o = JS_ToCString(ctx, JS_GetPropertyStr(ctx, argv[4], "origin"));
+        if (o) { snprintf(req->origin, sizeof(req->origin), "%s", o); JS_FreeCString(ctx, o); }
+    }
+    if (!req->origin[0]) js_get_document_origin(ctx, req->origin, sizeof(req->origin));
+    /* (opts.sync: here and now, for a synchronous XMLHttpRequest: the record, or a TypeError thrown) */
+    if (argc > 4 && JS_IsObject(argv[4]) && JS_ToBool(ctx, JS_GetPropertyStr(ctx, argv[4], "sync")) > 0) {
+        net_req_run(req);
+        GCValue value;
+        if (req->status >= 100 && req->status < 600 && (req->ok || req->resp.headers)) {
+            value = JS_NewObject(ctx);
+            JS_SetPropertyStr(ctx, value, "status", JS_NewInt32(ctx, req->status));
+            JS_SetPropertyStr(ctx, value, "url", JS_NewString(ctx, req->url));
+            JS_SetPropertyStr(ctx, value, "head",
+                              JS_NewArrayBufferCopy(ctx, (const uint8_t *)(req->resp.headers ? req->resp.headers : ""), req->resp.headers ? req->resp.headers_size : 0));
+            JS_SetPropertyStr(ctx, value, "body",
+                              JS_NewArrayBufferCopy(ctx, (const uint8_t *)(req->resp.data ? req->resp.data : ""), req->resp.data ? req->resp.size : 0));
+            net_req_free(req);
+            return value;
+        }
+        char msg[300];
+        snprintf(msg, sizeof msg, "%s", req->err[0] ? req->err : "Failed to fetch");
+        net_req_free(req);
+        return JS_ThrowTypeError(ctx, "%s", msg);
+    }
+    return net_req_start(ctx, req);
 }
 
 GCValue js_fetch(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
@@ -2822,6 +2932,25 @@ GCValue js_document_create_element(JSContextHandle ctx, GCValue this_val, int ar
     }
     GCValue r = create_element_named(ctx, this_val, ns, NULL, 0, name, n);
     if (low && low != small) free(low);
+    /* (options.is, an HTML element: its is value, and the definition's upgrade when there is one) */
+    if (argc > 1 && JS_IsObject(argv[1]) && ns == DOM_NS_HTML && JS_IsObject(r)) {
+        GCValue isv = JS_GetPropertyStr(ctx, argv[1], "is");
+        if (JS_IsException(isv)) return JS_EXCEPTION;
+        if (!JS_IsUndefined(isv)) {
+            size_t il = 0;
+            const char *is = JS_ToCStringLen(ctx, &il, isv);
+            if (!is) return JS_EXCEPTION;
+            NodeId en = dom_node_of(r);
+            if (en && il && !memchr(dom_local_name(en) ? dom_local_name(en) : "", '-', strlen(dom_local_name(en) ? dom_local_name(en) : ""))) {
+                dom_set_ce_is(en, is, il);
+                js_cyber_ce_push_stack(ctx);
+                js_cyber_upgrade_element(ctx, JS_UNDEFINED, 1, &r);
+                js_cyber_ce_flush_reactions(ctx, JS_UNDEFINED, 0, NULL);
+                js_cyber_ce_pop_stack(ctx);
+            }
+            JS_FreeCString(ctx, is);
+        }
+    }
     return r;
 }
 

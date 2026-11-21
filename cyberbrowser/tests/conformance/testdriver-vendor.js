@@ -19,6 +19,46 @@
         return w.__cyberAccessibility.label(element);
     };
 
+    /* (cookies: the ones script can see, each expired for every path and domain it could have been set for) */
+    internal.delete_all_cookies = async function (context) {
+        const w = context || window;
+        const d = w.document;
+        const host = w.location.hostname, parts = host.split('.');
+        const domains = [''];
+        for (let i = 0; i < parts.length - 1; i++) domains.push('; domain=' + parts.slice(i).join('.'));
+        const segs = w.location.pathname.split('/');
+        const paths = ['/'];
+        for (let i = 1; i < segs.length; i++) paths.push(segs.slice(0, i + 1).join('/'), segs.slice(0, i + 1).join('/') + '/');
+        /* (a nameless cookie: its value alone names it) */
+        const names = d.cookie.split(';').map(c => { const s = c.trim(), e = s.indexOf('='); return e < 0 ? s : s.slice(0, e) + '='; }).filter(n => n !== '' && n !== '=');
+        for (const n of new Set(names))
+            for (const dm of domains) for (const p of paths) {
+                d.cookie = n + '; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=' + p + dm;
+                d.cookie = n + '; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=' + p + dm + '; secure';
+            }
+    };
+    internal.get_all_cookies = async function (context) {
+        const w = context || window, d = w.document;
+        /* (the engine's list: each cookie's attributes too, as WebDriver's cookie objects have them) */
+        if (typeof w.__cyberCookieList === 'function') {
+            const t = String(w.__cyberCookieList(w.location.href.replace(/#.*$/, '')) || '');
+            const SS = ['Lax', 'Lax', 'Strict', 'None'];
+            return t ? t.split('\u001e').map(r => {
+                const f = r.split('\u001f');
+                const c = { name: f[0], value: f[1], path: f[3], domain: f[6] === '1' ? f[2] : '.' + f[2], secure: f[5] === '1', httpOnly: false, sameSite: SS[+f[7] || 0] };
+                if (+f[4]) c.expiry = +f[4];
+                return c;
+            }) : [];
+        }
+        return d.cookie.split(';').map(c => c.trim()).filter(Boolean).map(c => { const e = c.indexOf('='); return { name: e < 0 ? '' : c.slice(0, e), value: e < 0 ? c : c.slice(e + 1) }; });
+    };
+    internal.get_named_cookie = async function (name, context) {
+        const all = await internal.get_all_cookies(context);
+        const c = all.find(x => x.name === name);
+        if (!c) throw new Error('no such cookie');
+        return c;
+    };
+
     internal.click = async function (element, coords) {
         const w = element.ownerDocument.defaultView || window;
         const input = w.__cyberInput;

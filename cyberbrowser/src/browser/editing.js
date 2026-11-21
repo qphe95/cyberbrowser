@@ -6309,7 +6309,7 @@ function cyPlainInsert(text) {
 /* (markup as the text it would show) */
 function cyHtmlText(html, keepsSp) {
     var tpl = document.createElement("template");
-    tpl.innerHTML = html;
+    (globalThis.__cyberTTBypass || function (f) { return f(); })(function () { tpl.innerHTML = html; });
     var out = "";
     (function walk(n) {
         for (var c = n.firstChild; c; c = c.nextSibling) {
@@ -8943,6 +8943,89 @@ commandNames.forEach(function(command) {
 
 // vim: foldmarker=@{,@} foldmethod=marker
 
+/* ---- (cyber) what an edit will change, for beforeinput's getTargetRanges(): the selection, or for a delete at a
+ * collapsed one the character it takes (or the join with the block before or after) ---- */
+function cyStatic(sc, so, ec, eo) {
+    var SR = global.StaticRange;
+    if (typeof SR == 'function') return new SR({ startContainer: sc, startOffset: so, endContainer: ec, endOffset: eo });
+    return { startContainer: sc, startOffset: so, endContainer: ec, endOffset: eo, collapsed: sc == ec && so == eo };
+}
+function cyTextIn(host, from, back) {
+    /* (the visible text node before or after node from, in the editing host, tree order) */
+    var all = [], w = document.createTreeWalker(host, NodeFilter.SHOW_TEXT);
+    while (w.nextNode()) all.push(w.currentNode);
+    var i = all.indexOf(from);
+    for (var k = back ? i - 1 : i + 1; k >= 0 && k < all.length; k += back ? -1 : 1)
+        if (all[k].length && /[^\s]/.test(all[k].data)) return all[k];
+    return null;
+}
+function cyLeafText(node, offset, back) {
+    /* (the text node at a position in an element: the one just before or after it, deepest) */
+    var n = back ? node.childNodes[offset - 1] : node.childNodes[offset];
+    while (n && n.nodeType != Node.TEXT_NODE) n = back ? n.lastChild : n.firstChild;
+    return n || null;
+}
+function cyTargetRanges(host, inputType) {
+    var sel = global.getSelection();
+    if (!sel || !sel.rangeCount) return null;
+    var r = sel.getRangeAt(0);
+    if (!r.collapsed) {
+        /* (a range's element boundaries: at the text they're next to, as browsers report them) */
+        var sc = r.startContainer, so = r.startOffset, ec = r.endContainer, eo = r.endOffset;
+        if (sc.nodeType != Node.TEXT_NODE) { var st = sc.childNodes[so]; if (st && st.nodeType == Node.TEXT_NODE) { sc = st; so = 0; } }
+        if (ec.nodeType != Node.TEXT_NODE) { var et = ec.childNodes[eo - 1]; if (et && et.nodeType == Node.TEXT_NODE) { ec = et; eo = et.length; } }
+        return [cyStatic(sc, so, ec, eo)];
+    }
+    if (!/^delete(Content(Backward|Forward)|WordBackward|WordForward)$/.test(inputType))
+        return [cyStatic(r.startContainer, r.startOffset, r.endContainer, r.endOffset)];
+    var back = /Backward$/.test(inputType), c = r.startContainer, o = r.startOffset;
+    if (c.nodeType != Node.TEXT_NODE) {
+        var t = cyLeafText(c, o, back);
+        if (t) { c = t; o = back ? t.length : 0; }
+    }
+    if (c.nodeType == Node.TEXT_NODE) {
+        /* (collapsible white space at the start of its block counts for nothing: the caret is at the block's start) */
+        var lead = function (t, off) {
+            if (!/^[ \t\n\r]*$/.test(t.data.slice(0, off))) return false;
+            var p = cyTextIn(host, t, true);
+            return !p || cyBlockOf(p, host) != cyBlockOf(t, host);
+        };
+        if (back && o > 0 && lead(c, o)) o = 0;
+        /* (an inline element its one character is all of: the element goes) */
+        var whole = function (t, sc, so) {
+            var E = t.parentNode;
+            if (!E || E == host || t.length > 1 || E.childNodes.length != 1 || cyBlockOf(t, host) == E) return null;
+            var P = E.parentNode, i = Array.prototype.indexOf.call(P.childNodes, E);
+            if (sc == t) return cyStatic(P, i, P, i + 1);
+            return back ? cyStatic(P, i, sc, so) : cyStatic(sc, so, P, i + 1);
+        };
+        if (back && o > 0) {
+            var b0 = o - 1;
+            if (b0 > 0 && /[\uDC00-\uDFFF]/.test(c.data.charAt(b0)) && /[\uD800-\uDBFF]/.test(c.data.charAt(b0 - 1))) b0--;
+            var w0 = whole(c, c, o);
+            if (w0) return [w0];
+            /* (white space left leading the block once the character goes: it goes too) */
+            if (b0 > 0 && lead(c, b0)) b0 = 0;
+            return [cyStatic(c, b0, c, o)];
+        }
+        if (!back && o < c.length) {
+            var e0 = o + 1;
+            if (/[\uD800-\uDBFF]/.test(c.data.charAt(o)) && /[\uDC00-\uDFFF]/.test(c.data.charAt(o + 1))) e0++;
+            return [cyStatic(c, o, c, e0)];
+        }
+        var other = cyTextIn(host, c, back);
+        if (!other) return [cyStatic(c, o, c, o)];
+        var sameBlock = cyBlockOf(other, host) == cyBlockOf(c, host);
+        if (back) {
+            if (sameBlock) { var w1 = whole(other, c, o); if (w1) return [w1]; }
+            if (!sameBlock) { if (o == 0 && !lead(c, c.length)) { var fv = c.data.search(/[^ \t\n\r]/); if (fv > 0 && lead(c, fv)) o = fv; } var ot = other.data.replace(/[ \t\n\r]+$/, '').length; return [cyStatic(other, ot < other.length ? ot : other.length, c, o)]; }
+            return [cyStatic(other, other.length - 1, other, other.length)];
+        }
+        return [sameBlock ? cyStatic(other, 0, other, 1) : cyStatic(c, o, other, 0)];
+    }
+    return [cyStatic(r.startContainer, r.startOffset, r.endContainer, r.endOffset)];
+}
+
 /* ---- (cyber) keys typed into editable content: the commands they stand for, between beforeinput and input ---- */
 function editingHostOf(node) {
     for (var n = node; n; n = n.parentNode) if (isEditingHost(n)) return n;
@@ -8951,6 +9034,10 @@ function editingHostOf(node) {
 function fireInput(target, type, inputType, data, cancelable) {
     var C = global.InputEvent || global.Event;
     var ev = new C(type, { bubbles: true, composed: true, cancelable: !!cancelable, inputType: inputType, data: data === undefined ? null : data });
+    if (type == 'beforeinput') {
+        var tr = cyTargetRanges(target, inputType);
+        if (tr) Object.defineProperty(ev, Symbol.for('cyber.targetRanges'), { value: tr, configurable: true });
+    }
     return typeof global.__cyberDispatchTrusted === 'function' ? global.__cyberDispatchTrusted(target, ev) : target.dispatchEvent(ev);
 }
 Object.defineProperty(global, '__cyberEditKey', { configurable: true, value: function (key, shift, focused) {
@@ -8970,7 +9057,10 @@ Object.defineProperty(global, '__cyberEditKey', { configurable: true, value: fun
     else return false;
     if (!fireInput(host, 'beforeinput', inputType, data, true)) return true;
     if (!host.isConnected) return true;
+    var before_ = host.innerHTML;
     editCommandMethod(cmd, undefined, function () { return commands[cmd].action(data === null ? '' : data); });
+    /* (nothing changed, a delete at an edge: no input event, Input Events 1 "if the DOM isn't modified") */
+    if (cmd !== 'inserttext' && host.innerHTML === before_) return true;
     fireInput(host, 'input', inputType, data, false);
     return true;
 } });
@@ -9138,5 +9228,51 @@ function cyTcExec(tc, cmd, value) {
     var d = global.document;
     if (d) ['execCommand', 'queryCommandEnabled', 'queryCommandIndeterm', 'queryCommandState', 'queryCommandSupported', 'queryCommandValue']
         .forEach(function (k) { if (Object.prototype.hasOwnProperty.call(d, k)) delete d[k]; });
+})();
+/* (an editing host focused, not by the mouse, with the selection outside it: the caret at its first editable place --
+ * the first visible character, or before the first <br>, or the start of the block before what can't hold one) */
+(function () {
+    var d = global.document;
+    if (!d || !win || typeof global.addEventListener !== 'function') return;
+    var BLOCKS = /^(address|article|aside|blockquote|dd|details|dialog|div|dl|dt|fieldset|figcaption|figure|footer|form|h[1-6]|header|hgroup|hr|li|main|nav|ol|p|pre|section|summary|table|td|th|tr|ul)$/;
+    var REPLACED = /^(input|textarea|select|button|hr|img|video|audio|canvas|iframe|object|embed|meter|progress|svg|math)$/;
+    function preWS(el) {
+        try { var w = global.getComputedStyle(el).whiteSpace; return /^(pre|pre-wrap|break-spaces|pre-line)/.test(w) ? w : ''; } catch (e) { return ''; }
+    }
+    function first(host) {
+        var block = host, out = null;
+        (function walk(n, blk) {
+            for (var c = n.firstChild; c && !out; c = c.nextSibling) {
+                if (c.nodeType === 3) {
+                    var t = c.data, ws = preWS(c.parentNode), i = 0;
+                    if (!t.length) continue;
+                    if (ws === 'pre-line') { while (i < t.length && (t[i] === ' ' || t[i] === '\t')) i++; if (i < t.length) out = [c, t[i] === '\n' ? 0 : i]; }
+                    else if (ws) out = [c, 0];
+                    else { while (i < t.length && /[ \t\n\r\f]/.test(t[i])) i++; if (i < t.length) out = [c, i]; }
+                    continue;
+                }
+                if (c.nodeType !== 1) continue;
+                var ln = c.localName;
+                if (ln === 'br') { out = [n, Array.prototype.indexOf.call(n.childNodes, c)]; break; }
+                if (c.getAttribute('contenteditable') === 'false' || REPLACED.test(ln)) { out = [blk, 0]; break; }
+                walk(c, BLOCKS.test(ln) ? c : blk);
+            }
+        })(host, block);
+        return out || [host, 0];
+    }
+    global.addEventListener('focus', function (e) {
+        var t = e.target;
+        if (!t || t.nodeType !== 1 || global.__cyberFocusByMouse || !t.isContentEditable) return;
+        var p = t.parentNode;
+        if (p && p.nodeType === 1 && p.isContentEditable) return;
+        var sel = global.getSelection && global.getSelection();
+        if (!sel) return;
+        if (sel.rangeCount) {
+            var r = sel.getRangeAt(0);
+            if (t.contains(r.startContainer)) return;
+        }
+        var at = first(t);
+        try { sel.collapse(at[0], at[1]); } catch (x) { }
+    }, true);
 })();
 })

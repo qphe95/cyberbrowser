@@ -2782,7 +2782,7 @@
 "        }\n"
 "    }\n"
 "    /* (the module's own: functions, then globals by their initializers, tables, memories, tags) */\n"
-"    var factory = M.factory || (M.factory = new Function('R', 'I', M.js));\n"
+"    var factory = M.factory || (M.factory = (global.__cyberFunction || Function)('R', 'I', M.js));\n"
 "    var made = factory(R, I);\n"
 "    for (var fi = 0; fi < made.funcs.length; fi++) {\n"
 "        var fx = new FuncInst(M.funcs[M.nFuncImports + fi], made.funcs[fi]);\n"

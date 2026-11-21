@@ -3741,6 +3741,82 @@ static int bg_tokens(const char *p, char toks[][64], int max)
     return n;
 }
 
+/* The unitless length quirk (Quirks Mode 3.3): in a quirks-mode document, a bare number where these
+ * properties take a length is pixels (clip's rect() too); the value with "px" after each, NULL when unchanged */
+static char *layout_quirk_unitless(const char *prop, const char *v)
+{
+    static const char *const props[] = { "background-position", "border-spacing", "border-top-width", "border-right-width",
+        "border-bottom-width", "border-left-width", "border-width", "bottom", "clip", "font-size", "height", "left",
+        "letter-spacing", "margin", "margin-top", "margin-right", "margin-bottom", "margin-left", "max-height", "max-width",
+        "min-height", "min-width", "padding", "padding-top", "padding-right", "padding-bottom", "padding-left", "right",
+        "text-indent", "top", "vertical-align", "width", "word-spacing", NULL };
+    if (!prop || !v) return NULL;
+    int k = 0;
+    while (props[k] && strcasecmp(props[k], prop)) k++;
+    if (!props[k]) return NULL;
+    /* (a quick look first: any digit at all) */
+    const char *d = v;
+    while (*d && !isdigit((unsigned char)*d)) d++;
+    if (!*d) return NULL;
+    bool clip = !strcasecmp(prop, "clip");
+    size_t n = strlen(v);
+    char *out = malloc(n * 3 + 16);
+    if (!out) return NULL;
+    size_t o = 0;
+    int depth = 0, rect_depth = -1;
+    bool changed = false;
+    for (size_t i = 0; i < n; ) {
+        char c = v[i];
+        if (c == '"' || c == '\'') {
+            out[o++] = v[i++];
+            while (i < n && v[i] != c) { if (v[i] == '\\' && i + 1 < n) out[o++] = v[i++]; out[o++] = v[i++]; }
+            if (i < n) out[o++] = v[i++];
+            continue;
+        }
+        if (c == '/' && i + 1 < n && v[i + 1] == '*') {
+            const char *e = strstr(v + i + 2, "*/");
+            size_t m = e ? (size_t)(e - (v + i)) + 2 : n - i;
+            memcpy(out + o, v + i, m); o += m; i += m;
+            continue;
+        }
+        if (c == '\\') { out[o++] = v[i++]; if (i < n) out[o++] = v[i++]; continue; }
+        if (c == '(') {
+            if (clip && depth == 0 && i >= 4 && !strncasecmp(v + i - 4, "rect", 4)) rect_depth = 1;
+            depth++;
+            out[o++] = v[i++];
+            continue;
+        }
+        if (c == ')') { if (depth == rect_depth) rect_depth = -1; if (depth) depth--; out[o++] = v[i++]; continue; }
+        bool here = depth == 0 || (rect_depth == 1 && depth == 1);
+        bool start = i == 0 || v[i - 1] == ' ' || v[i - 1] == '\t' || v[i - 1] == '\n' || v[i - 1] == ',' || v[i - 1] == '(';
+        if (here && start && (isdigit((unsigned char)c) || c == '.' || c == '+' || c == '-')) {
+            size_t j = i;
+            if (v[j] == '+' || v[j] == '-') j++;
+            size_t ds = j;
+            while (j < n && isdigit((unsigned char)v[j])) j++;
+            bool digits = j > ds;
+            if (j < n && v[j] == '.' && j + 1 < n && isdigit((unsigned char)v[j + 1])) { j++; while (j < n && isdigit((unsigned char)v[j])) j++; digits = true; }
+            if (digits && j < n && (v[j] == 'e' || v[j] == 'E')) {
+                size_t x = j + 1;
+                if (x < n && (v[x] == '+' || v[x] == '-')) x++;
+                if (x < n && isdigit((unsigned char)v[x])) { j = x; while (j < n && isdigit((unsigned char)v[j])) j++; }
+            }
+            if (digits) {
+                bool end = j >= n || v[j] == ' ' || v[j] == '\t' || v[j] == '\n' || v[j] == ',' || v[j] == ')' || v[j] == '!';
+                memcpy(out + o, v + i, j - i); o += j - i;
+                if (end) { memcpy(out + o, "px", 2); o += 2; changed = true; }
+                i = j;
+                continue;
+            }
+        }
+        out[o++] = v[i++];
+    }
+    out[o] = 0;
+    if (!changed) { free(out); return NULL; }
+    return out;
+}
+static bool layout_quirks(LayoutContext *ctx);
+
 /* Whether decl's value is one layout ignores (css_value_invalid), known
  * once per declaration: the rule's declarations are shared and read-only
  * but for this cache. */
@@ -4727,15 +4803,19 @@ static void layout_apply_declaration_in(LayoutBox *box, const CssDeclaration *de
         layout_apply_declaration_in(box, &d2, parent_width, viewport_width, base_url);
         return;
     }
-    /* (a cursor image: fetched, as a browser does to show it) */
-    if ((prop[0] == 'c' || prop[0] == 'C') && !strcasecmp(prop, "cursor") && strstr(value, "url(")) {
-        const char *v = value;
-        while (*v == ' ') v++;
-        char cu[2048];
+    /* (the images of a cursor, and of the image-taking properties: fetched once the style has them, whatever
+     * the box's size, as a browser does) */
+    if (strchr(value, '(') && (!strcasecmp(prop, "cursor") || !strcasecmp(prop, "background-image") || !strcasecmp(prop, "background") ||
+        !strcasecmp(prop, "border-image") || !strcasecmp(prop, "border-image-source") || !strcasecmp(prop, "list-style-image") ||
+        !strcasecmp(prop, "list-style") || !strcasecmp(prop, "content"))) {
         ImageCache *cic = display_list_get_image_cache();
-        if (cic && !strncasecmp(v, "url(", 4) && css_parse_url_value(v, cu, sizeof cu) && cu[0]) {
-            char *abs = layout_resolve_url(base_url, cu);
-            if (abs) { image_cache_request(cic, abs, 0, 0); free(abs); }
+        char cu[2048];
+        for (const char *v = value; cic && (v = strcasestr_(v, "url(")) != NULL; v += 4) {
+            if (v > value && (isalnum((unsigned char)v[-1]) || v[-1] == '-')) continue;
+            if (css_parse_url_value(v, cu, sizeof cu) && cu[0]) {
+                char *abs = layout_resolve_url(base_url, cu);
+                if (abs) { image_cache_request(cic, abs, 0, 0); free(abs); }
+            }
         }
     }
     if ((prop[0] == 'c' || prop[0] == 'C') && !strcasecmp(prop, "content")) {
@@ -8656,6 +8736,7 @@ static void layout_apply_inline_style(LayoutBox *box, HtmlNode *node,
                                       double parent_width, double viewport_width,
                                       const char *base_url)
 {
+    if (g_csp_style_blocked_n && node->store_id && dom_csp_style_blocked(node->store_id)) return;
     for (HtmlAttribute *attr = node->attributes; attr; attr = attr->next) {
         if (strcasecmp(attr->name, "style") != 0) continue;
         int count = 0;
@@ -12269,7 +12350,7 @@ static const UrlSheet *url_sheet_get_ex(const char *url, const char *fallback_la
             buffer.headers = strdup(hd);
             buffer.headers_size = strlen(hd);
         }
-    } else ok = dom_fetch_script(url, &buffer, err, sizeof(err));
+    } else { http_note_url_destination(url, "style"); ok = dom_fetch_script(url, &buffer, err, sizeof(err)); }
     const UrlSheet *out = NULL;
     /* (the status: an error one is no sheet) */
     int status_ = 200;
@@ -12824,6 +12905,7 @@ static void layout_collect_stylesheets_recursive(LayoutContext *ctx, int dom_idx
         if (mskip) goto next;
         /* (a <style> of a type other than text/css, ASCII case-insensitively: no style sheet) */
         if (!strcasecmp(node->tag_name, "style")) {
+            if (g_csp_style_blocked_n && node->store_id && dom_csp_style_blocked(node->store_id)) goto next;
             const char *sty_ = layout_node_attribute(node, "type");
             if (sty_ && sty_[0] && !(strlen(sty_) == 8 && !strncasecmp(sty_, "text/css", 8))) goto next;
         }
@@ -13084,6 +13166,36 @@ static void layout_collect_constructed_stylesheets(LayoutContext *ctx,
 static const char *g_ua_stylesheet_css =
     /* (h: HTML's namespace, for the rules that are HTML elements' only) */
     "@namespace h url(http://www.w3.org/1999/xhtml);\n"
+    "@namespace m url(http://www.w3.org/1998/Math/MathML);\n"
+    "m|* { writing-mode: horizontal-tb !important; }\n"
+    /* (MathML layout approximated: its boxes inline-blocks, a fraction and under/over scripts centred columns) */
+    "m|* { display: inline-block; }\n"
+    "m|mfrac { display: inline-flex; flex-direction: column; align-items: center; vertical-align: middle; }\n"
+    "m|mfrac > :nth-child(2) { border-top: 0.06em solid; }\n"
+    "m|munder, m|mover, m|munderover { display: inline-flex; flex-direction: column; align-items: center; vertical-align: middle; }\n"
+    "m|mover > :nth-child(2), m|munderover > :nth-child(3) { order: -1; }\n"
+    "m|msub > :nth-child(2), m|msubsup > :nth-child(2) { vertical-align: sub; }\n"
+    "m|msup > :nth-child(2), m|msubsup > :nth-child(3) { vertical-align: super; }\n"
+    "m|math { direction: ltr; text-indent: 0; letter-spacing: normal; line-height: normal; word-spacing: normal; font-style: normal; font-weight: normal; math-shift: normal; math-style: compact; math-depth: 0; }\n"
+    "m|math[display=\"block\" i] { display: block; math-style: normal; }\n"
+    "m|semantics > :not(:first-child), m|maction > :not(:first-child) { display: none; }\n"
+    "m|merror { border: 1px solid red; background-color: lightYellow; }\n"
+    "m|mphantom { visibility: hidden; }\n"
+    "m|munder, m|mover, m|munderover { math-shift: inherit; }\n"
+    "m|munder > :nth-child(n+2), m|mover > :nth-child(n+2), m|munderover > :nth-child(n+2) { math-depth: auto-add; }\n"
+    "m|munder[accentunder=\"true\" i] > :nth-child(2), m|mover[accent=\"true\" i] > :nth-child(2), m|munderover[accentunder=\"true\" i] > :nth-child(2), m|munderover[accent=\"true\" i] > :nth-child(3) { font-size: inherit; }\n"
+    "m|mfrac { padding-inline: 1px; }\n"
+    "m|mfrac > * { math-depth: auto-add; math-style: compact; }\n"
+    "m|mfrac > :nth-child(2) { math-shift: compact; }\n"
+    "m|mroot, m|msqrt { math-shift: compact; }\n"
+    "m|mroot > :not(:first-child) { math-depth: add(2); math-style: compact; }\n"
+    "m|mtable { display: inline-table; math-style: compact; }\n"
+    "m|mtr { display: table-row; }\n"
+    "m|mtd { display: table-cell; text-align: center; padding: 0.5ex 0.4em; }\n"
+    "m|msub > :not(:first-child), m|msup > :not(:first-child), m|msubsup > :not(:first-child), m|mmultiscripts > :not(:first-child), m|munderover > :not(:first-child) { math-style: compact; }\n"
+    "m|msub > :not(:first-child), m|msup > :not(:first-child), m|msubsup > :not(:first-child), m|mmultiscripts > :not(:first-child) { math-depth: add(1); }\n"
+    "m|msub > :nth-child(2), m|msubsup > :nth-child(2), m|mmultiscripts > :nth-child(even), m|mmultiscripts > m|mprescripts ~ :nth-child(odd) { math-shift: compact; }\n"
+    "m|mi { text-transform: math-auto; }\n"
     "head, meta, title, link, style, script, base, template, noscript { display: none; }\n"
     /* (HTML's dialogs and popovers: closed ones not rendered; open ones over the page, centred) */
     "dialog:not([open]) { display: none; }\n"
@@ -17475,8 +17587,124 @@ static bool hint_dimension(const char *v, char *out, size_t cap)
  * below every author rule (bgcolor, width/height, align, valign, nowrap,
  * cellpadding / cellspacing).  The style cache keys cover the attributes;
  * a table's cellpadding is read from the cell's nearest table. */
+/* SVG presentation attributes (SVG 2 styling.html#PresentationAttributes): below every author rule, as HTML's hints;
+ * the geometry ones only on the elements they are for (not the outermost svg's x and y) */
+static const char *const k_svg_pres[] = {
+    "alignment-baseline", "baseline-shift", "clip-path", "clip-rule", "color", "color-interpolation", "color-interpolation-filters",
+    "cursor", "direction", "display", "dominant-baseline", "fill", "fill-opacity", "fill-rule", "filter", "flood-color",
+    "flood-opacity", "font-family", "font-size", "font-size-adjust", "font-stretch", "font-style", "font-variant", "font-weight",
+    "image-rendering", "letter-spacing", "lighting-color", "marker-end", "marker-mid", "marker-start", "mask", "mask-type",
+    "opacity", "overflow", "paint-order", "pointer-events", "shape-rendering", "stop-color", "stop-opacity", "stroke",
+    "stroke-dasharray", "stroke-dashoffset", "stroke-linecap", "stroke-linejoin", "stroke-miterlimit", "stroke-opacity",
+    "stroke-width", "text-anchor", "text-decoration", "text-overflow", "text-rendering", "transform-origin", "unicode-bidi",
+    "vector-effect", "visibility", "white-space", "word-spacing", "writing-mode", NULL
+};
+__attribute__((unused)) static bool svg_known_element(const char *t) {
+    static const char *const known[] = { "a", "animate", "animateMotion", "animateTransform", "circle", "clipPath", "defs", "desc",
+        "ellipse", "feBlend", "feColorMatrix", "feComponentTransfer", "feComposite", "feConvolveMatrix", "feDiffuseLighting",
+        "feDisplacementMap", "feDistantLight", "feDropShadow", "feFlood", "feFuncA", "feFuncB", "feFuncG", "feFuncR",
+        "feGaussianBlur", "feImage", "feMerge", "feMergeNode", "feMorphology", "feOffset", "fePointLight", "feSpecularLighting",
+        "feSpotLight", "feTile", "feTurbulence", "filter", "foreignObject", "g", "image", "line", "linearGradient", "marker",
+        "mask", "metadata", "mpath", "path", "pattern", "polygon", "polyline", "radialGradient", "rect", "script", "set", "stop",
+        "style", "svg", "switch", "symbol", "text", "textPath", "title", "tspan", "use", "view", NULL };
+    for (int i = 0; known[i]; i++) if (!strcmp(known[i], t)) return true;
+    return false;
+}
+typedef void (*SvgHintFn)(void *ud, const char *prop, const char *value);
+static void svg_presentation_each(HtmlNode *node, SvgHintFn fn, void *ud, bool all);
+static void svg_hint_box(void *ud, const char *prop, const char *value) {
+    void **a = (void **)ud;
+    hint_apply((LayoutContext *)a[0], (LayoutBox *)a[1], prop, value);
+}
+static void svg_presentation_hints(LayoutContext *ctx, LayoutBox *box, HtmlNode *node)
+{
+    void *a[2] = { ctx, box };
+    /* (for painting: the ones the SVG renderer doesn't read from the attributes itself) */
+    svg_presentation_each(node, svg_hint_box, a, false);
+}
+static void svg_presentation_each(HtmlNode *node, SvgHintFn fn, void *ud, bool all)
+{
+    NodeId id = node->store_id;
+    const char *t = dom_tag_name(id);
+    /* (every SVG element's, an unknown one's too: SVG 2 6.6) */
+    if (!t) return;
+    for (int i = 0; k_svg_pres[i]; i++) {
+        const char *v = dom_get_attr_str(id, k_svg_pres[i]);
+        if (!all && !strcmp(k_svg_pres[i], "clip-path")) continue;
+        if (v && v[0]) fn(ud, k_svg_pres[i], v);
+    }
+    if (!all) return;
+    NodeId par = dom_parent(id);
+    bool outer = !strcmp(t, "svg") && !(par && dom_kind(par) == DOM_K_ELEMENT && dom_ns(par) == DOM_NS_SVG);
+    static const char *const geo[][2] = {
+        { "cx", "circle ellipse" }, { "cy", "circle ellipse" }, { "r", "circle" }, { "rx", "rect ellipse" }, { "ry", "rect ellipse" },
+        { "x", "rect image foreignObject svg use symbol" }, { "y", "rect image foreignObject svg use symbol" },
+        { "width", "rect image foreignObject svg use symbol" }, { "height", "rect image foreignObject svg use symbol" },
+        { "d", "path" } };
+    for (size_t g = 0; g < sizeof geo / sizeof geo[0]; g++) {
+        if (outer && (geo[g][0][0] == 'x' || geo[g][0][0] == 'y')) continue;
+        const char *list = geo[g][1], *p = strstr(list, t);
+        size_t tl = strlen(t);
+        bool rel = false;
+        while (p) {
+            if ((p == list || p[-1] == ' ') && (p[tl] == 0 || p[tl] == ' ')) { rel = true; break; }
+            p = strstr(p + 1, t);
+        }
+        if (!rel) continue;
+        const char *v = dom_get_attr_str(id, geo[g][0]);
+        if (!v || !v[0]) continue;
+        if (!strcmp(geo[g][0], "d")) {
+            char pb[8192];
+            snprintf(pb, sizeof pb, "path(\"%s\")", v);
+            fn(ud, "d", pb);
+        } else fn(ud, geo[g][0], v);
+    }
+}
+
+/* MathML Core's attributes mapped to CSS (mathml-core #legacy-mathml-style-attributes, #attributes-common-to-html-and-mathml-elements,
+ * mspace's sizes) */
+static void mathml_presentation_each(HtmlNode *node, SvgHintFn fn, void *ud)
+{
+    NodeId id = node->store_id;
+    const char *t = dom_tag_name(id);
+    const char *v = dom_get_attr_str(id, "dir");
+    if (v && (!strcasecmp(v, "rtl") || !strcasecmp(v, "ltr"))) fn(ud, "direction", !strcasecmp(v, "rtl") ? "rtl" : "ltr");
+    if ((v = dom_get_attr_str(id, "mathcolor")) && v[0]) fn(ud, "color", v);
+    if ((v = dom_get_attr_str(id, "mathbackground")) && v[0]) fn(ud, "background-color", v);
+    if ((v = dom_get_attr_str(id, "mathsize")) && v[0]) fn(ud, "font-size", v);
+    if ((v = dom_get_attr_str(id, "displaystyle"))) {
+        if (!strcasecmp(v, "true")) fn(ud, "math-style", "normal");
+        else if (!strcasecmp(v, "false")) fn(ud, "math-style", "compact");
+    }
+    /* (a fraction or under/over script of the wrong number of children: laid out as an mrow, MathML Core 3.1.3.2) */
+    if (t && (!strcmp(t, "mfrac") || !strcmp(t, "munder") || !strcmp(t, "mover") || !strcmp(t, "munderover"))) {
+        int kids = 0;
+        for (NodeId c = dom_first_child(id); c; c = dom_next_sibling(c)) if (dom_kind(c) == DOM_K_ELEMENT) kids++;
+        if (kids != (!strcmp(t, "munderover") ? 3 : 2)) fn(ud, "display", "inline-block");
+    }
+    /* (an operator's lspace and rspace: the space around it, as inline margins) */
+    if (t && !strcmp(t, "mo")) {
+        const char *ls = dom_get_attr_str(id, "lspace"), *rs = dom_get_attr_str(id, "rspace");
+        if (ls && ls[0]) fn(ud, "margin-inline-start", ls);
+        if (rs && rs[0]) fn(ud, "margin-inline-end", rs);
+    }
+    if (t && !strcmp(t, "mspace")) {
+        const char *w = dom_get_attr_str(id, "width"), *h = dom_get_attr_str(id, "height"), *d = dom_get_attr_str(id, "depth");
+        fn(ud, "display", "inline-block");
+        if (w && w[0]) fn(ud, "width", w);
+        if ((h && h[0]) || (d && d[0])) {
+            char buf[256];
+            snprintf(buf, sizeof buf, "calc(%s + %s)", h && h[0] ? h : "0px", d && d[0] ? d : "0px");
+            fn(ud, "height", buf);
+            if (d && d[0]) { snprintf(buf, sizeof buf, "calc(-1 * %s)", d); fn(ud, "vertical-align", buf); }
+        }
+    }
+}
+
 static void style_presentational_hints(LayoutContext *ctx, LayoutBox *box, int idx, HtmlNode *node)
 {
+    if (node->store_id && dom_ns(node->store_id) == DOM_NS_SVG) { svg_presentation_hints(ctx, box, node); return; }
+    if (node->store_id && dom_ns(node->store_id) == DOM_NS_MATHML) { void *a_[2] = { ctx, box }; mathml_presentation_each(node, svg_hint_box, a_); return; }
     const char *tag = node->tag_name ? node->tag_name : "";
     unsigned char role = layout_default_table_role(tag);
     bool body = strcasecmp(tag, "body") == 0;
@@ -17932,7 +18160,8 @@ static void style_node(StylePass *P, StyleThread *T, int pos, int idx)
         InlineBlock inl[4];
         int ninl = 0;
         int n_custom = 0;
-        for (HtmlAttribute *attr = node->attributes; attr && ninl < 4; attr = attr->next) {
+        bool csp_blk = g_csp_style_blocked_n && node->store_id && dom_csp_style_blocked(node->store_id);
+        for (HtmlAttribute *attr = node->attributes; attr && ninl < 4 && !csp_blk; attr = attr->next) {
             if (strcasecmp(attr->name, "style") != 0) continue;
             inl[ninl].decls = css_parse_inline_style(attr->value, &inl[ninl].count);
             for (int i = 0; i < inl[ninl].count; i++) {
@@ -18202,6 +18431,7 @@ static void style_node(StylePass *P, StyleThread *T, int pos, int idx)
         int fw_final = 0;
         unsigned char fi_final = 0, fo_final = 0;
         #define FACE_KEEP() do { if (phase == 1 && ff_final) { box->s->font_family = ff_final; box->s->font_weight = fw_final; box->s->font_italic = fi_final; box->s->font_is_oblique = fo_final; } } while (0)
+        int quirks_doc = -1;
         for (int phase = 0; phase < 2; phase++) {
         if (phase == 1) { ff_final = box->s->font_family; fw_final = box->s->font_weight; fi_final = box->s->font_italic; fo_final = box->s->font_is_oblique; }
         /* (normal declarations, the inline style's, then the !important
@@ -18219,6 +18449,11 @@ static void style_node(StylePass *P, StyleThread *T, int pos, int idx)
             t_attr_hit = false;
             char *resolved = css_var_resolve(applied[d].decl->value, props);
             if (resolved && t_attr_hit && attr_taint_blocks(prop, resolved)) t_var_failed = true;
+            if (prop && (prop[0] | 0x20) >= 'b' && (prop[0] | 0x20) <= 'w') {
+                if (quirks_doc < 0) quirks_doc = layout_quirks(ctx);
+                char *qv = quirks_doc ? layout_quirk_unitless(prop, resolved ? resolved : applied[d].decl->value) : NULL;
+                if (qv) { free(resolved); resolved = qv; }
+            }
             CssDeclaration decl = *applied[d].decl;
             decl.value = resolved ? resolved : applied[d].decl->value;
             layout_decl_copy_validity(&decl, applied[d].decl, resolved != NULL);
@@ -51435,6 +51670,10 @@ const char *css_layout_tag_display(const char *tag)
     }
 }
 
+static void cascade_svg_hint(void *ud, const char *prop, const char *value) {
+    void **a = (void **)ud;
+    ((CssCascadeFn)a[0])(a[1], prop, value, false);
+}
 static bool cascade_at(LayoutContext *ctx, int dom, const CssCustomProps *props, CssCascadeFn fn, void *ud)
 {
     const CssStyleSet *set = styleset_cached(ctx->style_gen, ctx->viewport_width, ctx->viewport_height);
@@ -51453,7 +51692,8 @@ static bool cascade_at(LayoutContext *ctx, int dom, const CssCustomProps *props,
     int count = css_style_match(set, sd, dom, t, &applied);
     InlineBlock inl[4];
     int ninl = 0;
-    for (HtmlAttribute *attr = node->attributes; attr && ninl < 4; attr = attr->next) {
+    bool csp_blk_ = g_csp_style_blocked_n && node->store_id && dom_csp_style_blocked(node->store_id);
+    for (HtmlAttribute *attr = node->attributes; attr && ninl < 4 && !csp_blk_; attr = attr->next) {
         if (strcasecmp(attr->name, "style") != 0) continue;
         inl[ninl].decls = css_parse_inline_style(attr->value, &inl[ninl].count);
         ninl++;
@@ -51470,7 +51710,9 @@ static bool cascade_at(LayoutContext *ctx, int dom, const CssCustomProps *props,
         if (!table_border_px(layout_node_attribute(node, "border"), hint_w, sizeof hint_w) || !strcmp(hint_w, "0px")) hint_w[0] = 0;
         if (!hint_dimension(layout_node_attribute(node, "cellspacing"), hint_sp, sizeof hint_sp)) hint_sp[0] = 0;
     }
-    bool hinted = !hint_w[0] && !hint_sp[0];
+    /* (an SVG element's presentation attributes: there too) */
+    bool svg_hint = node->store_id && (dom_ns(node->store_id) == DOM_NS_SVG || dom_ns(node->store_id) == DOM_NS_MATHML);
+    bool hinted = !hint_w[0] && !hint_sp[0] && !svg_hint;
     /* normal sheet declarations, inline, !important sheet, !important inline */
     for (int pass = 0; pass < 2; pass++) {
         bool imp = pass == 1;
@@ -51479,6 +51721,11 @@ static bool cascade_at(LayoutContext *ctx, int dom, const CssCustomProps *props,
                 hinted = true;
                 if (hint_w[0]) { fn(ud, "border-width", hint_w, false); fn(ud, "border-style", "outset", false); }
                 if (hint_sp[0]) fn(ud, "border-spacing", hint_sp, false);
+                if (svg_hint) {
+                    void *ca[2] = { (void *)fn, ud };
+                    if (dom_ns(node->store_id) == DOM_NS_SVG) svg_presentation_each(node, cascade_svg_hint, ca, true);
+                    else mathml_presentation_each(node, cascade_svg_hint, ca);
+                }
             }
             if (d == count) break;
             const CssDeclaration *dl = applied[d].decl;

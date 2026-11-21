@@ -70,6 +70,8 @@ typedef struct Frame {
     bool noopener;              /* a popup opened without an opener */
     uint32_t id;                /* its window's, for cross_window (the page's is 1) */
     GCValue factory;            /* its realm's cross_window maker (rooted when factory_made) */
+    JSContextHandle alias_ctx;  /* a popup's first (about:blank) window, kept: what its opener's script holds stays its window */
+    GCValue alias_win;          /* (rooted with alias_ctx; forwards to the window it has now, k_window_moved) */
     bool factory_made;
     NodeId iframe;              /* the <iframe> element, in the parent's document */
     JSContextHandle parent;     /* the parent's realm */
@@ -92,7 +94,16 @@ typedef struct Frame {
     NodeId domain_doc;
     char coop[32];              /* its document's Cross-Origin-Opener-Policy value (normalized) */
     bool coop_severed;          /* a popup its COOP took from its opener: closed to it, no opener */
-    char referrer[2048];        /* the URL of the document that began the navigation due ("" none) */
+    bool coep;                  /* its document's Cross-Origin-Embedder-Policy is require-corp or credentialless */
+    char referrer[8192];        /* the URL of the document that began the navigation due ("" none) */
+    char initpol[40];           /* its referrer policy for this navigation (the iframe's referrerpolicy, else its document's; "" unknown) */
+    /* (a navigation a service worker answers, sw.js: 1 waiting for it, 2 its response in sw_buf, 3 the network's, 4 a network error) */
+    int sw_state;
+    char sw_url[2048];
+    HttpBuffer sw_buf;
+    char refpol[40];            /* its document's Referrer-Policy header's policy ("" none) */
+    char csp[2][4096];          /* its document's Content-Security-Policy and -Report-Only headers (each joined with ", ") */
+    char pp[2048];              /* its document's Permissions-Policy header */
 } Frame;
 
 static void frame_referrer_from(struct Frame *f, JSContextHandle initiator);
@@ -117,8 +128,260 @@ static void coop_of_headers(const char *h, size_t n, char *out, size_t cap) {
         i = e + 1;
     }
 }
+/* (a response's Cross-Origin-Embedder-Policy is require-corp or credentialless, HTML 7.1.4) */
+static bool coep_of_headers(const char *h, size_t n) {
+    const char *k = "cross-origin-embedder-policy:";
+    size_t kl = strlen(k);
+    for (size_t i = 0; h && i < n; ) {
+        size_t e = i;
+        while (e < n && h[e] != '\n') e++;
+        if (e - i > kl && !strncasecmp(h + i, k, kl)) {
+            const char *v = h + i + kl, *ve = h + e;
+            while (v < ve && (*v == ' ' || *v == '\t')) v++;
+            const char *t = v;
+            while (t < ve && *t != ';' && *t != ' ' && *t != '\t' && *t != '\r') t++;
+            size_t tl = (size_t)(t - v);
+            return (tl == 12 && !strncmp(v, "require-corp", 12)) || (tl == 14 && !strncmp(v, "credentialless", 14));
+        }
+        i = e + 1;
+    }
+    return false;
+}
+/* (a response's Referrer-Policy: its last policy token that is one, "" none; Referrer Policy 4.1) */
+static void refpol_of_headers(const char *h, size_t n, char *out, size_t cap) {
+    static const char *const ok[] = { "no-referrer", "no-referrer-when-downgrade", "same-origin", "origin", "strict-origin",
+                                      "origin-when-cross-origin", "strict-origin-when-cross-origin", "unsafe-url" };
+    out[0] = 0;
+    for (size_t i = 0; h && i < n; ) {
+        size_t e = i;
+        while (e < n && h[e] != '\n') e++;
+        const char *k = "referrer-policy:";
+        size_t kl = strlen(k);
+        if (e - i > kl && !strncasecmp(h + i, k, kl)) {
+            const char *v = h + i + kl, *ve = h + e;
+            while (v < ve) {
+                while (v < ve && (*v == ' ' || *v == '\t' || *v == ',')) v++;
+                const char *t = v;
+                while (t < ve && *t != ',' && *t != ' ' && *t != '\t' && *t != '\r') t++;
+                size_t tl = (size_t)(t - v);
+                for (int q = 0; q < 8; q++)
+                    if (tl == strlen(ok[q]) && !strncasecmp(v, ok[q], tl)) snprintf(out, cap, "%s", ok[q]);
+                v = t;
+                while (v < ve && *v != ',') v++;
+            }
+        }
+        i = e + 1;
+    }
+}
+/* (a response's Content-Security-Policy (ro: -Report-Only) header lines' values, joined with ", "; CSP 4.1) */
+void csp_of_headers(const char *h, size_t n, bool ro, char *out, size_t cap) {
+    out[0] = 0;
+    const char *k = ro ? "content-security-policy-report-only:" : "content-security-policy:";
+    size_t kl = strlen(k), o = 0;
+    for (size_t i = 0; h && i < n; ) {
+        size_t e = i;
+        while (e < n && h[e] != '\n') e++;
+        if (e - i > kl && !strncasecmp(h + i, k, kl)) {
+            const char *v = h + i + kl, *ve = h + e;
+            while (v < ve && (*v == ' ' || *v == '\t')) v++;
+            while (ve > v && (ve[-1] == '\r' || ve[-1] == ' ' || ve[-1] == '\t')) ve--;
+            size_t vl = (size_t)(ve - v);
+            if (o + vl + 3 < cap) {
+                if (o) { out[o++] = ','; out[o++] = ' '; }
+                memcpy(out + o, v, vl);
+                o += vl;
+                out[o] = 0;
+            }
+        }
+        i = e + 1;
+    }
+}
+/* X-Frame-Options (HTML 7.4.6.2 "check a navigation response's adherence to X-Frame-Options"): whether the
+ * response may be framed by its ancestors; a frame-ancestors directive in its enforced CSP wins over it */
+static bool same_origin(const char *a, const char *b);
+static Frame *frame_of_realm(JSContextHandle ctx);
+static char *realm_origin(JSContextHandle ctx);
+static bool xfo_allows(const char *h, size_t n, const char *csp, const char *dest, JSContextHandle parent)
+{
+    for (const char *q = csp; q && *q; q++) if (!strncasecmp(q, "frame-ancestors", 15)) return true;
+    static const char k[] = "x-frame-options:";
+    const size_t kl = sizeof k - 1;
+    char vals[8][32];
+    int nv = 0;
+    bool invalid = false;
+    for (size_t i = 0; h && i < n; ) {
+        size_t e = i;
+        while (e < n && h[e] != '\n') e++;
+        if (e - i >= kl && !strncasecmp(h + i, k, kl)) {
+            const char *v = h + i + kl, *ve = h + e;
+            /* (split at commas, each trimmed and lowercased) */
+            while (v <= ve) {
+                const char *c = v;
+                while (c < ve && *c != ',') c++;
+                const char *a = v, *b = c;
+                while (a < b && (*a == ' ' || *a == '\t')) a++;
+                while (b > a && (b[-1] == '\r' || b[-1] == ' ' || b[-1] == '\t')) b--;
+                char one[32];
+                size_t l = (size_t)(b - a);
+                if (l >= sizeof one) { invalid = true; l = 0; }
+                for (size_t q = 0; q < l; q++) one[q] = (char)tolower((unsigned char)a[q]);
+                one[l] = 0;
+                bool dup = false;
+                for (int q = 0; q < nv; q++) if (!strcmp(vals[q], one)) dup = true;
+                if (!dup && nv < 8) snprintf(vals[nv++], sizeof vals[0], "%s", one);
+                v = c + 1;
+            }
+        }
+        i = e + 1;
+    }
+    (void)invalid;
+    if (!nv) return true;
+    if (nv > 1) {
+        for (int q = 0; q < nv; q++) if (!strcmp(vals[q], "deny") || !strcmp(vals[q], "allowall") || !strcmp(vals[q], "sameorigin")) return false;
+        return true;
+    }
+    if (!strcmp(vals[0], "deny")) return false;
+    if (!strcmp(vals[0], "sameorigin")) {
+        struct Frame *pf;
+        for (JSContextHandle c = parent; SAFE_VALID(c); c = pf ? pf->parent : NULL) {
+            char *o = realm_origin(c);
+            bool same = o && same_origin(o, dest);
+            free(o);
+            if (!same) return false;
+            pf = frame_of_realm(c);
+        }
+    }
+    return true;
+}
+static char g_page_csp[2][4096];
+static char g_page_pp[2048];
+/* (a header's values, joined with ", ") */
+static void header_join(const char *h, size_t n, const char *name, char *out, size_t cap) {
+    out[0] = 0;
+    size_t kl = strlen(name), o = 0;
+    for (size_t i = 0; h && i < n; ) {
+        size_t e = i;
+        while (e < n && h[e] != '\n') e++;
+        if (e - i > kl && !strncasecmp(h + i, name, kl) && h[i + kl] == ':') {
+            const char *v = h + i + kl + 1, *ve = h + e;
+            while (v < ve && (*v == ' ' || *v == '\t')) v++;
+            while (ve > v && (ve[-1] == '\r' || ve[-1] == ' ' || ve[-1] == '\t')) ve--;
+            size_t vl = (size_t)(ve - v);
+            if (o + vl + 3 < cap) { if (o) { out[o++] = ','; out[o++] = ' '; } memcpy(out + o, v, vl); o += vl; out[o] = 0; }
+        }
+        i = e + 1;
+    }
+}
+/* A document's Link header's preloads (HTML "process a link header"): each rel=preload (and modulepreload, prefetch)
+ * fetched for the document to take later, its destination, mode and referrer policy the link's
+ * (base: the document's URL; refpol: its policy, "" the default) */
+void frame_link_header_preloads(const char *h, size_t n, const char *base, const char *refpol) {
+    char all[8192];
+    header_join(h, n, "link", all, sizeof all);
+    if (!all[0] || !base || !base[0]) return;
+    for (const char *p = all; *p; ) {
+        while (*p == ' ' || *p == ',' || *p == '\t') p++;
+        if (*p != '<') { while (*p && *p != ',') p++; continue; }
+        const char *ue = strchr(p + 1, '>');
+        if (!ue) break;
+        char href[2048];
+        size_t ul = (size_t)(ue - p - 1);
+        if (ul >= sizeof href) ul = sizeof href - 1;
+        memcpy(href, p + 1, ul);
+        href[ul] = 0;
+        p = ue + 1;
+        char rel[128] = "", as[32] = "", pol[40] = "";
+        bool cors = false;
+        /* (its parameters: ; name[=value], a value quoted or not; up to the next comma outside quotes) */
+        while (*p && *p != ',') {
+            while (*p == ' ' || *p == '\t' || *p == ';') p++;
+            if (!*p || *p == ',') break;
+            char nm[32];
+            size_t k = 0;
+            while (*p && *p != '=' && *p != ';' && *p != ',' && *p != ' ') { if (k + 1 < sizeof nm) nm[k++] = (char)tolower((unsigned char)*p); p++; }
+            nm[k] = 0;
+            while (*p == ' ') p++;
+            char val[256] = "";
+            if (*p == '=') {
+                p++;
+                while (*p == ' ') p++;
+                k = 0;
+                if (*p == '"') { p++; while (*p && *p != '"') { if (k + 1 < sizeof val) val[k++] = *p; p++; } if (*p == '"') p++; }
+                else while (*p && *p != ';' && *p != ',') { if (k + 1 < sizeof val) val[k++] = *p; p++; }
+                while (k && (val[k - 1] == ' ' || val[k - 1] == '\t')) k--;
+                val[k] = 0;
+            }
+            if (!strcmp(nm, "rel") && !rel[0]) snprintf(rel, sizeof rel, "%s", val);
+            else if (!strcmp(nm, "as") && !as[0]) snprintf(as, sizeof as, "%s", val);
+            else if (!strcmp(nm, "referrerpolicy") && !pol[0]) snprintf(pol, sizeof pol, "%s", val);
+            else if (!strcmp(nm, "crossorigin")) cors = true;
+        }
+        bool preload = false, modpre = false, icon = false, sheet = false;
+        for (const char *r = rel; *r; ) {
+            while (*r == ' ') r++;
+            const char *e = r;
+            while (*e && *e != ' ') e++;
+            if (e - r == 7 && !strncasecmp(r, "preload", 7)) preload = true;
+            if (e - r == 13 && !strncasecmp(r, "modulepreload", 13)) modpre = true;
+            if (e - r == 4 && !strncasecmp(r, "icon", 4)) icon = true;
+            if (e - r == 10 && !strncasecmp(r, "stylesheet", 10)) sheet = true;
+            r = e;
+        }
+        if (!preload && !modpre && !icon && !sheet) continue;
+        static const char *const dests[][2] = { { "fetch", "empty" }, { "font", "font" }, { "image", "image" }, { "script", "script" },
+            { "style", "style" }, { "track", "track" }, { "audio", "audio" }, { "video", "video" }, { "json", "json" } };
+        const char *dest = NULL;
+        size_t q = 0;
+        if (modpre) { dest = "script"; cors = true; }
+        else if (!preload && icon) dest = "empty";
+        else if (!preload && sheet) dest = "style";
+        else for (; q < sizeof dests / sizeof dests[0]; q++) if (!strcasecmp(as, dests[q][0])) { dest = dests[q][1]; if (q < 2) cors = true; break; }
+        if (!dest) continue;
+        char *abs = wurl_resolve(base, href);
+        if (!abs || (strncasecmp(abs, "http://", 7) && strncasecmp(abs, "https://", 8))) { free(abs); continue; }
+        static const char *const pols[] = { "no-referrer", "no-referrer-when-downgrade", "same-origin", "origin", "strict-origin",
+            "origin-when-cross-origin", "strict-origin-when-cross-origin", "unsafe-url" };
+        bool known = false;
+        for (size_t i = 0; i < 8 && !known; i++) known = !strcasecmp(pol, pols[i]);
+        if (!known) snprintf(pol, sizeof pol, "%s", refpol && refpol[0] ? refpol : "strict-origin-when-cross-origin");
+        for (char *c = pol; *c; c++) *c = (char)tolower((unsigned char)*c);
+        char note[2400], ref[2100];
+        snprintf(ref, sizeof ref, "%s", base);
+        char *hash = strchr(ref, '#');
+        if (hash) *hash = 0;
+        snprintf(note, sizeof note, "%s%s|%s|%s", dest, cors ? ":cors" : "", pol, ref);
+        http_note_url_destination(abs, note);
+        http_mark_preload(abs);
+        { extern void dom_fetch_prefetch_first(const char *url); dom_fetch_prefetch_first(abs); }
+        free(abs);
+    }
+}
+bool g_page_has_csp;            /* (html_media_extract.c: no preload scan's fetches before the policy is known) */
 static char g_page_coop[32] = "unsafe-none";
-void frame_api_set_page_coop(const char *headers, size_t n) { coop_of_headers(headers, n, g_page_coop, sizeof g_page_coop); }
+static bool g_page_coep;
+static char g_page_refpol[40] = "";
+void frame_api_set_page_coop(const char *headers, size_t n) {
+    coop_of_headers(headers, n, g_page_coop, sizeof g_page_coop);
+    g_page_coep = coep_of_headers(headers, n);
+    refpol_of_headers(headers, n, g_page_refpol, sizeof g_page_refpol);
+    { extern void http_set_page_referrer_policy(const char *p); http_set_page_referrer_policy(g_page_refpol); }
+    csp_of_headers(headers, n, false, g_page_csp[0], sizeof g_page_csp[0]);
+    header_join(headers, n, "permissions-policy", g_page_pp, sizeof g_page_pp);
+    /* (upgrade-insecure-requests in the page's header policy: its requests upgraded from the first, before any script) */
+    for (const char *q = g_page_csp[0]; *q; q++) if (!strncasecmp(q, "upgrade-insecure-requests", 25)) { http_note_uir_page(); break; }
+    csp_of_headers(headers, n, true, g_page_csp[1], sizeof g_page_csp[1]);
+    g_page_has_csp = g_page_csp[0][0] || g_page_csp[1][0];
+    /* (its Link header's preloads, once a response's) */
+    {
+        static unsigned long long last_hash;
+        unsigned long long hv = 1469598103934665603ULL;
+        for (size_t i = 0; headers && i < n; i++) hv = (hv ^ (unsigned char)headers[i]) * 1099511628211ULL;
+        if (headers && n && hv != last_hash) {
+            last_hash = hv;
+            frame_link_header_preloads(headers, n, http_last_url(), g_page_refpol);
+        }
+    }
+}
 
 static Frame *g_frames;
 static uint32_t g_next_id = 2;
@@ -650,10 +913,14 @@ static GCValue cross_op(JSContextHandle ctx, GCValue this_val, int argc, GCValue
 
 /* Window id as realm ctx may see it: itself if same-origin, else a
  * stand-in made in ctx. */
+static bool g_want_alias;   /* (window_seen_from for a message's source: a popup's kept first window) */
 static GCValue window_seen_from(JSContextHandle ctx, uint32_t id) {
     JSContextHandle target = window_realm(id);
     if (!id || !SAFE_VALID(target)) return JS_NULL;
     Frame *sev_ = frame_of_realm(target);
+    /* (the window a popup's opener got stays the one it sees, HTML's WindowProxy: a message's source) */
+    if (g_want_alias && sev_ && !sev_->coop_severed && sev_->alias_ctx && SAFE_VALID(sev_->alias_ctx) && ctx != target && ctx != sev_->alias_ctx &&
+        SAFE_VALID(sev_->parent) && (ctx == sev_->parent || realms_same_origin(ctx, sev_->parent))) return sev_->alias_win;
     if (realms_same_origin(ctx, target) && !(sev_ && sev_->coop_severed)) return JS_GetGlobalObject(target);
     GCValue *factory;
     bool *made;
@@ -711,8 +978,10 @@ static int deliver_messages(void) {
             if (to_ok) {
                 GCValue fn = JS_Eval(ctx, deliver_js, sizeof(deliver_js) - 1, "<message>", JS_EVAL_TYPE_GLOBAL);
                 if (JS_IsFunction(ctx, fn)) {
-                    GCValue args[3] = { JS_NewString(ctx, m->json), JS_NewString(ctx, m->origin),
-                                        window_seen_from(ctx, m->from) };
+                    g_want_alias = true;
+                    GCValue src = window_seen_from(ctx, m->from);
+                    g_want_alias = false;
+                    GCValue args[3] = { JS_NewString(ctx, m->json), JS_NewString(ctx, m->origin), src };
                     GCValue r = JS_Call(ctx, fn, JS_UNDEFINED, 3, args);
                     if (JS_IsException(r)) JS_GetException(ctx);
                 } else if (JS_IsException(fn)) {
@@ -844,6 +1113,7 @@ static const char frame_window_js[] =
 /* (the document that begins a navigation of f: its URL, the next document's referrer's source) */
 static void frame_referrer_from(Frame *f, JSContextHandle initiator) {
     f->referrer[0] = 0;
+    f->initpol[0] = 0;
     if (!SAFE_VALID(initiator)) return;
     char *u = realm_url(initiator);
     if (!u) return;
@@ -851,31 +1121,66 @@ static void frame_referrer_from(Frame *f, JSContextHandle initiator) {
     if (h) *h = 0;
     snprintf(f->referrer, sizeof f->referrer, "%s", u);
     free(u);
+    /* (the policy: fetch.js __cyberReferrerInfo, of the iframe when its parent navigates it, else of the document) */
+    GCValue g = JS_GetGlobalObject(initiator);
+    GCValue fn = JS_GetPropertyStr(initiator, g, "__cyberReferrerInfo");
+    if (!JS_IsFunction(initiator, fn)) return;
+    GCValue el = initiator == f->parent && !f->popup && dom_valid(f->iframe) ? dom_js(initiator, f->iframe) : JS_UNDEFINED;
+    GCValue r = JS_Call(initiator, fn, JS_UNDEFINED, 1, &el);
+    if (JS_IsException(r)) { JS_GetException(initiator); return; }
+    const char *s = JS_IsString(r) ? JS_ToCString(initiator, r) : NULL;
+    if (!s) return;
+    const char *bar = strchr(s, '|');
+    if (bar && (size_t)(bar - s) < sizeof f->initpol) {
+        memcpy(f->initpol, s, (size_t)(bar - s));
+        f->initpol[bar - s] = 0;
+        /* (an opaque or local document: no referrer) */
+        if (!strcmp(bar + 1, "-")) f->referrer[0] = 0;
+    }
+    JS_FreeCString(initiator, s);
 }
+
+/* (the referrer a request to target gets of ref by policy pol: Referrer Policy "determine request's referrer",
+ * a URL over 4096 bytes its origin) */
+static void referrer_for(const char *ref, const char *target, const char *pl, char *out, size_t cap) {
+    out[0] = 0;
+    if (!ref[0] || (strncasecmp(ref, "http:", 5) && strncasecmp(ref, "https:", 6)) || !strcmp(pl, "no-referrer")) return;
+    bool same = same_origin(ref, target);
+    bool down = !strncasecmp(ref, "https:", 6) && !strncasecmp(target, "http:", 5);
+    WUrl w;
+    char *orig = NULL;
+    if (wurl_parse(ref, strlen(ref), NULL, &w) == 0) { orig = wurl_origin(&w); wurl_free(&w); }
+    char full[8192];
+    if (strlen(ref) > 4096 && orig) snprintf(full, sizeof full, "%s/", orig); else snprintf(full, sizeof full, "%s", ref);
+    if (!strcmp(pl, "unsafe-url")) snprintf(out, cap, "%s", full);
+    else if (!strcmp(pl, "origin")) { if (orig) snprintf(out, cap, "%s/", orig); }
+    else if (!strcmp(pl, "same-origin")) { if (same) snprintf(out, cap, "%s", full); }
+    else if (!strcmp(pl, "no-referrer-when-downgrade")) { if (!down) snprintf(out, cap, "%s", full); }
+    else if (!strcmp(pl, "strict-origin")) { if (!down && orig) snprintf(out, cap, "%s/", orig); }
+    else if (!strcmp(pl, "origin-when-cross-origin")) { if (same) snprintf(out, cap, "%s", full); else if (orig) snprintf(out, cap, "%s/", orig); }
+    else { if (same) snprintf(out, cap, "%s", full); else if (!down && orig) snprintf(out, cap, "%s/", orig); }
+    free(orig);
+}
+/* (the URL the frame's last navigation asked for, before its redirects) */
+static char g_frame_req_url[8192];
 
 /* (document.referrer, by strict-origin-when-cross-origin or the iframe's referrerpolicy: the URL, its origin, or "") */
 static void frame_set_document_referrer(Frame *f) {
     if (!SAFE_VALID(f->ctx)) return;
     const char *ref = f->referrer;
-    char out[2048] = "";
-    const char *pol = !f->popup && dom_valid(f->iframe) ? dom_get_attr_str(f->iframe, "referrerpolicy") : NULL;
+    char out[8192] = "";
+    const char *pol = f->initpol[0] ? f->initpol : !f->popup && dom_valid(f->iframe) ? dom_get_attr_str(f->iframe, "referrerpolicy") : NULL;
     char pl[40] = "";
     if (pol) { size_t i = 0; for (; pol[i] && i + 1 < sizeof pl; i++) pl[i] = (char)tolower((unsigned char)pol[i]); pl[i] = 0; }
-    if (ref[0] && (!strncasecmp(ref, "http:", 5) || !strncasecmp(ref, "https:", 6)) && strcmp(pl, "no-referrer")) {
-        bool same = same_origin(ref, f->url);
-        bool down = !strncasecmp(ref, "https:", 6) && !strncasecmp(f->url, "http:", 5);
-        WUrl w;
-        char *orig = NULL;
-        if (wurl_parse(ref, strlen(ref), NULL, &w) == 0) { orig = wurl_origin(&w); wurl_free(&w); }
-        if (!strcmp(pl, "unsafe-url")) snprintf(out, sizeof out, "%s", ref);
-        else if (!strcmp(pl, "origin")) { if (orig) snprintf(out, sizeof out, "%s/", orig); }
-        else if (!strcmp(pl, "same-origin")) { if (same) snprintf(out, sizeof out, "%s", ref); }
-        else if (!strcmp(pl, "no-referrer-when-downgrade")) { if (!down) snprintf(out, sizeof out, "%s", ref); }
-        else if (!strcmp(pl, "strict-origin")) { if (!down && orig) snprintf(out, sizeof out, "%s/", orig); }
-        else if (!strcmp(pl, "origin-when-cross-origin")) { if (same) snprintf(out, sizeof out, "%s", ref); else if (orig) snprintf(out, sizeof out, "%s/", orig); }
-        else { if (same) snprintf(out, sizeof out, "%s", ref); else if (!down && orig) snprintf(out, sizeof out, "%s/", orig); }
-        free(orig);
+    /* (the first request's, then again for where its redirects ended) */
+    const char *first = g_frame_req_url[0] ? g_frame_req_url : f->url;
+    referrer_for(ref, first, pl, out, sizeof out);
+    if (out[0] && strcmp(first, f->url)) {
+        char again[8192];
+        referrer_for(out, f->url, pl, again, sizeof again);
+        snprintf(out, sizeof out, "%s", again);
     }
+    g_frame_req_url[0] = 0;
     GCValue doc = JS_GetPropertyStr(f->ctx, JS_GetGlobalObject(f->ctx), "document");
     if (JS_IsObject(doc)) { extern void dom_doc_set(JSContextHandle ctx, GCValue doc, const char *k, GCValue v); dom_doc_set(f->ctx, doc, "referrer", JS_NewString(f->ctx, out)); }
 }
@@ -891,6 +1196,9 @@ static void frame_setup_window(Frame *f) {
     GCValue iframe = same && !f->popup ? dom_js(f->parent, f->iframe) : JS_NULL;
     GCValue setup = JS_Eval(ctx, frame_window_js, sizeof(frame_window_js) - 1, "<frame_window>",
                             JS_EVAL_TYPE_GLOBAL);
+    /* (a popup's first window, what its opener holds: the source of what this one posts, dom_events.js) */
+    if (f->alias_ctx && f->alias_ctx != ctx && SAFE_VALID(f->alias_ctx))
+        JS_DefinePropertyValueStr(ctx, win, "__cyberSelfAlias", f->alias_win, JS_PROP_CONFIGURABLE);
     /* (what the last document here opted into, for pagereveal) */
     JS_DefinePropertyValueStr(ctx, win, "__cyberOldOptIn", JS_NewBool(ctx, f->view_transition), JS_PROP_CONFIGURABLE);
     if (f->vt_carry) {
@@ -946,21 +1254,45 @@ static void frame_fire(JSContextHandle ctx, GCValue target, const char *type) {
 }
 
 /* The MIME type of a response's Content-Type (lower-cased; "" if none). */
+/* (a MIME type's token characters, MIME Sniffing "HTTP token code point") */
+static bool mime_tok(char c) {
+    return c > 32 && c < 127 && !strchr("()<>@,;:\\\"/[]?={}", c);
+}
+/* The response's MIME type essence by Fetch "extract a MIME type": every Content-Type header's values, split on commas
+ * outside quotes; the last that parses (and is not * / *) wins. */
 static void response_mime(const char *headers, char *out, size_t cap) {
     out[0] = 0;
     if (!headers) return;
     for (const char *p = headers; *p; p++) {
-        if ((p == headers || p[-1] == '\n') && !strncasecmp(p, "content-type:", 13)) {
-            p += 13;
-            while (*p == ' ' || *p == '\t') p++;
-            size_t n = 0;
-            while (p[n] && p[n] != ';' && p[n] != '\r' && p[n] != '\n' && p[n] != ' ' && n + 1 < cap) {
-                out[n] = (char)(p[n] >= 'A' && p[n] <= 'Z' ? p[n] + 32 : p[n]);
-                n++;
-            }
+        if (!((p == headers || p[-1] == '\n') && !strncasecmp(p, "content-type:", 13))) continue;
+        const char *v = p + 13, *e = v;
+        while (*e && *e != '\r' && *e != '\n') e++;
+        /* (each value of this header) */
+        const char *q = v;
+        while (q <= e) {
+            const char *seg = q;
+            bool inq = false;
+            while (q < e && (inq || *q != ',')) { if (*q == '"') inq = !inq; else if (*q == '\\' && inq && q + 1 < e) q++; q++; }
+            const char *se = q;
+            q++;
+            while (seg < se && (*seg == ' ' || *seg == '\t')) seg++;
+            const char *te = seg;
+            while (te < se && mime_tok(*te)) te++;
+            if (te == seg || te >= se || *te != '/') continue;
+            const char *st = te + 1, *ste = st;
+            while (ste < se && mime_tok(*ste)) ste++;
+            if (ste == st) continue;
+            const char *after = ste;
+            while (after < se && (*after == ' ' || *after == '\t')) after++;
+            if (after < se && *after != ';') continue;
+            size_t n = (size_t)(ste - seg);
+            if (n == 3 && !strncmp(seg, "*/*", 3)) continue;
+            if (n + 1 > cap) continue;
+            for (size_t k = 0; k < n; k++) out[k] = (char)(seg[k] >= 'A' && seg[k] <= 'Z' ? seg[k] + 32 : seg[k]);
             out[n] = 0;
-            return;
         }
+        p = e - 1;
+        if (!*e) break;
     }
 }
 
@@ -1001,7 +1333,7 @@ static const char k_window_moved[] =
     "    if (typeof n !== 'string' || own.test(n)) return;"
     "    try {"
     "      Object.defineProperty(me, n, { configurable: true,"
-    "        get: function () { var to = cur(id); if (!to) return undefined; var v = to[n]; return typeof v === 'function' && !/^[A-Z]/.test(n) ? v.bind(to) : v; },"
+    "        get: function () { var to = cur(id); if (!to) return n === 'closed' ? true : /^(close|focus|blur|postMessage)$/.test(n) ? function () {} : undefined; var v = to[n]; return typeof v === 'function' && !/^[A-Z]/.test(n) ? v.bind(to) : v; },"
     "        set: function (v) { var to = cur(id); if (to) to[n] = v; } });"
     "    } catch (e) { /* (one it can't redefine) */ }"
     "  });"
@@ -1014,6 +1346,7 @@ static const char k_window_moved[] =
     "  } catch (e) { /* (its prototype is fixed) */ }"
     "})";
 
+static bool g_frame_blank_sync;    /* frame_load: an inserted iframe's initial about:blank: its load event at once (HTML 4.8.5 "process the iframe attributes") */
 static bool g_frame_initial_only;   /* frame_load: the initial about:blank, no navigation's load */
 
 /* pagehide and pageshow, with whether the page is kept. */
@@ -1051,6 +1384,7 @@ static void frame_load(Frame *f) {
             first_win = was;
             gc_add_root((GCHandle)first_ctx);
             root_value(first_win, true);
+            if (f->popup && !f->alias_ctx) { f->alias_ctx = first_ctx; f->alias_win = first_win; }
         }
         free(from);
         char *from_now = realm_url(f->ctx);
@@ -1129,7 +1463,7 @@ static void frame_load(Frame *f) {
     /* (a data: URL: its body, its MIME type in its header) */
     bool data = !strncasecmp(url, "data:", 5);
     char data_mime[128] = "text/plain";
-    bool fetched = false;
+    bool fetched = false, sw_answered = false;
     if (data) {
         size_t n = 0;
         uint8_t *d = data_url_decode(url, &n);
@@ -1166,15 +1500,49 @@ static void frame_load(Frame *f) {
                 if (ts) JS_FreeCString(f->parent, ts);
             }
         }
+    } else if (!blank && f->sw_state == 2 && !strcmp(f->sw_url, url)) {
+        buf = f->sw_buf;
+        memset(&f->sw_buf, 0, sizeof f->sw_buf);
+        fetched = true;
+        sw_answered = true;
+        f->sw_state = 0;
+    } else if (!blank && f->sw_state == 4 && !strcmp(f->sw_url, url)) {
+        f->sw_state = 0;
+        fetched = false;
     } else if (!blank) {
+        f->sw_state = 0;
         fetched = http_get_to_memory(url, &buf, err, sizeof(err));
     }
     http_request_context_set(was.mode, was.initiator);
     /* The frame's document is where it ended, after redirects: its origin,
      * location and base URL are that URL's. */
-    if (fetched && !data && http_last_url()[0]) {
-        snprintf(url, sizeof(url), "%s", http_last_url());
+    snprintf(g_frame_req_url, sizeof g_frame_req_url, "%s", url);
+    if (fetched && !data && !sw_answered && http_last_url()[0]) {
+        /* (a redirect whose Location has no fragment keeps the request's, Fetch "HTTP-redirect fetch" step 11) */
+        char frag[1024] = "";
+        const char *rh = strchr(url, '#');
+        if (rh && !strchr(http_last_url(), '#')) snprintf(frag, sizeof frag, "%s", rh);
+        snprintf(url, sizeof(url), "%s%s", http_last_url(), frag);
         snprintf(f->url, sizeof(f->url), "%s", url);
+    }
+    refpol_of_headers(fetched && !data ? buf.headers : NULL, fetched && !data ? buf.headers_size : 0, f->refpol, sizeof f->refpol);
+    csp_of_headers(fetched && !data ? buf.headers : NULL, fetched && !data ? buf.headers_size : 0, false, f->csp[0], sizeof f->csp[0]);
+    header_join(fetched && !data ? buf.headers : NULL, fetched && !data ? buf.headers_size : 0, "permissions-policy", f->pp, sizeof f->pp);
+    if (fetched && !data) frame_link_header_preloads(buf.headers, buf.headers_size, url, f->refpol);
+    csp_of_headers(fetched && !data ? buf.headers : NULL, fetched && !data ? buf.headers_size : 0, true, f->csp[1], sizeof f->csp[1]);
+    f->coep = coep_of_headers(fetched && !data ? buf.headers : NULL, fetched && !data ? buf.headers_size : 0);
+    /* (a framed response its X-Frame-Options forbids: an error document of an opaque origin in its place) */
+    if (fetched && !data && !f->popup && SAFE_VALID(f->parent) && !xfo_allows(buf.headers, buf.headers_size, f->csp[0], url, f->parent)) {
+        http_free_buffer(&buf);
+        memset(&buf, 0, sizeof buf);
+        fetched = true;
+        data = true;
+        snprintf(data_mime, sizeof data_mime, "text/html");
+        snprintf(url, sizeof url, "data:text/html,");
+        snprintf(f->url, sizeof f->url, "%s", url);
+        f->csp[0][0] = f->csp[1][0] = 0;
+        f->refpol[0] = 0;
+        f->coep = false;
     }
     /* (a popup's document whose COOP its opener's doesn't allow: a new browsing context group, severed) */
     if (f->popup) {
@@ -1400,7 +1768,7 @@ static void frame_load(Frame *f) {
         bool queued = false;
         GCValue fn = JS_Eval(f->parent, later_js, sizeof later_js - 1, "<frame_load_later>", JS_EVAL_TYPE_GLOBAL);
         GCValue fr = dom_js(f->parent, f->iframe);
-        if (JS_IsFunction(f->parent, fn) && JS_IsObject(fr)) {
+        if (!g_frame_blank_sync && JS_IsFunction(f->parent, fn) && JS_IsObject(fr)) {
             GCValue q = JS_Call(f->parent, fn, JS_UNDEFINED, 1, &fr);
             if (JS_IsException(q)) JS_GetException(f->parent);
             else queued = JS_ToBool(f->parent, q);
@@ -1411,6 +1779,51 @@ static void frame_load(Frame *f) {
 
 /* A frame's document written from outside (document.open, write, close): the parser
  * stopped, so its load events come in a task of their own. */
+/* __cyberSwNavDone(frameId, status, headers, bytes): a service worker's answer to a frame's navigation (sw.js): status > 0
+ * its response (headers "Name: value" lines), 0 the network's, -1 a network error */
+static GCValue js_sw_nav_done(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    (void)this_val;
+    int32_t id = 0, st = 0;
+    if (argc < 2) return JS_UNDEFINED;
+    JS_ToInt32(ctx, &id, argv[0]);
+    JS_ToInt32(ctx, &st, argv[1]);
+    Frame *f = NULL;
+    for (Frame *q = g_frames; q && !f; q = q->next) if ((int32_t)q->id == id) f = q;
+    if (!f || f->sw_state != 1) return JS_UNDEFINED;
+    if (st == 0) { f->sw_state = 3; return JS_UNDEFINED; }
+    if (st < 0) { f->sw_state = 4; return JS_UNDEFINED; }
+    http_free_buffer(&f->sw_buf);
+    memset(&f->sw_buf, 0, sizeof f->sw_buf);
+    size_t hl = 0;
+    const char *h = argc > 2 && JS_IsString(argv[2]) ? JS_ToCStringLen(ctx, &hl, argv[2]) : NULL;
+    if (h) { f->sw_buf.headers = (char *)malloc(hl + 1); memcpy(f->sw_buf.headers, h, hl); f->sw_buf.headers[hl] = 0; f->sw_buf.headers_size = hl; JS_FreeCString(ctx, h); }
+    size_t n = 0;
+    const uint8_t *b = argc > 3 ? JS_GetArrayBuffer(ctx, &n, argv[3]) : NULL;
+    if (!b && argc > 3) { JS_GetException(ctx); n = 0; }
+    f->sw_buf.data = (char *)malloc(n + 1);
+    if (b && n) memcpy(f->sw_buf.data, b, n);
+    f->sw_buf.data[n] = 0;
+    f->sw_buf.size = n;
+    f->sw_state = 2;
+    return JS_UNDEFINED;
+}
+
+/* (the realm of the frame whose document doc is, with its URL for a base; NULL a document of no frame's) */
+JSContextHandle frame_api_ctx_of_doc(NodeId doc, char *base, size_t cap)
+{
+    for (Frame *f = g_frames; f; f = f->next) {
+        if (!SAFE_VALID(f->ctx) || !SAFE_VALID(f->parent) || f->dead || f->closing) continue;
+        GCValue dv = JS_GetPropertyStr(f->ctx, JS_GetGlobalObject(f->ctx), "document");
+        if (dom_node_of(dv) != doc) continue;
+        GCValue bu = JS_GetPropertyStr(f->ctx, dv, "baseURI");
+        const char *b = JS_IsString(bu) ? JS_ToCString(f->ctx, bu) : NULL;
+        snprintf(base, cap, "%s", b ? b : f->url);
+        if (b) JS_FreeCString(f->ctx, b);
+        return f->ctx;
+    }
+    return NULL;
+}
+
 void frame_api_doc_closed(JSContextHandle ctx, NodeId doc)
 {
     (void)ctx;
@@ -1677,6 +2090,22 @@ int frame_api_process(void) {
             pp = &f->next;
             continue;
         }
+        /* (an http(s) navigation in a service worker's scope: its fetch event first, the load once it answers) */
+        if (f->state == FRAME_PENDING && f->sw_state == 1) { pp = &f->next; continue; }
+        if (f->state == FRAME_PENDING && f->sw_state == 0 && !strncmp(f->url, "http", 4) && SAFE_VALID(f->parent)) {
+            GCValue fn = JS_GetPropertyStr(f->parent, JS_GetGlobalObject(f->parent), "__cyberSwNavigate");
+            if (JS_IsFunction(f->parent, fn)) {
+                GCValue a[2] = { JS_NewString(f->parent, f->url), JS_NewInt32(f->parent, (int32_t)f->id) };
+                GCValue r = JS_Call(f->parent, fn, JS_UNDEFINED, 2, a);
+                if (JS_IsException(r)) { JS_GetException(f->parent); r = JS_FALSE; }
+                if (JS_ToBool(f->parent, r) > 0) {
+                    f->sw_state = 1;
+                    snprintf(f->sw_url, sizeof f->sw_url, "%s", f->url);
+                    pp = &f->next;
+                    continue;
+                }
+            }
+        }
         if (f->state == FRAME_PENDING) {
             frame_load(f);
             done++;
@@ -1745,6 +2174,31 @@ static GCValue js_iframe_get_content_document(JSContextHandle ctx, GCValue this_
     return JS_GetPropertyStr(f->ctx, JS_GetGlobalObject(f->ctx), "document");
 }
 
+static bool g_src_setter;      /* (the src / srcdoc IDL setters navigate themselves) */
+/* An iframe's or frame's src set or changed, or its srcdoc set, changed or removed, by its content attribute (setAttribute
+ * and the rest): its attributes processed again, a navigation (HTML 4.8.5 "process the iframe attributes"). */
+void frame_api_attr_changed(JSContextHandle ctx, NodeId n, const char *name, const char *new_value) {
+    if (g_src_setter || !n || !dom_is_connected(n)) return;
+    bool src = !strcasecmp(name, "src"), srcdoc = !strcasecmp(name, "srcdoc");
+    if (!src && !srcdoc) return;
+    bool is_ifr = !strcmp(dom_local_name(n), "iframe");
+    if (!is_ifr && !(src && !strcmp(dom_local_name(n), "frame"))) return;
+    if (src && !new_value) return;
+    NodeId realm_doc = dom_node_of(JS_GetPropertyStr(ctx, JS_GetGlobalObject(ctx), "document"));
+    if (dom_owner(n) != realm_doc) return;
+    if (dom_get_attr_str(n, "srcdoc") && is_ifr) {
+        frame_navigate(ctx, n, "about:srcdoc");
+        return;
+    }
+    const char *s = dom_get_attr_str(n, "src");
+    if (!s || !s[0]) { frame_navigate(ctx, n, "about:blank"); return; }
+    char *base = realm_url(ctx);
+    char *abs = wurl_resolve(base, s);
+    free(base);
+    frame_navigate(ctx, n, abs ? abs : s);
+    free(abs);
+}
+
 static GCValue js_iframe_get_srcdoc(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
     (void)argc; (void)argv;
     const char *v = dom_get_attr_str(dom_node_of(this_val), "srcdoc");
@@ -1754,9 +2208,11 @@ static GCValue js_iframe_get_srcdoc(JSContextHandle ctx, GCValue this_val, int a
 static GCValue js_iframe_set_srcdoc(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
     NodeId n = dom_node_of(this_val);
     GCValue set = JS_GetPropertyStr(ctx, this_val, "setAttribute");
-    GCValue args[2] = { JS_NewString(ctx, "srcdoc"), JS_ToString(ctx, argc > 0 ? argv[0] : JS_UNDEFINED) };
+    GCValue args[2] = { JS_NewString(ctx, "srcdoc"), argc > 0 ? argv[0] : JS_UNDEFINED };
     if (JS_IsException(args[1])) return args[1];
+    g_src_setter = true;
     GCValue r = JS_IsFunction(ctx, set) ? JS_Call(ctx, set, this_val, 2, args) : JS_UNDEFINED;
+    g_src_setter = false;
     if (JS_IsException(r)) return r;
     if (n && dom_is_connected(n)) frame_navigate(ctx, n, "about:srcdoc");
     return JS_UNDEFINED;
@@ -1795,7 +2251,9 @@ static GCValue js_iframe_set_src(JSContextHandle ctx, GCValue this_val, int argc
     GCValue set = JS_GetPropertyStr(ctx, this_val, "setAttribute");
     GCValue args[2] = { JS_NewString(ctx, "src"), JS_NewString(ctx, s) };
     if (JS_IsFunction(ctx, set)) {
+        g_src_setter = true;
         GCValue r = JS_Call(ctx, set, this_val, 2, args);
+        g_src_setter = false;
         if (JS_IsException(r)) return r;
     }
     /* (no browsing context in a document without one) */
@@ -1860,7 +2318,7 @@ void frame_api_on_connect(JSContextHandle ctx, NodeId subtree) {
             } else {
                 frame_navigate(ctx, n, "about:blank");
                 Frame *f = frame_of_iframe(n);
-                if (g_frame_blank_now && f && f->state == FRAME_PENDING) frame_load(f);
+                if (g_frame_blank_now && f && f->state == FRAME_PENDING) { g_frame_blank_sync = true; frame_load(f); g_frame_blank_sync = false; }
             }
         }
         /* Document order within the subtree. */
@@ -1959,6 +2417,21 @@ static GCValue js_window_open(JSContextHandle ctx, GCValue this_val, int argc, G
         const char *u = JS_ToCString(ctx, argv[0]);
         if (!u) return JS_EXCEPTION;
         bool blank = !u[0] || !strcmp(u, "about:blank");
+        /* (a URL that does not parse: a SyntaxError, before anything opens; HTML "window open steps" 4) */
+        if (!blank) {
+            GCValue Uc = JS_GetPropertyStr(ctx, JS_GetGlobalObject(ctx), "URL");
+            if (JS_IsFunction(ctx, Uc)) {
+                char *b0 = realm_url(ctx);
+                GCValue ua[2] = { JS_NewString(ctx, u), JS_NewString(ctx, b0 ? b0 : "about:blank") };
+                free(b0);
+                GCValue ur = JS_CallConstructor(ctx, Uc, 2, ua);
+                if (JS_IsException(ur)) {
+                    JS_GetException(ctx);
+                    JS_FreeCString(ctx, u);
+                    return throw_dom_exception(ctx, "SyntaxError", "Failed to execute 'open' on 'Window': Unable to open a window with invalid URL.");
+                }
+            }
+        }
         /* (with a URL, only where popups are allowed: the tests' runs) */
         if (!blank) {
             if (!cyber_getenv("CYBER_ALLOW_POPUPS")) { JS_FreeCString(ctx, u); return JS_NULL; }
@@ -2043,7 +2516,13 @@ static GCValue js_window_open(JSContextHandle ctx, GCValue this_val, int argc, G
     f->popup = true;
     f->noopener = noopener;
     snprintf(f->features, sizeof f->features, "%s", features);
-    frame_ensure(f);
+    /* (its window now, even from a task the frames' processing runs, a message event's: window.open returns it) */
+    {
+        bool was = g_processing;
+        g_processing = false;
+        frame_ensure(f);
+        g_processing = was;
+    }
     /* (its name: the target's) */
     if (tname[0] && strcasecmp(tname, "_blank")) {
         snprintf(f->wname, sizeof f->wname, "%s", tname);
@@ -2221,7 +2700,44 @@ static GCValue js_cyber_domain(JSContextHandle ctx, GCValue this_val, int argc, 
     return JS_UNDEFINED;
 }
 
+/* __cyberReferrerPolicy(): the Referrer-Policy header of this realm's document ("" none) */
+static GCValue js_referrer_policy(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    (void)this_val; (void)argc; (void)argv;
+    Frame *f = frame_of_realm(ctx);
+    return JS_NewString(ctx, f ? f->refpol : g_page_refpol);
+}
+/* __cyberCspHeaders(): [Content-Security-Policy, Content-Security-Policy-Report-Only] of this realm's document (csp.js) */
+/* __cyberPPHeader(): this realm's document's Permissions-Policy header */
+static GCValue js_pp_header(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    (void)this_val; (void)argc; (void)argv;
+    Frame *f = frame_of_realm(ctx);
+    return JS_NewString(ctx, f ? f->pp : g_page_pp);
+}
+static GCValue js_csp_headers(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    (void)this_val; (void)argc; (void)argv;
+    Frame *f = frame_of_realm(ctx);
+    GCValue a = JS_NewArray(ctx);
+    JS_SetPropertyUint32(ctx, a, 0, JS_NewString(ctx, f ? f->csp[0] : g_page_csp[0]));
+    JS_SetPropertyUint32(ctx, a, 1, JS_NewString(ctx, f ? f->csp[1] : g_page_csp[1]));
+    return a;
+}
+/* __cyberCOI(): this realm's document is cross-origin isolated: the top-level document's COOP same-origin with
+ * COEP, and each frame's document COEP too (HTML 7.1.3.6, "cross-origin isolation mode") */
+static GCValue js_coi(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    (void)this_val; (void)argc; (void)argv;
+    if (strcmp(g_page_coop, "same-origin") || !g_page_coep) return JS_FALSE;
+    Frame *f = frame_of_realm(ctx);
+    if (f && f->popup) return JS_NewBool(ctx, !strcmp(f->coop, "same-origin") && f->coep);
+    return JS_NewBool(ctx, !f || f->coep);
+}
 void frame_api_install(JSContextHandle ctx, GCValue global) {
+    JS_DefinePropertyValueStr(ctx, global, "__cyberCOI", JS_NewCFunction(ctx, js_coi, "__cyberCOI", 0), JS_PROP_CONFIGURABLE);
+    extern GCValue js_meta_pending(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv);
+    JS_DefinePropertyValueStr(ctx, global, "__cyberMetaPending", JS_NewCFunction(ctx, js_meta_pending, "__cyberMetaPending", 1), JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, global, "__cyberCspHeaders", JS_NewCFunction(ctx, js_csp_headers, "__cyberCspHeaders", 0), JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, global, "__cyberPPHeader", JS_NewCFunction(ctx, js_pp_header, "__cyberPPHeader", 0), JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, global, "__cyberSwNavDone", JS_NewCFunction(ctx, js_sw_nav_done, "__cyberSwNavDone", 4), JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, global, "__cyberReferrerPolicy", JS_NewCFunction(ctx, js_referrer_policy, "__cyberReferrerPolicy", 0), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, global, "__cyberDomain", JS_NewCFunction(ctx, js_cyber_domain, "__cyberDomain", 1), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, global, "__cyberStopFrames", JS_NewCFunction(ctx, js_stop_frames, "__cyberStopFrames", 0), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, global, "__cyberFrameAllow", JS_NewCFunction(ctx, js_frame_allow, "__cyberFrameAllow", 1), JS_PROP_CONFIGURABLE);

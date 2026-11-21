@@ -36,6 +36,8 @@ void dom_fetch_set_wait_hook(void (*fn)(void));
 
 /* Has a queued fetch of `url` finished (dom_fetch_script would not wait)? */
 bool dom_fetch_ready(const char *url);
+/* How a prefetch of url went: -1 none (never queued, or handed out), 0 still going, 1 fetched, 2 failed. */
+int dom_fetch_outcome(const char *url);
 /* Is a prefetch of `url` still downloading (queued or running; not one
  * finished, taken, or never asked for)? */
 bool dom_fetch_in_flight(const char *url);

@@ -117,14 +117,38 @@ typedef struct HttpRemote {
     void (*cookie_set_for_document)(const char *url, const char *line);
 } HttpRemote;
 void http_set_remote(const HttpRemote *remote);
+/* WebSockets through the network process (tab_main.c): open gives an id (0: none), events come by poll, for that id:
+ * kind (NET_WS_* in proto.h), code, clean, and the bytes (malloc'd, *n long); false when there is none. */
+typedef struct HttpWsRemote {
+    uint32_t (*open)(const char *url, const char *protocols, const char *origin);
+    void (*send)(uint32_t id, int opcode, const void *data, size_t n);
+    void (*close)(uint32_t id, int code, const char *reason, size_t n);
+    bool (*poll)(uint32_t id, int *kind, int *code, int *clean, uint8_t **data, size_t *n);
+} HttpWsRemote;
+void http_set_ws_remote(const HttpWsRemote *ws);
+const HttpWsRemote *http_ws_remote(void);
+void http_ws_live_add(int d);       /* (sockets open: pending network work, js_quickjs_network_pending) */
+int http_ws_live(void);
+int http_ws_pending(void);          /* (the live ones that were busy lately) */
+void http_ws_touch(void);           /* (a socket's open, send or event: busy) */
 
 /* The resources this process has fetched, in order, for Resource Timing: the
  * index-th one's URL and start and end (ms since the epoch); false past the end. */
 bool http_resource_log_read(size_t index, char *url, size_t url_cap, double *start, double *end);
 size_t http_resource_log_count(void);
+bool http_resource_log_read2(size_t index, char *url, size_t url_cap, double *start, double *end, int *status, size_t *size,
+                             char *mime, size_t mime_cap, char *dest, size_t dest_cap, bool *tao);
+void http_mark_preload(const char *url);
+void http_note_uir_origin(const char *origin);
+void http_note_uir_page(void);
+void http_resource_log_add(const char *url, double t0, double t1, int status, size_t size, const char *mime, const char *dest, bool tao);
 /* A URL that is fetched in cors mode wherever its request is made (a font, a
  * shape image): it says so in Sec-Fetch-Mode. */
 void http_mark_cors_url(const char *url);
+/* Fetch Metadata: what a request of url is for (Sec-Fetch-Dest: "image", "script", "style", "font", ...), for
+ * whichever thread fetches it; or what this thread's next request is for. */
+void http_note_url_destination(const char *url, const char *dest);
+void http_next_destination(const char *dest);
 /* What a url()'s request modifiers ask of this URL's fetch (http_get_to_memory):
  * cors 0 no-cors, 1 anonymous, 2 use-credentials, checked against origin (the
  * requester's); referer NULL: as ever, "": none; integrity NULL or the

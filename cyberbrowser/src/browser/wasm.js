@@ -2781,7 +2781,7 @@ function instantiateModule(M, importObject) {
         }
     }
     /* (the module's own: functions, then globals by their initializers, tables, memories, tags) */
-    var factory = M.factory || (M.factory = new Function('R', 'I', M.js));
+    var factory = M.factory || (M.factory = (global.__cyberFunction || Function)('R', 'I', M.js));
     var made = factory(R, I);
     for (var fi = 0; fi < made.funcs.length; fi++) {
         var fx = new FuncInst(M.funcs[M.nFuncImports + fi], made.funcs[fi]);

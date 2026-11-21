@@ -68,6 +68,7 @@ set(BE_SOURCES
     src/js_quickjs.c
     src/code_cache.c
     src/browser/crypto_api.c
+    src/browser/webcrypto.c
     src/browser/storage_api.c
     src/browser/css_api.c
     src/browser/css_style_decl.c

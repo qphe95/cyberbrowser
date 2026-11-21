@@ -738,6 +738,66 @@
     /* (a declaration block is a list of its property names) */
     /* (CSS Parser API: the namespace's operations, each a parse of its input; nothing is
      * built from them yet) */
+    /* ---- worklets' modules (HTML 11.3 "fetch a worklet script graph"): fetched as the destination's, through the
+     * document's Content Security Policy (script-src, fetch.js), their static imports first (the exports of one
+     * a function's or variable's that the importer reads as a global) ---- */
+    var DEST = Symbol.for('cyber.destination');
+    function wkFetch(url, dest) {
+        var reg = global.__blobRegistry, b = reg && reg[url];
+        if (b && typeof b.text === 'function') return b.text();
+        var init = {};
+        init[DEST] = dest || 'script';
+        return global.fetch(url, init).then(function (r) {
+            if (!r.ok) throw new TypeError('Failed to fetch the worklet module: HTTP ' + r.status);
+            return r.text();
+        }, function (e) { throw new DOMException('Failed to fetch the worklet module: ' + url, 'AbortError'); });
+    }
+    var IMPORT_RE = /^\s*import\s+(?:(?:\{[^}]*\}|\*\s+as\s+[\w$]+|[\w$]+)(?:\s*,\s*(?:\{[^}]*\}|\*\s+as\s+[\w$]+))?\s+from\s+)?(['"])([^'"]+)\1\s*;?/gm;
+    function stripExports(t) {
+        return String(t).replace(/^\s*export\s+default\s+/gm, '').replace(/^\s*export\s+(?=function|const|let|var|class|async)/gm, '')
+                        .replace(/^\s*export\s*\{[^}]*\}\s*;?/gm, '');
+    }
+    async function wkModule(code, url, dest, seen) {
+        seen = seen || Object.create(null);
+        code = String(code);
+        var deps = [], mm, pre = '';
+        IMPORT_RE.lastIndex = 0;
+        while ((mm = IMPORT_RE.exec(code))) deps.push(mm[2]);
+        for (var i = 0; i < deps.length; i++) {
+            var u = deps[i];
+            try { u = new global.URL(u, url && !/^data:/i.test(url) ? url : global.location.href).href; } catch (e) { throw new TypeError('Failed to resolve module specifier ' + deps[i]); }
+            if (seen[u]) continue;
+            seen[u] = true;
+            var t = await wkFetch(u, dest);
+            pre += stripExports(await wkModule(t, u, dest, seen)) + '\n';
+        }
+        return pre + code.replace(IMPORT_RE, '');
+    }
+    async function wkLoad(url, dest) {
+        url = String(url);
+        var abs = url;
+        try { abs = new global.URL(url, global.document ? global.document.baseURI : global.location.href).href; }
+        catch (e) { throw new DOMException("Failed to execute 'addModule' on 'Worklet': The URL '" + url + "' is invalid.", 'SyntaxError'); }
+        return wkModule(await wkFetch(abs, dest), abs, dest);
+    }
+    function wkCompile(make) { return typeof global.__cyberTrusted === 'function' ? global.__cyberTrusted(make) : make(); }
+    /* (a worklet's global scope, here a function's: CSS Animation Worklet, whose animators are not run) */
+    if (global.CSS && !global.CSS.animationWorklet) (function () {
+        var animators = Object.create(null);
+        function registerAnimator(name, ctor) {
+            name = String(name);
+            if (!name) throw new TypeError("Failed to execute 'registerAnimator': The empty string is not a valid name.");
+            if (typeof ctor !== 'function') throw new TypeError("Failed to execute 'registerAnimator': The provided callback is not a function.");
+            animators[name] = ctor;
+        }
+        var worklet = { addModule: function addModule(url) {
+            return wkLoad(url, 'animationworklet').then(function (code) {
+                var AF = Object.getPrototypeOf(async function () {}).constructor;
+                return wkCompile(function () { return new AF('registerAnimator', code); })(registerAnimator);
+            }).then(function () { return undefined; });
+        } };
+        Object.defineProperty(global.CSS, 'animationWorklet', { configurable: true, enumerable: true, get: function () { return worklet; } });
+    })();
     /* ---- CSS Paint API, a small one: registerPaint classes run here; each
      * element whose background-image is paint(name, args) has its class's
      * paint() draw on a recording context (canvas_api.js), its solid
@@ -953,18 +1013,17 @@
             }
         }
         var worklet = { addModule: function addModule(url) {
-            url = String(url);
-            var reg = global.__blobRegistry, b = reg && reg[url];
-            var p = b && typeof b.text === 'function' ? b.text() : global.fetch(url).then(function (r) { if (!r.ok) throw new TypeError('Failed to fetch the worklet module: HTTP ' + r.status); return r.text(); });
+            var p;
+            try { p = wkLoad(url, 'paintworklet'); } catch (e) { return Promise.reject(e); }
             return p.then(function (code) {
                 /* (a module: top-level await allowed; import() in a worklet rejects) */
                 code = String(code).replace(/\bimport\s*\(/g, '__cyberWorkletImport(');
                 var AF = Object.getPrototypeOf(async function () {}).constructor;
                 var noImport = function () { return Promise.reject(new TypeError('import() is not allowed in worklets')); };
-                return (new AF('registerPaint', '__cyberWorkletImport', code))(registerPaint, noImport).then(function () {
+                return wkCompile(function () { return new AF('registerPaint', '__cyberWorkletImport', code); })(registerPaint, noImport).then(function () {
                     /* (and again, as the second of two global scopes a worklet has) */
                     secondScope = true;
-                    return (new AF('registerPaint', '__cyberWorkletImport', code))(registerPaint, noImport).catch(function () {});
+                    return wkCompile(function () { return new AF('registerPaint', '__cyberWorkletImport', code); })(registerPaint, noImport).catch(function () {});
                 }).then(function () {
                     secondScope = false;
                     Object.keys(invalid).forEach(function (n) { delete defs[n]; });
@@ -1115,7 +1174,7 @@
                 /* (shrink-to-fit: the inline space it has, which many 1px pieces fill) */
                 p.style.cssText = 'display:block;margin:0;padding:0;border:0;font-size:0;line-height:0;position:static;float:none;' +
                     (m.vert ? 'writing-mode:' + cs.writingMode : '');
-                p.innerHTML = new Array(1601).join('<i style="display:inline-block;width:1px;height:1px"></i> ');
+                (globalThis.__cyberTTBypass || function (f) { return f(); })(function () { p.innerHTML = new Array(1601).join('<i style="display:inline-block;width:1px;height:1px"></i> '); });
                 fill = sizes(el, m)[0];
             }
             el.removeChild(p);
@@ -1342,8 +1401,8 @@
             url = String(url);
             var abs = url;
             try { abs = new global.URL(url, global.location.href).href; } catch (e) { }
-            return fetchText(url).then(function (code) { return moduleCode(String(code), abs); }).then(function (code) {
-                (new Function('registerLayout', code))(registerLayout);
+            return wkLoad(url, 'layoutworklet').then(function (code) {
+                ((global.__cyberFunction || Function)('registerLayout', code))(registerLayout);
                 /* (laid out again on the page's own DOM and style changes) */
                 if (!mo && typeof global.MutationObserver === 'function' && global.document) {
                     mo = new global.MutationObserver(function () {

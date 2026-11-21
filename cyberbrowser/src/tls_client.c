@@ -269,8 +269,33 @@ static const TlsLoopback *g_loopback;
 
 void tls_set_loopback(const TlsLoopback *lb) { g_loopback = lb; }
 
+/* CYBER_HOST_MAP=<domain>,<domain>... (tests: web-platform-tests' web-platform.test): those names and every name
+ * under them connect to 127.0.0.1, as a hosts file would have them; the name itself is what TLS checks. */
+static const char *tls_host_map(const char *host) {
+    static int read = 0;
+    static char doms[16][96];
+    static int nd = 0;
+    if (!read) {
+        read = 1;
+        const char *e = getenv("CYBER_HOST_MAP");
+        while (e && *e && nd < 16) {
+            const char *c = strchr(e, ',');
+            size_t l = c ? (size_t)(c - e) : strlen(e);
+            if (l > 0 && l < sizeof doms[0]) { memcpy(doms[nd], e, l); doms[nd][l] = 0; nd++; }
+            e = c ? c + 1 : NULL;
+        }
+    }
+    size_t n = strlen(host);
+    for (int i = 0; i < nd; i++) {
+        size_t dl = strlen(doms[i]);
+        if (n == dl ? !strcasecmp(host, doms[i]) : n > dl && host[n - dl - 1] == '.' && !strcasecmp(host + n - dl, doms[i])) return "127.0.0.1";
+    }
+    return NULL;
+}
+
 bool tls_loopback_host(const char *host) {
     size_t n = strlen(host);
+    if (tls_host_map(host)) return true;
     return !strcmp(host, "localhost") || (n > 10 && !strcmp(host + n - 10, ".localhost")) ||
            !strcmp(host, "127.0.0.1") || !strcmp(host, "::1") || !strcmp(host, "[::1]");
 }
@@ -414,6 +439,15 @@ static int loopback_space(const char *host, const char *port) {
     return g_space_of((const struct sockaddr *)&a4);
 }
 
+/* The space a URL's host:port is in without connecting (a document from the cache: none was made): a loopback host's
+ * (or one the host map sends there), else -1 unknown. */
+int tls_space_of_host(const char *host, const char *port) {
+    if (!g_space_of || !host) return -1;
+    const char *mapped = tls_host_map(host);
+    const char *h = mapped ? mapped : host;
+    return tls_loopback_host(h) ? loopback_space(h, port) : -1;
+}
+
 /* With a classifier: resolve host and pick the first address the thread may
  * reach, as a numeric host in ip (and its space); false if there is none. */
 static bool pick_address(const char *host, const char *port, char *ip, size_t ip_len, int *space,
@@ -445,7 +479,14 @@ static bool pick_address(const char *host, const char *port, char *ip, size_t ip
  * there is one, else through the HTTPS proxy when one applies, else
  * directly.  With a space classifier, only to an address the thread's
  * limit allows. */
+static int tls_net_connect_to(TlsClient *client, const char *host, const char *port,
+                              char *err, size_t errLen);
 static int tls_net_connect(TlsClient *client, const char *host, const char *port,
+                           char *err, size_t errLen) {
+    const char *mapped = tls_host_map(host);
+    return tls_net_connect_to(client, mapped ? mapped : host, port, err, errLen);
+}
+static int tls_net_connect_to(TlsClient *client, const char *host, const char *port,
                            char *err, size_t errLen) {
     mbedtls_net_context *net = &client->net;
     if (g_space_of && tls_loopback_host(host)) {
@@ -594,6 +635,13 @@ static bool tls_shared_ca_load(void) {
     }
 #endif
 
+    /* CYBER_EXTRA_CA=<pem file> (tests: web-platform-tests' tools/certs/cacert.pem): trusted as well */
+    const char *extra = getenv("CYBER_EXTRA_CA");
+    if (extra && *extra) {
+        ret = mbedtls_x509_crt_parse_file(&g_ca, extra);
+        if (ret >= 0) { LOGI("Loaded extra CA certs from %s", extra); ca_loaded = true; }
+        else LOGW("Failed to load extra CA certs from %s (err=%d)", extra, ret);
+    }
     g_ca_loaded = ca_loaded;
     pthread_mutex_unlock(&g_ca_mutex);
     return ca_loaded;
@@ -818,6 +866,28 @@ bool tcp_client_connect(TlsClient *client, const char *host, const char *port,
     snprintf(client->host, sizeof(client->host), "%s", host);
     client->connected = true;
     return true;
+}
+
+/* (a client on the heap, for code that doesn't see the type) */
+TlsClient *tls_client_new(void) { return (TlsClient *)calloc(1, sizeof(TlsClient)); }
+void tls_client_free(TlsClient *c) { free(c); }
+/* Bytes (or the end) waiting within ms: decrypted ones TLS holds, the relay's, or the socket's (select). */
+bool tls_client_readable(TlsClient *client, unsigned ms) {
+    if (!client || !client->connected) return true;
+    if (!client->plain && mbedtls_ssl_get_bytes_avail(&client->ssl) > 0) return true;
+    if (client->loop_id) {
+        if (g_loopback->wait) return g_loopback->wait(client->loop_id, ms);
+        for (unsigned waited = 0;; waited += 5) {
+            if (g_loopback->readable(client->loop_id)) return true;
+            if (waited >= ms) return false;
+            Sleep(5);
+        }
+    }
+    fd_set rs;
+    FD_ZERO(&rs);
+    FD_SET((SOCKET)client->net.fd, &rs);
+    struct timeval tv = { (long)(ms / 1000), (long)((ms % 1000) * 1000) };
+    return select(0, &rs, NULL, NULL, &tv) != 0;
 }
 
 ssize_t tls_client_read(TlsClient *client, unsigned char *buf, size_t len) {

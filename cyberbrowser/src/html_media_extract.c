@@ -1012,9 +1012,13 @@ static void prefetch_stylesheet_links(const char *html)
 /* Queue the download of an external script's src (or a script preload's
  * href), resolved as extract_scripts_in_order resolves it, so that the
  * fetch the page makes later finds it by the same URL. */
+
+extern bool g_page_has_csp;
+static bool g_scan_csp;       /* (the page has a Content-Security-Policy: what it may fetch is its policy's to say) */
 static void prefetch_script_src(const char *v, size_t vl)
 {
     if (!v || vl == 0 || vl >= SCRIPT_URL_MAX_LEN) return;
+    if (g_scan_csp) return;
     char raw[SCRIPT_URL_MAX_LEN], url[SCRIPT_URL_MAX_LEN];
     memcpy(raw, v, vl);
     raw[vl] = '\0';
@@ -1023,12 +1027,13 @@ static void prefetch_script_src(const char *v, size_t vl)
     else if (raw[0] == '/') snprintf(url, sizeof(url), "%s%s", cyber_get_origin_base(), raw);
     else if (strncmp(raw, "http", 4) == 0) snprintf(url, sizeof(url), "%s", raw);
     else return;
-    if (!is_unsafe_external_script(url)) dom_fetch_prefetch(url);
+    if (!is_unsafe_external_script(url)) { http_note_url_destination(url, "script"); dom_fetch_prefetch(url); }
 }
 
 static void prefetch_sheet_href(const char *v, size_t vl)
 {
     if (!v || vl == 0 || vl >= 4096) return;
+    if (g_scan_csp) return;
     char *u = (char *)malloc(vl + 1);
     if (!u) return;
     memcpy(u, v, vl);
@@ -1060,6 +1065,7 @@ struct HtmlPreloadScan {
 
 HtmlPreloadScan *html_preload_scan_begin(void)
 {
+    g_scan_csp = false;
     return (HtmlPreloadScan *)calloc(1, sizeof(HtmlPreloadScan));
 }
 
@@ -1111,6 +1117,10 @@ static void preload_scan_run(HtmlPreloadScan *s)
         } else if (tag_is(t, end + 1, "noscript") || tag_is(t, end + 1, "template")) {
             /* (Not loaded with scripting on; template contents are inert.) */
             s->close = t[0] == 'n' || t[0] == 'N' ? "</noscript" : "</template";
+        } else if (tag_is(t, end + 1, "meta")) {
+            size_t hl = 0;
+            const char *he = tag_attr_value(t + 4, end, "http-equiv", &hl);
+            if (he && hl >= 23 && !strncasecmp(he, "content-security-policy", 23)) g_scan_csp = true;
         } else if (tag_is(t, end + 1, "link")) {
             const char *rel = tag_attr_value(t + 4, end, "rel", &rl);
             const char *href = tag_attr_value(t + 4, end, "href", &vl);
@@ -1218,6 +1228,15 @@ static bool parser_script_type_runs(const char *type) {
 /* Load a parser-inserted script's source as html_execute_page_scripts does
  * (fetch with the checks and patches, or the inline text with the player
  * bootstrap patch).  Returns malloc'd source, or NULL when it does not run. */
+/* (Content Security Policy, browser/dom_api.c: the script being loaded, when its redirects are to be checked) */
+int dom_csp_check(JSContextHandle ctx, const char *kind, const char *url, GCValue el, int flags);
+bool dom_csp_inline(JSContextHandle ctx, GCValue el, const char *text, size_t len, const char *kind);
+bool dom_csp_fetch(JSContextHandle ctx, const char *kind, GCValue el, int flags, const char *url, HttpBuffer *out, char *err, size_t errlen);
+static JSContextHandle g_csp_ctx;
+static GCValue g_csp_el;
+static bool g_csp_redir;
+
+
 static char *load_parser_script(NodeId node, size_t *out_len) {
     if (!html_script_type_kind(dom_get_attr_str(node, "type"), dom_ns(node) == DOM_NS_HTML ? dom_get_attr_str(node, "language") : NULL)) return NULL;
     const char *src = dom_get_attr_str(node, "src");
@@ -1233,10 +1252,16 @@ static char *load_parser_script(NodeId node, size_t *out_len) {
         bool ok;
         {
             CP_SCOPE_CAT("fetch-external-script", "net");
-            ok = dom_fetch_script(url, &buffer, error, sizeof(error));
+            http_note_url_destination(url, dom_get_attr_str(node, "crossorigin") || html_script_type_kind(dom_get_attr_str(node, "type"), NULL) == 2 ? "script:cors" : "script");
+            if (g_csp_redir) {
+                ok = dom_csp_fetch(g_csp_ctx, "script", g_csp_el, 2, url, &buffer, error, sizeof(error));
+                if (buffer.headers) { free(buffer.headers); buffer.headers = NULL; }
+            } else ok = dom_fetch_script(url, &buffer, error, sizeof(error));
         }
         if (!getenv("CYBER_QUIET")) fprintf(stderr, "[html_extract] FETCH external script: %.200s result=%s size=%zu\n",
                 url, ok ? "ok" : "fail", ok ? buffer.size : 0);
+        extern bool dom_script_mime_blocked(const char *h, size_t n);
+        if (ok && dom_script_mime_blocked(buffer.headers, buffer.headers ? buffer.headers_size : 0)) ok = false;
         if (!ok || !buffer.data || !buffer.size) {
             LOG_WARN("Failed to fetch script %.200s: %s", url, error);
             http_free_buffer(&buffer);
@@ -1388,13 +1413,18 @@ static void register_import_map(NodeId node) {
     if (text.len) import_map_add(text.data, text.len, page_base_url());
 }
 
-static void queue_push(ScriptQueue *q, GCValue script, const char *url) {
+static void queue_push(ScriptQueue *q, GCValue script, const char *url, bool prefetch) {
     QueuedScript *e = (QueuedScript *)calloc(1, sizeof(*e));
     if (!e) return;
     e->script = script;
     gc_value_root(script, true);
     snprintf(e->url, sizeof(e->url), "%s", url);
-    if (url[0]) dom_fetch_prefetch(url);
+    if (url[0]) {
+        extern void dom_note_request(JSContextHandle ctx, GCValue el, const char *url, const char *dest);
+        const char *dn = html_script_type_kind(dom_get_attr_str(dom_node_of(script), "type"), NULL) == 2 || dom_get_attr_str(dom_node_of(script), "crossorigin") ? "script:cors" : "script";
+        if (g_js_context) dom_note_request(g_js_context, script, url, dn); else http_note_url_destination(url, dn);
+    }
+    if (url[0] && prefetch) dom_fetch_prefetch(url);
     if (q->tail) q->tail->next = e; else q->head = e;
     q->tail = e;
 }
@@ -1409,8 +1439,18 @@ static void run_script(HtmlPageStream *ps, GCValue script, bool nonblocking_exte
         ps->normalized = true;
     }
     size_t len = 0;
+    GCValue redir = JS_GetPropertyStr(ctx, script, "__cyber_csp_redir");
+    g_csp_redir = JS_ToBool(ctx, redir) > 0;
+    g_csp_ctx = ctx;
+    g_csp_el = script;
     char *src = load_parser_script(dom_node_of(script), &len);
+    g_csp_redir = false;
+    { extern void dom_csp_parsed_styles(JSContextHandle ctx); dom_csp_parsed_styles(ctx); }
     if (!src) return;
+    {
+        const char *as = dom_get_attr_str(dom_node_of(script), "src");
+        if (!(as && as[0]) && !dom_csp_inline(ctx, script, src, len, "script-parser")) { free(src); return; }
+    }
     /* A module is named by its URL (the document's for an inline one), which
      * its imports resolve against; currentScript is null while it runs. */
     NodeId node = dom_node_of(script);
@@ -1507,10 +1547,19 @@ static void dispatch_parser_script(HtmlPageStream *ps, GCValue script) {
         JS_SetPropertyStr(ps->ctx, script, "__cyber_parser_script", JS_FALSE);
         return;
     }
-    switch (classify_parser_script(dom_node_of(script), url, sizeof(url))) {
+    int kind = classify_parser_script(dom_node_of(script), url, sizeof(url));
+    /* (an external script its document's policy blocks: not fetched; csp.js fires its error event) */
+    int csp = 1;
+    if (kind != PS_SKIP && url[0]) {
+        csp = dom_csp_check(ps->ctx, "script", url, script, 2);
+        if (!csp) return;
+        /* (its redirects not asked again: a parser script loads prefetched, the policy's or not) */
+        csp = 1;
+    }
+    switch (kind) {
     case PS_BLOCKING: run_blocking(ps, script); break;
-    case PS_ASYNC:    queue_push(&ps->async, script, url); break;
-    case PS_DEFER:    queue_push(&ps->defer, script, url); break;
+    case PS_ASYNC:    queue_push(&ps->async, script, url, csp != 2); break;
+    case PS_DEFER:    queue_push(&ps->defer, script, url, csp != 2); break;
     default:          break;
     }
 }
@@ -1555,7 +1604,7 @@ static void page_stream_write(HtmlPageStream *ps, const char *data, size_t len) 
         }
         html_doc_stream_source(ps->doc, &len0);
         if (kind == PS_BLOCKING) run_blocking(ps, script);
-        else if (kind != PS_SKIP) queue_push(kind == PS_ASYNC ? &ps->async : &ps->defer, script, url);
+        else if (kind != PS_SKIP) queue_push(kind == PS_ASYNC ? &ps->async : &ps->defer, script, url, true);
         /* The writer's insertion point, past what that script wrote. */
         html_doc_stream_source(ps->doc, &len1);
         dom_stream_set_insertion_point(st, ip + (len1 - len0));
@@ -1626,7 +1675,9 @@ static GCValue js_document_open(JSContextHandle ctx, GCValue this_val, int argc,
     return this_val;
 }
 
-static GCValue js_document_close(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+static struct HtmlPageStream *g_frame_write;
+static NodeId g_frame_write_doc;
+static GCValue js_document_close(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) { if (g_frame_write && g_frame_write_doc == dom_node_of(this_val)) return js_document_proto_close(ctx, this_val, argc, argv);
     if (!doc_is_streamed(ctx, this_val)) return js_document_proto_close(ctx, this_val, argc, argv);
     if (g_opened && g_opened == g_page) {
         HtmlPageStream *ps = g_opened;
@@ -1647,6 +1698,9 @@ extern void mo_notify_child_list(JSContextHandle ctx, GCValue target, GCValue ad
 /* A document that isn't a page's (a clone, say): what is written goes into
  * it, its previous content gone at the first write, its scripts not run. */
 static struct { NodeId doc; DomStream *st; } g_doc_write;
+/* (a frame's document written by another realm (its parent's script, after it loaded): a page stream of the frame's,
+ * its scripts run as they are parsed, finished by close; only while no page is being parsed) */
+extern JSContextHandle frame_api_ctx_of_doc(NodeId doc, char *base, size_t cap);
 
 extern void html_doc_imply_roots(NodeId doc);
 static void doc_write_end(void) {
@@ -1665,6 +1719,30 @@ static GCValue js_document_proto_write(JSContextHandle ctx, GCValue this_val, in
         return throw_dom_exception(ctx, "InvalidStateError", "Only HTML documents support write().");
     if (doc_is_streamed(ctx, this_val))
         return js_document_write_common(ctx, argc, argv, newline != 0);
+    if (!(g_frame_write && g_frame_write_doc == d) && !g_frame_write) {
+        char fbase[2048];
+        JSContextHandle fctx = frame_api_ctx_of_doc(d, fbase, sizeof fbase);
+        /* (not while a page of that frame is itself being parsed) */
+        if (fctx && (!g_page || g_page->ctx != fctx)) {
+            if (g_doc_write.doc == d) { g_doc_write.st ? dom_stream_end(g_doc_write.st) : (void)0; g_doc_write.st = NULL; g_doc_write.doc = DOM_NULL; }
+            for (NodeId c = dom_first_child(d), nx; c; c = nx) {
+                nx = dom_next_sibling(c);
+                if (dom_kind(c) != DOM_K_ELEMENT) dom_detach(c, false);
+            }
+            g_frame_write = html_page_stream_begin_frame(fctx, fbase);
+            if (g_frame_write) g_frame_write_doc = d;
+        }
+    }
+    if (g_frame_write && g_frame_write_doc == d) {
+        for (int i = 0; i < argc; i++) {
+            size_t n = 0;
+            const char *s = JS_ToCStringLen(ctx, &n, argv[i]);
+            if (!s) return JS_EXCEPTION;
+            html_page_stream_feed(g_frame_write, s, n);
+        }
+        if (newline) html_page_stream_feed(g_frame_write, "\n", 1);
+        return JS_UNDEFINED;
+    }
     if (g_doc_write.doc != d) {
         doc_write_end();
         for (NodeId c = dom_first_child(d); c; c = dom_first_child(d)) dom_detach(c, false);
@@ -1706,6 +1784,14 @@ static GCValue js_document_proto_open(JSContextHandle ctx, GCValue this_val, int
 
 static GCValue js_document_proto_close(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
     (void)argc; (void)argv;
+    if (g_frame_write && g_frame_write_doc == dom_node_of(this_val)) {
+        HtmlPageStream *ps = g_frame_write;
+        g_frame_write = NULL;
+        g_frame_write_doc = DOM_NULL;
+        html_page_stream_finish(ps, NULL);
+        frame_api_doc_closed(ctx, dom_node_of(this_val));
+        return JS_UNDEFINED;
+    }
     if (g_doc_write.doc == dom_node_of(this_val)) {
         doc_write_end();
         frame_api_doc_closed(ctx, dom_node_of(this_val));

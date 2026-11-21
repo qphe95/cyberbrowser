@@ -113,6 +113,8 @@ static const CssTypeDef g_types[] = {
     { "single-animation-timeline", "auto | none | <dashed-ident> | scroll( [ [ root | nearest | self ] || [ block | inline | x | y ] ]? ) | "
                                    "view( [ [ block | inline | x | y ] || [ auto | <length-percentage> ]{1,2} ]? )" },
     { "animation-range-item", "normal | <length-percentage> | <timeline-range-name> <length-percentage>?" },
+    /* (CSS Animations 2 triggers) */
+    { "animation-action", "none | play | play-once | play-alternate | play-forwards | play-backwards | pause | reset | replay" },
 
     /* transforms */
     { "transform-list", "<transform-function>+" },
@@ -316,6 +318,30 @@ static CssPropDef g_props[] = {
     LL("animation-range-end", "<animation-range-item>#", "normal", 0),
     LL("animation-range-start", "<animation-range-item>#", "normal", 0),
     LL("animation-timeline", "<single-animation-timeline>#", "auto", 0),
+    LL("animation-trigger", "[ none | [ <dashed-ident> <animation-action>{1,2} ] ]#", "none", 0),
+    L("trigger-scope", "none | all | <dashed-ident>#", "none", 0),
+    /* (Scroll-driven Animations: named scroll and view timelines) */
+    LL("scroll-timeline-name", "[ none | <dashed-ident> ]#", "none", 0),
+    LL("scroll-timeline-axis", "[ block | inline | x | y ]#", "block", 0),
+    S("scroll-timeline", "[ <'scroll-timeline-name'> <'scroll-timeline-axis'>? ]#", "scroll-timeline-name scroll-timeline-axis", CSS_SH_SPECIAL),
+    LL("view-timeline-name", "[ none | <dashed-ident> ]#", "none", 0),
+    LL("view-timeline-axis", "[ block | inline | x | y ]#", "block", 0),
+    LL("view-timeline-inset", "[ [ auto | <length-percentage> ]{1,2} ]#", "auto", 0),
+    S("view-timeline", "[ <'view-timeline-name'> [ <'view-timeline-axis'> || <'view-timeline-inset'> ]? ]#",
+      "view-timeline-name view-timeline-axis view-timeline-inset", CSS_SH_SPECIAL),
+    LL("timeline-trigger-name", "[ none | <dashed-ident> ]#", "none", 0),
+    S("timeline-trigger", "[ none | <dashed-ident> <single-animation-timeline> ]#",
+      "timeline-trigger-name timeline-trigger-source timeline-trigger-activation-range-start timeline-trigger-activation-range-end "
+      "timeline-trigger-active-range-start timeline-trigger-active-range-end", CSS_SH_SPECIAL),
+    LL("timeline-trigger-source", "<single-animation-timeline>#", "auto", 0),
+    S("timeline-trigger-activation-range", "[ <'timeline-trigger-activation-range-start'> <'timeline-trigger-activation-range-end'>? ]#",
+      "timeline-trigger-activation-range-start timeline-trigger-activation-range-end", CSS_SH_SPECIAL),
+    LL("timeline-trigger-activation-range-end", "<animation-range-item>#", "normal", 0),
+    LL("timeline-trigger-activation-range-start", "<animation-range-item>#", "normal", 0),
+    S("timeline-trigger-active-range", "[ <'timeline-trigger-active-range-start'> <'timeline-trigger-active-range-end'>? ]#",
+      "timeline-trigger-active-range-start timeline-trigger-active-range-end", CSS_SH_SPECIAL),
+    LL("timeline-trigger-active-range-end", "[ auto | <animation-range-item> ]#", "auto", 0),
+    LL("timeline-trigger-active-range-start", "[ auto | <animation-range-item> ]#", "auto", 0),
     LL("animation-timing-function", "<easing-function>#", "ease", 0),
     L("appearance", "none | auto | base | base-select | menulist-button | textfield | searchfield | textarea | push-button | "
                     "slider-horizontal | checkbox | radio | square-button | menulist | listbox | meter | progress-bar | button | "

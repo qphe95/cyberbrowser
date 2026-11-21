@@ -1623,6 +1623,12 @@
             var cabs = absUrl(cum[2]), csz = N.size(cabs);
             return csz ? { src: cabs, w: csz[0], h: csz[1] } : null;
         }
+        /* (a VideoFrame: its pixels as an sRGB canvas of its display size, webcodecs.js) */
+        if (typeof global.__cyberVideoFrameCanvas === 'function') {
+            var vfc = global.__cyberVideoFrameCanvas(image);
+            if (vfc === null) throw domErr('The VideoFrame has been closed.', 'InvalidStateError');
+            if (vfc) return sourceOf(vfc, what, cio);
+        }
         if (image instanceof ImageData) throw new TypeError("Failed to execute '" + what + "': The provided value is not of type 'CanvasImageSource'.");
         throw new TypeError("Failed to execute '" + what + "': The provided value is not of type '(CSSImageValue or HTMLCanvasElement or HTMLImageElement or HTMLVideoElement or ImageBitmap or OffscreenCanvas or SVGImageElement or VideoFrame)'.");
     }
@@ -1951,7 +1957,11 @@
         }
         global.setTimeout(function () { cb(blob); }, 0);
     });
-    define(HP, 'captureStream', function captureStream() { return null; });
+    /* (a stream of the canvas: webrtc.js's tracks, MediaStream touched first so that it is there) */
+    define(HP, 'captureStream', function captureStream(frameRate) {
+        if (typeof global.MediaStream !== 'function' || typeof global.__cyberCanvasStream !== 'function') return null;
+        return global.__cyberCanvasStream(this, frameRate);
+    });
 
     /* ---- HTML in canvas (WICG html-in-canvas): a canvas with layoutsubtree / content=drawable
      * lays its children out; drawElementImage paints one of them into it (browser/canvas2d.c

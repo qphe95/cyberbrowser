@@ -377,11 +377,24 @@ const REPORT = `(function () {
       else { r.fail++; if (r.fails.length < ${+(process.env.WPT_FAILS_MAX || 200)}) r.fails.push(t.name + ': ' + TEST[t.status] + (t.message ? ' ' + String(t.message).slice(0, 300) : '')); }
     }
     var x = new XMLHttpRequest();
+    /* (the page's Content-Security-Policy is not the harness's: cyberbrowser's csp.js) */
+    try { if (self.__cyberCsp) self.__cyberCsp.exemptURL(new URL('/result', location.href).href); } catch (e) { }
     x.open('POST', '/result');
     x.send(JSON.stringify(r));
   });
 })();
 `;
+
+/* WPT_REAL=<dir>: pages are served by `wpt serve` (web-platform.test, with its Python handlers, subdomains and
+ * https), which takes /resources/testharnessreport.js from <dir> (an alias, see wpt_test.sh): that one posts the
+ * results here, to this server's first port, by page. */
+const REAL = process.env.WPT_REAL || '';
+if (REAL) {
+    fs.mkdirSync(REAL, { recursive: true });
+    fs.writeFileSync(path.join(REAL, 'testharnessreport.js'),
+        REPORT.replace("x.open('POST', '/result');", "x.open('POST', 'http://127.0.0.1:" + port + "/result');").replace("new URL('/result', location.href).href", "'http://127.0.0.1:" + port + "/result'"));
+    fs.copyFileSync(path.join(__dirname, 'testdriver-vendor.js'), path.join(REAL, 'testdriver-vendor.js'));
+}
 
 /* {{...}} in .sub. files, for the one host and port there is. */
 const stalledResumes = new Set();
@@ -569,6 +582,26 @@ const server = http.createServer((req, res) => {
     if (page >= 0) opened(page);
     /* (STEP_TIMES=1: each request and when, for where a step's time goes) */
     if (process.env.STEP_TIMES) console.log(`[st] ${Date.now()} ${lport} ${req.method} ${url.pathname}`);
+    if (url.pathname === '/result' && req.method === 'OPTIONS') {
+        res.writeHead(204, { 'access-control-allow-origin': '*', 'access-control-allow-methods': 'POST', 'access-control-allow-headers': '*' });
+        return res.end();
+    }
+    if (url.pathname === '/result' && req.method === 'POST' && REAL) {
+        /* (from a page on wpt serve: by its id, whichever browser has it) */
+        let body = '';
+        req.on('data', d => body += d);
+        req.on('end', () => {
+            try {
+                const r = JSON.parse(body), k = pageIndex.has(r.page) ? pageIndex.get(r.page) : -1;
+                if (k >= 0 && !results[r.page]) {
+                    record(r);
+                    fs.writeFileSync(path.join(out, `step-${k + 1}.flag`), r.status);
+                }
+            } catch (e) { console.log('bad result ' + e); }
+            res.writeHead(204, { 'access-control-allow-origin': '*' }); res.end();
+        });
+        return;
+    }
     if (url.pathname === '/result' && req.method === 'POST') {
         let body = '';
         req.on('data', d => body += d);

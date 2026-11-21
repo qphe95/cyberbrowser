@@ -26,7 +26,12 @@
 
 extern NodeId g_dom_document;
 
-enum { WT_START, WT_TO_WORKER, WT_TO_OWNER };
+enum { WT_START, WT_TO_WORKER, WT_TO_OWNER, WT_ERROR, WT_ERROR_EVENT };
+
+/* (Content Security Policy: browser/dom_api.c, browser/frame_api.c) */
+int dom_csp_check(JSContextHandle ctx, const char *kind, const char *url, GCValue el, int flags);
+bool dom_csp_fetch(JSContextHandle ctx, const char *kind, GCValue el, int flags, const char *url, HttpBuffer *out, char *err, size_t errlen);
+void csp_of_headers(const char *h, size_t n, bool ro, char *out, size_t cap);
 
 typedef struct WorkerTask {
     int kind, w;
@@ -38,7 +43,8 @@ static struct {
     JSContextHandle *owner, *ctx;   /* the realm that made it, its own (0 until started) */
     GCValue *obj;               /* the Worker object (rooted) */
     char **url, **src;          /* src: the script of a blob: URL */
-    unsigned char *closed, *shared;
+    char **csp;                 /* the policies its creator's (csp.js serialize) for a local-scheme URL; NULL none */
+    unsigned char *closed, *shared, *module;   /* module: { type: 'module' }, its script a module */
 } W;
 
 static WorkerTask *g_tasks;
@@ -56,7 +62,7 @@ static int worker_new(JSContextHandle owner, GCValue obj, const char *url, bool 
     if (W.n == W.cap) {
         int cap = W.cap ? W.cap * 2 : 8;
 #define G(f) W.f = realloc(W.f, (size_t)cap * sizeof(*W.f))
-        G(owner); G(ctx); G(obj); G(url); G(src); G(closed); G(shared);
+        G(owner); G(ctx); G(obj); G(url); G(src); G(csp); G(closed); G(shared); G(module);
 #undef G
         W.cap = cap;
     }
@@ -67,8 +73,10 @@ static int worker_new(JSContextHandle owner, GCValue obj, const char *url, bool 
     gc_add_root(GC_VALUE_GET_HANDLE(obj));
     W.url[w] = strdup(url);
     W.src[w] = NULL;
+    W.csp[w] = NULL;
     W.closed[w] = 0;
     W.shared[w] = shared;
+    W.module[w] = 0;
     return w;
 }
 
@@ -101,11 +109,19 @@ static GCValue js_worker_start(JSContextHandle ctx, GCValue this_val, int argc, 
     if (argc < 2 || !JS_IsObject(argv[0])) return JS_ThrowTypeError(ctx, "bad worker");
     const char *url = JS_ToCString(ctx, argv[1]);
     if (!url) return JS_EXCEPTION;
-    int w = worker_new(ctx, argv[0], url, argc > 2 && JS_ToBool(ctx, argv[2]));
+    int32_t kind = 0;
+    if (argc > 2 && JS_IsNumber(argv[2])) JS_ToInt32(ctx, &kind, argv[2]); else if (argc > 2) kind = JS_ToBool(ctx, argv[2]) > 0;
+    int w = worker_new(ctx, argv[0], url, false);
+    W.shared[w] = (unsigned char)(kind == 2 ? 2 : kind ? 1 : 0);   /* (2: a service worker's, sw.js) */
     JS_FreeCString(ctx, url);
     if (argc > 3 && JS_IsString(argv[3])) {
         const char *src = JS_ToCString(ctx, argv[3]);
         if (src) { W.src[w] = strdup(src); JS_FreeCString(ctx, src); }
+    }
+    if (argc > 4) W.module[w] = JS_ToBool(ctx, argv[4]) > 0;
+    if (argc > 5 && JS_IsString(argv[5])) {
+        const char *c = JS_ToCString(ctx, argv[5]);
+        if (c) { W.csp[w] = strdup(c); JS_FreeCString(ctx, c); }
     }
     task_push(WT_START, w, NULL);
     return JS_NewInt32(ctx, w);
@@ -135,18 +151,150 @@ static GCValue js_worker_out(JSContextHandle ctx, GCValue this_val, int argc, GC
     return JS_UNDEFINED;
 }
 
-/* A script fetched and run in realm ctx (importScripts, the worker's own);
+/* (the worker's script's fetch: through its creator's policy (owner), redirects asked of it too; its response's
+ * Content-Security-Policy the worker's own, CSP 4.2.1) */
+static bool worker_fetch(JSContextHandle ctx, JSContextHandle owner, const char *url, HttpBuffer *buf, char *err, size_t errlen) {
+    bool ok;
+    int wk = worker_of(ctx);
+    http_note_url_destination(url, wk >= 0 && W.shared[wk] == 2 ? "serviceworker" : wk >= 0 && W.shared[wk] ? "sharedworker" : "worker");
+    if (SAFE_VALID(owner) && dom_csp_check(owner, "worker", url, JS_NULL, 4) == 2) ok = dom_csp_fetch(owner, "worker", JS_NULL, 4, url, buf, err, errlen);
+    else ok = http_get_to_memory(url, buf, err, errlen);
+    if (!ok || !buf->data) return false;
+    if (SAFE_VALID(owner)) {
+        char c[2][4096];
+        csp_of_headers(buf->headers, buf->headers ? buf->headers_size : 0, false, c[0], sizeof c[0]);
+        csp_of_headers(buf->headers, buf->headers ? buf->headers_size : 0, true, c[1], sizeof c[1]);
+        GCValue a = JS_NewArray(ctx);
+        JS_SetPropertyUint32(ctx, a, 0, JS_NewString(ctx, c[0]));
+        JS_SetPropertyUint32(ctx, a, 1, JS_NewString(ctx, c[1]));
+        GCValue g = JS_GetGlobalObject(ctx);
+        if (!JS_IsString(JS_GetPropertyStr(ctx, g, "__cyberCspInherited")))
+            JS_DefinePropertyValueStr(ctx, g, "__cyberWorkerCspHeaders", a, JS_PROP_CONFIGURABLE | JS_PROP_WRITABLE);
+    }
+    return true;
+}
+static bool g_fetch_failed;     /* (the last run_script / run_module could not fetch its script) */
+
+/* (in a worker) __cyberWorkerOutError(message, filename, lineno, colno): an error it did not handle, to its Worker object */
+static GCValue js_worker_out_error(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    (void)this_val;
+    int w = worker_of(ctx);
+    if (w < 0 || W.closed[w] || W.shared[w]) return JS_FALSE;
+    GCValue o = JS_NewObject(ctx);
+    static const char *const k[] = { "message", "filename", "lineno", "colno" };
+    for (int i = 0; i < 4 && i < argc; i++) JS_SetPropertyStr(ctx, o, k[i], argv[i]);
+    task_push(WT_ERROR_EVENT, w, json_of(ctx, o));
+    return JS_TRUE;
+}
+
+/* (a response's Content-Type a JavaScript MIME type's essence, MIME Sniffing 4.6; none given: let through) */
+static bool js_mime_ok(const char *headers, size_t n) {
+    for (size_t i = 0; headers && i + 13 <= n; ) {
+        size_t e = i;
+        while (e < n && headers[e] != '\n') e++;
+        if (!strncasecmp(headers + i, "content-type:", 13)) {
+            const char *v = headers + i + 13, *ve = headers + e;
+            while (v < ve && (*v == ' ' || *v == '\t')) v++;
+            const char *se = v;
+            while (se < ve && *se != ';' && *se != '\r' && *se != ' ' && *se != '\t') se++;
+            size_t l = (size_t)(se - v);
+            static const char *const ok[] = { "text/javascript", "application/javascript", "application/ecmascript", "application/x-ecmascript",
+                "application/x-javascript", "text/ecmascript", "text/javascript1.0", "text/javascript1.1", "text/javascript1.2", "text/javascript1.3",
+                "text/javascript1.4", "text/javascript1.5", "text/jscript", "text/livescript", "text/x-ecmascript", "text/x-javascript", NULL };
+            for (int k = 0; ok[k]; k++) if (strlen(ok[k]) == l && !strncasecmp(v, ok[k], l)) return true;
+            return false;
+        }
+        i = e + 1;
+    }
+    return true;
+}
+/* A script fetched and run in realm ctx (importScripts, the worker's own: owner its creator, else GC_HANDLE_NULL);
  * false with an exception thrown. */
-static bool run_script(JSContextHandle ctx, const char *url) {
+static bool run_script_of(JSContextHandle ctx, JSContextHandle owner, const char *url) {
     HttpBuffer buf = { 0 };
     char err[256] = "";
-    if (!http_get_to_memory(url, &buf, err, sizeof err) || !buf.data) {
+    g_fetch_failed = false;
+    if (!SAFE_VALID(owner)) http_next_destination("script");
+    if (!(SAFE_VALID(owner) ? worker_fetch(ctx, owner, url, &buf, err, sizeof err) : (http_get_to_memory(url, &buf, err, sizeof err) && buf.data))) {
         http_free_buffer(&buf);
+        g_fetch_failed = true;
         throw_dom_exception(ctx, "NetworkError", "The script could not be loaded.");
+        return false;
+    }
+    /* (a worker's own script redirected to another origin: a network error, HTML "fetch a classic worker script" mode same-origin) */
+    if (SAFE_VALID(owner) && !strncmp(url, "http", 4) && http_last_url()[0]) {
+        char *oo = NULL;
+        {
+            GCValue lo = JS_GetPropertyStr(owner, JS_GetGlobalObject(owner), "location");
+            GCValue org = JS_IsObject(lo) ? JS_GetPropertyStr(owner, lo, "origin") : JS_UNDEFINED;
+            const char *os = JS_IsString(org) ? JS_ToCString(owner, org) : NULL;
+            if (os) { oo = strdup(os); JS_FreeCString(owner, os); }
+        }
+        const char *fin = http_last_url();
+        size_t ol = oo ? strlen(oo) : 0;
+        bool same = !oo || !strcmp(oo, "null") || (!strncmp(fin, oo, ol) && (fin[ol] == '/' || !fin[ol]));
+        free(oo);
+        if (!same) {
+            http_free_buffer(&buf);
+            g_fetch_failed = true;
+            throw_dom_exception(ctx, "NetworkError", "The script could not be loaded: it was redirected to another origin.");
+            return false;
+        }
+    }
+    /* (a classic worker script, importScripts' too: of a JavaScript MIME type, HTML "fetch a classic worker(-imported) script") */
+    if (!strncmp(url, "http", 4) && buf.headers && !js_mime_ok(buf.headers, buf.headers_size)) {
+        http_free_buffer(&buf);
+        g_fetch_failed = true;
+        throw_dom_exception(ctx, "NetworkError", "The script could not be loaded: its MIME type is not JavaScript's.");
         return false;
     }
     GCValue r = JS_Eval(ctx, buf.data, buf.size, url, JS_EVAL_TYPE_GLOBAL);
     http_free_buffer(&buf);
+    return !JS_IsException(r);
+}
+static bool run_script(JSContextHandle ctx, const char *url) { return run_script_of(ctx, GC_HANDLE_NULL, url); }
+
+/* (while a module worker's graph is fetched: its fetches are its creator's, HTML "fetch a module worker script graph"
+ * with the outside settings, through the creator's policy as worker-src's) */
+static JSContextHandle g_outer_owner;
+static GCValue js_csp_outer(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    (void)this_val;
+    if (!SAFE_VALID(g_outer_owner) || argc < 1) return JS_NewInt32(ctx, 1);
+    const char *u = JS_ToCString(ctx, argv[0]);
+    if (!u) return JS_EXCEPTION;
+    int32_t fl = 0;
+    if (argc > 1) JS_ToInt32(ctx, &fl, argv[1]);
+    int r = dom_csp_check(g_outer_owner, "worker", u, JS_NULL, fl);
+    JS_FreeCString(ctx, u);
+    return JS_NewInt32(ctx, r);
+}
+/* A module worker's script: fetched and run as a module (its imports through the page's module loader). */
+static bool run_module(JSContextHandle ctx, JSContextHandle owner, const char *url, const char *src) {
+    HttpBuffer buf = { 0 };
+    char err[256] = "";
+    const char *text = src;
+    size_t n = src ? strlen(src) : 0;
+    g_fetch_failed = false;
+    if (!src) {
+        if (!worker_fetch(ctx, owner, url, &buf, err, sizeof err)) {
+            http_free_buffer(&buf);
+            g_fetch_failed = true;
+            throw_dom_exception(ctx, "NetworkError", "The script could not be loaded.");
+            return false;
+        }
+        text = buf.data;
+        n = buf.size;
+    }
+    GCValue g = JS_GetGlobalObject(ctx);
+    JSContextHandle was = g_outer_owner;
+    g_outer_owner = owner;
+    JS_DefinePropertyValueStr(ctx, g, "__cyberCspOuter", JS_NewCFunction(ctx, js_csp_outer, "__cyberCspOuter", 2), JS_PROP_CONFIGURABLE | JS_PROP_WRITABLE);
+    GCValue r = JS_Eval(ctx, text, n, url, JS_EVAL_TYPE_MODULE);
+    g_outer_owner = was;
+    JS_DeleteProperty(ctx, g, JS_NewAtom(ctx, "__cyberCspOuter"), 0);
+    http_free_buffer(&buf);
+    /* (an import that could not be fetched: the graph's, as the script's own) */
+    if (JS_IsException(r)) g_fetch_failed = true;
     return !JS_IsException(r);
 }
 
@@ -155,6 +303,11 @@ static GCValue js_worker_import(JSContextHandle ctx, GCValue this_val, int argc,
     (void)this_val;
     const char *url = argc > 0 ? JS_ToCString(ctx, argv[0]) : NULL;
     if (!url) return JS_EXCEPTION;
+    /* (its own policy's script-src: a URL it blocks is a NetworkError) */
+    if (!dom_csp_check(ctx, "script", url, JS_NULL, 0)) {
+        JS_FreeCString(ctx, url);
+        return throw_dom_exception(ctx, "NetworkError", "The script could not be loaded: blocked by Content Security Policy."), JS_EXCEPTION;
+    }
     bool ok = run_script(ctx, url);
     JS_FreeCString(ctx, url);
     return ok ? JS_UNDEFINED : JS_EXCEPTION;
@@ -165,8 +318,11 @@ static GCValue js_worker_import(JSContextHandle ctx, GCValue this_val, int argc,
 /* What a worker's global becomes (window's made a worker's). */
 static const char k_worker_setup[] =
     "(function (g, url, windowOnly, shared) {\n"
+    "  var service = shared === 2; shared = shared === 1;\n"
     "  for (var i = 0; i < windowOnly.length; i++) delete g[windowOnly[i]];\n"
     "  delete g.document; delete g.Window; delete g.window; delete g.event;\n"
+    /* (a window's members, own or on the global's prototypes: none of a worker's, HTML 10.2.1.1) */
+    "  ['open', 'print', 'stop', 'getComputedStyle', 'getSelection', 'alert', 'confirm', 'prompt', 'Image', 'frames', 'Audio', 'closed', 'history', 'innerHeight', 'innerWidth', 'opener', 'outerHeight', 'outerWidth', 'pageXOffset', 'pageYOffset', 'parent', 'screen', 'screenLeft', 'screenTop', 'screenX', 'screenY', 'status', 'top', 'length', 'Option', 'blur', 'focus', 'scroll', 'scrollTo', 'scrollBy', 'moveTo', 'moveBy', 'resizeTo', 'resizeBy', 'matchMedia', 'frameElement', 'locationbar', 'menubar', 'personalbar', 'scrollbars', 'statusbar', 'toolbar', 'visualViewport', 'devicePixelRatio', 'scrollX', 'scrollY'].forEach(function (k) { for (var o = g; o && o !== Object.prototype; o = Object.getPrototypeOf(o)) { try { if (Object.prototype.hasOwnProperty.call(o, k)) delete o[k]; } catch (e) {} } });\n"
     /* (the window's interfaces made in script: none in a worker) */
     "  ['MediaError', 'AudioTrackList', 'AudioTrack', 'VideoTrackList', 'VideoTrack', 'TextTrackList', 'TextTrack', 'TextTrackCueList',\n"
     "   'TextTrackCue', 'TimeRanges', 'ValidityState', 'BarProp', 'HTMLOptionsCollection', 'HTMLFormControlsCollection', 'RadioNodeList',\n"
@@ -210,7 +366,7 @@ static const char k_worker_setup[] =
     "    return c;\n"
     "  }\n"
     "  var WGS = scope('WorkerGlobalScope', g.EventTarget);\n"
-    "  var GS = scope(shared ? 'SharedWorkerGlobalScope' : 'DedicatedWorkerGlobalScope', WGS);\n"
+    "  var GS = scope(service ? 'ServiceWorkerGlobalScope' : shared ? 'SharedWorkerGlobalScope' : 'DedicatedWorkerGlobalScope', WGS);\n"
     "  Object.setPrototypeOf(g, GS.prototype);\n"
     "  var loc = new URL(url);\n"
     "  var wl = { href: loc.href, origin: loc.origin, protocol: loc.protocol, host: loc.host, hostname: loc.hostname,\n"
@@ -218,7 +374,7 @@ static const char k_worker_setup[] =
     "             toString: function () { return loc.href; } };\n"
     "  Object.defineProperty(g, 'location', { value: wl, configurable: true });\n"
     "  Object.defineProperty(g, 'self', { value: g, writable: true, configurable: true });\n"
-    "  if (!shared) g.postMessage = function postMessage(m) { g.__cyberWorkerOut(g.__cyberWire(m)); };\n"
+    "  if (!shared && !service) g.postMessage = function postMessage(m) { g.__cyberWorkerOut(g.__cyberWire(m)); };\n"
     "  else delete g.postMessage;\n"
     "  g.importScripts = function importScripts() {\n"
     "    for (var i = 0; i < arguments.length; i++) g.__cyberImport(new URL(String(arguments[i]), url).href);\n"
@@ -276,6 +432,12 @@ static const char k_worker_setup[] =
     "          if (!d) return;\n"
     "          if ('value' in d && typeof d.value !== 'function') Object.defineProperty(no.inst, k, { value: d.value, writable: true, configurable: true });\n"
     "          else if ('value' in d) Object.defineProperty(no.inst, k, { value: d.value.bind(nv), writable: true, configurable: true });\n"
+    "          else if (!Object.getOwnPropertyDescriptor(nv, k) && /^(locks|storage|ml|mediaCapabilities)$/.test(k)) {\n"
+    "            /* (an interface's attribute, the platform's (locks, storage, ml): on WorkerNavigator.prototype) */\n"
+    "            var pg = { [k]: function () { if (!this || !this[no.K]) throw new TypeError('Illegal invocation'); return d.get.call(nv); } }[k];\n"
+    "            Object.defineProperty(pg, 'name', { value: 'get ' + k });\n"
+    "            Object.defineProperty(no.P, k, { get: pg, enumerable: true, configurable: true });\n"
+    "          }\n"
     "          else Object.defineProperty(no.inst, k, { get: function () { return d.get.call(nv); }, configurable: true });\n"
     "        });\n"
     "        /* (languages: a frozen array, the same one each time) */\n"
@@ -330,11 +492,13 @@ static const char k_worker_setup[] =
     "                            setInterval: 1, setTimeout: 1, structuredClone: 1, importScripts: 0 },\n"
     "           ['self', 'location', 'navigator', 'origin', 'isSecureContext', 'crossOriginIsolated', 'onerror', 'onlanguagechange', 'onoffline', 'ononline',\n"
     "            'onrejectionhandled', 'onunhandledrejection']);\n"
-    "      if (!shared) move(g, { postMessage: 1, close: 0, requestAnimationFrame: 1, cancelAnimationFrame: 1 }, ['name', 'onmessage', 'onmessageerror']);\n"
+    "      if (service) { delete g.close; delete g.onmessage; delete g.onmessageerror; delete g.onconnect; delete g.requestAnimationFrame; delete g.cancelAnimationFrame; delete g.name; }\n"
+    "      else if (!shared) move(g, { postMessage: 1, close: 0, requestAnimationFrame: 1, cancelAnimationFrame: 1 }, ['name', 'onmessage', 'onmessageerror']);\n"
     "      else move(g, { close: 0 }, ['name', 'onconnect']);\n"
     "    } catch (e) { }\n"
     "  })();\n"
     "  g.__cyberDeliver = function (data) { to.dispatchEvent(new MessageEvent('message', { data: g.__cyberUnwire(data) })); };\n"
+    "  if (service && typeof g.__cyberSwSetup === 'function') g.__cyberSwSetup();\n"
     "})";
 
 /* The DOM interfaces a worker does not have (idl_shape.c's table). */
@@ -342,6 +506,7 @@ GCValue idl_window_only_names(JSContextHandle ctx);
 
 static void worker_start(int w) {
     JSContextHandle owner = W.owner[w];
+    if (getenv("CYBER_WORKER_LOG")) fprintf(stderr, "[worker] start %d kind %d owner %d %s\n", w, W.shared[w], SAFE_VALID(owner) ? 1 : 0, W.url[w]);
     JSRuntimeHandle rt = JS_GetRuntime(owner);
     JSContextHandle ctx = JS_NewContext(rt);
     if (!SAFE_VALID(ctx)) return;
@@ -359,20 +524,39 @@ static void worker_start(int w) {
     NodeId main_doc = g_dom_document;
     extern bool g_idl_worker_realm;
     g_idl_worker_realm = true;   /* (idl_shape.c: a worker's realm being made) */
+    extern int g_idl_worker_shared, g_idl_worker_insecure;
+    g_idl_worker_shared = W.shared[w];
+    /* (a worker's secure context: an https: (or localhost) script's, platform_api.c tells its realm) */
+    g_idl_worker_insecure = !strncmp(W.url[w], "http://", 7) && strncmp(W.url[w], "http://localhost", 16) && strncmp(W.url[w], "http://127.0.0.1", 16);
     init_browser_api_impl(ctx, JS_GetGlobalObject(ctx));
     g_idl_worker_realm = false;
+    g_idl_worker_shared = 0;
     g_dom_document = main_doc;
     W.ctx[w] = ctx;
     GCValue g = JS_GetGlobalObject(ctx);
     GCValue setup = JS_Eval(ctx, k_worker_setup, sizeof k_worker_setup - 1, "<worker setup>", JS_EVAL_TYPE_GLOBAL);
-    GCValue args[4] = { g, JS_NewString(ctx, W.url[w]), idl_window_only_names(ctx), JS_NewBool(ctx, W.shared[w]) };
+    GCValue args[4] = { g, JS_NewString(ctx, W.url[w]), idl_window_only_names(ctx), JS_NewInt32(ctx, W.shared[w]) };
     GCValue r = JS_IsException(setup) ? setup : JS_Call(ctx, setup, JS_UNDEFINED, 4, args);
     if (JS_IsException(r)) {
-        JS_GetException(ctx);
+        GCValue ex = JS_GetException(ctx);
+        const char *es = JS_ToCString(ctx, ex);
+        fprintf(stderr, "[worker] setup of %s failed: %s\n", W.url[w], es ? es : "?");
+        if (es) JS_FreeCString(ctx, es);
         return;
     }
+    /* (a local-scheme URL's worker: its creator's policies) */
+    if (W.csp[w]) JS_DefinePropertyValueStr(ctx, g, "__cyberCspInherited", JS_NewString(ctx, W.csp[w]), JS_PROP_CONFIGURABLE | JS_PROP_WRITABLE);
     /* (a blob: URL: its text came with the constructor) */
-    bool ran = W.src[w] ? !JS_IsException(JS_Eval(ctx, W.src[w], strlen(W.src[w]), W.url[w], JS_EVAL_TYPE_GLOBAL)) : run_script(ctx, W.url[w]);
+    g_fetch_failed = false;
+    bool ran = W.module[w] ? run_module(ctx, owner, W.url[w], W.src[w])
+             : W.src[w] ? !JS_IsException(JS_Eval(ctx, W.src[w], strlen(W.src[w]), W.url[w], JS_EVAL_TYPE_GLOBAL)) : run_script_of(ctx, owner, W.url[w]);
+    if (!ran && g_fetch_failed) {
+        /* (its script, or a module of its graph, could not be fetched: an error event at the Worker, HTML "run a worker") */
+        JS_GetException(ctx);
+        task_push(WT_ERROR, w, NULL);
+        W.closed[w] = 2;
+        return;
+    }
     if (!ran) {
         /* (an uncaught error: reported in the worker, as a window's would be) */
         GCValue exc = JS_GetException(ctx);
@@ -382,7 +566,18 @@ static void worker_start(int w) {
             if (JS_IsException(rr)) JS_GetException(ctx);
         }
     }
-    if (W.shared[w]) {
+    /* (a service worker's: its script has run (or thrown), sw.js goes on with its installation) */
+    if (W.shared[w] == 2) {
+        GCValue c = JS_GetPropertyStr(ctx, g, "__cyberSwEvaluated");
+        if (getenv("CYBER_WORKER_LOG")) fprintf(stderr, "[worker] %d evaluated ran=%d hook=%d\n", w, ran ? 1 : 0, JS_IsFunction(ctx, c) ? 1 : 0);
+        if (JS_IsFunction(ctx, c)) {
+            GCValue ok = JS_NewBool(ctx, ran);
+            GCValue rr = JS_Call(ctx, c, g, 1, &ok);
+            if (JS_IsException(rr)) JS_GetException(ctx);
+        }
+        timer_microtask_checkpoint(ctx);
+    }
+    if (W.shared[w] == 1) {
         GCValue c = JS_GetPropertyStr(ctx, g, "__cyberConnect");
         if (JS_IsFunction(ctx, c)) {
             GCValue rr = JS_Call(ctx, c, g, 0, NULL);
@@ -401,7 +596,7 @@ static void deliver(JSContextHandle ctx, GCValue fn, GCValue this_val, int argc,
 void worker_api_reset(void) {
     for (int i = 0; i < g_ntasks; i++) free(g_tasks[i].json);
     g_ntasks = 0;
-    for (int w = 0; w < W.n; w++) { free(W.url[w]); free(W.src[w]); }
+    for (int w = 0; w < W.n; w++) { free(W.url[w]); free(W.src[w]); free(W.csp[w]); }
     W.n = 0;
 }
 
@@ -416,7 +611,30 @@ int worker_api_tick(JSContextHandle ctx) {
     g_ntasks = 0;
     for (int i = 0; i < n; i++) {
         int w = t[i].w;
-        if (W.closed[w]) { free(t[i].json); continue; }
+        if (W.closed[w] && !(W.closed[w] == 2 && t[i].kind == WT_ERROR)) { free(t[i].json); continue; }
+        if (t[i].kind == WT_ERROR_EVENT) {
+            JSContextHandle oc = W.owner[w];
+            if (SAFE_VALID(oc)) {
+                GCValue data = JS_ParseJSON(oc, t[i].json, strlen(t[i].json), "<error>");
+                if (JS_IsException(data)) { JS_GetException(oc); data = JS_NULL; }
+                GCValue args[2] = { W.obj[w], data };
+                deliver(oc, JS_GetPropertyStr(oc, JS_GetGlobalObject(oc), "__cyberWorkerErrorEvent"), JS_UNDEFINED, 2, args);
+                timer_microtask_checkpoint(oc);
+            }
+            free(t[i].json);
+            continue;
+        }
+        if (t[i].kind == WT_ERROR) {
+            JSContextHandle oc = W.owner[w];
+            W.closed[w] = 1;
+            if (SAFE_VALID(oc)) {
+                GCValue arg = W.obj[w];
+                deliver(oc, JS_GetPropertyStr(oc, JS_GetGlobalObject(oc), "__cyberWorkerError"), JS_UNDEFINED, 1, &arg);
+                timer_microtask_checkpoint(oc);
+            }
+            free(t[i].json);
+            continue;
+        }
         if (t[i].kind == WT_START) {
             worker_start(w);
         } else if (t[i].kind == WT_TO_WORKER && SAFE_VALID(W.ctx[w])) {
@@ -448,8 +666,13 @@ static const char k_worker_class[] =
     "    constructor(url, options) {\n"
     "      if (arguments.length < 1) throw new TypeError(\"Failed to construct 'Worker': 1 argument required.\");\n"
     "      super();\n"
-    "      var abs = new URL(String(url), g.location.href).href;\n"
-    "      Object.defineProperty(this, '__w', { value: start(this, abs, false, g.__cyberBlobText(abs)) });\n"
+    "      var abs; try { abs = new URL(String(url), g.location.href).href; } catch (e) { throw new DOMException(\"Failed to construct the worker: The URL '\" + url + \"' is invalid.\", 'SyntaxError'); }\n"
+    "      var xo = !/^(data|blob):/i.test(abs) && new URL(abs).origin !== (g.origin || (g.location && g.location.origin));\n"
+    "      if (xo) { Object.defineProperty(this, '__w', { value: -1 }); var sx = this; g.setTimeout(function () { var e = new g.Event('error'); if (g.__cyberDispatchTrusted) g.__cyberDispatchTrusted(sx, e); else sx.dispatchEvent(e); }, 0); return; }\n"
+    "      var mod = options !== undefined && options !== null && typeof options === 'object' && String(options.type) === 'module';\n"
+    "      if (options !== undefined && options !== null && typeof options === 'object' && options.type !== undefined && ['classic', 'module'].indexOf(String(options.type)) < 0) throw new TypeError(\"Failed to construct 'Worker': The provided value '\" + options.type + \"' is not a valid enum value of type WorkerType.\");\n"
+    "      if (g.__cyberCsp && !g.__cyberCsp.allow('worker', abs, null, 0)) { Object.defineProperty(this, '__w', { value: -1 }); g.__cyberCsp.errorLater(this); return; }\n"
+    "      Object.defineProperty(this, '__w', { value: start(this, abs, false, g.__cyberBlobText(abs), mod, /^(blob|data):/i.test(abs) && g.__cyberCsp ? g.__cyberCsp.serialize() : undefined) });\n"
     "    }\n"
     "    postMessage(m) {\n"
     "      if (!(this instanceof Worker)) throw new TypeError(\"Failed to execute 'postMessage' on 'Worker': Illegal invocation\");\n"
@@ -480,8 +703,27 @@ static const char k_worker_class[] =
     "      if (arguments.length < 1) throw new TypeError(\"Failed to construct 'SharedWorker': 1 argument required.\");\n"
     "      super();\n"
     "      var port = new MessagePortOf();\n"
-    "      Object.defineProperty(port, '__w', { value: start(port, new URL(String(url), g.location.href).href, true) });\n"
+    "      var abs; try { abs = new URL(String(url), g.location.href).href; } catch (e) { throw new DOMException(\"Failed to construct the worker: The URL '\" + url + \"' is invalid.\", 'SyntaxError'); }\n"
+    "      if (!/^(data|blob):/i.test(abs) && new URL(abs).origin !== (g.origin || (g.location && g.location.origin))) { Object.defineProperty(this, '__port', { value: port }); Object.defineProperty(port, '__w', { value: -1 }); var sy = this; g.setTimeout(function () { var e = new g.Event('error'); if (g.__cyberDispatchTrusted) g.__cyberDispatchTrusted(sy, e); else sy.dispatchEvent(e); }, 0); return; }\n"
+    "      var o = options !== undefined && options !== null && typeof options === 'object' ? options : null;\n"
+    "      if (o && o.type !== undefined && ['classic', 'module'].indexOf(String(o.type)) < 0) throw new TypeError(\"Failed to construct 'SharedWorker': The provided value '\" + o.type + \"' is not a valid enum value of type WorkerType.\");\n"
+    "      var mod = !!o && String(o.type) === 'module';\n"
     "      Object.defineProperty(this, '__port', { value: port });\n"
+    "      Object.defineProperty(port, '__sw', { value: this });\n"
+    "      if (g.__cyberCsp && !g.__cyberCsp.allow('worker', abs, null, 0)) { Object.defineProperty(port, '__w', { value: -1 }); g.__cyberCsp.errorLater(this); return; }\n"
+    /* (a shared worker of this URL and name already, of another type or credentials mode: an error, HTML 10.2.6.4) */
+    "      var nm = typeof options === 'string' ? options : o && o.name !== undefined ? String(o.name) : '';\n"
+    "      var cred = o && o.credentials !== undefined ? String(o.credentials) : 'same-origin';\n"
+    "      var reg = g.__cyberShared ? (g.__cyberShared.sharedWorkers || (g.__cyberShared.sharedWorkers = {})) : {};\n"
+    "      var key = abs + '\\n' + nm, was = reg[key];\n"
+    "      if (was && (was.mod !== mod || was.cred !== cred)) {\n"
+    "        Object.defineProperty(port, '__w', { value: -1 });\n"
+    "        var self_ = this;\n"
+    "        g.setTimeout(function () { var e = new g.Event('error'); if (g.__cyberDispatchTrusted) g.__cyberDispatchTrusted(self_, e); else self_.dispatchEvent(e); }, 0);\n"
+    "        return;\n"
+    "      }\n"
+    "      if (!was) reg[key] = { mod: mod, cred: cred };\n"
+    "      Object.defineProperty(port, '__w', { value: start(port, abs, true, g.__cyberBlobText(abs), mod, /^(blob|data):/i.test(abs) && g.__cyberCsp ? g.__cyberCsp.serialize() : undefined) });\n"
     "    }\n"
     "  }\n"
     "  Object.defineProperty(SharedWorker.prototype, 'port', { configurable: true, enumerable: true,\n"
@@ -490,6 +732,13 @@ static const char k_worker_class[] =
     "    get: function () { if (!(this instanceof SharedWorker)) throw new TypeError('Illegal invocation'); return this.__oe || null; },\n"
     "    set: function (f) { if (!(this instanceof SharedWorker)) throw new TypeError('Illegal invocation'); this.__oe = typeof f === 'function' ? f : null; } });\n"
     "  Object.defineProperty(g, 'SharedWorker', { value: SharedWorker, writable: true, configurable: true });\n"
+    "  g.__cyberWorkerError = function (w) { var t = w.__sw || w; t.dispatchEvent(new Event('error')); };\n"
+    "  g.__cyberWorkerErrorEvent = function (w, d) {\n"
+    "    if (w.__sw || !d) return;\n"
+    "    var init = { message: String(d.message || ''), filename: String(d.filename || ''), lineno: d.lineno | 0, colno: d.colno | 0, cancelable: true };\n"
+    "    if (!w.dispatchEvent(new ErrorEvent('error', init))) return;\n"
+    "    if (g.dispatchEvent(new ErrorEvent('error', Object.assign({ error: null }, init))) && typeof g.__cyberWorkerOutError === 'function') g.__cyberWorkerOutError(init.message, init.filename, init.lineno, init.colno);\n"
+    "  };\n"
     "  g.__cyberWorkerDeliver = function (w, data) { w.dispatchEvent(new MessageEvent('message', { data: g.__cyberUnwire(data) })); };\n"
     "})";
 
@@ -497,7 +746,7 @@ void worker_api_install(JSContextHandle ctx, GCValue global) {
     static const struct { const char *name; JSCFunction *fn; int len; } natives[] = {
         { "__cyberWorkerStart", js_worker_start, 2 }, { "__cyberWorkerPost", js_worker_post, 2 },
         { "__cyberWorkerTerminate", js_worker_terminate, 1 }, { "__cyberWorkerOut", js_worker_out, 1 },
-        { "__cyberImport", js_worker_import, 1 },
+        { "__cyberImport", js_worker_import, 1 }, { "__cyberWorkerOutError", js_worker_out_error, 4 },
     };
     for (size_t i = 0; i < sizeof natives / sizeof natives[0]; i++)
         JS_DefinePropertyValueStr(ctx, global, natives[i].name, JS_NewCFunction(ctx, natives[i].fn, natives[i].name, natives[i].len),

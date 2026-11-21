@@ -380,14 +380,14 @@ int dom_pending_stylesheet_loads(void);
  * Location object data
  * ============================================================================ */
 typedef struct {
-    char href[2048];          // Full URL
+    char href[8192];          // Full URL
     char protocol[32];        // 'https:'
     char host[256];           // 'www.youtube.com:8080'
     char hostname[256];       // 'www.youtube.com'
     char port[16];            // '8080' or ''
-    char pathname[1024];      // '/watch'
-    char search[2048];        // '?v=...'
-    char hash[256];           // '#...'
+    char pathname[8192];      // '/watch'
+    char search[8192];        // '?v=...'
+    char hash[4096];          // '#...'
     char origin[256];         // 'https://www.youtube.com'
 } LocationData;
 

@@ -155,6 +155,7 @@
     function objectClass(name) {
         var F = function () { illegal(); };
         Object.defineProperty(F, 'name', { value: name });
+        Object.defineProperty(F, 'prototype', { writable: false });
         Object.defineProperty(F.prototype, Symbol.toStringTag, { value: name, configurable: true });
         expose(name, F);
         return F;
@@ -167,13 +168,30 @@
         m: objectClass('WebGLSampler'), y: objectClass('WebGLSync'), x: objectClass('WebGLTransformFeedback')
     };
     Object.keys(CLASS).forEach(function (k) {
-        if (k !== 'l') Object.setPrototypeOf(CLASS[k].prototype, GLObject.prototype);
+        if (k !== 'l') { Object.setPrototypeOf(CLASS[k].prototype, GLObject.prototype); Object.setPrototypeOf(CLASS[k], GLObject); }
     });
+    /* (WebGLObject's label: any string, kept per object) */
+    var LABEL = new WeakMap();
+    (function () {
+        var g = function () { if (!(this instanceof GLObject)) throw new TypeError('Illegal invocation'); var v = LABEL.get(this); return v === undefined ? '' : v; };
+        var st2 = function (v) { if (!(this instanceof GLObject)) throw new TypeError('Illegal invocation'); LABEL.set(this, String(v)); };
+        Object.defineProperty(g, 'name', { value: 'get label' }); Object.defineProperty(st2, 'name', { value: 'set label' });
+        Object.defineProperty(GLObject.prototype, 'label', { get: g, set: st2, enumerable: true, configurable: true });
+    })();
     var ActiveInfo = objectClass('WebGLActiveInfo');
     var PrecisionFormat = objectClass('WebGLShaderPrecisionFormat');
+    /* (their attributes: getters on the prototype, the values kept per object) */
+    var FIELDS = new WeakMap();
+    [[ActiveInfo, ['size', 'type', 'name']], [PrecisionFormat, ['rangeMin', 'rangeMax', 'precision']]].forEach(function (p) {
+        p[1].forEach(function (k) {
+            var g = function () { var f = FIELDS.get(this); if (!f || !(this instanceof p[0])) throw new TypeError('Illegal invocation'); return f[k]; };
+            Object.defineProperty(g, 'name', { value: 'get ' + k });
+            Object.defineProperty(p[0].prototype, k, { get: g, enumerable: true, configurable: true });
+        });
+    });
     function make(F, props) {
         var o = Object.create(F.prototype);
-        for (var k in props) Object.defineProperty(o, k, { value: props[k], enumerable: true });
+        FIELDS.set(o, props);
         return o;
     }
 
@@ -940,7 +958,13 @@
     Object.defineProperty(B, 'canvas', { get: function () { return st(this).canvas; }, configurable: true });
     Object.defineProperty(B, 'drawingBufferWidth', { get: function () { return st(this).width; }, configurable: true });
     Object.defineProperty(B, 'drawingBufferHeight', { get: function () { return st(this).height; }, configurable: true });
-    define(B, 'drawingBufferColorSpace', 'srgb');
+    [['drawingBufferColorSpace', 'colorSpace'], ['unpackColorSpace', 'unpackColorSpace']].forEach(function (p) {
+        var g = function () { var s = st(this); return s[p[1]] || 'srgb'; };
+        var v = function (x) { var s = st(this); x = String(x); if (x !== 'srgb' && x !== 'display-p3') throw new TypeError("The provided value '" + x + "' is not a valid enum value of type PredefinedColorSpace."); s[p[1]] = x; };
+        Object.defineProperty(g, 'name', { value: 'get ' + p[0] }); Object.defineProperty(v, 'name', { value: 'set ' + p[0] });
+        Object.defineProperty(B, p[0], { get: g, set: v, configurable: true });
+    });
+    Object.defineProperty(B, 'drawingBufferFormat', { get: function () { st(this); return 0x8058; }, configurable: true });
     define(B, 'makeXRCompatible', function () { return Promise.reject(new Error('WebXR is not supported')); });
 
     /* ---- parameters ---- */
@@ -1222,14 +1246,52 @@
         global.setTimeout(function () { if (c.dispatchEvent) c.dispatchEvent(ev); }, 0);
     }
 
+    /* (WebIDL's shape: each context interface's members on its own prototype, enumerable, named and of the IDL's length;
+     * read-only prototypes) */
+    var IDL = {"WebGLRenderingContext":{"ops":{"getContextAttributes":0,"isContextLost":0,"getSupportedExtensions":0,"getExtension":1,"drawingBufferStorage":3,"activeTexture":1,"attachShader":2,"bindAttribLocation":3,"bindBuffer":2,"bindFramebuffer":2,"bindRenderbuffer":2,"bindTexture":2,"blendColor":4,"blendEquation":1,"blendEquationSeparate":2,"blendFunc":2,"blendFuncSeparate":4,"checkFramebufferStatus":1,"clear":1,"clearColor":4,"clearDepth":1,"clearStencil":1,"colorMask":4,"compileShader":1,"copyTexImage2D":8,"copyTexSubImage2D":8,"createBuffer":0,"createFramebuffer":0,"createProgram":0,"createRenderbuffer":0,"createShader":1,"createTexture":0,"cullFace":1,"deleteBuffer":1,"deleteFramebuffer":1,"deleteProgram":1,"deleteRenderbuffer":1,"deleteShader":1,"deleteTexture":1,"depthFunc":1,"depthMask":1,"depthRange":2,"detachShader":2,"disable":1,"disableVertexAttribArray":1,"drawArrays":3,"drawElements":4,"enable":1,"enableVertexAttribArray":1,"finish":0,"flush":0,"framebufferRenderbuffer":4,"framebufferTexture2D":5,"frontFace":1,"generateMipmap":1,"getActiveAttrib":2,"getActiveUniform":2,"getAttachedShaders":1,"getAttribLocation":2,"getBufferParameter":2,"getParameter":1,"getError":0,"getFramebufferAttachmentParameter":3,"getProgramParameter":2,"getProgramInfoLog":1,"getRenderbufferParameter":2,"getShaderParameter":2,"getShaderPrecisionFormat":2,"getShaderInfoLog":1,"getShaderSource":1,"getTexParameter":2,"getUniform":2,"getUniformLocation":2,"getVertexAttrib":2,"getVertexAttribOffset":2,"hint":2,"isBuffer":1,"isEnabled":1,"isFramebuffer":1,"isProgram":1,"isRenderbuffer":1,"isShader":1,"isTexture":1,"lineWidth":1,"linkProgram":1,"pixelStorei":2,"polygonOffset":2,"renderbufferStorage":4,"sampleCoverage":2,"scissor":4,"shaderSource":2,"stencilFunc":3,"stencilFuncSeparate":4,"stencilMask":1,"stencilMaskSeparate":2,"stencilOp":3,"stencilOpSeparate":4,"texParameterf":3,"texParameteri":3,"uniform1f":2,"uniform2f":3,"uniform3f":4,"uniform4f":5,"uniform1i":2,"uniform2i":3,"uniform3i":4,"uniform4i":5,"useProgram":1,"validateProgram":1,"vertexAttrib1f":2,"vertexAttrib2f":3,"vertexAttrib3f":4,"vertexAttrib4f":5,"vertexAttrib1fv":2,"vertexAttrib2fv":2,"vertexAttrib3fv":2,"vertexAttrib4fv":2,"vertexAttribPointer":6,"viewport":4,"bufferData":3,"bufferSubData":3,"compressedTexImage2D":7,"compressedTexSubImage2D":8,"readPixels":7,"texImage2D":6,"texSubImage2D":7,"uniform1fv":2,"uniform2fv":2,"uniform3fv":2,"uniform4fv":2,"uniform1iv":2,"uniform2iv":2,"uniform3iv":2,"uniform4iv":2,"uniformMatrix2fv":3,"uniformMatrix3fv":3,"uniformMatrix4fv":3},"attrs":["canvas","drawingBufferWidth","drawingBufferHeight","drawingBufferFormat","drawingBufferColorSpace=","unpackColorSpace="]},"WebGL2RenderingContext":{"ops":{"getContextAttributes":0,"isContextLost":0,"getSupportedExtensions":0,"getExtension":1,"drawingBufferStorage":3,"activeTexture":1,"attachShader":2,"bindAttribLocation":3,"bindBuffer":2,"bindFramebuffer":2,"bindRenderbuffer":2,"bindTexture":2,"blendColor":4,"blendEquation":1,"blendEquationSeparate":2,"blendFunc":2,"blendFuncSeparate":4,"checkFramebufferStatus":1,"clear":1,"clearColor":4,"clearDepth":1,"clearStencil":1,"colorMask":4,"compileShader":1,"copyTexImage2D":8,"copyTexSubImage2D":8,"createBuffer":0,"createFramebuffer":0,"createProgram":0,"createRenderbuffer":0,"createShader":1,"createTexture":0,"cullFace":1,"deleteBuffer":1,"deleteFramebuffer":1,"deleteProgram":1,"deleteRenderbuffer":1,"deleteShader":1,"deleteTexture":1,"depthFunc":1,"depthMask":1,"depthRange":2,"detachShader":2,"disable":1,"disableVertexAttribArray":1,"drawArrays":3,"drawElements":4,"enable":1,"enableVertexAttribArray":1,"finish":0,"flush":0,"framebufferRenderbuffer":4,"framebufferTexture2D":5,"frontFace":1,"generateMipmap":1,"getActiveAttrib":2,"getActiveUniform":2,"getAttachedShaders":1,"getAttribLocation":2,"getBufferParameter":2,"getParameter":1,"getError":0,"getFramebufferAttachmentParameter":3,"getProgramParameter":2,"getProgramInfoLog":1,"getRenderbufferParameter":2,"getShaderParameter":2,"getShaderPrecisionFormat":2,"getShaderInfoLog":1,"getShaderSource":1,"getTexParameter":2,"getUniform":2,"getUniformLocation":2,"getVertexAttrib":2,"getVertexAttribOffset":2,"hint":2,"isBuffer":1,"isEnabled":1,"isFramebuffer":1,"isProgram":1,"isRenderbuffer":1,"isShader":1,"isTexture":1,"lineWidth":1,"linkProgram":1,"pixelStorei":2,"polygonOffset":2,"renderbufferStorage":4,"sampleCoverage":2,"scissor":4,"shaderSource":2,"stencilFunc":3,"stencilFuncSeparate":4,"stencilMask":1,"stencilMaskSeparate":2,"stencilOp":3,"stencilOpSeparate":4,"texParameterf":3,"texParameteri":3,"uniform1f":2,"uniform2f":3,"uniform3f":4,"uniform4f":5,"uniform1i":2,"uniform2i":3,"uniform3i":4,"uniform4i":5,"useProgram":1,"validateProgram":1,"vertexAttrib1f":2,"vertexAttrib2f":3,"vertexAttrib3f":4,"vertexAttrib4f":5,"vertexAttrib1fv":2,"vertexAttrib2fv":2,"vertexAttrib3fv":2,"vertexAttrib4fv":2,"vertexAttribPointer":6,"viewport":4,"copyBufferSubData":5,"getBufferSubData":3,"blitFramebuffer":10,"framebufferTextureLayer":5,"invalidateFramebuffer":2,"invalidateSubFramebuffer":6,"readBuffer":1,"getInternalformatParameter":3,"renderbufferStorageMultisample":5,"texStorage2D":5,"texStorage3D":6,"texImage3D":10,"texSubImage3D":11,"copyTexSubImage3D":9,"compressedTexImage3D":8,"compressedTexSubImage3D":10,"getFragDataLocation":2,"uniform1ui":2,"uniform2ui":3,"uniform3ui":4,"uniform4ui":5,"uniform1uiv":2,"uniform2uiv":2,"uniform3uiv":2,"uniform4uiv":2,"uniformMatrix3x2fv":3,"uniformMatrix4x2fv":3,"uniformMatrix2x3fv":3,"uniformMatrix4x3fv":3,"uniformMatrix2x4fv":3,"uniformMatrix3x4fv":3,"vertexAttribI4i":5,"vertexAttribI4iv":2,"vertexAttribI4ui":5,"vertexAttribI4uiv":2,"vertexAttribIPointer":5,"vertexAttribDivisor":2,"drawArraysInstanced":4,"drawElementsInstanced":5,"drawRangeElements":6,"drawBuffers":1,"clearBufferfv":3,"clearBufferiv":3,"clearBufferuiv":3,"clearBufferfi":4,"createQuery":0,"deleteQuery":1,"isQuery":1,"beginQuery":2,"endQuery":1,"getQuery":2,"getQueryParameter":2,"createSampler":0,"deleteSampler":1,"isSampler":1,"bindSampler":2,"samplerParameteri":3,"samplerParameterf":3,"getSamplerParameter":2,"fenceSync":2,"isSync":1,"deleteSync":1,"clientWaitSync":3,"waitSync":3,"getSyncParameter":2,"createTransformFeedback":0,"deleteTransformFeedback":1,"isTransformFeedback":1,"bindTransformFeedback":2,"beginTransformFeedback":1,"endTransformFeedback":0,"transformFeedbackVaryings":3,"getTransformFeedbackVarying":2,"pauseTransformFeedback":0,"resumeTransformFeedback":0,"bindBufferBase":3,"bindBufferRange":5,"getIndexedParameter":2,"getUniformIndices":2,"getActiveUniforms":3,"getUniformBlockIndex":2,"getActiveUniformBlockParameter":3,"getActiveUniformBlockName":2,"uniformBlockBinding":3,"createVertexArray":0,"deleteVertexArray":1,"isVertexArray":1,"bindVertexArray":1,"bufferData":3,"bufferSubData":3,"texImage2D":6,"texSubImage2D":7,"compressedTexImage2D":7,"compressedTexSubImage2D":8,"uniform1fv":2,"uniform2fv":2,"uniform3fv":2,"uniform4fv":2,"uniform1iv":2,"uniform2iv":2,"uniform3iv":2,"uniform4iv":2,"uniformMatrix2fv":3,"uniformMatrix3fv":3,"uniformMatrix4fv":3,"readPixels":7},"attrs":["canvas","drawingBufferWidth","drawingBufferHeight","drawingBufferFormat","drawingBufferColorSpace=","unpackColorSpace="]}};
+    [[WebGLRenderingContext, P1], [WebGL2RenderingContext, P2]].forEach(function (cp) {
+        var I = IDL[cp[0].name], P = cp[1], from = [P2, B];
+        Object.keys(I.ops).forEach(function (n) {
+            var f = P[n];
+            if (typeof f !== 'function') return;
+            if (f.name !== n) Object.defineProperty(f, 'name', { value: n, configurable: true });
+            if (f.length !== I.ops[n]) Object.defineProperty(f, 'length', { value: I.ops[n], configurable: true });
+            Object.defineProperty(P, n, { value: f, writable: true, enumerable: true, configurable: true });
+        });
+        I.attrs.forEach(function (a) {
+            var n = a.replace('=', '');
+            for (var o = P; o && o !== Object.prototype; o = Object.getPrototypeOf(o)) {
+                var d = Object.getOwnPropertyDescriptor(o, n);
+                if (!d || !d.get) continue;
+                if (d.get.name !== 'get ' + n) Object.defineProperty(d.get, 'name', { value: 'get ' + n, configurable: true });
+                if (d.set && d.set.name !== 'set ' + n) Object.defineProperty(d.set, 'name', { value: 'set ' + n, configurable: true });
+                Object.defineProperty(P, n, { get: d.get, set: d.set, enumerable: true, configurable: true });
+                break;
+            }
+        });
+        /* (the rest of B: constants and what isn't IDL) */
+        Object.getOwnPropertyNames(B).forEach(function (n) {
+            if (!Object.prototype.hasOwnProperty.call(P, n)) Object.defineProperty(P, n, Object.getOwnPropertyDescriptor(B, n));
+        });
+        Object.setPrototypeOf(P, Object.prototype);
+        Object.defineProperty(cp[0], 'prototype', { writable: false });
+    });
     expose('WebGLRenderingContext', WebGLRenderingContext);
     expose('WebGL2RenderingContext', WebGL2RenderingContext);
     if (!global.WebGLContextEvent && global.Event) {
-        var WCE = function WebGLContextEvent(type, init) {
-            var e = new global.Event(type, init);
-            Object.defineProperty(e, 'statusMessage', { value: init && init.statusMessage || '', enumerable: true });
-            return e;
+        var MSG = new WeakMap();
+        var WCE = class WebGLContextEvent extends global.Event {
+            constructor(type, init) {
+                if (arguments.length < 1) throw new TypeError("Failed to construct 'WebGLContextEvent': 1 argument required, but only 0 present.");
+                if (init !== undefined && init !== null && typeof init !== 'object' && typeof init !== 'function') throw new TypeError("Failed to construct 'WebGLContextEvent': The provided value is not of type 'WebGLContextEventInit'.");
+                super(type, init);
+                MSG.set(this, init && init.statusMessage !== undefined ? String(init.statusMessage) : '');
+            }
+            get statusMessage() { if (!MSG.has(this)) throw new TypeError('Illegal invocation'); return MSG.get(this); }
         };
+        Object.defineProperty(WCE, 'length', { value: 1 });
+        Object.defineProperty(WCE.prototype, 'statusMessage', Object.assign(Object.getOwnPropertyDescriptor(WCE.prototype, 'statusMessage'), { enumerable: true }));
+        Object.defineProperty(WCE.prototype, Symbol.toStringTag, { value: 'WebGLContextEvent', configurable: true });
         expose('WebGLContextEvent', WCE);
     }
 

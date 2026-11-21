@@ -17,6 +17,7 @@ typedef struct TlsLoopback {
     int (*recv)(int id, unsigned char *buf, size_t len, unsigned timeout_ms);
     bool (*readable)(int id);                                   /* bytes or the end are waiting */
     void (*close)(int id);
+    bool (*wait)(int id, unsigned timeout_ms);                  /* until readable or timeout_ms: whether it is */
 } TlsLoopback;
 
 /* Route loopback hosts (tls_loopback_host) through lb, from now on; NULL

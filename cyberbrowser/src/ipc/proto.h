@@ -166,7 +166,13 @@ enum {
     NT_PART,            /* u32 id, u32 url length, url (where it came from, after redirects) + bytes: a
                          * navigation's body as it arrives, decoded, before its NT_RESPONSE (which
                          * still has it whole) */
+    TN_WS_OPEN,         /* u32 id + url, protocols (comma-separated), origin (each NUL-terminated): a WebSocket */
+    TN_WS_SEND,         /* u32 id, u32 opcode (1 text, 2 binary) + the bytes */
+    TN_WS_CLOSE,        /* u32 id, i32 code (-1: none) + the reason's bytes */
+    NT_WS_EVENT,        /* u32 id, u32 kind (NET_WS_*), i32 code, u32 clean + bytes (open: protocol NUL extensions; a message's;
+                         * close: the reason) */
 };
+enum { NET_WS_OPEN = 1, NET_WS_TEXT = 2, NET_WS_BINARY = 3, NET_WS_CLOSE = 4, NET_WS_ERROR = 5 };
 
 typedef struct NetRequest {
     uint32_t id;

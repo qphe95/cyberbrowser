@@ -4,7 +4,7 @@
  * (browser/form_controls.js); <canvas> and its 2D context
  * (browser/canvas_api.js), then its WebGL and WebGPU contexts
  * (browser/webgpu_api.c); XPath (browser/xpath.js); execCommand
- * (browser/editing.js); WebAssembly (browser/wasm.js, made from browser/wasm/). */
+ * (browser/editing.js); Streams (browser/streams.js); WebAssembly (browser/wasm.js, made from browser/wasm/). */
 #include <string.h>
 #include <quickjs.h>
 #include <quickjs_gc_unified.h>
@@ -60,9 +60,87 @@ static const char *editing_js =
 #include "editing_js.inc"
 ;
 
+static const char *streams_js =
+#include "streams_js.inc"
+;
+
 static const char *wasm_js =
 #include "wasm_js.inc"
 ;
+
+static const char *webcrypto_js =
+#include "webcrypto_js.inc"
+;
+static const char *csp_js =
+#include "csp_js.inc"
+;
+static const char *fetch_js =
+#include "fetch_js.inc"
+;
+static const char *svg_dom_js =
+#include "svg_dom_js.inc"
+;
+static const char *idl_fixups_js =
+#include "idl_fixups_js.inc"
+;
+static const char *websocketstream_js =
+#include "websocketstream_js.inc"
+;
+static const char *compression_js =
+#include "compression_js.inc"
+;
+static const char *indexeddb_js =
+#include "indexeddb_js.inc"
+;
+static const char *sanitizer_js =
+#include "sanitizer_js.inc"
+;
+static const char *webcodecs_js =
+#include "webcodecs_js.inc"
+;
+static const char *webaudio_js =
+#include "webaudio_js.inc"
+;
+static const char *webrtc_js =
+#include "webrtc_js.inc"
+;
+static const char *idl_apis3_js =
+#include "idl_apis3_js.inc"
+;
+static const char *idl_apis2_js =
+#include "idl_apis2_js.inc"
+;
+static const char *idl_apis_js =
+#include "idl_apis_js.inc"
+;
+static const char *weblocks_js =
+#include "weblocks_js.inc"
+;
+static const char *cache_storage_js =
+#include "cache_storage_js.inc"
+;
+static const char *sw_js =
+#include "sw_js.inc"
+;
+static const char *cookie_store_js =
+#include "cookie_store_js.inc"
+;
+static const char *permissions_policy_js =
+#include "permissions_policy_js.inc"
+;
+static const char *trusted_types_js =
+#include "trusted_types_js.inc"
+;
+static const char *fs_js =
+#include "fs_js.inc"
+;
+static const char *webnn_js =
+#include "webnn_js.inc"
+;
+static const char *urlpattern_js =
+#include "urlpattern_js.inc"
+;
+void webcrypto_install(JSContextHandle ctx, GCValue global);   /* (browser/webcrypto.c) */
 
 static void platform_api_report(JSContextHandle ctx, const char *name)
 {
@@ -79,7 +157,7 @@ static void platform_api_report(JSContextHandle ctx, const char *name)
  * page_engine_reset) rather than parsed again. */
 GCValue builtin_eval(JSContextHandle ctx, const char *src, const char *name)
 {
-    static struct { const char *src; uint8_t *bc; size_t len; } cache[16];
+    static struct { const char *src; uint8_t *bc; size_t len; } cache[48];
     static int n;
     size_t slen = strlen(src);
     for (int i = 0; i < n; i++) {
@@ -112,13 +190,335 @@ static void platform_api_run(JSContextHandle ctx, const char *src, const char *n
 {
     GCValue fn = builtin_eval(ctx, src, name);
     if (JS_IsException(fn)) { platform_api_report(ctx, name); return; }
+    if (!JS_IsFunction(ctx, fn)) return;    /* (a bundle that runs itself: nothing to call) */
     GCValue args[2] = { global, window };
     if (JS_IsException(JS_Call(ctx, fn, JS_UNDEFINED, 2, args))) platform_api_report(ctx, name);
 }
 
+/* (eval and new Function under a Content Security Policy: csp.js __cyberCspEval, which throws the EvalError) */
+extern int (*js_host_can_compile)(JSContextHandle ctx, GCValue source);
+extern int js_host_compile_trusted, js_host_compile_function;
+static int csp_can_compile(JSContextHandle ctx, GCValue source)
+{
+    GCValue g = JS_GetGlobalObject(ctx);
+    GCValue fn = JS_GetPropertyStr(ctx, g, "__cyberCspEval");
+    if (!JS_IsFunction(ctx, fn)) return 1;
+    GCValue args[3] = { source, JS_NewBool(ctx, js_host_compile_trusted), JS_NewBool(ctx, js_host_compile_function) };
+    js_host_compile_function = 0;
+    GCValue r = JS_Call(ctx, fn, g, 3, args);
+    return JS_IsException(r) ? 0 : 1;
+}
+
+/* (eval of a TrustedScript: its text, trusted_types.js) */
+extern GCValue (*js_host_code_like)(JSContextHandle ctx, GCValue obj);
+static GCValue tt_code_like(JSContextHandle ctx, GCValue obj)
+{
+    GCValue tt = JS_GetPropertyStr(ctx, JS_GetGlobalObject(ctx), "__cyberTrustedTypes");
+    GCValue ty = JS_IsObject(tt) ? JS_GetPropertyStr(ctx, tt, "typeOf") : JS_UNDEFINED;
+    if (!JS_IsFunction(ctx, ty)) return JS_UNDEFINED;
+    GCValue t = JS_Call(ctx, ty, tt, 1, &obj);
+    if (JS_IsException(t)) { JS_GetException(ctx); return JS_UNDEFINED; }
+    const char *ts = JS_IsString(t) ? JS_ToCString(ctx, t) : NULL;
+    bool script = ts && !strcmp(ts, "TrustedScript");
+    if (ts) JS_FreeCString(ctx, ts);
+    if (!script) return JS_UNDEFINED;
+    GCValue vf = JS_GetPropertyStr(ctx, tt, "valueOf");
+    GCValue v = JS_IsFunction(ctx, vf) ? JS_Call(ctx, vf, tt, 1, &obj) : JS_UNDEFINED;
+    if (JS_IsException(v)) { JS_GetException(ctx); return JS_UNDEFINED; }
+    return v;
+}
+
+/* (what the realms of this heap share: the origin private file systems, fs.js; gone with the heap) */
+static GCValue g_shared_store;
+static bool g_shared_made;
+void platform_api_reset_shared(void) { g_shared_made = false; }
+/* (the engine snapshot's: the store its realms hold, back with it on a restore, page_engine.c) */
+GCValue platform_api_shared_get(void) { return g_shared_made ? g_shared_store : JS_UNDEFINED; }
+void platform_api_shared_set(GCValue v) { if (GC_IS_REFERENCE(v)) { g_shared_store = v; g_shared_made = true; } }
+int g_idl_worker_shared;     /* (worker_api.c: the worker realm being made is a shared worker's) */
+int g_idl_worker_insecure;   /* (and its script's URL no secure context's) */
+static void platform_shared_install(JSContextHandle ctx, GCValue global) {
+    extern bool g_idl_worker_realm;
+    if (!g_shared_made) {
+        g_shared_store = JS_NewObject(ctx);
+        if (GC_IS_REFERENCE(g_shared_store) && GC_VALUE_GET_HANDLE(g_shared_store) != GC_HANDLE_NULL) gc_add_root(GC_VALUE_GET_HANDLE(g_shared_store));
+        g_shared_made = true;
+    }
+    JS_DefinePropertyValueStr(ctx, global, "__cyberShared", g_shared_store, JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, global, "__cyberRealmKind", JS_NewInt32(ctx, !g_idl_worker_realm ? 0 : g_idl_worker_shared == 2 ? 3 : g_idl_worker_shared ? 2 : 1), JS_PROP_CONFIGURABLE);
+    if (g_idl_worker_realm && g_idl_worker_insecure) JS_DefinePropertyValueStr(ctx, global, "__cyberWorkerInsecure", JS_TRUE, JS_PROP_CONFIGURABLE);
+}
+
+/* ---- lazily installed parts: each a script of interfaces a page seldom uses (WebNN, Web Audio, the IDL bundles).
+ * A window gets accessors for their names; the first touch of one runs its script, which puts the real interfaces
+ * in their place.  (A cold process otherwise parses and runs them all for every realm: ~2% of a YouTube load.)
+ * "nav:x" is navigator.x (on Navigator.prototype); "-x" a stand-in deleted. ---- */
+typedef struct { const char **src; const char *label; const char *names; } LazyPart;
+static const char *webnn_names_ = "ML MLContext MLGraph MLGraphBuilder MLOperand MLTensor nav:ml";
+static const char *idl_apis_names_ =
+#include "idl_apis_names.inc"
+;
+static const char *idl_apis2_names_ =
+#include "idl_apis2_names.inc"
+;
+static const char *idl_apis3_names_ =
+#include "idl_apis3_names.inc"
+;
+static const char *webaudio_names_ =
+#include "webaudio_names.inc"
+;
+static const char *webrtc_names_ =
+#include "webrtc_names.inc"
+;
+static const LazyPart g_lazy[] = {
+    { &webnn_js, "<webnn>", NULL }, { &idl_apis_js, "<idl_apis>", NULL }, { &idl_apis2_js, "<idl_apis2>", NULL },
+    { &idl_apis3_js, "<idl_apis3>", NULL }, { &webaudio_js, "<webaudio>", NULL },
+    { &webrtc_js, "<webrtc>", NULL },
+};
+static const char *lazy_names(int b) {
+    switch (b) { case 0: return webnn_names_; case 1: return idl_apis_names_; case 2: return idl_apis2_names_; case 3: return idl_apis3_names_; case 4: return webaudio_names_; default: return webrtc_names_; }
+}
+/* (the k-th name of a list, into buf) */
+static bool lazy_nth(const char *list, int k, char *buf, size_t cap) {
+    const char *p = list;
+    for (int i = 0; *p; i++) {
+        while (*p == ' ') p++;
+        const char *e = p;
+        while (*e && *e != ' ') e++;
+        if (i == k) { size_t n = (size_t)(e - p); if (n >= cap) n = cap - 1; memcpy(buf, p, n); buf[n] = 0; return n > 0; }
+        p = e;
+    }
+    return false;
+}
+static GCValue lazy_nav_proto(JSContextHandle ctx, GCValue g) {
+    GCValue nav = JS_GetPropertyStr(ctx, g, "navigator");
+    return JS_IsObject(nav) ? JS_GetPrototype(ctx, nav) : JS_UNDEFINED;
+}
+static void lazy_run(JSContextHandle ctx, int b) {
+    GCValue g = JS_GetGlobalObject(ctx);
+    GCValue done = JS_GetPropertyStr(ctx, g, "__cyberLazyDone");
+    int32_t mask = 0;
+    if (JS_IsNumber(done)) JS_ToInt32(ctx, &mask, done);
+    if (mask & (1 << b)) return;
+    JS_DefinePropertyValueStr(ctx, g, "__cyberLazyDone", JS_NewInt32(ctx, mask | (1 << b)), JS_PROP_CONFIGURABLE | JS_PROP_WRITABLE);
+    /* (the accessors go, then the script defines what they stood for) */
+    char nm[96];
+    const char *list = lazy_names(b);
+    GCValue np = lazy_nav_proto(ctx, g);
+    for (int k = 0; lazy_nth(list, k, nm, sizeof nm); k++) {
+        if (nm[0] == '-') continue;
+        bool nav = !strncmp(nm, "nav:", 4);
+        GCValue obj = nav ? np : g;
+        if (!JS_IsObject(obj)) continue;
+        JSAtom a = JS_NewAtom(ctx, nav ? nm + 4 : nm);
+        JS_DeleteProperty(ctx, obj, a, 0);
+        JS_FreeAtom(ctx, a);
+    }
+    if (getenv("CYBER_LAZY_LOG")) fprintf(stderr, "[lazy] %s\n", g_lazy[b].label);
+    platform_api_run(ctx, *g_lazy[b].src, g_lazy[b].label, g, g);
+}
+static GCValue lazy_get(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv, int magic) {
+    (void)this_val; (void)argc; (void)argv;
+    int b = magic >> 12, k = magic & 4095;
+    char nm[96];
+    if (!lazy_nth(lazy_names(b), k, nm, sizeof nm)) return JS_UNDEFINED;
+    if (getenv("CYBER_LAZY_LOG")) fprintf(stderr, "[lazy] get %s\n", nm);
+    lazy_run(ctx, b);
+    GCValue g = JS_GetGlobalObject(ctx);
+    if (!strncmp(nm, "nav:", 4)) { GCValue nav = JS_GetPropertyStr(ctx, g, "navigator"); return JS_IsObject(nav) ? JS_GetPropertyStr(ctx, nav, nm + 4) : JS_UNDEFINED; }
+    return JS_GetPropertyStr(ctx, g, nm);
+}
+static GCValue lazy_set(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv, int magic) {
+    (void)this_val;
+    int b = magic >> 12, k = magic & 4095;
+    char nm[96];
+    if (!lazy_nth(lazy_names(b), k, nm, sizeof nm) || !strncmp(nm, "nav:", 4)) return JS_UNDEFINED;
+    lazy_run(ctx, b);
+    GCValue g = JS_GetGlobalObject(ctx);
+    JS_DefinePropertyValueStr(ctx, g, nm, argc > 0 ? argv[0] : JS_UNDEFINED, JS_PROP_CONFIGURABLE | JS_PROP_WRITABLE);
+    return JS_UNDEFINED;
+}
+static void lazy_install(JSContextHandle ctx, GCValue global, int b) {
+    char nm[96];
+    const char *list = lazy_names(b);
+    GCValue np = lazy_nav_proto(ctx, global);
+    for (int k = 0; lazy_nth(list, k, nm, sizeof nm); k++) {
+        bool del = nm[0] == '-', nav = !strncmp(nm, "nav:", 4);
+        const char *n = del ? nm + 1 : nav ? nm + 4 : nm;
+        GCValue obj = nav ? np : global;
+        if (!JS_IsObject(obj)) continue;
+        JSAtom a = JS_NewAtom(ctx, n);
+        JS_DeleteProperty(ctx, obj, a, 0);
+        if (nav) {
+            GCValue nv = JS_GetPropertyStr(ctx, global, "navigator");
+            if (JS_IsObject(nv)) JS_DeleteProperty(ctx, nv, a, 0);
+        }
+        if (!del) {
+            GCValue get = JS_NewCFunctionMagic(ctx, lazy_get, n, 0, JS_CFUNC_generic_magic, (b << 12) | k);
+            GCValue set = nav ? JS_UNDEFINED : JS_NewCFunctionMagic(ctx, lazy_set, n, 1, JS_CFUNC_generic_magic, (b << 12) | k);
+            JS_DefinePropertyGetSet(ctx, obj, a, get, set, JS_PROP_CONFIGURABLE | (nav ? JS_PROP_ENUMERABLE : 0));
+        }
+        JS_FreeAtom(ctx, a);
+    }
+}
+/* __cyberLazyAll(): every lazy part run now (an insecure document: its [SecureContext] names to go, platform_api.js) */
+static GCValue js_lazy_all(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    (void)this_val; (void)argc; (void)argv;
+    for (int b = 0; b < (int)(sizeof g_lazy / sizeof g_lazy[0]); b++) lazy_run(ctx, b);
+    return JS_UNDEFINED;
+}
+static void lazy_part(JSContextHandle ctx, GCValue global, GCValue window, int b) {
+    extern bool g_idl_worker_realm;
+    /* (a worker's: at once, its navigator not made yet) */
+    if (g_idl_worker_realm || getenv("CYBER_EAGER_APIS")) platform_api_run(ctx, *g_lazy[b].src, g_lazy[b].label, global, window);
+    else {
+        lazy_install(ctx, global, b);
+        if (!b) JS_DefinePropertyValueStr(ctx, global, "__cyberLazyAll", JS_NewCFunction(ctx, js_lazy_all, "__cyberLazyAll", 0), JS_PROP_CONFIGURABLE);
+    }
+}
+
+/* ---- WebSockets through the network process (http_ws_remote): natives for platform_api.js's WebSocket ---- */
+#include "http_download.h"
+/* __cyberWsOpen(url, protocols, origin): an id, 0 when there is no network process to ask */
+static GCValue js_ws_open(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    (void)this_val;
+    const HttpWsRemote *ws = http_ws_remote();
+    if (!ws || argc < 3) return JS_NewInt32(ctx, 0);
+    const char *u = JS_ToCString(ctx, argv[0]), *p = JS_ToCString(ctx, argv[1]), *o = JS_ToCString(ctx, argv[2]);
+    uint32_t id = u && p && o ? ws->open(u, p, o) : 0;
+    if (id) http_ws_live_add(1);
+    if (u) JS_FreeCString(ctx, u);
+    if (p) JS_FreeCString(ctx, p);
+    if (o) JS_FreeCString(ctx, o);
+    return JS_NewUint32(ctx, id);
+}
+/* __cyberWsSend(id, opcode, data): data a string (UTF-8) or bytes */
+static GCValue js_ws_send(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    (void)this_val;
+    const HttpWsRemote *ws = http_ws_remote();
+    if (!ws || argc < 3) return JS_UNDEFINED;
+    uint32_t id = 0; int32_t op = 1;
+    http_ws_touch();
+    JS_ToUint32(ctx, &id, argv[0]); JS_ToInt32(ctx, &op, argv[1]);
+    if (JS_IsString(argv[2])) {
+        size_t n = 0;
+        const char *s = JS_ToCStringLen(ctx, &n, argv[2]);
+        if (s) { ws->send(id, op, s, n); JS_FreeCString(ctx, s); }
+        return JS_UNDEFINED;
+    }
+    size_t n = 0;
+    const uint8_t *b = JS_GetArrayBuffer(ctx, &n, argv[2]);
+    if (!b) {
+        JS_GetException(ctx);
+        size_t off = 0, l = 0, el = 0;
+        GCValue ab = JS_GetTypedArrayBuffer(ctx, argv[2], &off, &l, &el);
+        if (JS_IsException(ab)) { JS_GetException(ctx); return JS_UNDEFINED; }
+        size_t all = 0;
+        const uint8_t *p = JS_GetArrayBuffer(ctx, &all, ab);
+        if (p && off + l <= all) { b = p + off; n = l; }
+    }
+    if (b || !n) ws->send(id, op, b ? b : (const uint8_t *)"", n);
+    return JS_UNDEFINED;
+}
+/* __cyberWsClose(id, code (-1: none), reason) */
+static GCValue js_ws_close(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    (void)this_val;
+    const HttpWsRemote *ws = http_ws_remote();
+    if (!ws || argc < 3) return JS_UNDEFINED;
+    uint32_t id = 0; int32_t code = -1;
+    JS_ToUint32(ctx, &id, argv[0]); JS_ToInt32(ctx, &code, argv[1]);
+    size_t n = 0;
+    const char *r = JS_ToCStringLen(ctx, &n, argv[2]);
+    ws->close(id, code, r ? r : "", r ? n : 0);
+    if (r) JS_FreeCString(ctx, r);
+    return JS_UNDEFINED;
+}
+/* __cyberWsPoll(id): its events so far, [kind, code, clean, payload, ...]: open [protocol, extensions], text a string,
+ * binary an ArrayBuffer, close and error the reason */
+static GCValue js_ws_poll(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    (void)this_val;
+    const HttpWsRemote *ws = http_ws_remote();
+    GCValue out = JS_NewArray(ctx);
+    if (!ws || argc < 1) return out;
+    uint32_t id = 0;
+    JS_ToUint32(ctx, &id, argv[0]);
+    int kind, code, clean;
+    uint8_t *data;
+    size_t n;
+    uint32_t k = 0;
+    while (k < 4000 && ws->poll(id, &kind, &code, &clean, &data, &n)) {
+        GCValue payload;
+        if (kind == 1) {
+            payload = JS_NewArray(ctx);
+            size_t pl = strnlen((const char *)data, n);
+            JS_SetPropertyUint32(ctx, payload, 0, JS_NewStringLen(ctx, (const char *)data, pl));
+            JS_SetPropertyUint32(ctx, payload, 1, pl < n ? JS_NewStringLen(ctx, (const char *)data + pl + 1, n - pl - 1) : JS_NewString(ctx, ""));
+        } else if (kind == 3) payload = JS_NewArrayBufferCopy(ctx, data, n);
+        else payload = JS_NewStringLen(ctx, (const char *)data, n);
+        free(data);
+        JS_SetPropertyUint32(ctx, out, k++, JS_NewInt32(ctx, kind));
+        JS_SetPropertyUint32(ctx, out, k++, JS_NewInt32(ctx, code));
+        JS_SetPropertyUint32(ctx, out, k++, JS_NewBool(ctx, clean));
+        JS_SetPropertyUint32(ctx, out, k++, payload);
+    }
+    return out;
+}
+/* __cyberNoteUIR(origin): a document of that origin has upgrade-insecure-requests (csp.js) */
+static GCValue js_note_uir(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    (void)this_val;
+    const char *o = argc > 0 ? JS_ToCString(ctx, argv[0]) : NULL;
+    if (o) { http_note_uir_origin(o); JS_FreeCString(ctx, o); }
+    return JS_UNDEFINED;
+}
+/* __cyberWsDone(): a socket closed (its close event delivered): no longer pending */
+static GCValue js_ws_done(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    (void)this_val; (void)argc; (void)argv;
+    if (http_ws_live() > 0) http_ws_live_add(-1);
+    return JS_UNDEFINED;
+}
+/* __cyberCookieList(url): the cookies script at url sees, each field of each (http_download.c "cyber-detail:"), for
+ * cookie_store.js; __cyberCookieWrite(url, line): a cookie line from script, as document.cookie writes one */
+static GCValue js_cookie_list(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    (void)this_val;
+    const char *u = argc > 0 ? JS_ToCString(ctx, argv[0]) : NULL;
+    if (!u) return JS_NewString(ctx, "");
+    size_t ul = strlen(u);
+    char *d = (char *)malloc(ul + 14);
+    const char *s = NULL;
+    if (d) { memcpy(d, "cyber-detail:", 13); memcpy(d + 13, u, ul + 1); s = platform_http_get_cookies_for_document(d); free(d); }
+    JS_FreeCString(ctx, u);
+    return JS_NewString(ctx, s ? s : "");
+}
+static GCValue js_cookie_write(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    (void)this_val;
+    if (argc < 2) return JS_UNDEFINED;
+    const char *u = JS_ToCString(ctx, argv[0]);
+    const char *l = JS_ToCString(ctx, argv[1]);
+    if (u && l) platform_http_set_cookie_for_document(u, l);
+    if (u) JS_FreeCString(ctx, u);
+    if (l) JS_FreeCString(ctx, l);
+    return JS_UNDEFINED;
+}
+static void ws_natives_install(JSContextHandle ctx, GCValue global) {
+    JS_DefinePropertyValueStr(ctx, global, "__cyberCookieList", JS_NewCFunction(ctx, js_cookie_list, "__cyberCookieList", 1), JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, global, "__cyberCookieWrite", JS_NewCFunction(ctx, js_cookie_write, "__cyberCookieWrite", 2), JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, global, "__cyberWsDone", JS_NewCFunction(ctx, js_ws_done, "__cyberWsDone", 0), JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, global, "__cyberNoteUIR", JS_NewCFunction(ctx, js_note_uir, "__cyberNoteUIR", 1), JS_PROP_CONFIGURABLE);
+    /* (installed always: the network process may be set up after this realm; each asks for it when called) */
+    JS_DefinePropertyValueStr(ctx, global, "__cyberWsOpen", JS_NewCFunction(ctx, js_ws_open, "__cyberWsOpen", 3), JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, global, "__cyberWsSend", JS_NewCFunction(ctx, js_ws_send, "__cyberWsSend", 3), JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, global, "__cyberWsClose", JS_NewCFunction(ctx, js_ws_close, "__cyberWsClose", 3), JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, global, "__cyberWsPoll", JS_NewCFunction(ctx, js_ws_poll, "__cyberWsPoll", 1), JS_PROP_CONFIGURABLE);
+}
+
 void platform_api_install(JSContextHandle ctx, GCValue global, GCValue window)
 {
+    ws_natives_install(ctx, global);
+    platform_shared_install(ctx, global);
+    js_host_can_compile = csp_can_compile;
+    js_host_code_like = tt_code_like;
     platform_api_run(ctx, platform_api_js, "<platform_api>", global, window);
+    platform_api_run(ctx, streams_js, "<streams>", global, window);
     live_list_install(ctx, global);
     dom_string_map_install(ctx, global);
     traversal_install(ctx, global);
@@ -129,9 +529,19 @@ void platform_api_install(JSContextHandle ctx, GCValue global, GCValue window)
     platform_api_run(ctx, form_controls_js, "<form_controls>", global, window);
     platform_api_run(ctx, editing_js, "<editing>", global, window);
     platform_api_run(ctx, wasm_js, "<wasm>", global, window);
+    webcrypto_install(ctx, global);
+    platform_api_run(ctx, csp_js, "<csp>", global, window);   /* (before webcrypto.js takes __cyberWC: its digests) */
+    platform_api_run(ctx, webcrypto_js, "<webcrypto>", global, window);
+    platform_api_run(ctx, fetch_js, "<fetch>", global, window);
+    platform_api_run(ctx, urlpattern_js, "<urlpattern>", global, window);
+    platform_api_run(ctx, sanitizer_js, "<sanitizer>", global, window);
+    platform_api_run(ctx, indexeddb_js, "<indexeddb>", global, window);
+    platform_api_run(ctx, compression_js, "<compression>", global, window);
+    platform_api_run(ctx, websocketstream_js, "<websocketstream>", global, window);
     platform_api_run(ctx, cssom_js, "<cssom>", global, window);
     platform_api_run(ctx, geometry_js, "<geometry>", global, window);
     platform_api_run(ctx, typed_om_js, "<typed_om>", global, window);
+    platform_api_run(ctx, svg_dom_js, "<svg_dom>", global, window);
     anim_api_install(ctx, global);
     platform_api_run(ctx, web_animations_js, "<web_animations>", global, window);
     platform_api_run(ctx, canvas_api_js, "<canvas_api>", global, window);
@@ -139,10 +549,25 @@ void platform_api_install(JSContextHandle ctx, GCValue global, GCValue window)
     platform_api_run(ctx, reflect_js, "<reflect>", global, window);
     platform_api_run(ctx, xpath_js, "<xpath>", global, window);
     platform_api_run(ctx, xslt_js, "<xslt>", global, window);
+    platform_api_run(ctx, webcodecs_js, "<webcodecs>", global, window);
+    lazy_part(ctx, global, window, 0);
+    platform_api_run(ctx, fs_js, "<fs>", global, window);
+    platform_api_run(ctx, trusted_types_js, "<trusted_types>", global, window);
+    platform_api_run(ctx, weblocks_js, "<weblocks>", global, window);
+    platform_api_run(ctx, cache_storage_js, "<cache_storage>", global, window);
+    platform_api_run(ctx, sw_js, "<sw>", global, window);
+    platform_api_run(ctx, cookie_store_js, "<cookie_store>", global, window);
+    platform_api_run(ctx, permissions_policy_js, "<permissions_policy>", global, window);
+    lazy_part(ctx, global, window, 1);
+    lazy_part(ctx, global, window, 2);
+    lazy_part(ctx, global, window, 3);
+    lazy_part(ctx, global, window, 4);
+    lazy_part(ctx, global, window, 5);
     dom_token_list_install(ctx, global, window);
     url_hyperlinks_install(ctx, global);
     webgpu_api_install(ctx, global, window);
     worker_api_install(ctx, global);
     /* (last: the shapes of what the rest installed) */
     idl_shape_apply(ctx, global);
+    platform_api_run(ctx, idl_fixups_js, "<idl_fixups>", global, window);
 }
