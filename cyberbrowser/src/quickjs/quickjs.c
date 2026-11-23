@@ -49117,7 +49117,23 @@ static GCValue JS_EvalObject_t(JSContextHandle ctx, GCValue this_obj,
     str = JS_ToCStringLen(ctx, &len, val);
     if (!str)
         return JS_EXCEPTION;
-    ret = JS_EvalInternal(ctx, this_obj, str, len, "<input>", flags, scope_idx);
+    /* (a "//# sourceURL=" comment names the evaluated script, as browsers' engines take it) */
+    char named[512];
+    const char *fname = "<input>";
+    {
+        const char *p = str, *e = str + len, *hit = NULL;
+        while (p + 13 < e && (p = memchr(p, '/', (size_t)(e - p))) != NULL) {
+            if (p + 13 < e && p[1] == '/' && (p[2] == '#' || p[2] == '@') && p[3] == ' ' && !memcmp(p + 4, "sourceURL=", 10)) hit = p + 14;
+            p++;
+        }
+        if (hit) {
+            size_t k = 0;
+            while (hit + k < e && k + 1 < sizeof named && hit[k] != ' ' && hit[k] != '\t' && hit[k] != '\n' && hit[k] != '\r') { named[k] = hit[k]; k++; }
+            named[k] = 0;
+            if (k) fname = named;
+        }
+    }
+    ret = JS_EvalInternal(ctx, this_obj, str, len, fname, flags, scope_idx);
     return ret;
 
 }

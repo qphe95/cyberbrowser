@@ -361,11 +361,28 @@ function keyOf(k) {
     return k[KEY];
 }
 function isKey(k) { return !!k && typeof k === 'object' && Object.prototype.hasOwnProperty.call(k, KEY); }
+/* (structured clone, platform_api.js: a key's state kept for the realms of this heap by id, made again in the receiver's) */
+(function () {
+    var sh = global.__cyberShared && typeof global.__cyberShared === 'object' ? global.__cyberShared : null;
+    var reg = function () { var r = sh ? (sh.cryptoKeys || (sh.cryptoKeys = { seq: 0, map: {} })) : null; return r; };
+    Object.defineProperty(global, '__cyberCryptoKeyWire', { configurable: true, value: function (k) {
+        var r = reg();
+        if (!r || !isKey(k)) return null;
+        var id = ++r.seq;
+        r.map[id] = k[KEY];
+        return id;
+    } });
+    Object.defineProperty(global, '__cyberCryptoKeyMake', { configurable: true, value: function (id) {
+        var r = reg(), s = r && r.map[id];
+        if (!s) throw new global.DOMException('The CryptoKey could not be deserialized.', 'DataCloneError');
+        return makeKey(s.type, s.extractable, cloneAlg(s.algorithm), s.usages, s.handle);
+    } });
+})();
 function cloneAlg(a) {
     var o = {};
     for (var k in a) {
         var v = a[k];
-        if (v instanceof Uint8Array) o[k] = new Uint8Array(v);
+        if (v instanceof Uint8Array || (ArrayBuffer.isView(v) && Object.prototype.toString.call(v) === '[object Uint8Array]')) o[k] = new Uint8Array(v);
         else if (v && typeof v === 'object') o[k] = cloneAlg(v);
         else o[k] = v;
     }
@@ -1227,6 +1244,16 @@ ALG.HKDF.deriveBits = function (a, K, length) {
     return r;
 };
 ALG.PBKDF2 = kdfAlg('PBKDF2');
+/* (Argon2's keys: a password as raw-secret, Modern Algorithms in the Web Cryptography API; derivation not done) */
+['Argon2d', 'Argon2i', 'Argon2id'].forEach(function (n) {
+    var A = kdfAlg(n), imp = A.importKey;
+    A.importKey = function (fmt, data, a, ext, us) {
+        if (fmt !== 'raw-secret') throw DE('NotSupportedError', 'format not supported');
+        return imp.call(this, fmt, data, a, ext, us);
+    };
+    ALG[n] = A;
+    REG.importKey[n] = 'Algorithm';
+});
 ALG.PBKDF2.deriveBits = function (a, K, length) {
     if (length === null || length === undefined) throw DE('OperationError', 'length is required');
     if (length % 8) throw DE('OperationError', 'length must be a multiple of 8');

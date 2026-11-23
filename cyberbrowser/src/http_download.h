@@ -209,4 +209,11 @@ void http_download_set_js_session_data(const char *session);
 }
 #endif
 
+/* A cached response's Use-As-Dictionary registered, as when it was fetched. */
+void http_dict_register_cached(const char *url, const HttpBuffer *b);
+
+/* A response's Clear-Site-Data "cache"/"cookies"/"*": its origin's compression dictionaries dropped; true when the
+ * HTTP cache is to be cleared too ("cache" or "*"). */
+bool http_clear_site_data_cache(const char *url, const char *hdrs, size_t hn);
+
 #endif

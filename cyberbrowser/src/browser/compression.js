@@ -214,8 +214,35 @@ function inflateRaw(data, start) {
 }
 
 /* ---- the formats' framing ---- */
+/* (brotli, RFC 7932: decoded natively, platform_api.c; encoded as uncompressed meta-blocks of at most 64 KiB, a
+ * stream every decoder reads) */
+function brotliDecode(data) {
+    var r = global.__cyberBrotliDecode(data.slice().buffer);
+    if (r[0] === 1) throw NEED;
+    if (r[0] !== 0) throw TE('Invalid brotli data');
+    return { out: new Uint8Array(r[1]), end: r[2] };
+}
+function brotliEncode(data) {
+    var out = [], acc = 0, nb = 0;
+    var bits = function (v, n) { for (var i = 0; i < n; i++) { acc |= ((v >>> i) & 1) << nb; nb++; if (nb === 8) { out.push(acc); acc = 0; nb = 0; } } };
+    var align = function () { if (nb) { out.push(acc); acc = 0; nb = 0; } };
+    bits(0, 1);                         /* (WBITS: 16) */
+    for (var p = 0; p < data.length; p += 65536) {
+        var len = Math.min(65536, data.length - p);
+        bits(0, 1);                     /* ISLAST */
+        bits(0, 2);                     /* MNIBBLES: 4 */
+        bits(len - 1, 16);              /* MLEN - 1 */
+        bits(1, 1);                     /* ISUNCOMPRESSED */
+        align();
+        for (var k = 0; k < len; k++) out.push(data[p + k]);
+    }
+    bits(1, 1); bits(1, 1);             /* ISLAST, ISLASTEMPTY */
+    align();
+    return new Uint8Array(out);
+}
 function decodeAll(format, data) {
     /* returns { out, end } or throws NEED / TypeError */
+    if (format === 'brotli') return brotliDecode(data);
     if (format === 'deflate-raw') return inflateRaw(data, 0);
     if (format === 'deflate') {
         if (data.length < 2) throw NEED;
@@ -254,6 +281,7 @@ function decodeAll(format, data) {
     return { out: g.out, end: e + 8 };
 }
 function encodeAll(format, data) {
+    if (format === 'brotli') return brotliEncode(data);
     var raw = deflateRaw(data);
     if (format === 'deflate-raw') return raw;
     if (format === 'deflate') {
@@ -274,6 +302,7 @@ function encodeAll(format, data) {
 
 /* ---- the streams ---- */
 var FORMATS = ['deflate', 'deflate-raw', 'gzip'];
+if (typeof global.__cyberBrotliDecode === 'function') FORMATS.push('brotli');
 function format(v, what) {
     if (arguments.length < 1 || v === undefined) throw TE("Failed to construct '" + what + "': 1 argument required, but only 0 present.");
     var f = String(v);

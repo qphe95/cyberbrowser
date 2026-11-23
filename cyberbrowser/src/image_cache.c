@@ -940,7 +940,17 @@ static bool http_fetch(const char *url, uint8_t **out, size_t *len, ImageEntry *
         e->acac = cr && !strcasecmp(cr, "true");
         free(cr);
     }
-    if (buf.headers) { free(buf.headers); buf.headers = NULL; }
+    if (buf.headers) {
+        /* (its Link header's preloads) */
+        extern void frame_subresource_link_preloads(const char *h, size_t n, const char *base);
+        for (size_t i = 0; i + 5 < buf.headers_size; i++)
+            if ((buf.headers[i] == '\n' || i == 0) && !strncasecmp(buf.headers + i + (i ? 1 : 0), "link:", 5)) {
+                frame_subresource_link_preloads(buf.headers, buf.headers_size, url);
+                break;
+            }
+        free(buf.headers);
+        buf.headers = NULL;
+    }
     *out = (uint8_t *)buf.data;
     *len = buf.size;
     return true;

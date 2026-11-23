@@ -75,9 +75,19 @@ function inheritedFrom() {
     try {
         var href = String(global.location.href);
         if (!/^(about|blob|data|javascript):/i.test(href)) return null;
-        if (!win || win.parent === win) return null;
-        var pc = win.parent.__cyberCsp;
-        return pc && pc.policies ? pc.policies() : null;
+        if (!win) return null;
+        /* (a frame's: its parent's; a top-level popup's: its opener's, the creator) */
+        var src = win.parent !== win ? win.parent : win.opener;
+        if (!src || src === win) return null;
+        var pc = null;
+        try { pc = src.__cyberCsp; } catch (e) { pc = null; }
+        if (pc && pc.policies) return pc.policies();
+        /* (an opaque origin's, a sandboxed frame's: the parent's list as its realm gives it) */
+        if (src === win.parent && typeof global.__cyberParentCsp === 'function') {
+            var j = global.__cyberParentCsp();
+            if (typeof j === 'string') return JSON.parse(j).map(function (q) { return parsePolicy(q.raw, q.disposition, q.source, q.self); });
+        }
+        return null;
     } catch (e) { return null; }
 }
 function basePolicies() {
@@ -122,6 +132,75 @@ function policies() {
         }
     }
     return metas.length ? b.concat(metas) : b;
+}
+
+/* ---- Connection-Allowlist (WICG, tentative): an inner list of response-origin and URL patterns the document may
+ * connect to; ;redirects=allow asks of each redirect, else (block) a redirect fails ---- */
+var calState;
+function calParse(v) {
+    v = trimWS(String(v || ''));
+    var comma = v.indexOf(',');
+    if (v[0] !== '(') return null;
+    var i = 1, items = [], n = v.length;
+    for (;;) {
+        while (i < n && v[i] === ' ') i++;
+        if (i >= n) return null;
+        if (v[i] === ')') { i++; break; }
+        if (v[i] === '"') {
+            var s = '';
+            i++;
+            while (i < n && v[i] !== '"') { if (v[i] === '\\') i++; s += v[i++]; }
+            if (i >= n) return null;
+            i++;
+            items.push({ str: s });
+        } else {
+            var t = '';
+            while (i < n && v[i] !== ' ' && v[i] !== ')' && v[i] !== ';') t += v[i++];
+            if (!t) return null;
+            items.push({ tok: t });
+        }
+        while (i < n && v[i] === ';') { while (i < n && v[i] !== ' ' && v[i] !== ')') i++; }
+    }
+    var end = comma > i ? comma : n, rest = v.slice(i, end), red = 'block';
+    var m = /;\s*redirects=("?)([a-z]+)\1/.exec(rest);
+    if (m && m[2] === 'allow') red = 'allow';
+    var pats = [];
+    items.forEach(function (it) {
+        if (it.tok === 'response-origin') pats.push({ self: true });
+        else if (it.str !== undefined && typeof global.URLPattern === 'function') { try { pats.push({ p: new global.URLPattern(it.str) }); } catch (e) { } }
+    });
+    return { pats: pats, redirects: red };
+}
+function calGet() {
+    if (calState !== undefined) return calState;
+    calState = null;
+    try {
+        var href = String(global.location.href);
+        /* (a local-scheme document: its creator's, as a policy container is inherited) */
+        if (/^(about|blob|data|javascript):/i.test(href) && win) {
+            var src = win.parent !== win ? win.parent : win.opener;
+            var pc = null;
+            try { pc = src && src !== win ? src.__cyberCsp : null; } catch (e) { pc = null; }
+            if (pc && pc.cal) { calState = pc.cal(); return calState; }
+        }
+        if (win && typeof global.__cyberCalHeader === 'function') calState = calParse(global.__cyberCalHeader());
+    } catch (e) { calState = null; }
+    return calState;
+}
+var CAL_SCHEME = { 'http:': 'http:', 'https:': 'https:', 'ws:': 'http:', 'wss:': 'https:' };
+function calBlocks(url, redirected) {
+    var c = calGet();
+    if (!c) return false;
+    var u = parseURL(String(url));
+    if (!u || !CAL_SCHEME[u.protocol] || exempt[u.href]) return false;
+    if (redirected && c.redirects !== 'allow') return true;
+    var self = selfOrigin(), uo = CAL_SCHEME[u.protocol] + '//' + u.host;
+    for (var i = 0; i < c.pats.length; i++) {
+        var p = c.pats[i];
+        if (p.self) { if (self && uo === self) return false; }
+        else { try { if (p.p.test(u.href)) return false; } catch (e) { } }
+    }
+    return true;
 }
 
 /* ---- source lists (CSP 6.7.2) ---- */
@@ -220,6 +299,16 @@ function listMatchesURL(list, url, self, redirected, ignoreHosts) {
         if (urlMatchesExpr(e, u, self, redirected)) return true;
     }
     return false;
+}
+function urlHashesOf(list) {
+    var out = [];
+    for (var i = 0; i < list.length; i++) {
+        var e = list[i];
+        if (typeof e !== 'string' || e.length < 13 || e.charCodeAt(0) !== 39 || e.slice(1, 12).toLowerCase() !== 'url-sha256-') continue;
+        var m = /^'url-sha256-([A-Za-z0-9+/_-]+=*)'$/i.exec(e);
+        if (m) out.push(m[1].replace(/-/g, '+').replace(/_/g, '/').replace(/=+$/, ''));
+    }
+    return out;
 }
 function has(list, kw) { for (var i = 0; i < list.length; i++) if (list[i].toLowerCase() === kw) return true; return false; }
 function nonces(list) {
@@ -354,7 +443,7 @@ function sourceLoc() {
     try { st = String(new Error().stack || ''); } catch (e) { }
     var lines = st.split('\n');
     for (var i = 0; i < lines.length; i++) {
-        var m = /((?:https?|file):\/\/[^\s()]+?):(\d+)(?::(\d+))?\)?\s*$/.exec(lines[i]);
+        var m = /((?:https?|file|wss?):\/\/[^\s()]+?):(\d+)(?::(\d+))?\)?\s*$/.exec(lines[i]);
         if (m) return { file: m[1], line: +m[2], col: m[3] ? +m[3] : 0 };
     }
     return null;
@@ -384,6 +473,12 @@ function violate(p, eff, blocked, el, sample, loc) {
             if (global.__cyberDispatchTrusted) global.__cyberDispatchTrusted(target, ev); else target.dispatchEvent(ev);
         } catch (e) { }
     }, 0);
+    /* (and a report for ReportingObservers, Reporting 3: csp-violation, reporting.js) */
+    if (typeof global.__cyberQueueReport === 'function') {
+        try { global.__cyberQueueReport('csp-violation', { documentURL: init.documentURI, referrer: init.referrer, blockedURL: init.blockedURI, effectiveDirective: eff,
+            originalPolicy: p.raw, sourceFile: init.sourceFile || null, sample: init.sample, disposition: init.disposition, statusCode: init.statusCode,
+            lineNumber: init.lineNumber || null, columnNumber: init.columnNumber || null }, docu); } catch (e) { }
+    }
     sendReport(p, init);
 }
 function sendReport(p, init) {
@@ -448,7 +543,11 @@ function allowFetch(kind, url, el, flags) {
             if (nc && nonces(d.list).indexOf(nc) >= 0) ok = true;
             else if (integrityMatches(d.list, el)) ok = true;
             else if (has(d.list, "'strict-dynamic'")) ok = !parser;
-            else ok = listMatchesURL(d.list, url, p.self, redirected);
+            else if (urlHashesOf(d.list).length) {
+                /* (url-sha256- sources (CSP URL hashes, tentative): the URL's digest; with one, host and scheme sources don't count) */
+                var ud = digest('sha256', String(url));
+                ok = !!(ud && urlHashesOf(d.list).indexOf(ud.replace(/=+$/, '')) >= 0) || listMatchesURL(d.list, url, p.self, redirected, true);
+            } else ok = listMatchesURL(d.list, url, p.self, redirected);
         } else if (eff === 'worker-src' && has(d.list, "'strict-dynamic'") && /^(script-src|default-src)$/.test(d.name)) ok = true;
         else ok = listMatchesURL(d.list, url, p.self, redirected);
         if (!ok) {
@@ -533,7 +632,7 @@ if (typeof global.addEventListener === 'function') global.addEventListener('DOMC
 var api = {
     /* (upgrade-insecure-requests in an enforced policy of this realm's) */
     /* (an inherited policy's too: a local document's, its parent's) */
-    uir: function () { return uirSelf || policies().some(function (p) { return p.disposition !== 'report' && p.directives && p.directives['upgrade-insecure-requests']; }); },
+    uir: function () { return uirSelf || global.__cyberCreatorUIR === true || policies().some(function (p) { return p.disposition !== 'report' && p.directives && p.directives['upgrade-insecure-requests']; }); },
     policies: policies,
     allow: function (kind, url, el, flags) { return allowFetch(kind, url, el || null, flags | 0) !== 0; },
     allowInline: allowInline,
@@ -543,6 +642,8 @@ var api = {
     },
     /* (a URL no policy is asked about: the conformance harness's result endpoint, tests/conformance/wpt_server.js) */
     exemptURL: function (u) { exempt[String(u)] = true; },
+    cal: calGet,
+    calBlocks: calBlocks,
     exempted: function (u) { return !!exempt[String(u)]; },
     reporting: function (url) {
         if (inReport > 0 || exempt[url]) return true;
@@ -563,8 +664,28 @@ hide('__cyberCsp', api);
 hide('__cyberCspCheck', function (kind, url, el, flags) {
     /* (a module worker's graph being fetched: its creator's policy, worker_api.c) */
     if (typeof global.__cyberCspOuter === 'function' && kind === 'script') return global.__cyberCspOuter(String(url), flags | 0);
-    var r = allowFetch(String(kind), String(url), el && typeof el === 'object' ? el : null, flags | 0);
+    /* ("cal": the Connection-Allowlist alone, for what no CSP directive here is asked about) */
+    var r = calBlocks(url, !!(flags & 1)) ? 0 : kind === 'cal' ? 1 : allowFetch(String(kind), String(url), el && typeof el === 'object' ? el : null, flags | 0);
     if (r === 0 && el && typeof el === 'object' && !(flags & 1)) errorLater(el);
+    return r;
+});
+/* (img-src for an <img>, image_api.c: el null, -1 when a policy could say no, 1 when none can; else asked once per element
+ * and URL, fresh (a src set) asking again; a no reported, and the element's error event queued) */
+var imgSeen = typeof WeakMap === 'function' ? new WeakMap() : null;
+hide('__cyberCspImg', function (url, el, fresh) {
+    var ps = policies(), cl = calGet();
+    if (!ps.length && !cl) return 1;
+    if (!el || typeof el !== 'object') {
+        if (cl) return -1;
+        for (var i = 0; i < ps.length; i++) if (ps[i].directives['img-src'] || ps[i].directives['default-src']) return -1;
+        return 1;
+    }
+    url = String(url);
+    var m = imgSeen ? imgSeen.get(el) : null;
+    if (m && m.url === url && !fresh) return m.r;
+    var r = calBlocks(url, false) ? 0 : allowFetch('img', url, el, 0);
+    if (r === 0) errorLater(el);
+    if (imgSeen) imgSeen.set(el, { url: url, r: r });
     return r;
 });
 hide('__cyberCspInline', function (el, text, kind) { return allowInline(el, text, kind ? String(kind) : 'script'); });
@@ -581,8 +702,10 @@ hide('__cyberCspEval', function (src, trusted, fn) {
     if (ttTimerDepth) trusted = true;
     /* (Trusted Types: a string not from TrustedScripts only, under require-trusted-types-for, the default policy's to pass) */
     if (!trusted && typeof global.__cyberTTCompliant === 'function' && global.__cyberTrustedTypes && global.__cyberTrustedTypes.required()) {
-        var ok;
-        try { ok = global.__cyberTTCompliant('TrustedScript', String(src), fn ? 'Function' : 'eval', null) === String(src); } catch (e) { ok = false; }
+        var ok, s_ = String(src);
+        /* (a Function constructor's: its source from the parameters on, as Trusted Types builds it) */
+        if (fn) s_ = s_.replace(/^\((?:async\s+)?function\s*\*?\s*anonymous\(/, '(');
+        try { ok = global.__cyberTTCompliant('TrustedScript', s_, fn ? 'Function' : 'eval', null) === s_; } catch (e) { ok = false; }
         if (!ok) throw new EvalError("Refused to evaluate a string as JavaScript because this document requires 'TrustedScript' assignment.");
     }
     if (allowEval(src)) return true;

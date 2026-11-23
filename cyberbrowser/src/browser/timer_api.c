@@ -514,6 +514,8 @@ void execute_timer(JSContextHandle ctx, int id) {
             extern double g_performance_time_origin;
             extern double performance_get_time_ms(void);
             double ts = performance_get_time_ms() + (double)JS_time_offset_ms - g_performance_time_origin;
+            extern double timer_frame_now(void);
+            ts = timer_frame_now();
             args[0] = JS_NewFloat64(ctx, floor(ts * 200.0) / 200.0);
             arg_count = 1;
         }
@@ -745,6 +747,26 @@ int timer_process_due(JSContextHandle ctx) {
     /* Frame navigations (browser/frame_api.c): a frame's page loads. */
     if (frame_api_process()) { processed++; timer_microtask_checkpoint(ctx); }
     
+    /* (a frame: its animations updated, and their events sent, before its animation frame callbacks, HTML 8.1.7.3
+     * "update animations and send events" then "run the animation frame callbacks") */
+    {
+        bool raf_due = false;
+        pthread_mutex_lock(&g_timer_state.mutex);
+        for (int i = 0; i < g_timer_hw && !raf_due; i++)
+            if (g_timer_state.timers[i].type == TIMER_TYPE_RAF && !timer_waits(&g_timer_state.timers[i]) && g_timer_state.timers[i].trigger_time <= now)
+                raf_due = true;
+        pthread_mutex_unlock(&g_timer_state.mutex);
+        if (raf_due) {
+            /* (the frame's time: its animations' timeline's and its callbacks', HTML "update the rendering") */
+            extern double g_performance_time_origin;
+            extern double performance_get_time_ms(void);
+            extern double g_frame_ts;
+            g_frame_ts = performance_get_time_ms() + (double)JS_time_offset_ms - g_performance_time_origin;
+            extern void anim_api_update_before_raf(JSContextHandle ctx);
+            anim_api_update_before_raf(ctx);
+            timer_microtask_checkpoint(ctx);
+        }
+    }
     // Process up to 10 timers per call to avoid blocking too long
     for (int i = 0; i < 10; i++) {
         int due_id = find_due_timer(now);
@@ -934,6 +956,18 @@ static unsigned long long raf_frame_ms(void) {
     }
     return ms;
 }
+/* The last frame's time (performance.now()'s timeline), and the time a frame's work sees: that frame's while its
+ * interval lasts, the live time once it is over (no frame is running, as when nothing asks for one) */
+double g_frame_ts = -1;
+double timer_frame_now(void) {
+    extern double g_performance_time_origin;
+    extern double performance_get_time_ms(void);
+    double live = performance_get_time_ms() + (double)JS_time_offset_ms - g_performance_time_origin;
+    if (g_frame_ts >= 0 && live >= g_frame_ts && live - g_frame_ts < (double)raf_frame_ms()) return g_frame_ts;
+    /* (no frame running: this moment the time, for as long as a frame would last, so reads in one task agree) */
+    g_frame_ts = live;
+    return live;
+}
 
 static unsigned long long g_anim_wake_at;   /* (the frame a wake is set for: none once it has come) */
 static GCValue anim_wake_noop(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
@@ -994,7 +1028,7 @@ GCValue js_request_idle_callback(JSContextHandle ctx, GCValue this_val, int argc
     }
     
     // Parse timeout from options (default 0).  Note: the timeout is only a
-    // maximum-wait guarantee — an idle callback must fire as soon as the
+    // maximum-wait guarantee â an idle callback must fire as soon as the
     // browser is idle, NOT after `timeout` ms.  Firing it as a plain timer of
     // `timeout` ms starves scheduler queues that depend on prompt idle
     // dispatch (YouTube's priority-0 jobs never ran, hanging page lifecycle).

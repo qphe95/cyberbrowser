@@ -361,6 +361,24 @@ function record(r) {
 const REPORT = `(function () {
   /* (as wptrunner: no results table, which a page's own body.innerHTML would break) */
   if (typeof setup === 'function') setup({ output: false, timeout_multiplier: ${MULT} });
+  /* (testdriver.js without testdriver-vendor.js, as a page may have it: the automation all the same, as wptrunner's) */
+  if (typeof window !== 'undefined' && !Object.getOwnPropertyDescriptor(window, 'test_driver_internal')) {
+    var tdi;
+    Object.defineProperty(window, 'test_driver_internal', { configurable: true, enumerable: true,
+      get: function () { return tdi; },
+      set: function (v) {
+        tdi = v;
+        Promise.resolve().then(function () {
+          if (!tdi || tdi.in_automation) return;
+          try {
+            var x = new XMLHttpRequest();
+            x.open('GET', '/resources/testdriver-vendor.js', false);
+            x.send();
+            if (x.status === 200 && !tdi.in_automation) (0, eval)(x.responseText);
+          } catch (e) { }
+        });
+      } });
+  }
   var start = Date.now();
   /* (the page as it was opened: it may change its URL) */
   var opened = (location.pathname + location.search).slice(1);

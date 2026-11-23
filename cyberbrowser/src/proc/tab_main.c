@@ -516,6 +516,8 @@ static void ctl_message(const ChanMsg *m) {
 
 /* Asked of the coordinator (through the UI) once; its answer waited for. */
 static bool webgpu_connect(void) {
+    /* (asked again after the one it had ended: its channel let go, a new answer waited for) */
+    if (g_webgpu_answer < 0) { chan_close(&g_webgpu); g_webgpu_answer = 0; }
     if (!g_have_ctl || !chan_send(&g_chan, TU_WANT_WEBGPU, NULL, 0, 1000)) return false;
     static ChanMsg m;
     unsigned long long until = GetTickCount64() + 15000;

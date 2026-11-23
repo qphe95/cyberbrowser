@@ -9,7 +9,7 @@ function __cyberIdlInstall(global, impl, only) {
     var TE = function (m) { return new TypeError(m); };
     var worker = typeof global.importScripts === 'function' || global.__cyberRealmKind > 0;
     var S = new WeakMap(), made = {}, building = 0;
-    var secureCtx = global.isSecureContext;
+    var secureCtx = global.__cyberWorkerInsecure ? false : global.isSecureContext;
     if (typeof secureCtx !== 'boolean') { try { var lp = String(global.location.protocol), lh = String(global.location.hostname); secureCtx = lp === 'https:' || lp === 'wss:' || lh === 'localhost' || lh === '127.0.0.1' || global.__cyberWorkerInsecure !== true && worker && lp !== 'http:'; } catch (e) { secureCtx = !global.__cyberWorkerInsecure; } }
     var conv = function (t, v, nullable) {
         if (nullable && (v === null || v === undefined)) return null;
@@ -226,6 +226,7 @@ impl.AudioBuffer = {
     copyFromChannel: function (self, a, s) {
         var dst = a[0], c = ulong(a[1]), off = a[2] === undefined ? 0 : ulong(a[2]);
         if (!(dst instanceof Float32Array)) throw TE("Failed to execute 'copyFromChannel': parameter 1 is not of type 'Float32Array'.");
+        if (typeof SharedArrayBuffer === 'function' && dst.buffer instanceof SharedArrayBuffer) throw TE("Failed to execute 'copyFromChannel': The provided Float32Array value must not be shared.");
         if (c >= s.ch.length) throw DE('IndexSizeError', 'The channel index is out of range.');
         var src = s.ch[c];
         if (off >= src.length) return;
@@ -235,6 +236,7 @@ impl.AudioBuffer = {
     copyToChannel: function (self, a, s) {
         var src = a[0], c = ulong(a[1]), off = a[2] === undefined ? 0 : ulong(a[2]);
         if (!(src instanceof Float32Array)) throw TE("Failed to execute 'copyToChannel': parameter 1 is not of type 'Float32Array'.");
+        if (typeof SharedArrayBuffer === 'function' && src.buffer instanceof SharedArrayBuffer) throw TE("Failed to execute 'copyToChannel': The provided Float32Array value must not be shared.");
         if (c >= s.ch.length) throw DE('IndexSizeError', 'The channel index is out of range.');
         var dst = s.ch[c];
         if (off >= dst.length) return;
@@ -321,7 +323,8 @@ function timelineValue(s, t) {
 function paramChecks(self) { var s = slots(self); if (!s || !s.isParam) throw TE('Illegal invocation'); return s; }
 function nowOf(s) { return s.ctx.frame / s.ctx.sampleRate; }
 impl.AudioParam = {
-    get_value: function (self, s) { return s.v; },
+    /* (read back within its nominal range, as engines clip it) */
+    get_value: function (self, s) { return clampP(s, s.v); },
     set_value: function (self, v, s) {
         var x = fl(v, 'value');
         s.v = x;
@@ -453,7 +456,7 @@ var baseCtx = {
     get_destination: function (self, s) { return s.dest; },
     get_listener: function (self, s) { return s.listener; },
     get_state: function (self, s) { return s.state; },
-    get_renderQuantumSize: function (self, s) { return Q; },
+    get_renderQuantumSize: function (self, s) { return s.rqHint || Q; },
     get_audioWorklet: function (self, s) { return s.worklet; },
     createBuffer: function (self, a, s) { return newBuffer(ulong(a[0]), ulong(a[1]), fl(a[2], 'sampleRate')); },
     decodeAudioData: function (self, a, s) {
@@ -516,14 +519,31 @@ var baseCtx = {
 };
 impl.BaseAudioContext = baseCtx;
 function mergeImpl(name, extra) { var o = {}; Object.keys(baseCtx).forEach(function (k) { o[k] = baseCtx[k]; }); Object.keys(extra).forEach(function (k) { o[k] = extra[k]; }); impl[name] = o; }
+/* (AudioContextOptions / OfflineAudioContextOptions renderSizeHint: "default" and "hardware" the usual quantum, a number
+ * that quantum's size, within 1 .. 6 s of frames; rendering itself goes by 128 frames here) */
+function renderHint(o, rate) {
+    var h = o.renderSizeHint;
+    if (h === undefined || h === 'default' || h === 'hardware') return Q;
+    if (typeof h === 'string') { enumv(h, ['default', 'hardware'], 'AudioContextRenderSizeCategory'); return Q; }
+    var n = Number(h);
+    if (!isFinite(n)) throw TE("The provided value is non-finite.");
+    n = Math.trunc(n);
+    var max = Math.floor(6 * rate);
+    if (n < 1 || n > max) throw DE('NotSupportedError', 'The render size hint ' + n + ' is outside [1, ' + max + '].');
+    return n;
+}
 mergeImpl('AudioContext', {
     construct: function (self, a, s) {
+        /* (a document not fully active, one with no browsing context: none made) */
+        if ((global.document && !global.document.defaultView) || global[Symbol.for('cyber.inactive')]) throw new global.DOMException("Failed to construct 'AudioContext': The document is not fully active.", 'InvalidStateError');
         var o = opt(a[0], "Failed to construct 'AudioContext'");
         var rate = o.sampleRate === undefined ? 48000 : fl(o.sampleRate, 'sampleRate');
         if (!(rate >= 3000 && rate <= 768000)) throw DE('NotSupportedError', 'The sample rate ' + rate + ' is outside [3000, 768000].');
         if (o.latencyHint !== undefined && typeof o.latencyHint !== 'number') enumv(o.latencyHint, ['balanced', 'interactive', 'playback'], 'AudioContextLatencyCategory');
+        var rq = renderHint(o, rate);
         makeContext(self, s, 2, rate, 0, false);
-        s.baseLatency = Q / rate; s.outputLatency = 0; s.sinkId = '';
+        s.rqHint = rq;
+        s.baseLatency = rq / rate; s.outputLatency = 0; s.sinkId = '';
         s.started = Date.now();
         /* (running once it may: no autoplay policy here) */
         global.setTimeout(function () { if (s.state === 'suspended' && !s.userSuspended && !s.closed) { setState(s, 'running'); startRealtime(s); } }, 0);
@@ -566,7 +586,9 @@ mergeImpl('OfflineAudioContext', {
         if (!(ch >= 1 && ch <= 32)) throw DE('NotSupportedError', 'The number of channels ' + ch + ' is outside [1, 32].');
         if (!(len >= 1)) throw DE('NotSupportedError', 'The length ' + len + ' is not positive.');
         if (!(rate >= 3000 && rate <= 768000)) throw DE('NotSupportedError', 'The sample rate ' + rate + ' is outside [3000, 768000].');
+        var rq = isObj(a[0]) ? renderHint(a[0], rate) : Q;
         makeContext(self, s, ch, rate, len, true);
+        s.rqHint = rq;
         s.suspends = [];
     },
     get_length: function (self, s) { return s.length; },
@@ -1068,6 +1090,7 @@ impl.OscillatorNode = {
         if (o.periodicWave) { s.wave = o.periodicWave; s.type = 'custom'; }
         s.freqP = newParam(c, s, 'frequency', o.frequency === undefined ? 440 : fl(o.frequency, 'frequency'), -ny, ny, 'a-rate');
         s.detuneP = newParam(c, s, 'detune', o.detune === undefined ? 0 : fl(o.detune, 'detune'), -153600, 153600, 'a-rate');
+        applyNodeOptions(s, o, "Failed to construct 'OscillatorNode'");
         s.phase = 0;
         s.process = function () {
             var fv = paramValues(slots(s.freqP), Q), dv = paramValues(slots(s.detuneP), Q);
@@ -1798,11 +1821,32 @@ impl.AudioWorklet = {
         var ctx = s.ctx, url;
         try { url = new global.URL(String(a[0]), global.document ? global.document.baseURI : global.location.href).href; }
         catch (e) { return Promise.reject(DE('SyntaxError', 'The module URL is invalid.')); }
-        return global.fetch(url).then(function (r) {
-            if (!r.ok) throw DE('AbortError', 'The module could not be fetched.');
-            return r.text();
-        }, function () { throw DE('AbortError', 'The module could not be fetched.'); }).then(function (text) {
-            runWorkletModule(ctx, text, url);
+        /* (a worklet module's request: destination audioworklet, cors, same-origin credentials) */
+        var init = { mode: 'cors', credentials: 'same-origin' };
+        init[Symbol.for('cyber.destination')] = 'audioworklet';
+        var get = function (u) {
+            return global.fetch(u, init).then(function (r) {
+                if (!r.ok) { var he = DE('AbortError', 'The module could not be fetched.'); he.__httpStatus = r.status; throw he; }
+                return r.text();
+            }, function () { throw DE('AbortError', 'The module could not be fetched.'); });
+        };
+        /* (its module graph: each import fetched as the module's is, those first, each once) */
+        var seen = Object.create(null), order = [];
+        var graph = function (u, text) {
+            seen[u] = true;
+            var re = /^\s*import\s+(?:[^'";]*?\s+from\s+)?['"]([^'"]+)['"]/mg, m, deps = [];
+            while ((m = re.exec(String(text)))) {
+                var abs;
+                try { abs = new global.URL(m[1], u).href; } catch (e) { return Promise.reject(DE('AbortError', 'A module specifier is invalid.')); }
+                if (!seen[abs]) deps.push(abs);
+            }
+            return deps.reduce(function (p, d) {
+                /* (an import that cannot be fetched: left out, the module still run; its referrer here is the document's, not the importer's) */
+                return p.then(function () { if (seen[d]) return; seen[d] = true; return get(d).then(function (t) { return graph(d, t); }, function (e) { if (!(e && e.__httpStatus)) throw e; }); });
+            }, Promise.resolve()).then(function () { order.push([u, text]); });
+        };
+        return get(url).then(function (text) { return graph(url, text); }).then(function () {
+            order.forEach(function (m) { runWorkletModule(ctx, m[1], m[0]); });
         });
     }
 };
@@ -1846,7 +1890,9 @@ function runWorkletModule(ctx, text, url) {
     var scope = workletScope(ctx);
     /* (a module's own syntax: its imports and exports dropped, the rest run in the scope) */
     var src = String(text).replace(/^\s*import\s[^;]*;?/mg, '').replace(/^\s*export\s+(default\s+)?/mg, '');
-    var f = (0, eval)('(function (scope) { with (scope) { return function () { ' + src + '\n}; } })');
+    /* (the engine's own compile of a module the page's policy let load: not the page's eval, CSP unsafe-eval) */
+    var code = '(function (scope) { with (scope) { return function () { ' + src + '\n}; } })';
+    var f = typeof global.__cyberTrustedEval === 'function' ? global.__cyberTrustedEval(code) : (0, eval)(code);
     f(scope).call(scope);
     void url;
 }
@@ -1983,5 +2029,27 @@ if (R.made.AudioParamMap) (function () {
 })();
 /* (webkit-prefixed names: aliases, as browsers have) */
 /* (none: webaudio/historical.html) */
+/* (Worklet: AudioWorklet's parent interface, its addModule the audio worklet's own) */
+if (R.made.AudioWorklet) (function () {
+    var AW = R.made.AudioWorklet, P = AW.prototype;
+    var W = global.Worklet;
+    if (typeof W !== 'function') {
+        W = function Worklet() { throw TE("Failed to construct 'Worklet': Illegal constructor"); };
+        Object.defineProperty(W.prototype, Symbol.toStringTag, { value: 'Worklet', configurable: true });
+        Object.defineProperty(W, 'prototype', { writable: false, enumerable: false, configurable: false });
+        Object.defineProperty(global, 'Worklet', { value: W, writable: true, configurable: true });
+        if (global.__cyberSecureOnly) global.__cyberSecureOnly.push('Worklet');
+    }
+    if (Object.getPrototypeOf(P) !== W.prototype) { try { Object.setPrototypeOf(P, W.prototype); Object.setPrototypeOf(AW, W); } catch (e) { } }
+    if (!('addModule' in W.prototype)) {
+        var f = function addModule(moduleURL, options) {
+            if (!R.has(this)) return Promise.reject(TE('Illegal invocation'));
+            if (arguments.length < 1) return Promise.reject(TE("Failed to execute 'addModule' on 'Worklet': 1 argument required, but only 0 present."));
+            try { return impl.AudioWorklet.addModule(this, [moduleURL, options], R.slots(this)); } catch (e) { return Promise.reject(e); }
+        };
+        Object.defineProperty(f, 'length', { value: 1 });
+        Object.defineProperty(W.prototype, 'addModule', { value: f, writable: true, enumerable: true, configurable: true });
+    }
+})();
 
 })(typeof globalThis !== 'undefined' ? globalThis : this, typeof window !== 'undefined' ? window : undefined);

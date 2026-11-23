@@ -2469,10 +2469,14 @@ static const char *img_sizes_of(NodeId img, bool pic, double *autow) {
     }
     return own;
 }
+/* (a pick made for script, of an <img> in a frame: its window's viewport, not the last laid out document's) */
+static __thread double t_pick_vw, t_pick_vh;
+void display_list_pick_viewport(double w, double h) { t_pick_vw = w; t_pick_vh = h; }
 static double sizes_source_size(const char *sizes, double autow) {
     t_sz_mode = 0;
     double vw = 1024.0, vh = 768.0;
     css_layout_viewport_size(&vw, &vh);
+    if (t_pick_vw > 0 && t_pick_vh > 0) { vw = t_pick_vw; vh = t_pick_vh; }
     if (!sizes) return vw;
     /* (CSS-tokenized: comments go, escapes their characters, a block's commas its own) */
     size_t n = strlen(sizes);
@@ -4678,7 +4682,8 @@ const char *display_list_picture_srcset(uint32_t img)
         const char *ss = dom_get_attr_str(c, "srcset");
         if (!ss || !ss[0]) continue;
         const char *media = dom_get_attr_str(c, "media");
-        if (media && media[0] && !css_media_query_matches(media, g_media_vw, g_media_vh)) continue;
+        if (media && media[0] && !(t_pick_vw > 0 && t_pick_vh > 0 ? css_media_query_matches(media, t_pick_vw, t_pick_vh)
+                                                                    : css_media_query_matches(media, g_media_vw, g_media_vh))) continue;
         const char *type = dom_get_attr_str(c, "type");
         while (type && srcset_ws(*type)) type++;
         if (type && type[0] && strncasecmp(type, "image/", 6)) continue;

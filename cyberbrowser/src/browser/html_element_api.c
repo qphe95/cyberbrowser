@@ -105,6 +105,12 @@ static const char k_html_element_js[] =
 "      if (!own && el.isContentEditable && (!el.parentElement || !el.parentElement.isContentEditable)) own = true;\n"
 "    } else if (!own && ns === SVGNS && ln === 'a') own = el.hasAttribute('href') || el.hasAttributeNS('http://www.w3.org/1999/xlink', 'href');\n"
 "    if (!own) return false;\n"
+/* (an SVG element: one of those rendered, in nothing that is never rendered (SVG 2 12.6 "focus") */
+"    if (ns === SVGNS) {\n"
+"      if (!/^(a|circle|ellipse|foreignObject|g|image|line|path|polygon|polyline|rect|svg|switch|text|textPath|tspan|use|audio|video|iframe|canvas)$/.test(ln)) return false;\n"
+"      for (var sv = el.parentElement; sv && sv.namespaceURI === SVGNS; sv = sv.parentElement)\n"
+"        if (/^(defs|clipPath|mask|marker|pattern|symbol|linearGradient|radialGradient|filter|metadata|title|desc|style|script|font|glyph|missing-glyph|cursor|view|hatch|meshgradient|solidcolor)$/.test(sv.localName)) return false;\n"
+"    }\n"
 "    try { if (el.matches(':disabled')) return false; } catch (e) {}\n"
 "    if (el.closest && el.closest('[inert]')) return false;\n"
 "    /* (blocked by a modal dialog: outside the topmost one, and not in a popover shown over it) */\n"
@@ -241,6 +247,8 @@ static const char k_html_element_js[] =
 "    need2('insertAdjacentText', arguments.length);\n"
 "    adjacent(this, where, this.ownerDocument.createTextNode(String(text))); });\n"
 "  method('insertAdjacentHTML', function(where, html){\n"
+"    var wl = String(where).toLowerCase();\n"
+"    if ((wl === 'beforebegin' || wl === 'afterend') && (!this.parentNode || this.parentNode.nodeType === 9)) throw new DOMException(\"Failed to execute 'insertAdjacentHTML' on 'Element': The element has no parent.\", 'NoModificationAllowedError');\n"
 "    if (typeof __cyberTTCompliant === 'function') html = __cyberTTCompliant('TrustedHTML', html, 'Element insertAdjacentHTML', this);\n"
 "    var t = this.ownerDocument.createElement('template');\n"
 "    if (typeof __cyberTTBypass === 'function') __cyberTTBypass(function () { t.innerHTML = String(html); }); else t.innerHTML = String(html);\n"
@@ -584,6 +592,21 @@ static GCValue js_el_state(JSContextHandle ctx, GCValue this_val, int argc, GCVa
             g_dom.state[s] = now;
             dom_mark_dirty(el, DOMF_DIRTY_ATTR);
             dom_request_layout();
+        }
+        /* (:focus matches the shadow hosts of a focused element in their shadow trees too, CSS Scoping 3.3) */
+        if ((mask & DOM_ST_FOCUS) && ((now ^ was) & DOM_ST_FOCUS)) {
+            NodeId at = el;
+            for (int hop = 0; hop < 64 && dom_valid(at); hop++) {
+                NodeId r = at;
+                while (dom_parent(r)) r = dom_parent(r);
+                if (!(dom_flags(r) & DOMF_SHADOW_ROOT)) break;
+                NodeId host = dom_id_of(g_dom.host[dom_slot(r)]);
+                if (!dom_valid(host)) break;
+                uint32_t hs = dom_slot(host);
+                uint16_t hw = g_dom.state[hs], hn = (now & DOM_ST_FOCUS) ? (uint16_t)(hw | DOM_ST_FOCUS) : (uint16_t)(hw & ~DOM_ST_FOCUS);
+                if (hn != hw) { g_dom.state[hs] = hn; dom_mark_dirty(host, DOMF_DIRTY_ATTR); dom_request_layout(); }
+                at = host;
+            }
         }
     }
     return JS_NewBool(ctx, (g_dom.state[s] & mask) != 0);

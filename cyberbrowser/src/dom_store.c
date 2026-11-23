@@ -69,8 +69,10 @@ bool dom_scroll_get(NodeId id, float *x, float *y) {
 }
 
 bool css_layout_colmark_moved(uint32_t id, float x);
+uint64_t g_dom_scroll_version;   /* (each scroll offset set: IntersectionObserver's "something moved") */
 void dom_scroll_set(NodeId id, float x, float y) {
     DomScrolls *s = &g_dom_scrolls;
+    g_dom_scroll_version++;
     /* (column markers: another column current, made again) */
     if (css_layout_colmark_moved(id, x)) dom_mark_dirty(id, DOMF_DIRTY_ATTR);
     if (dom_kind(id) != DOM_K_DOCUMENT || s->fixed) s->paint = true;

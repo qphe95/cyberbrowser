@@ -885,6 +885,30 @@ static int punycode_decode(const char *s, size_t n, CB *out)
 
 /* (a label's validity, UTS #46 4.1 with CheckHyphens false, CheckJoiners true, the URL Standard's; from_puny: it was an
  * A-label, decoded) */
+/* (a right-to-left letter, Bidi_Class R or AL, or an Arabic number, AN: what makes a domain a bidi one; marks and
+ * European digits in those blocks don't) */
+static int idna_rtl(uint32_t x)
+{
+    if (x == 0x05BE || x == 0x05C0 || x == 0x05C3 || x == 0x05C6 || (x >= 0x05D0 && x <= 0x05F4)) return 1;
+    if (x == 0x0608 || x == 0x060B || x == 0x060D || (x >= 0x061B && x <= 0x064A) || (x >= 0x0660 && x <= 0x066F) ||
+        (x >= 0x0671 && x <= 0x06D5) || (x >= 0x06E5 && x <= 0x06E6) || (x >= 0x06EE && x <= 0x06EF) || (x >= 0x06FA && x <= 0x070D) ||
+        x == 0x0710 || (x >= 0x0712 && x <= 0x072F) || (x >= 0x074D && x <= 0x07A5) || x == 0x07B1 || (x >= 0x07C0 && x <= 0x07EA) ||
+        (x >= 0x07F4 && x <= 0x07F5) || x == 0x07FA || (x >= 0x0800 && x <= 0x0815) || x == 0x081A || x == 0x0824 || x == 0x0828 ||
+        (x >= 0x0830 && x <= 0x0858) || (x >= 0x0860 && x <= 0x088E) || (x >= 0x08A0 && x <= 0x08C9) || x == 0x08E2)
+        return 1;
+    if ((x >= 0xFB1D && x <= 0xFDFF && !(x >= 0xFE00 && x <= 0xFE0F)) || (x >= 0xFE70 && x <= 0xFEFC)) return 1;
+    return 0;
+}
+/* (Arabic Joining_Type: R the right-joining letters, U the non-joining; the rest of the letters D) */
+static int idna_join_r(uint32_t x)
+{
+    return (x >= 0x0622 && x <= 0x0625) || x == 0x0627 || x == 0x0629 || (x >= 0x062F && x <= 0x0632) || x == 0x0648 ||
+           (x >= 0x0671 && x <= 0x0673) || (x >= 0x0675 && x <= 0x0677) || (x >= 0x0688 && x <= 0x0699) || x == 0x06C0 ||
+           (x >= 0x06C3 && x <= 0x06CB) || x == 0x06CD || x == 0x06CF || (x >= 0x06D2 && x <= 0x06D3) || x == 0x06D5 ||
+           (x >= 0x06EE && x <= 0x06EF);
+}
+static int idna_join_u(uint32_t x) { return x == 0x0621 || x == 0x0674 || x == 0x06DD || (x >= 0x0660 && x <= 0x0669) || (x >= 0x06F0 && x <= 0x06F9); }
+static int idna_arabic_letter(uint32_t x) { return (x >= 0x0620 && x <= 0x064A) || (x >= 0x066E && x <= 0x06D3) || x == 0x06D5 || (x >= 0x06EE && x <= 0x06FF); }
 static int idna_label_ok(const uint32_t *c, int n, int from_puny)
 {
     if (n == 0) return 1;
@@ -905,15 +929,21 @@ static int idna_label_ok(const uint32_t *c, int n, int from_puny)
         if (x == '.') return 0;                          /* V3 */
         int st = idna_status(x);
         if (st != 0 && st != 2) return 0;               /* V6 (V7: disallowed) */
-        if ((x >= 0x0590 && x <= 0x08FF) || (x >= 0xFB1D && x <= 0xFDFF) || (x >= 0xFE70 && x <= 0xFEFF)) rtl = 1;
+        if (idna_rtl(x)) rtl = 1;
         else if ((x >= 'a' && x <= 'z') || (x >= 0xC0 && x <= 0x24F)) ltr = 1;
         if (x == 0x200C || x == 0x200D) {
             /* CheckJoiners (simplified): ZWJ/ZWNJ only after a virama, ZWNJ also between Arabic-script letters */
             uint32_t prev = k > 0 ? c[k - 1] : 0, next = k + 1 < n ? c[k + 1] : 0;
+            /* (for the ZWNJ rule, transparent marks either side skipped) */
+            uint32_t prevJ = prev, nextJ = next;
+            for (int q = k - 1; q >= 0 && is_mark(c[q]); q--) prevJ = q > 0 ? c[q - 1] : 0;
+            for (int q = k + 1; q < n && is_mark(c[q]); q++) nextJ = q + 1 < n ? c[q + 1] : 0;
             int virama = prev == 0x094D || prev == 0x09CD || prev == 0x0A4D || prev == 0x0ACD || prev == 0x0B4D || prev == 0x0BCD ||
                 prev == 0x0C4D || prev == 0x0CCD || prev == 0x0D4D || prev == 0x0DCA || prev == 0x0E3A || prev == 0x1039 ||
                 prev == 0x17D2 || prev == 0x1B44 || prev == 0xA8C4;
-            int arabic = x == 0x200C && prev >= 0x0620 && prev <= 0x06FF && next >= 0x0620 && next <= 0x06FF;
+            /* (ZWNJ between a letter that joins to the left (D or L) and one that joins to the right (D or R), RFC 5892 A.1) */
+            int arabic = x == 0x200C && idna_arabic_letter(prevJ) && !idna_join_r(prevJ) && !idna_join_u(prevJ) &&
+                         idna_arabic_letter(nextJ) && !idna_join_u(nextJ);
             if (!virama && !arabic) return 0;
         }
     }

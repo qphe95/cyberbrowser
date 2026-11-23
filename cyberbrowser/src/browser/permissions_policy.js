@@ -12,7 +12,7 @@ var existing = Object.getOwnPropertyDescriptor(D, 'permissionsPolicy');
 if (existing && existing.get && existing.get.__cyberPP) return;
 /* (the features, and those whose default allowlist is * rather than 'self') */
 var FEATURES = ['accelerometer', 'ambient-light-sensor', 'attribution-reporting', 'autoplay', 'bluetooth', 'browsing-topics', 'camera',
-    'captured-surface-control', 'compute-pressure', 'cross-origin-isolated', 'deferred-fetch', 'digital-credentials-get', 'display-capture',
+    'captured-surface-control', 'compute-pressure', 'cross-origin-isolated', 'deferred-fetch', 'digital-credentials-create', 'keyboard-map', 'digital-credentials-get', 'display-capture',
     'encrypted-media', 'fullscreen', 'gamepad', 'geolocation', 'gyroscope', 'hid', 'identity-credentials-get', 'idle-detection',
     'language-detector', 'local-fonts', 'magnetometer', 'microphone', 'midi', 'otp-credentials', 'payment', 'picture-in-picture',
     'publickey-credentials-create', 'publickey-credentials-get', 'rewriter', 'screen-wake-lock', 'serial', 'speaker-selection',
@@ -112,7 +112,9 @@ function computePolicy(parent, frame, origin, header) {
             else {
                 var cont = frame ? frame.allow : {};
                 if (f === 'fullscreen' && frame && frame.allowfullscreen && !cont[f]) cont = Object.assign({}, cont, { fullscreen: { all: true, origins: [] } });
-                if (cont[f]) ok = matches(cont[f], origin, parent.origin) && parent.enabled(f, origin);
+                /* (and "is feature enabled in document for origin": the parent's header allowlist, if it declares one, the
+                 * child's origin in it; undeclared, enabled) */
+                if (cont[f]) ok = matches(cont[f], origin, parent.origin) && (parent.declared[f] ? matches(parent.declared[f], origin, parent.origin) : true);
                 else if (STAR[f]) ok = parent.enabled(f, origin) || parent.enabled(f, parent.origin);
                 else ok = origin === parent.origin && origin !== 'null';
             }
@@ -156,8 +158,31 @@ function documentPolicy(doc) {
             frame = containerOf(fe, origin);
         }
         else if (w && w.parent && w.parent !== w) {
-            /* (a cross-origin parent: its policy isn't ours to see; the default 'self' rules) */
-            parent = computePolicy(null, null, 'opaque-parent', '');
+            /* (a cross-origin parent: its policy isn't ours to see, the default 'self' rules for its origin; our frame
+             * element's allow attribute from the frame tree) */
+            var po = 'opaque-parent';
+            if (w === global && typeof global.__cyberAncestorOrigins === 'function') { try { po = global.__cyberAncestorOrigins()[0] || po; } catch (e) { } }
+            parent = computePolicy(null, null, po, '');
+            /* (the parent's policy as its realm has it, header and all, when the frame tree gives it) */
+            var pj = null;
+            if (w === global && typeof global.__cyberParentPolicy === 'function') { try { pj = JSON.parse(global.__cyberParentPolicy()); } catch (e) { pj = null; } }
+            if (pj && pj.inherited && pj.declared) {
+                parent.origin = String(pj.origin);
+                parent.inherited = pj.inherited;
+                parent.declared = pj.declared;
+                po = parent.origin;
+            }
+            if (w === global && typeof global.__cyberFrameAllow === 'function') {
+                var al = {};
+                FEATURES.forEach(function (f) {
+                    var v = null;
+                    try { v = global.__cyberFrameAllow(f); } catch (e) { }
+                    if (v === null || v === undefined) return;
+                    var one = parseAllow(f + ' ' + v, origin, po);
+                    if (one[f]) al[f] = one[f];
+                });
+                frame = { allow: al, allowfullscreen: false, sandboxed: false };
+            }
         }
     } catch (e) { }
     var header = '';

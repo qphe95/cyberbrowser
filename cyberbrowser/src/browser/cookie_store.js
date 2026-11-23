@@ -63,7 +63,7 @@ function hereURL() {
     var h = String(global.location && global.location.href || '');
     return h.replace(/#.*$/, '');
 }
-function originOf() { try { return String(global.origin); } catch (e) { return 'null'; } }
+function originOf() { try { return String((global.__cyberOriginGet ? global.__cyberOriginGet() : global.location.origin)); } catch (e) { return 'null'; } }
 function host() { try { return new URL(hereURL()).hostname; } catch (e) { return ''; } }
 function checkOrigin() {
     if (originOf() === 'null') throw DE('SecurityError', 'Access to the Cookie Store API is denied in this context.');
@@ -171,6 +171,7 @@ function cookieLine(name, value, expires, maxAge, domain, path, sameSite, partit
         domain = usv(domain).toLowerCase();
         if (domain[0] === '.') throw TE("Cookie domain must not start with '.'");
         if (h !== domain && !(h.length > domain.length && h.slice(-domain.length - 1) === '.' + domain)) throw TE('Cookie domain must domain-match the current host');
+        if (h !== domain && domain.indexOf('.') < 0) throw TE('Cookie domain must not be a public suffix');
         if (utf8Len(domain) > 1024) throw TE('Cookie domain is too long');
         if (/^__host-/i.test(name)) throw TE('An __Host- cookie must not have a domain');
         line += '; Domain=' + domain;
@@ -216,7 +217,8 @@ method(CSP, 'set', 1, isStore, 'CookieStore', function (a, b) {
         line = cookieLine(usv(a.name), usv(a.value), exp, ma, a.domain, a.path, a.sameSite, !!a.partitioned);
     }
     write(line);
-    return P.resolve(undefined);
+    /* (after the change event it may have queued: a task after that one) */
+    return new P(function (res) { global.setTimeout(function () { res(undefined); }, 0); });
 });
 method(CSP, 'delete', 1, isStore, 'CookieStore', function (a) {
     checkOrigin();
@@ -246,7 +248,8 @@ method(CSP, 'delete', 1, isStore, 'CookieStore', function (a) {
     var line = (name ? name + '=' : '=') + (path ? '; Path=' + path : '') + (domain !== null ? '; Domain=' + domain : '') +
                '; Expires=Thu, 01 Jan 1970 00:00:01 GMT; Secure; SameSite=Strict' + (partitioned ? '; Partitioned' : '');
     write(line);
-    return P.resolve(undefined);
+    /* (after the change event it may have queued: a task after that one) */
+    return new P(function (res) { global.setTimeout(function () { res(undefined); }, 0); });
 });
 /* (onchange: windows; a worker's store has none) */
 if (!KIND) {

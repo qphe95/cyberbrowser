@@ -152,7 +152,22 @@ static void collect(void *ud, const char *prop, const char *value, bool importan
             return;
         }
         char **vals = NULL;
-        if (css_prop_expand(p, value, &vals) != n) return;
+        if (css_prop_expand(p, value, &vals) != n) {
+            /* (border-color in a quirks-mode document: its hashless hex colors) */
+            extern char *layout_quirk_hashless(const char *prop, const char *v);
+            char *q = cs->el && dom_valid(cs->el) ? layout_quirk_hashless(p->name, value) : NULL;
+            bool ok = false;
+            if (q) {
+                NodeId d = dom_owner(cs->el);
+                bool quirks = d && dom_is_html_document(d);
+                for (NodeId c = d ? dom_first_child(d) : 0; quirks && c; c = dom_next_sibling(c))
+                    if (dom_kind(c) == DOM_K_DOCTYPE) quirks = false;
+                vals = NULL;
+                ok = quirks && css_prop_expand(p, q, &vals) == n;
+                free(q);
+            }
+            if (!ok) return;
+        }
         for (int i = 0; i < n; i++) {
             const CssPropDef *lp = css_prop_find(names[i], strlen(names[i]));
             if (lp) set_spec(cs, lp, vals[i][0] ? vals[i] : "unset");
@@ -166,6 +181,19 @@ static void collect(void *ud, const char *prop, const char *value, bool importan
     g_css_parse_substituted = true;
     char *v = css_prop_parse(p, value);
     g_css_parse_substituted = false;
+    /* (a quirks-mode document's hashless hex color, css_layout.c's quirk) */
+    if (!v && cs->el && dom_valid(cs->el)) {
+        extern char *layout_quirk_hashless(const char *prop, const char *v);
+        char *q = layout_quirk_hashless(p->name, value);
+        if (q) {
+            NodeId d = dom_owner(cs->el);
+            bool quirks = d && dom_is_html_document(d);
+            for (NodeId c = d ? dom_first_child(d) : 0; quirks && c; c = dom_next_sibling(c))
+                if (dom_kind(c) == DOM_K_DOCTYPE) quirks = false;
+            if (quirks) v = css_prop_parse(p, q);
+            free(q);
+        }
+    }
     if (!v) return;                 /* invalid: the declaration is ignored */
     set_spec(cs, p, v);
     free(v);
@@ -336,12 +364,89 @@ static char *urls_absolute(JSContextHandle ctx, const char *v) {
     return o;
 }
 
+/* (d's computed value: path("...") with each segment absolute, its command written, numbers as CSS serializes them
+ * (six significant digits); path data that does not parse: as it was) */
+static void dc_num(char *out, size_t cap, size_t *n, double v) {
+    char b[48];
+    if (fabs(v) < 5e-7) v = 0.0;
+    snprintf(b, sizeof b, "%.6g", v);
+    size_t l = strlen(b);
+    if (*n + l + 2 < cap) { if (*n && out[*n - 1] != ' ') out[(*n)++] = ' '; memcpy(out + *n, b, l); *n += l; out[*n] = 0; }
+}
+static char *d_canonical(const char *v) {
+    const char *p = strstr(v, "path(");
+    if (p != v) return NULL;
+    p += 5;
+    while (*p == ' ') p++;
+    char q = *p;
+    if (q != '"' && q != '\'') return NULL;
+    const char *a = p + 1, *e = strchr(a, q);
+    if (!e) return NULL;
+    size_t cap = (size_t)(e - a) * 4 + 64, n = 0;
+    char *out = (char *)malloc(cap);
+    if (!out) return NULL;
+    out[0] = 0;
+    static const char cmds[] = "MLHVCSQTAZ";
+    static const int nargs[] = { 2, 2, 1, 1, 6, 4, 4, 2, 7, 0 };
+    double x = 0, y = 0, sx = 0, sy = 0;
+    const char *t = a;
+    char cmd = 0;
+    bool first = true;
+    for (;;) {
+        while (t < e && (*t == ' ' || *t == ',' || *t == '\t' || *t == '\n' || *t == '\r' || *t == '\f')) t++;
+        if (t >= e) break;
+        if (isalpha((unsigned char)*t)) { cmd = *t++; if (!strchr(cmds, toupper((unsigned char)cmd))) { free(out); return NULL; } }
+        else if (!cmd) { free(out); return NULL; }
+        else if (toupper((unsigned char)cmd) == 'Z') { free(out); return NULL; }
+        char up = (char)toupper((unsigned char)cmd);
+        bool rel = cmd != up;
+        int k = (int)(strchr(cmds, up) - cmds), na = nargs[k];
+        if (first && up != 'M') { free(out); return NULL; }
+        first = false;
+        double v[7];
+        for (int i = 0; i < na; i++) {
+            while (t < e && (*t == ' ' || *t == ',' || *t == '\t' || *t == '\n' || *t == '\r' || *t == '\f')) t++;
+            if (up == 'A' && (i == 3 || i == 4)) {
+                if (t < e && (*t == '0' || *t == '1')) { v[i] = *t - '0'; t++; continue; }
+                free(out); return NULL;
+            }
+            char *end = NULL;
+            v[i] = strtod(t, &end);
+            if (end == t || end > e) { free(out); return NULL; }
+            t = end;
+        }
+        if (n + 4 < cap) { if (n) out[n++] = ' '; out[n++] = up; out[n] = 0; }
+        if (up == 'Z') { x = sx; y = sy; cmd = 0; continue; }
+        if (up == 'H') { x = rel ? x + v[0] : v[0]; dc_num(out, cap, &n, x); }
+        else if (up == 'V') { y = rel ? y + v[0] : v[0]; dc_num(out, cap, &n, y); }
+        else {
+            for (int i = 0; i < na; i++) {
+                double w = v[i];
+                if (rel && !(up == 'A' && i < 5)) w += (((up == 'A' ? i - 5 : i) & 1) ? y : x);
+                v[i] = w;
+                dc_num(out, cap, &n, w);
+            }
+            x = v[na - 2]; y = v[na - 1];
+            if (up == 'M') { sx = x; sy = y; cmd = rel ? 'l' : 'L'; }
+        }
+    }
+    size_t tl = n + 10;
+    char *r = (char *)malloc(tl);
+    if (r) snprintf(r, tl, "path(\"%s\")", out);
+    free(out);
+    return r;
+}
+
 static const char *computed_of(JSContextHandle ctx, ComputedStyle *cs, const char *name) {
     const CssPropDef *p = css_prop_find(name, strlen(name));
     if (!p) return "";
     int i = prop_idx(p);
     if (!cs->comp[i]) {
         cs->comp[i] = compute(ctx, cs, p);
+        if (cs->comp[i] && name[0] == 'd' && !name[1]) {
+            char *dc = d_canonical(cs->comp[i]);
+            if (dc) { free(cs->comp[i]); cs->comp[i] = dc; }
+        }
         /* (flex-start and flex-end compute to flow-start and flow-end) */
         char *fx = cs->comp[i] && (name[0] == 'a' || name[0] == 'j') && (!strncmp(name, "align-", 6) || !strncmp(name, "justify-", 8)) ? strstr(cs->comp[i], "flex-") : NULL;
         if (fx && (!strcmp(fx, "flex-start") || !strcmp(fx, "flex-end"))) { fx[1] = 'l'; fx[2] = 'o'; fx[3] = 'w'; }
@@ -659,6 +764,26 @@ static char *position_xy_sides(JSContextHandle ctx, ComputedStyle *cs, const cha
 
 static char *compute_value(JSContextHandle ctx, ComputedStyle *cs, const CssPropDef *p, const char *v) {
     const char *n = p->name;
+    /* (math-depth: an integer, auto-add and add() against the parent's, CSS MathML 3.1.1) */
+    if (n[0] == 'm' && !strcmp(n, "math-depth")) {
+        const char *q = v;
+        while (*q == ' ') q++;
+        bool aa = !strcmp(q, "auto-add"), ad = !strncmp(q, "add(", 4);
+        char *end = NULL;
+        long lit = (!aa && !ad) ? strtol(q, &end, 10) : 0;
+        if (aa || ad || (end && end != q && !*end)) {
+            long d = lit;
+            if (aa || ad) {
+                ComputedStyle *par = parent_of(ctx, cs);
+                long pd = par ? atol(computed_of(ctx, par, "math-depth")) : 0;
+                if (aa) { const char *ms = par ? computed_of(ctx, par, "math-style") : NULL; d = pd + (ms && !strcmp(ms, "compact") ? 1 : 0); }
+                else d = pd + strtol(q + 4, NULL, 10);
+            }
+            char b[24];
+            snprintf(b, sizeof b, "%ld", d);
+            return strdup(b);
+        }
+    }
     /* (a native drop-down select: its line-height its own, normal, as the UA has it, whatever the page's) */
     if (!strcmp(n, "line-height") && dom_valid(cs->el) && dom_kind(cs->el) == DOM_K_ELEMENT) {
         const char *tg = dom_tag_name(cs->el);
@@ -1725,6 +1850,8 @@ static char *compute(JSContextHandle ctx, ComputedStyle *cs, const CssPropDef *p
     }
     /* (an element's default display is the user agent's: what layout gave it) */
     if (!s && !strcmp(n, "display") && cs->used.display) s = cs->used.display;
+    /* (::before's and ::after's content: normal is none, CSS Content 3) */
+    if ((cs->pseudo == 1 || cs->pseudo == 2) && !strcmp(n, "content") && (!s || !strcmp(s, "normal"))) s = "none";
     /* (<table>'s border-spacing: the user agent's 2px) */
     if (!s && !strcmp(n, "border-spacing") && dom_valid(cs->el) && !cs->pseudo && g_dom.ns[dom_slot(cs->el)] == DOM_NS_HTML) {
         const char *tg = dom_tag_name(cs->el);

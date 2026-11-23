@@ -57,6 +57,7 @@ typedef enum { FRAME_EMPTY, FRAME_PENDING, FRAME_LOADED } FrameState;
  * cache has its realm here (rooted) and its timers frozen. */
 typedef struct FrameDoc {
     char url[2048];
+    char key[48], id[48];       /* (its current entry's Navigation API key and id: dom_events.js __cyberFrameHistSet) */
     JSContextHandle ctx;
     NodeId doc;
 } FrameDoc;
@@ -80,6 +81,7 @@ typedef struct Frame {
     FrameState state;
     char url[2048];             /* the navigation's (or the loaded page's) URL */
     bool popup;                 /* window.open's: its element is in no document */
+    bool unloaded;              /* its document unloaded as it went (frame_unload_tree) */
     bool hidden;                /* its element is not rendered, as of the parent's last layout here */
     double box_w, box_h;        /* its content box then */
     double zoom;                /* its zoom then */
@@ -99,11 +101,18 @@ typedef struct Frame {
     char initpol[40];           /* its referrer policy for this navigation (the iframe's referrerpolicy, else its document's; "" unknown) */
     /* (a navigation a service worker answers, sw.js: 1 waiting for it, 2 its response in sw_buf, 3 the network's, 4 a network error) */
     int sw_state;
+    bool prefetched_nav;        /* (its document a speculation rule's prefetch: deliveryType navigational-prefetch) */
+    uint8_t *post_body;         /* (a form's POST navigation of it: the body and its Content-Type, __cyberFramePost) */
+    size_t post_len;
+    char post_type[256];
+    char post_origin[512];      /* (the form's document's origin: the POST's Origin header) */
     char sw_url[2048];
     HttpBuffer sw_buf;
     char refpol[40];            /* its document's Referrer-Policy header's policy ("" none) */
     char csp[2][4096];          /* its document's Content-Security-Policy and -Report-Only headers (each joined with ", ") */
+    char req_csp[1024];         /* its required CSP (CSP Embedded Enforcement): its element's csp attribute, else its parent's */
     char pp[2048];              /* its document's Permissions-Policy header */
+    char cal[2048];             /* its document's Connection-Allowlist header */
 } Frame;
 
 static void frame_referrer_from(struct Frame *f, JSContextHandle initiator);
@@ -173,6 +182,8 @@ static void refpol_of_headers(const char *h, size_t n, char *out, size_t cap) {
         i = e + 1;
     }
 }
+/* (worker_api.c: a worker's script response's Referrer-Policy, the worker's policy) */
+void frame_refpol_of_headers(const char *h, size_t n, char *out, size_t cap) { refpol_of_headers(h, n, out, cap); }
 /* (a response's Content-Security-Policy (ro: -Report-Only) header lines' values, joined with ", "; CSP 4.1) */
 void csp_of_headers(const char *h, size_t n, bool ro, char *out, size_t cap) {
     out[0] = 0;
@@ -201,6 +212,217 @@ void csp_of_headers(const char *h, size_t n, bool ro, char *out, size_t cap) {
 static bool same_origin(const char *a, const char *b);
 static Frame *frame_of_realm(JSContextHandle ctx);
 static char *realm_origin(JSContextHandle ctx);
+/* ---- CSP Embedded Enforcement: a frame's required CSP, and whether a response may be framed with it ---- */
+static bool cspee_valid(const char *v) {
+    if (!v || !v[0] || strlen(v) >= 4096) return false;
+    for (const unsigned char *p = (const unsigned char *)v; *p; p++) if (*p < 0x20 || *p > 0x7e || *p == ',') return false;
+    /* (each directive's name ALPHA / DIGIT / "-"; no reporting directives) */
+    for (const char *p = v; *p; ) {
+        while (*p == ' ' || *p == '\t' || *p == ';') p++;
+        if (!*p) break;
+        const char *ne = p;
+        while (*ne && *ne != ' ' && *ne != '\t' && *ne != ';') ne++;
+        for (const char *q = p; q < ne; q++) if (!isalnum((unsigned char)*q) && *q != '-') return false;
+        if ((ne - p == 10 && !strncasecmp(p, "report-uri", 10)) || (ne - p == 9 && !strncasecmp(p, "report-to", 9))) return false;
+        while (*ne && *ne != ';') ne++;
+        p = ne;
+    }
+    return true;
+}
+/* (a header's value, the occurrences joined with ", ") */
+static void cspee_header(const char *h, size_t n, const char *name, char *out, size_t cap) {
+    out[0] = 0;
+    size_t nl = strlen(name), o = 0;
+    for (size_t i = 0; h && i < n; ) {
+        size_t e = i;
+        while (e < n && h[e] != '\n') e++;
+        if (e - i > nl && !strncasecmp(h + i, name, nl) && h[i + nl] == ':') {
+            const char *v = h + i + nl + 1, *ve = h + e;
+            while (v < ve && (*v == ' ' || *v == '\t')) v++;
+            while (ve > v && (ve[-1] == '\r' || ve[-1] == ' ')) ve--;
+            int w = snprintf(out + o, cap - o, "%s%.*s", o ? ", " : "", (int)(ve - v), v);
+            if (w > 0 && (size_t)w < cap - o) o += (size_t)w;
+        }
+        i = e + 1;
+    }
+}
+/* (a policy's directive's source list, lowercased tokens separated by one space; false if it has none) */
+static bool cspee_directive(const char *pol, const char *name, char *out, size_t cap) {
+    size_t nl = strlen(name);
+    for (const char *p = pol; p && *p; ) {
+        while (*p == ' ' || *p == ';') p++;
+        const char *e = p;
+        while (*e && *e != ';') e++;
+        const char *ne = p;
+        while (ne < e && *ne != ' ') ne++;
+        if ((size_t)(ne - p) == nl && !strncasecmp(p, name, nl)) {
+            size_t o = 0;
+            for (const char *t = ne; t < e && o + 2 < cap; t++) {
+                char c = *t;
+                if (c == ' ' || c == '\t') { if (o && out[o - 1] != ' ') out[o++] = ' '; continue; }
+                out[o++] = (char)tolower((unsigned char)c);
+            }
+            while (o && out[o - 1] == ' ') o--;
+            out[o] = 0;
+            return true;
+        }
+        p = e;
+    }
+    return false;
+}
+static bool cspee_has(const char *list, const char *tok) {
+    size_t tl = strlen(tok);
+    for (const char *p = list; *p; ) {
+        while (*p == ' ') p++;
+        const char *e = p;
+        while (*e && *e != ' ') e++;
+        if ((size_t)(e - p) == tl && !strncmp(p, tok, tl)) return true;
+        p = e;
+    }
+    return false;
+}
+/* (a source expression's parts: scheme ("" none), host ("" a scheme-source), port ("" default, "*"), path) */
+typedef struct { char scheme[32], host[256], port[16], path[512]; bool kw; } CspSrc;
+static void cspee_parse_src(const char *t, CspSrc *o) {
+    memset(o, 0, sizeof *o);
+    if (t[0] == '\'') { o->kw = true; snprintf(o->host, sizeof o->host, "%s", t); return; }
+    const char *p = t, *ss = strstr(t, "://");
+    size_t tl = strlen(t);
+    if (!ss && tl > 1 && t[tl - 1] == ':' && !strchr(t, '/')) { snprintf(o->scheme, sizeof o->scheme, "%.*s", (int)(tl - 1), t); return; }
+    if (ss) { snprintf(o->scheme, sizeof o->scheme, "%.*s", (int)(ss - t), t); p = ss + 3; }
+    const char *he = p;
+    while (*he && *he != ':' && *he != '/') he++;
+    snprintf(o->host, sizeof o->host, "%.*s", (int)(he - p), p);
+    if (*he == ':') { const char *pe = he + 1; while (*pe && *pe != '/') pe++; snprintf(o->port, sizeof o->port, "%.*s", (int)(pe - he - 1), he + 1); he = pe; }
+    snprintf(o->path, sizeof o->path, "%s", he);
+}
+static const char *cspee_default_port(const char *scheme) {
+    return !strcmp(scheme, "https") || !strcmp(scheme, "wss") ? "443" : !strcmp(scheme, "http") || !strcmp(scheme, "ws") || !scheme[0] ? "80" : "";
+}
+/* (does required source rq allow everything response source rs allows?) */
+static bool cspee_covers(const char *rq, const char *rs) {
+    if (!strcmp(rq, rs)) return true;
+    CspSrc a, b;
+    cspee_parse_src(rq, &a);
+    cspee_parse_src(rs, &b);
+    if (a.kw || b.kw) return false;
+    bool net_b = !b.scheme[0] || !strcmp(b.scheme, "http") || !strcmp(b.scheme, "https") || !strcmp(b.scheme, "ws") || !strcmp(b.scheme, "wss");
+    if (!strcmp(rq, "*")) return net_b && strcmp(rs, "*") != 0 ? true : !strcmp(rs, "*");
+    /* (a scheme-source: the scheme, or its secure upgrade) */
+    if (!a.host[0]) {
+        if (!b.scheme[0]) return false;
+        return !strcmp(a.scheme, b.scheme) || (!strcmp(a.scheme, "http") && !strcmp(b.scheme, "https")) || (!strcmp(a.scheme, "ws") && !strcmp(b.scheme, "wss"));
+    }
+    if (!b.host[0]) return false;
+    if (a.scheme[0]) {
+        if (!b.scheme[0]) return !strcmp(a.scheme, "http") || !strcmp(a.scheme, "https");
+        if (strcmp(a.scheme, b.scheme) && !(!strcmp(a.scheme, "http") && !strcmp(b.scheme, "https"))) return false;
+    } else if (b.scheme[0] && strcmp(b.scheme, "http") && strcmp(b.scheme, "https")) return false;
+    /* (hosts: a *. wildcard covers its subdomains and the same wildcard) */
+    if (a.host[0] == '*' && a.host[1] == '.') {
+        const char *suf = a.host + 1;
+        size_t sl = strlen(suf), bl = strlen(b.host);
+        if (!(bl > sl && !strcasecmp(b.host + bl - sl, suf))) return false;
+    } else if (!strcmp(a.host, "*")) {
+    } else if (strcasecmp(a.host, b.host)) return false;
+    /* (ports) */
+    if (strcmp(a.port, "*")) {
+        if (!strcmp(b.port, "*")) return false;
+        const char *ap = a.port[0] ? a.port : cspee_default_port(a.scheme), *bp = b.port[0] ? b.port : cspee_default_port(b.scheme[0] ? b.scheme : a.scheme);
+        if (strcmp(ap, bp) && !(!a.port[0] && !strcmp(a.scheme, "http") && !strcmp(bp, "443"))) return false;
+    }
+    /* (paths: a directory covers what is under it) */
+    if (a.path[0] && strcmp(a.path, "/")) {
+        size_t al = strlen(a.path);
+        if (a.path[al - 1] == '/') { if (strncmp(b.path, a.path, al)) return false; }
+        else if (strcmp(a.path, b.path)) return false;
+    }
+    return true;
+}
+static bool cspee_list_covers(const char *list, const char *tok) {
+    for (const char *p = list; *p; ) {
+        while (*p == ' ') p++;
+        const char *e = p;
+        while (*e && *e != ' ') e++;
+        char t[512];
+        size_t tl = (size_t)(e - p) < sizeof t - 1 ? (size_t)(e - p) : sizeof t - 1;
+        memcpy(t, p, tl);
+        t[tl] = 0;
+        p = e;
+        if (tl && cspee_covers(t, tok)) return true;
+    }
+    return false;
+}
+/* (does response policy rp restrict directive name at least as much as source list rl? every source it allows the
+ * required list allows too; 'none' allows nothing) */
+static bool cspee_dir_subsumed(const char *rp, const char *name, const char *rl) {
+    char got[1024];
+    static const char *const fetchd[] = { "script-src", "style-src", "img-src", "font-src", "connect-src", "media-src", "object-src",
+                                          "frame-src", "child-src", "worker-src", "manifest-src", NULL };
+    bool have = cspee_directive(rp, name, got, sizeof got);
+    if (!have) {
+        bool fd = false;
+        for (int k = 0; fetchd[k]; k++) if (!strcmp(fetchd[k], name)) fd = true;
+        if (fd) have = cspee_directive(rp, "default-src", got, sizeof got);
+    }
+    if (!have) return false;
+    if (!got[0] || !strcmp(got, "'none'")) return true;
+    for (const char *p = got; *p; ) {
+        while (*p == ' ') p++;
+        const char *e = p;
+        while (*e && *e != ' ') e++;
+        char tok[512];
+        size_t tl = (size_t)(e - p) < sizeof tok - 1 ? (size_t)(e - p) : sizeof tok - 1;
+        memcpy(tok, p, tl);
+        tok[tl] = 0;
+        p = e;
+        if (!tl || !strcmp(tok, "'report-sample'")) continue;
+        if (!cspee_list_covers(rl, tok)) return false;
+    }
+    return true;
+}
+/* (do the response's policies subsume the required one: each of its directives restricted by one of them) */
+static bool cspee_subsumes(const char *resp, const char *req) {
+    if (!resp || !resp[0]) return false;
+    for (const char *p = req; *p; ) {
+        while (*p == ' ' || *p == ';') p++;
+        if (!*p) break;
+        const char *e = p;
+        while (*e && *e != ';') e++;
+        char name[64];
+        size_t nl = 0;
+        for (const char *q = p; q < e && *q != ' ' && nl + 1 < sizeof name; q++) name[nl++] = (char)tolower((unsigned char)*q);
+        name[nl] = 0;
+        char rl[1024];
+        cspee_directive(req, name, rl, sizeof rl);
+        bool ok = false;
+        /* (the response's policies, separated by commas) */
+        for (const char *r = resp; *r && !ok; ) {
+            const char *re = strchr(r, ',');
+            size_t L = re ? (size_t)(re - r) : strlen(r);
+            char pol[4096];
+            if (L >= sizeof pol) L = sizeof pol - 1;
+            memcpy(pol, r, L);
+            pol[L] = 0;
+            if (cspee_dir_subsumed(pol, name, rl)) ok = true;
+            r = re ? re + 1 : r + strlen(r);
+        }
+        if (!ok) return false;
+        p = e;
+    }
+    return true;
+}
+/* (may this response be framed under required CSP req? Allow-CSP-From: * or the parent's origin (then *adopt the policy);
+ * else its own policies subsuming it) */
+static bool cspee_allows(const char *h, size_t n, const char *req, const char *parent_origin, bool *adopt) {
+    char acf[512], csp[4096];
+    *adopt = false;
+    cspee_header(h, n, "allow-csp-from", acf, sizeof acf);
+    if (acf[0] && (!strcmp(acf, "*") || (parent_origin && !strcasecmp(acf, parent_origin)))) { *adopt = true; return true; }
+    cspee_header(h, n, "content-security-policy", csp, sizeof csp);
+    return cspee_subsumes(csp, req);
+}
+
 static bool xfo_allows(const char *h, size_t n, const char *csp, const char *dest, JSContextHandle parent)
 {
     for (const char *q = csp; q && *q; q++) if (!strncasecmp(q, "frame-ancestors", 15)) return true;
@@ -255,6 +477,7 @@ static bool xfo_allows(const char *h, size_t n, const char *csp, const char *des
 }
 static char g_page_csp[2][4096];
 static char g_page_pp[2048];
+static char g_page_cal[2048];
 /* (a header's values, joined with ", ") */
 static void header_join(const char *h, size_t n, const char *name, char *out, size_t cap) {
     out[0] = 0;
@@ -275,7 +498,12 @@ static void header_join(const char *h, size_t n, const char *name, char *out, si
 /* A document's Link header's preloads (HTML "process a link header"): each rel=preload (and modulepreload, prefetch)
  * fetched for the document to take later, its destination, mode and referrer policy the link's
  * (base: the document's URL; refpol: its policy, "" the default) */
-void frame_link_header_preloads(const char *h, size_t n, const char *base, const char *refpol) {
+static void link_preloads(const char *h, size_t n, const char *base, const char *refpol, bool sub);
+void frame_link_header_preloads(const char *h, size_t n, const char *base, const char *refpol) { link_preloads(h, n, base, refpol, false); }
+/* (a subresource's response's Link header: its preloads, with no referrer whatever it says: it must not leak the page's
+ * URL across origins) */
+void frame_subresource_link_preloads(const char *h, size_t n, const char *base) { link_preloads(h, n, base, "no-referrer", true); }
+static void link_preloads(const char *h, size_t n, const char *base, const char *refpol, bool sub) {
     char all[8192];
     header_join(h, n, "link", all, sizeof all);
     if (!all[0] || !base || !base[0]) return;
@@ -329,7 +557,7 @@ void frame_link_header_preloads(const char *h, size_t n, const char *base, const
         }
         if (!preload && !modpre && !icon && !sheet) continue;
         static const char *const dests[][2] = { { "fetch", "empty" }, { "font", "font" }, { "image", "image" }, { "script", "script" },
-            { "style", "style" }, { "track", "track" }, { "audio", "audio" }, { "video", "video" }, { "json", "json" } };
+            { "style", "style" }, { "track", "track" } };   /* (audio, video and json: not preloaded, as browsers do) */
         const char *dest = NULL;
         size_t q = 0;
         if (modpre) { dest = "script"; cors = true; }
@@ -343,7 +571,7 @@ void frame_link_header_preloads(const char *h, size_t n, const char *base, const
             "origin-when-cross-origin", "strict-origin-when-cross-origin", "unsafe-url" };
         bool known = false;
         for (size_t i = 0; i < 8 && !known; i++) known = !strcasecmp(pol, pols[i]);
-        if (!known) snprintf(pol, sizeof pol, "%s", refpol && refpol[0] ? refpol : "strict-origin-when-cross-origin");
+        if (!known || sub) snprintf(pol, sizeof pol, "%s", refpol && refpol[0] ? refpol : "strict-origin-when-cross-origin");
         for (char *c = pol; *c; c++) *c = (char)tolower((unsigned char)*c);
         char note[2400], ref[2100];
         snprintf(ref, sizeof ref, "%s", base);
@@ -361,12 +589,21 @@ static char g_page_coop[32] = "unsafe-none";
 static bool g_page_coep;
 static char g_page_refpol[40] = "";
 void frame_api_set_page_coop(const char *headers, size_t n) {
+    /* (the page's Resource Timing entries: from its response on, layout_api.c; the same response told again: as it was) */
+    {
+        extern long g_rt_page_start;
+        static unsigned long long rt_hash;
+        unsigned long long hv = 1469598103934665603ULL;
+        for (size_t i = 0; headers && i < n; i++) hv = (hv ^ (unsigned char)headers[i]) * 1099511628211ULL;
+        if (hv != rt_hash || g_rt_page_start < 0) { rt_hash = hv; g_rt_page_start = (long)http_resource_log_count(); }
+    }
     coop_of_headers(headers, n, g_page_coop, sizeof g_page_coop);
     g_page_coep = coep_of_headers(headers, n);
     refpol_of_headers(headers, n, g_page_refpol, sizeof g_page_refpol);
     { extern void http_set_page_referrer_policy(const char *p); http_set_page_referrer_policy(g_page_refpol); }
     csp_of_headers(headers, n, false, g_page_csp[0], sizeof g_page_csp[0]);
     header_join(headers, n, "permissions-policy", g_page_pp, sizeof g_page_pp);
+    header_join(headers, n, "connection-allowlist", g_page_cal, sizeof g_page_cal);
     /* (upgrade-insecure-requests in the page's header policy: its requests upgraded from the first, before any script) */
     for (const char *q = g_page_csp[0]; *q; q++) if (!strncasecmp(q, "upgrade-insecure-requests", 25)) { http_note_uir_page(); break; }
     csp_of_headers(headers, n, true, g_page_csp[1], sizeof g_page_csp[1]);
@@ -540,9 +777,13 @@ static void frame_mark_dead(Frame *f) {
 /* A node left its tree: the frames of the iframes that went with it aren't
  * fully active now (their realms go at the next turn, frame_api_process: a
  * script of theirs may be what's running). */
+static void frame_unload_tree(Frame *f);
 void frame_api_on_disconnect(void) {
     for (Frame *f = g_frames; f; f = f->next)
         if (!f->dead && !f->popup && SAFE_VALID(f->ctx) && !dom_is_connected(f->iframe)) {
+            /* (its document unloaded first: pagehide and unload while it is still its window's) */
+            if (f->state == FRAME_LOADED) frame_unload_tree(f);
+            if (f->dead || !SAFE_VALID(f->ctx)) continue;
             frame_mark_dead(f);
             /* (window[i] has one less) */
             frame_index_define(f->parent);
@@ -584,6 +825,8 @@ static void frame_history_commit(Frame *f, const char *url, bool replace) {
         f->hist_n = f->hist_i + 1;
     }
     snprintf(f->hist[f->hist_i].url, sizeof f->hist[f->hist_i].url, "%s", url);
+    /* (a replacing document: the entry's key kept, a new id) */
+    if (replace) f->hist[f->hist_i].id[0] = 0;
 }
 
 static void frame_freeze_children(JSContextHandle ctx, bool frozen);
@@ -625,6 +868,15 @@ static JSContextHandle frame_new_realm(Frame *f) {
     if (f->doc) g_dom.realm[dom_slot(f->doc)] = dom_realm_index(ctx);
     g_dom_document = main_doc;
     f->ctx = ctx;
+    f->unloaded = false;
+    /* (its Resource Timing entries: from here, or from before its document's Link header preloads, platform_api.js) */
+    {
+        extern long g_rt_realm_floor;
+        size_t c = http_resource_log_count();
+        if (g_rt_realm_floor >= 0 && (size_t)g_rt_realm_floor <= c) c = (size_t)g_rt_realm_floor;
+        g_rt_realm_floor = -1;
+        JS_DefinePropertyValueStr(ctx, JS_GetGlobalObject(ctx), "__cyberRtStart", JS_NewFloat64(ctx, (double)c), JS_PROP_CONFIGURABLE);
+    }
     return ctx;
 }
 
@@ -762,7 +1014,8 @@ static const char cross_window_js[] =
     "      postMessage: { value: function postMessage(message, options) {"
     "        var to = typeof options === 'object' && options !== null ? options.targetOrigin : options;"
     "        if (to === undefined) to = '/';"
-    "        op(0, id, JSON.stringify(message === undefined ? null : message), String(to));"
+    "        var tr = typeof options === 'object' && options !== null && Array.isArray(options.transfer) ? options.transfer : Array.isArray(arguments[2]) ? arguments[2] : [];"
+    "        op(0, id, JSON.stringify(message === undefined ? null : message), String(to), tr.filter(function (p) { return typeof MessagePort === 'function' && p instanceof MessagePort; }));"
     "      }, enumerable: true },"
     "      location: { get: function () { return locProxy || loc; }, set: go, enumerable: true },"
     "      window: { get: self, enumerable: true }, self: { get: self, enumerable: true },"
@@ -812,11 +1065,15 @@ typedef struct Message {
     struct Message *next;
     uint32_t to, from;
     char *json, *target_origin, *origin;
+    GCValue ports;      /* (the MessagePorts it transfers: one heap, the objects themselves; rooted) */
+    bool has_ports;
 } Message;
 
 static Message *g_messages, **g_messages_tail = &g_messages;
 
+static void root_value(GCValue v, bool add);
 static void message_free(Message *m) {
+    if (m->has_ports) root_value(m->ports, false);
     free(m->json);
     free(m->target_origin);
     free(m->origin);
@@ -869,6 +1126,7 @@ static GCValue cross_op(JSContextHandle ctx, GCValue this_val, int argc, GCValue
             m->json = strdup(json);
             m->target_origin = strdup(to);
             m->origin = realm_origin(ctx);
+            if (argc > 4 && JS_IsArray(ctx, argv[4])) { m->ports = argv[4]; m->has_ports = true; root_value(m->ports, true); }
             *g_messages_tail = m;
             g_messages_tail = &m->next;
         } else {
@@ -949,11 +1207,11 @@ GCValue frame_window_of(JSContextHandle ctx, uint32_t id) {
 }
 
 static const char deliver_js[] =
-    "(function (json, origin, source) {"
+    "(function (json, origin, source, ports) {"
     "  var data = null;"
     "  try { data = JSON.parse(json); } catch (e) {}"
     "  var ME = typeof MessageEvent === 'function' ? MessageEvent : null;"
-    "  var ev = ME ? new ME('message', { data: data, origin: origin, source: source }) : new Event('message');"
+    "  var ev = ME ? new ME('message', { data: data, origin: origin, source: source, ports: Array.isArray(ports) ? ports : [] }) : new Event('message');"
     "  if (!ME) { ev.data = data; ev.origin = origin; ev.source = source; }"
     "  dispatchEvent(ev);"
     "})";
@@ -981,8 +1239,8 @@ static int deliver_messages(void) {
                     g_want_alias = true;
                     GCValue src = window_seen_from(ctx, m->from);
                     g_want_alias = false;
-                    GCValue args[3] = { JS_NewString(ctx, m->json), JS_NewString(ctx, m->origin), src };
-                    GCValue r = JS_Call(ctx, fn, JS_UNDEFINED, 3, args);
+                    GCValue args[4] = { JS_NewString(ctx, m->json), JS_NewString(ctx, m->origin), src, m->has_ports ? m->ports : JS_UNDEFINED };
+                    GCValue r = JS_Call(ctx, fn, JS_UNDEFINED, 4, args);
                     if (JS_IsException(r)) JS_GetException(ctx);
                 } else if (JS_IsException(fn)) {
                     JS_GetException(ctx);
@@ -998,7 +1256,7 @@ static int deliver_messages(void) {
 static const char frame_window_js[] =
     "(function (url, parent, top, frameElement, opener, features) {"
     "  var w = globalThis;"
-    "  if (w.location) w.location.href = url;"
+    "  if (w.location) { w.__cyberLocationInit = true; try { w.location.href = url; } finally { w.__cyberLocationInit = false; } }"
     "  if (document) {"
     "                  try { document.baseURI = w.location.href; } catch (e) {} }"
     "  function ro(name, v) { Object.defineProperty(w, name, { value: v, configurable: true, writable: false }); }"
@@ -1091,6 +1349,7 @@ static const char frame_window_js[] =
     /* (CSS View Transitions: a new size ends the one running) */
     "    if (w.document && w.document.__cyberViewTransition) w.document.__cyberViewTransition.skipTransition();"
     "    w.dispatchEvent(new w.Event('resize'));"
+    "    return true;"
     "  } });"
     /* (a frame's location navigates it; a fragment alone doesn't) */
     "  var loc = w.location, hd = loc && Object.getOwnPropertyDescriptor(loc, 'href'), nav = w.__cyberFrameNavigate;"
@@ -1110,10 +1369,147 @@ static const char frame_window_js[] =
 /* The frame's window: its location, its place among windows (parent, top,
  * frameElement: stand-ins and null across origins) and a viewport the
  * iframe's size. */
+/* (speculation rules prefetches, js_prefetch's: a navigation's frame_load takes its own, once) */
+typedef struct { char url[2048]; char final_url[2048]; HttpBuffer buf; bool full; } Prefetched;
+static Prefetched g_prefetched[16];
+static int g_prefetched_next;
+/* (No-Vary-Search, the response's: which query parameters a URL may differ in and still be served it) */
+typedef struct { char k[128], v[256]; } NvsPair;
+static void nvs_decode(const char *s, size_t n, char *out, size_t cap) {
+    size_t o = 0;
+    for (size_t i = 0; i < n && o + 1 < cap; i++) {
+        if (s[i] == '+') out[o++] = ' ';
+        else if (s[i] == '%' && i + 2 < n && isxdigit((unsigned char)s[i + 1]) && isxdigit((unsigned char)s[i + 2])) {
+            char hx[3] = { s[i + 1], s[i + 2], 0 };
+            out[o++] = (char)strtol(hx, NULL, 16);
+            i += 2;
+        } else out[o++] = s[i];
+    }
+    out[o] = 0;
+}
+static int nvs_pairs(const char *url, NvsPair *out, int max) {
+    const char *q = strchr(url, '?');
+    int n = 0;
+    if (!q) return 0;
+    for (const char *p = q + 1; *p && n < max; ) {
+        const char *e = strchr(p, '&');
+        size_t len = e ? (size_t)(e - p) : strlen(p);
+        if (len) {
+            const char *eq = memchr(p, '=', len);
+            nvs_decode(p, eq ? (size_t)(eq - p) : len, out[n].k, sizeof out[n].k);
+            if (eq) nvs_decode(eq + 1, len - (size_t)(eq + 1 - p), out[n].v, sizeof out[n].v); else out[n].v[0] = 0;
+            n++;
+        }
+        if (!e) break;
+        p = e + 1;
+    }
+    return n;
+}
+/* (an inner list's strings: ("a" "b") into names, their count) */
+static int nvs_list(const char *v, char names[][128], int max) {
+    int n = 0;
+    const char *p = strchr(v, '(');
+    if (!p) return 0;
+    for (p++; *p && *p != ')' && n < max; ) {
+        while (*p == ' ') p++;
+        if (*p != '"') break;
+        const char *e = strchr(p + 1, '"');
+        if (!e) break;
+        size_t l = (size_t)(e - p - 1);
+        if (l >= 128) l = 127;
+        memcpy(names[n], p + 1, l);
+        names[n][l] = 0;
+        n++;
+        p = e + 1;
+    }
+    return n;
+}
+static int nvs_cmp(const void *a, const void *b) { return strcmp(((const NvsPair *)a)->k, ((const NvsPair *)b)->k); }
+static bool nvs_has(char names[][128], int n, const char *k) { for (int i = 0; i < n; i++) if (!strcmp(names[i], k)) return true; return false; }
+static void nvs_filter(NvsPair *ps, int *n, bool all, char names[][128], int nn, char exc[][128], int ne, bool order) {
+    int o = 0;
+    for (int i = 0; i < *n; i++) {
+        bool drop = all ? !nvs_has(exc, ne, ps[i].k) : nvs_has(names, nn, ps[i].k);
+        if (!drop) ps[o++] = ps[i];
+    }
+    *n = o;
+    if (order) {
+        /* (stable by key: insertion sort) */
+        for (int i = 1; i < o; i++) { NvsPair t = ps[i]; int j = i - 1; while (j >= 0 && nvs_cmp(&ps[j], &t) > 0) { ps[j + 1] = ps[j]; j--; } ps[j + 1] = t; }
+    }
+}
+static bool nvs_equivalent(const char *a, const char *b, const char *hdr) {
+    const char *qa = strchr(a, '?'), *qb = strchr(b, '?');
+    size_t la = qa ? (size_t)(qa - a) : strlen(a), lb = qb ? (size_t)(qb - b) : strlen(b);
+    if (la != lb || strncmp(a, b, la)) return false;
+    bool all = false, order = false;
+    static char names[32][128], exc[32][128];
+    int nn = 0, ne = 0;
+    for (const char *p = hdr; p && *p; ) {
+        while (*p == ' ' || *p == ',') p++;
+        if (!strncasecmp(p, "params", 6) && (p[6] == ',' || p[6] == 0 || p[6] == ' ' || p[6] == ';')) all = true;
+        else if (!strncasecmp(p, "params=?1", 9)) all = true;
+        else if (!strncasecmp(p, "params=?0", 9)) all = false;
+        else if (!strncasecmp(p, "params=(", 8)) nn = nvs_list(p + 7, names, 32);
+        else if (!strncasecmp(p, "except=(", 8)) ne = nvs_list(p + 7, exc, 32);
+        else if (!strncasecmp(p, "key-order", 9) && strncasecmp(p, "key-order=?0", 12)) order = true;
+        const char *par = strchr(p, '(');
+        const char *com = strchr(p, ',');
+        if (par && com && par < com) { const char *cl = strchr(par, ')'); com = cl ? strchr(cl, ',') : NULL; }
+        p = com ? com + 1 : NULL;
+    }
+    if (!all && ne) return false;           /* (except without params: an invalid header, Vary on all) */
+    static NvsPair pa[64], pb[64];
+    int na = nvs_pairs(a, pa, 64), nb = nvs_pairs(b, pb, 64);
+    nvs_filter(pa, &na, all, names, nn, exc, ne, order);
+    nvs_filter(pb, &nb, all, names, nn, exc, ne, order);
+    if (na != nb) return false;
+    for (int i = 0; i < na; i++) if (strcmp(pa[i].k, pb[i].k) || strcmp(pa[i].v, pb[i].v)) return false;
+    return true;
+}
+static void nvs_header(const HttpBuffer *b, char *out, size_t cap) {
+    out[0] = 0;
+    const char *h = b->headers;
+    if (!h) return;
+    for (const char *p = h; *p; ) {
+        const char *e = strchr(p, '\n');
+        size_t len = e ? (size_t)(e - p) : strlen(p);
+        if (len > 15 && !strncasecmp(p, "no-vary-search:", 15)) {
+            const char *v = p + 15;
+            while (*v == ' ' || *v == '\t') v++;
+            size_t l = (size_t)(p + len - v);
+            while (l && (v[l - 1] == '\r' || v[l - 1] == ' ')) l--;
+            if (l >= cap) l = cap - 1;
+            memcpy(out, v, l);
+            out[l] = 0;
+            return;
+        }
+        if (!e) break;
+        p = e + 1;
+    }
+}
+static Prefetched *prefetched_for(const char *url) {
+    char u[2048];
+    snprintf(u, sizeof u, "%s", url);
+    char *h = strchr(u, '#');
+    if (h) *h = 0;
+    for (int i = 0; i < 16; i++) if (g_prefetched[i].full && !strcmp(g_prefetched[i].url, u)) return &g_prefetched[i];
+    for (int i = 0; i < 16; i++) {
+        if (!g_prefetched[i].full) continue;
+        char nvs[512];
+        nvs_header(&g_prefetched[i].buf, nvs, sizeof nvs);
+        if (nvs[0] && nvs_equivalent(g_prefetched[i].url, u, nvs)) return &g_prefetched[i];
+    }
+    return NULL;
+}
 /* (the document that begins a navigation of f: its URL, the next document's referrer's source) */
 static void frame_referrer_from(Frame *f, JSContextHandle initiator) {
     f->referrer[0] = 0;
     f->initpol[0] = 0;
+    /* (a new navigation: no POST body of an earlier one) */
+    free(f->post_body);
+    f->post_body = NULL;
+    f->post_len = 0;
     if (!SAFE_VALID(initiator)) return;
     char *u = realm_url(initiator);
     if (!u) return;
@@ -1126,6 +1522,9 @@ static void frame_referrer_from(Frame *f, JSContextHandle initiator) {
     GCValue fn = JS_GetPropertyStr(initiator, g, "__cyberReferrerInfo");
     if (!JS_IsFunction(initiator, fn)) return;
     GCValue el = initiator == f->parent && !f->popup && dom_valid(f->iframe) ? dom_js(initiator, f->iframe) : JS_UNDEFINED;
+    /* (a hyperlink that targets it: the link's referrerpolicy, dom_events.js __cyberNavEl) */
+    GCValue hint = JS_GetPropertyStr(initiator, g, "__cyberNavEl");
+    if (JS_IsObject(hint)) el = hint;
     GCValue r = JS_Call(initiator, fn, JS_UNDEFINED, 1, &el);
     if (JS_IsException(r)) { JS_GetException(initiator); return; }
     const char *s = JS_IsString(r) ? JS_ToCString(initiator, r) : NULL;
@@ -1258,43 +1657,103 @@ static void frame_fire(JSContextHandle ctx, GCValue target, const char *type) {
 static bool mime_tok(char c) {
     return c > 32 && c < 127 && !strchr("()<>@,;:\\\"/[]?={}", c);
 }
-/* The response's MIME type essence by Fetch "extract a MIME type": every Content-Type header's values, split on commas
- * outside quotes; the last that parses (and is not * / *) wins. */
-static void response_mime(const char *headers, char *out, size_t cap) {
+/* The response's MIME type by Fetch "extract a MIME type": every Content-Type header's values joined (", "), split on
+ * commas outside quotes; the last that parses (and is not * / *) wins, its charset that value's, or, the essence the
+ * same, the one before's. out its essence, cs (when given) its charset ("" none). */
+static void response_mime_cs(const char *headers, char *out, size_t cap, char *cs, size_t cscap) {
     out[0] = 0;
+    if (cs && cscap) cs[0] = 0;
     if (!headers) return;
+    /* (the joined values) */
+    size_t total = 0;
+    for (const char *p = headers; *p; p++)
+        if ((p == headers || p[-1] == '\n') && !strncasecmp(p, "content-type:", 13)) { const char *e = p + 13; while (*e && *e != '\r' && *e != '\n') e++; total += (size_t)(e - p) + 2; }
+    if (!total) return;
+    char *all = (char *)malloc(total + 1);
+    if (!all) return;
+    size_t an = 0;
     for (const char *p = headers; *p; p++) {
         if (!((p == headers || p[-1] == '\n') && !strncasecmp(p, "content-type:", 13))) continue;
         const char *v = p + 13, *e = v;
         while (*e && *e != '\r' && *e != '\n') e++;
-        /* (each value of this header) */
-        const char *q = v;
-        while (q <= e) {
-            const char *seg = q;
-            bool inq = false;
-            while (q < e && (inq || *q != ',')) { if (*q == '"') inq = !inq; else if (*q == '\\' && inq && q + 1 < e) q++; q++; }
-            const char *se = q;
-            q++;
-            while (seg < se && (*seg == ' ' || *seg == '\t')) seg++;
-            const char *te = seg;
-            while (te < se && mime_tok(*te)) te++;
-            if (te == seg || te >= se || *te != '/') continue;
-            const char *st = te + 1, *ste = st;
-            while (ste < se && mime_tok(*ste)) ste++;
-            if (ste == st) continue;
-            const char *after = ste;
-            while (after < se && (*after == ' ' || *after == '\t')) after++;
-            if (after < se && *after != ';') continue;
-            size_t n = (size_t)(ste - seg);
-            if (n == 3 && !strncmp(seg, "*/*", 3)) continue;
-            if (n + 1 > cap) continue;
-            for (size_t k = 0; k < n; k++) out[k] = (char)(seg[k] >= 'A' && seg[k] <= 'Z' ? seg[k] + 32 : seg[k]);
-            out[n] = 0;
-        }
-        p = e - 1;
-        if (!*e) break;
+        while (v < e && (*v == ' ' || *v == '\t')) v++;
+        const char *ve = e;
+        while (ve > v && (ve[-1] == ' ' || ve[-1] == '\t')) ve--;
+        if (an) { all[an++] = ','; all[an++] = ' '; }
+        memcpy(all + an, v, (size_t)(ve - v));
+        an += (size_t)(ve - v);
     }
+    all[an] = 0;
+    char essence[128] = "", charset[64] = "";
+    const char *q = all, *e = all + an;
+    while (q <= e) {
+        const char *seg = q;
+        bool inq = false;
+        while (q < e && (inq || *q != ',')) { if (*q == '"') inq = !inq; else if (*q == '\\' && inq && q + 1 < e) q++; q++; }
+        const char *se = q;
+        q++;
+        while (seg < se && (*seg == ' ' || *seg == '\t')) seg++;
+        const char *te = seg;
+        while (te < se && mime_tok(*te)) te++;
+        if (te == seg || te >= se || *te != '/') continue;
+        const char *st = te + 1, *ste = st;
+        while (ste < se && mime_tok(*ste)) ste++;
+        if (ste == st) continue;
+        const char *after = ste;
+        while (after < se && (*after == ' ' || *after == '\t')) after++;
+        if (after < se && *after != ';') continue;
+        size_t n = (size_t)(ste - seg);
+        if (n == 3 && !strncmp(seg, "*/*", 3)) continue;
+        if (n + 1 > sizeof essence || n + 1 > cap) continue;
+        char ess[128];
+        for (size_t k = 0; k < n; k++) ess[k] = (char)(seg[k] >= 'A' && seg[k] <= 'Z' ? seg[k] + 32 : seg[k]);
+        ess[n] = 0;
+        /* (its parameters: the first charset) */
+        char pcs[64] = "";
+        bool have = false;
+        const char *pp = after;
+        while (pp < se && *pp == ';' && !have) {
+            pp++;
+            while (pp < se && (*pp == ' ' || *pp == '\t' || *pp == '\r' || *pp == '\n')) pp++;
+            const char *nm = pp;
+            while (pp < se && *pp != ';' && *pp != '=') pp++;
+            size_t nl = (size_t)(pp - nm);
+            if (pp >= se || *pp == ';') continue;
+            pp++;
+            char val[64];
+            size_t vl = 0;
+            bool quoted = false;
+            if (pp < se && *pp == '"') {
+                quoted = true;
+                pp++;
+                while (pp < se && *pp != '"') { if (*pp == '\\' && pp + 1 < se) pp++; if (vl + 1 < sizeof val) val[vl++] = *pp; pp++; }
+                while (pp < se && *pp != ';') pp++;
+            } else {
+                const char *vs = pp;
+                while (pp < se && *pp != ';') pp++;
+                const char *vend = pp;
+                while (vend > vs && (vend[-1] == ' ' || vend[-1] == '\t')) vend--;
+                for (const char *c = vs; c < vend && vl + 1 < sizeof val; c++) val[vl++] = *c;
+            }
+            val[vl] = 0;
+            /* (the first charset with a value of quoted-string code points, whatever it is: mimesniff's "parse a MIME
+             * type"; one that names no encoding then gives none) */
+            if (nl == 7 && !strncasecmp(nm, "charset", 7) && (vl || quoted)) {
+                bool qok = true;
+                for (size_t k = 0; k < vl; k++) if (!(val[k] == '\t' || (unsigned char)val[k] >= 0x20) || val[k] == 0x7F) qok = false;
+                if (qok) { snprintf(pcs, sizeof pcs, "%s", val); have = true; }
+            }
+        }
+        if (strcmp(ess, essence)) charset[0] = 0;
+        if (have) snprintf(charset, sizeof charset, "%s", pcs);
+        snprintf(essence, sizeof essence, "%s", ess);
+    }
+    free(all);
+    snprintf(out, cap, "%s", essence);
+    if (cs && cscap) snprintf(cs, cscap, "%s", charset);
 }
+static void response_mime(const char *headers, char *out, size_t cap) { response_mime_cs(headers, out, cap, NULL, 0); }
+void frame_response_mime_cs(const char *headers, char *out, size_t cap, char *cs, size_t cscap) { response_mime_cs(headers, out, cap, cs, cscap); }
 
 /* Is it an XML MIME type (text/xml, application/xml, ...+xml)? */
 static bool xml_mime(const char *m) {
@@ -1328,7 +1787,9 @@ static char *wurl_percent_decode(const char *s) {
 static const char k_window_moved[] =
     "(function (id) {"
     /* (what the engine runs its events by stays: the rest is its frame's window, as it is now) */
-    "  var own = /^(__cyber|addEventListener$|removeEventListener$|dispatchEvent$|onload$)/, me = window, cur = __cyberWindowById;"
+    /* (nor the language's own globals: this realm's code still running, its postMessage, uses them, and a
+     * cross-origin window would not give them) */
+    "  var own = /^(__cyber|addEventListener$|removeEventListener$|dispatchEvent$|onload$|(Object|Function|Array|Number|Boolean|String|Symbol|BigInt|Date|Promise|RegExp|Proxy|Reflect|JSON|Math|Intl|Atomics|Iterator|globalThis|undefined|NaN|Infinity|eval|isNaN|isFinite|parseInt|parseFloat|escape|unescape|decodeURI|decodeURIComponent|encodeURI|encodeURIComponent|Map|Set|WeakMap|WeakSet|WeakRef|FinalizationRegistry|ArrayBuffer|SharedArrayBuffer|DataView|[A-Za-z0-9]*Array|[A-Za-z]*Error)$)/, me = window, cur = __cyberWindowById;"
     "  Reflect.ownKeys(me).forEach(function (n) {"
     "    if (typeof n !== 'string' || own.test(n)) return;"
     "    try {"
@@ -1355,6 +1816,17 @@ static void frame_fire_transition(JSContextHandle ctx, const char *type, bool pe
     snprintf(js, sizeof js, "dispatchEvent(new PageTransitionEvent('%s', { persisted: %s }));", type, persisted ? "true" : "false");
     GCValue r = JS_Eval(ctx, js, strlen(js), "<page_transition>", JS_EVAL_TYPE_GLOBAL);
     if (JS_IsException(r)) JS_GetException(ctx);
+}
+
+/* (a frame's document and its frames' documents unloaded, theirs after its own: pagehide and unload, once) */
+static void frame_unload_tree(Frame *f) {
+    if (!SAFE_VALID(f->ctx) || f->unloaded) return;
+    f->unloaded = true;
+    frame_fire_transition(f->ctx, "pagehide", false);
+    if (!SAFE_VALID(f->ctx)) return;
+    frame_fire(f->ctx, JS_GetGlobalObject(f->ctx), "unload");
+    for (Frame *c = g_frames; c; c = c->next)
+        if (c != f && SAFE_VALID(f->ctx) && c->parent == f->ctx && c->state == FRAME_LOADED) frame_unload_tree(c);
 }
 
 static void frame_freeze_children(JSContextHandle ctx, bool frozen) {
@@ -1392,7 +1864,8 @@ static void frame_load(Frame *f) {
         replace_entry = reload || !strncmp(from_now, "about:blank", 11);
         /* (a popup's page, with a document to come back to, stays: top-level
          * pages are the ones the back/forward cache is for) */
-        keep = f->popup && !reload && !first_ctx && f->hist && strncmp(from_now, "about:", 6);
+        /* (and none with an opener: a page another can script is not cached) */
+        keep = f->popup && f->noopener && !reload && !first_ctx && f->hist && strncmp(from_now, "about:", 6);
         free(from_now);
         GCValue swap = JS_GetPropertyStr(f->ctx, was, "__cyberPageSwap");
         GCValue to = JS_NewString(f->ctx, url), sr = JS_FALSE;
@@ -1462,6 +1935,14 @@ static void frame_load(Frame *f) {
     bool blank = !strncmp(url, "about:", 6) || !strncasecmp(url, "javascript:", 11);         /* an empty document, from nowhere */
     /* (a data: URL: its body, its MIME type in its header) */
     bool data = !strncasecmp(url, "data:", 5);
+    /* (a popup's top-level navigation to a data: document: blocked, as browsers do, and the popup closed) */
+    if (data && f->popup && strncasecmp(url + 5, "image/", 6)) {
+        http_request_context_set(was.mode, was.initiator);
+        f->closing = true;
+        f->state = FRAME_LOADED;
+        if (SAFE_VALID(f->ctx)) JS_DefinePropertyValueStr(f->ctx, JS_GetGlobalObject(f->ctx), "closed", JS_TRUE, JS_PROP_CONFIGURABLE);
+        return;
+    }
     char data_mime[128] = "text/plain";
     bool fetched = false, sw_answered = false;
     if (data) {
@@ -1506,14 +1987,88 @@ static void frame_load(Frame *f) {
         fetched = true;
         sw_answered = true;
         f->sw_state = 0;
+        /* (a POST the service worker answered: its body sent there, not again) */
+        free(f->post_body);
+        f->post_body = NULL;
+        f->post_len = 0;
     } else if (!blank && f->sw_state == 4 && !strcmp(f->sw_url, url)) {
         f->sw_state = 0;
         fetched = false;
+    } else if (!blank && f->popup && prefetched_for(url)) {
+        /* (a top-level navigation a speculation rule prefetched: that response, used once) */
+        Prefetched *p_ = prefetched_for(url);
+        buf = p_->buf;
+        memset(&p_->buf, 0, sizeof p_->buf);
+        p_->full = false;
+        fetched = true;
+        sw_answered = true;
+        f->sw_state = 0;
+        f->prefetched_nav = true;
+        if (strcmp(p_->final_url, p_->url)) { snprintf(url, sizeof(url), "%s", p_->final_url); snprintf(f->url, sizeof(f->url), "%s", p_->final_url); }
     } else if (!blank) {
         f->sw_state = 0;
+        /* (its Referer: the initiating document's URL by the navigation's policy, http_download's X-Cyber-Fetch) */
+        if (f->referrer[0] && strlen(f->referrer) < 2000) {
+            const char *pl = f->initpol[0] ? f->initpol : !f->popup && dom_valid(f->iframe) ? dom_get_attr_str(f->iframe, "referrerpolicy") : NULL;
+            char note[2400];
+            snprintf(note, sizeof note, "|%s|%s", pl && pl[0] ? pl : "-", f->referrer);
+            http_note_url_destination(url, note);
+        }
+        /* (upgrade-insecure-requests in its creator's policy: an http navigation of it made https first) */
+        {
+            extern bool dom_csp_uir(JSContextHandle ctx);
+            extern void dom_uir_upgrade(char *u, size_t cap);
+            if (!strncmp(url, "http://", 7) && SAFE_VALID(f->parent) && dom_csp_uir(f->parent)) {
+                dom_uir_upgrade(url, sizeof url);
+                snprintf(f->url, sizeof f->url, "%s", url);
+            }
+        }
+        /* (its required CSP, if any: Sec-Required-CSP) */
+        f->req_csp[0] = 0;
+        if (!f->popup && dom_valid(f->iframe)) {
+            const char *ca = dom_get_attr_str(f->iframe, "csp");
+            Frame *pf = SAFE_VALID(f->parent) ? frame_of_realm(f->parent) : NULL;
+            if (cspee_valid(ca)) snprintf(f->req_csp, sizeof f->req_csp, "%s", ca);
+            else if (pf && pf->req_csp[0]) snprintf(f->req_csp, sizeof f->req_csp, "%s", pf->req_csp);
+        }
+        if (f->req_csp[0]) {
+            extern void http_next_extra_header(const char *h);
+            char hh[1100];
+            snprintf(hh, sizeof hh, "Sec-Required-CSP: %s", f->req_csp);
+            http_next_extra_header(hh);
+        }
+        /* (its request's destination, Fetch Metadata: a popup's a document, else its element's) */
+        {
+            extern void http_next_destination(const char *d);
+            const char *ln_ = !f->popup && dom_valid(f->iframe) ? dom_local_name(f->iframe) : NULL;
+            http_next_destination(f->popup ? "document" : ln_ && !strcmp(ln_, "frame") ? "frame" : ln_ && !strcmp(ln_, "embed") ? "embed" :
+                                  ln_ && !strcmp(ln_, "object") ? "object" : "iframe");
+        }
+        if (f->post_body) {
+            /* (a form's POST: its body sent, the response the frame's document) */
+            char ct_[300];
+            snprintf(ct_, sizeof ct_, "Content-Type: %s", f->post_type[0] ? f->post_type : "application/x-www-form-urlencoded");
+            /* (and its Origin, Fetch "append a request Origin header": a POST's always) */
+            char or_[600];
+            snprintf(or_, sizeof or_, "Origin: %s", f->post_origin[0] ? f->post_origin : "null");
+            const char *hd_[2] = { ct_, or_ };
+            int st_ = 0;
+            fetched = http_post_to_memory(url, (const char *)f->post_body, f->post_len, hd_, 2, &buf, &st_, err, sizeof(err));
+            free(f->post_body);
+            f->post_body = NULL;
+            f->post_len = 0;
+        } else
         fetched = http_get_to_memory(url, &buf, err, sizeof(err));
     }
     http_request_context_set(was.mode, was.initiator);
+    /* (a navigation its initiator's Connection-Allowlist forbids, or a redirect of it: an error document; csp.js "cal") */
+    bool cal_block = false;
+    if (fetched && !data && !sw_answered && SAFE_VALID(f->parent)) {
+        extern int dom_csp_check(JSContextHandle ctx, const char *kind, const char *url, GCValue el, int flags);
+        const char *fin_ = http_last_url();
+        if (!dom_csp_check(f->parent, "cal", url, JS_NULL, 0)) cal_block = true;
+        else if (fin_[0] && strcmp(fin_, url) && !dom_csp_check(f->parent, "cal", fin_, JS_NULL, 1)) cal_block = true;
+    }
     /* The frame's document is where it ended, after redirects: its origin,
      * location and base URL are that URL's. */
     snprintf(g_frame_req_url, sizeof g_frame_req_url, "%s", url);
@@ -1528,11 +2083,32 @@ static void frame_load(Frame *f) {
     refpol_of_headers(fetched && !data ? buf.headers : NULL, fetched && !data ? buf.headers_size : 0, f->refpol, sizeof f->refpol);
     csp_of_headers(fetched && !data ? buf.headers : NULL, fetched && !data ? buf.headers_size : 0, false, f->csp[0], sizeof f->csp[0]);
     header_join(fetched && !data ? buf.headers : NULL, fetched && !data ? buf.headers_size : 0, "permissions-policy", f->pp, sizeof f->pp);
-    if (fetched && !data) frame_link_header_preloads(buf.headers, buf.headers_size, url, f->refpol);
+    header_join(fetched && !data ? buf.headers : NULL, fetched && !data ? buf.headers_size : 0, "connection-allowlist", f->cal, sizeof f->cal);
+    if (fetched && !data) {
+        /* (the realm made for it sees what its Link header preloads: layout_api.c g_rt_realm_floor) */
+        extern long g_rt_realm_floor;
+        g_rt_realm_floor = (long)http_resource_log_count();
+        frame_link_header_preloads(buf.headers, buf.headers_size, url, f->refpol);
+    }
     csp_of_headers(fetched && !data ? buf.headers : NULL, fetched && !data ? buf.headers_size : 0, true, f->csp[1], sizeof f->csp[1]);
     f->coep = coep_of_headers(fetched && !data ? buf.headers : NULL, fetched && !data ? buf.headers_size : 0);
-    /* (a framed response its X-Frame-Options forbids: an error document of an opaque origin in its place) */
-    if (fetched && !data && !f->popup && SAFE_VALID(f->parent) && !xfo_allows(buf.headers, buf.headers_size, f->csp[0], url, f->parent)) {
+    /* (a response that doesn't agree to its required CSP: blocked, as X-Frame-Options blocks; one that agrees by
+     * Allow-CSP-From has the policy as its own too) */
+    bool cspee_block = false;
+    if (fetched && !data && !f->popup && SAFE_VALID(f->parent) && f->req_csp[0]) {
+        char *po = realm_origin(f->parent);
+        bool adopt = false;
+        if (!cspee_allows(buf.headers, buf.headers_size, f->req_csp, po, &adopt)) cspee_block = true;
+        else if (adopt) {
+            size_t cl = strlen(f->csp[0]);
+            snprintf(f->csp[0] + cl, sizeof f->csp[0] - cl, "%s%s", cl ? ", " : "", f->req_csp);
+        }
+        free(po);
+    }
+    /* (a framed response its X-Frame-Options forbids: an error document of an opaque origin in its place; a network
+     * error's frame too, HTML "navigate" with a network error's response: its document no one can reach) */
+    bool net_error_ = !fetched && !buf.headers && strncmp(err, "HTTP error", 10) && !blank && !data && !f->popup && SAFE_VALID(f->parent) && !strncmp(url, "http", 4);
+    if (net_error_ || (fetched && !data && SAFE_VALID(f->parent) && (cal_block || (!f->popup && (cspee_block || !xfo_allows(buf.headers, buf.headers_size, f->csp[0], url, f->parent)))))) {
         http_free_buffer(&buf);
         memset(&buf, 0, sizeof buf);
         fetched = true;
@@ -1590,8 +2166,22 @@ static void frame_load(Frame *f) {
         http_free_buffer(&buf);
         return;
     }
-    if (!traverse) frame_history_commit(f, url, replace_entry);
+    if (!traverse) {
+        /* (a reload: the same entry, its id too) */
+        char kid[48] = "";
+        if (reload && replace_entry && f->hist && f->hist_i < f->hist_n) snprintf(kid, sizeof kid, "%s", f->hist[f->hist_i].id);
+        frame_history_commit(f, url, replace_entry);
+        if (kid[0] && f->hist) snprintf(f->hist[f->hist_i].id, sizeof f->hist[f->hist_i].id, "%s", kid);
+    }
     frame_setup_window(f);
+    /* (the first window, the one its opener holds: the new one's from now, before its scripts run (they may post to the
+     * opener, which answers at once)) */
+    if (first_ctx) {
+        GCValue moved = JS_Eval(first_ctx, k_window_moved, sizeof k_window_moved - 1, "<window_moved>", JS_EVAL_TYPE_GLOBAL);
+        GCValue now = JS_NewInt32(first_ctx, (int32_t)f->id);
+        if (JS_IsFunction(first_ctx, moved) && JS_IsException(JS_Call(first_ctx, moved, JS_UNDEFINED, 1, &now))) JS_GetException(first_ctx);
+        else if (JS_IsException(moved)) JS_GetException(first_ctx);
+    }
     frame_set_document_referrer(f);
     if (keep_name[0] && SAFE_VALID(f->ctx))
         JS_SetPropertyStr(f->ctx, JS_GetGlobalObject(f->ctx), "name", JS_NewString(f->ctx, keep_name));
@@ -1623,28 +2213,11 @@ static void frame_load(Frame *f) {
     }
     HtmlPageStream *ps = html_page_stream_begin_frame(ctx, url);
     if (ps && fetched && xml_mime(mime)) html_page_stream_set_xml(ps, mime);
-    else if (ps && fetched && buf.data && strncasecmp(mime, "text/plain", 10) && strncasecmp(mime, "image/", 6)) {
-        /* (an HTML page's bytes: their encoding sniffed, the transport's charset first, else a same-origin parent's
-         * document's, HTML 13.2.3.2's "the encoding of the parent") */
-        char cs[64] = "";
-        for (size_t i = 0; buf.headers && i + 13 <= buf.headers_size; i++) {
-            if ((i && buf.headers[i - 1] != '\n') || strncasecmp(buf.headers + i, "content-type:", 13)) continue;
-            const char *p = buf.headers + i + 13, *e = buf.headers + buf.headers_size;
-            const char *le = p;
-            while (le < e && *le != '\r' && *le != '\n') le++;
-            for (const char *q = p; q + 8 <= le; q++) {
-                if (strncasecmp(q, "charset=", 8)) continue;
-                const char *v = q + 8;
-                size_t l = 0;
-                if (v < le && *v == '"') { v++; while (v + l < le && v[l] != '"') l++; }
-                else while (v + l < le && v[l] != ';' && v[l] != ' ' && v[l] != '\t') l++;
-                if (l >= sizeof cs) l = sizeof cs - 1;
-                memcpy(cs, v, l);
-                cs[l] = 0;
-                break;
-            }
-            break;
-        }
+    else if (ps && fetched && buf.data && strncasecmp(mime, "image/", 6)) {
+        /* (an HTML or text page's bytes: their encoding sniffed, the transport's charset first, else a same-origin
+         * parent's document's, HTML 13.2.3.2's "the encoding of the parent") */
+        char cs[64] = "", mm_[128];
+        response_mime_cs(buf.headers, mm_, sizeof mm_, cs, sizeof cs);
         char inh[32] = "";
         if (SAFE_VALID(f->parent) && !f->popup) {
             char *po = realm_url(f->parent);
@@ -1740,6 +2313,19 @@ static void frame_load(Frame *f) {
         if (c && strcmp(c, "UTF-8") && JS_IsObject(cd))
             JS_DefinePropertyValueStr(f->ctx, cd, "__cyber_charset", JS_NewString(f->ctx, c), JS_PROP_CONFIGURABLE);
     }
+    /* (a prefetched navigation's document: its navigation timing entry says so) */
+    if (f->prefetched_nav) {
+        f->prefetched_nav = false;
+        JS_DefinePropertyValueStr(f->ctx, JS_GetGlobalObject(f->ctx), "__cyberNavPrefetched", JS_TRUE, JS_PROP_CONFIGURABLE);
+    }
+    /* (its images, CSS ones too, requested by now: they delay its load event, HTML "delay the load event") */
+    {
+        extern struct ImageCache *display_list_get_image_cache(void);
+        extern bool image_cache_wait_pending_ms(struct ImageCache *c, int timeout_ms);
+        struct ImageCache *ic_ = display_list_get_image_cache();
+        if (ic_) image_cache_wait_pending_ms(ic_, 2000);
+        if (!SAFE_VALID(f->ctx)) return;
+    }
     static const char lifecycle_js[] =
         "(window.__cyberDocSet ? __cyberDocSet(document, 'readyState', 'interactive') : (document.readyState = 'interactive'));"
         "__cyberDispatchTrusted(document, new Event('DOMContentLoaded', { bubbles: true }));"
@@ -1750,9 +2336,6 @@ static void frame_load(Frame *f) {
     GCValue r = JS_Eval(ctx, lifecycle_js, sizeof(lifecycle_js) - 1, "<frame_lifecycle>", JS_EVAL_TYPE_GLOBAL);
     if (JS_IsException(r)) JS_GetException(ctx);
     if (first_ctx) {
-        GCValue moved = JS_Eval(first_ctx, k_window_moved, sizeof k_window_moved - 1, "<window_moved>", JS_EVAL_TYPE_GLOBAL);
-        GCValue now = JS_NewInt32(first_ctx, (int32_t)f->id);
-        if (JS_IsFunction(first_ctx, moved) && JS_IsException(JS_Call(first_ctx, moved, JS_UNDEFINED, 1, &now))) JS_GetException(first_ctx);
         /* (it hears this one, gone as its realm is) */
         JS_SetProperty(first_ctx, first_win, inactive_atom(first_ctx), JS_FALSE);
         frame_fire(first_ctx, first_win, "load");
@@ -2066,7 +2649,15 @@ int frame_api_resize_tick(void) {
         GCValue args[4] = { check ? JS_NewBool(f->ctx, f->hidden) : JS_UNDEFINED,
                             JS_NewFloat64(f->ctx, check ? f->box_w : 0.0), JS_NewFloat64(f->ctx, check ? f->box_h : 0.0) };
         args[3] = JS_NewFloat64(f->ctx, check ? f->zoom : 0.0);
-        if (JS_IsException(JS_Call(f->ctx, fn, JS_UNDEFINED, 4, args))) JS_GetException(f->ctx);
+        GCValue rr = JS_Call(f->ctx, fn, JS_UNDEFINED, 4, args);
+        if (JS_IsException(rr)) JS_GetException(f->ctx);
+        else if (JS_IsBool(rr) && JS_ToBool(f->ctx, rr)) {
+            /* (a new size: its images' srcset picks looked at again, HTML "react to environment changes") */
+            extern void image_api_env_changed(void);
+            extern void image_api_env_scan(JSContextHandle ctx);
+            image_api_env_changed();
+            image_api_env_scan(f->ctx);
+        }
     }
     return 0;
 }
@@ -2078,7 +2669,9 @@ int frame_api_process(void) {
     for (Frame **pp = &g_frames; *pp; ) {
         Frame *f = *pp;
         if (!dom_valid(f->iframe) || f->closing || (!f->popup && !dom_is_connected(f->iframe))) {
-            /* the iframe left its document: its browsing context goes */
+            /* the iframe left its document: its browsing context goes, its document and its frames' unloaded first
+             * (pagehide and unload, HTML "destroy a child navigable"; a keepalive fetch from them still goes) */
+            if (SAFE_VALID(f->ctx) && f->state == FRAME_LOADED && !f->dead) frame_unload_tree(f);
             frame_discard_realm(f);
             frame_history_free(f);
             *pp = f->next;
@@ -2095,8 +2688,16 @@ int frame_api_process(void) {
         if (f->state == FRAME_PENDING && f->sw_state == 0 && !strncmp(f->url, "http", 4) && SAFE_VALID(f->parent)) {
             GCValue fn = JS_GetPropertyStr(f->parent, JS_GetGlobalObject(f->parent), "__cyberSwNavigate");
             if (JS_IsFunction(f->parent, fn)) {
-                GCValue a[2] = { JS_NewString(f->parent, f->url), JS_NewInt32(f->parent, (int32_t)f->id) };
-                GCValue r = JS_Call(f->parent, fn, JS_UNDEFINED, 2, a);
+                /* (and the navigation's referrer and policy: the initiating document's) */
+                const char *pl_ = f->initpol[0] ? f->initpol : !f->popup && dom_valid(f->iframe) ? dom_get_attr_str(f->iframe, "referrerpolicy") : NULL;
+                /* (a form's POST: its method, body, type and origin for the fetch event's request) */
+                GCValue a[8] = { JS_NewString(f->parent, f->url), JS_NewInt32(f->parent, (int32_t)f->id),
+                                 JS_NewString(f->parent, f->referrer), JS_NewString(f->parent, pl_ ? pl_ : ""),
+                                 JS_NewString(f->parent, f->post_body ? "POST" : "GET"),
+                                 f->post_body ? JS_NewArrayBufferCopy(f->parent, f->post_body, f->post_len) : JS_NULL,
+                                 JS_NewString(f->parent, f->post_body ? (f->post_type[0] ? f->post_type : "application/x-www-form-urlencoded") : ""),
+                                 JS_NewString(f->parent, f->post_body ? f->post_origin : "") };
+                GCValue r = JS_Call(f->parent, fn, JS_UNDEFINED, 8, a);
                 if (JS_IsException(r)) { JS_GetException(f->parent); r = JS_FALSE; }
                 if (JS_ToBool(f->parent, r) > 0) {
                     f->sw_state = 1;
@@ -2297,11 +2898,61 @@ void frame_api_on_connect(JSContextHandle ctx, NodeId subtree) {
             if (q) sl = (size_t)(q - src);
             bool html = (ty && (!strncasecmp(ty, "text/html", 9) || !strncasecmp(ty, "application/xhtml", 17))) ||
                         (!ty && sl > 4 && (!strncasecmp(src + sl - 5, ".html", 5) || !strncasecmp(src + sl - 4, ".htm", 4) || !strncasecmp(src + sl - 4, ".xht", 4) || (sl > 6 && !strncasecmp(src + sl - 6, ".xhtml", 6))));
+            /* (an embed of an SVG document, or of a URL whose type only its response tells, not an image's, media's or a
+             * plugin's by its extension: a navigable too, HTML "the embed element" setup steps) */
+            if (!html && src && src[0] && dom_tag(n) == embed_tag) {
+                if (ty) html = !strncasecmp(ty, "image/svg+xml", 13);
+                else {
+                    const char *dot = NULL;
+                    for (const char *p = src; p < src + sl; p++) { if (*p == '/') dot = NULL; else if (*p == '.') dot = p; }
+                    static const char *const media[] = { ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".avif", ".apng",
+                                                         ".mp4", ".webm", ".ogg", ".ogv", ".oga", ".mp3", ".wav", ".m4a", ".swf",
+                                                         ".pdf", ".flv", ".mov", ".js", ".css", ".txt", NULL };
+                    bool known = false;
+                    for (int k = 0; dot && media[k] && !known; k++) known = (size_t)(src + sl - dot) == strlen(media[k]) && !strncasecmp(dot, media[k], strlen(media[k]));
+                    html = !known && strncasecmp(src, "data:", 5) && strncasecmp(src, "javascript:", 11);
+                }
+            }
             if (src && src[0] && html) {
                 char *base = realm_url(ctx);
                 char *abs = wurl_resolve(base, src);
                 free(base);
                 frame_navigate(ctx, n, abs ? abs : src);
+                free(abs);
+            } else if (src && src[0] && dom_tag(n) == object_tag &&
+                       strncasecmp(src, "data:", 5) && strncasecmp(src, "javascript:", 11)) {
+                /* (an object of a type no navigable is for: its resource fetched as an object's, then load or error, HTML
+                 * "the object element" steps; no plugins here, so its fallback shows) */
+                char *base = realm_url(ctx);
+                char *abs = wurl_resolve(base, src);
+                free(base);
+                const char *u_ = abs ? abs : src;
+                /* (an image one not rendered, display none: not loaded, as browsers leave it) */
+                bool hidden_ = false;
+                if (ty && !strncasecmp(ty, "image/", 6)) {
+                    static const char dn_js[] = "(function (el) { try { return getComputedStyle(el).display === 'none'; } catch (e) { return false; } })";
+                    GCValue dfn = JS_Eval(ctx, dn_js, sizeof dn_js - 1, "<object_shown>", JS_EVAL_TYPE_GLOBAL);
+                    GCValue dav = dom_js(ctx, n);
+                    if (JS_IsFunction(ctx, dfn)) { GCValue dr = JS_Call(ctx, dfn, JS_UNDEFINED, 1, &dav); if (JS_IsException(dr)) JS_GetException(ctx); else hidden_ = JS_ToBool(ctx, dr) > 0; }
+                    else JS_GetException(ctx);
+                }
+                if (!hidden_ && !strncmp(u_, "http", 4)) {
+                    http_note_url_destination(u_, "object");
+                    HttpBuffer ob = {0};
+                    char oerr[256] = {0};
+                    bool ok_ = http_get_to_memory(u_, &ob, oerr, sizeof oerr);
+                    int st_ = 0;
+                    if (ob.headers && !strncmp(ob.headers, "HTTP/", 5)) { const char *sp_ = strchr(ob.headers, ' '); if (sp_) st_ = atoi(sp_ + 1); }
+                    http_free_buffer(&ob);
+                    bool good_ = ok_ && (!st_ || (st_ >= 200 && st_ < 300));
+                    static const char fire_js[] =
+                        "(function (el, ok) { setTimeout(function () { var e = new Event(ok ? 'load' : 'error');"
+                        " if (window.__cyberDispatchTrusted) __cyberDispatchTrusted(el, e); else el.dispatchEvent(e); }, 0); })";
+                    GCValue fn = JS_Eval(ctx, fire_js, sizeof fire_js - 1, "<object_load>", JS_EVAL_TYPE_GLOBAL);
+                    GCValue av[2] = { dom_js(ctx, n), good_ ? JS_TRUE : JS_FALSE };
+                    if (JS_IsFunction(ctx, fn)) { GCValue r_ = JS_Call(ctx, fn, JS_UNDEFINED, 2, av); if (JS_IsException(r_)) JS_GetException(ctx); }
+                    else JS_GetException(ctx);
+                }
                 free(abs);
             }
         }
@@ -2610,18 +3261,59 @@ static GCValue js_window_by_id(JSContextHandle ctx, GCValue this_val, int argc, 
 /* __cyberFrameTraverse(delta): back or forward to another document, if this
  * window's frame has one there; the event loop runs it. */
 static GCValue js_frame_traverse(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
-    (void)this_val;
     int32_t delta = 0;
     if (argc > 0) JS_ToInt32(ctx, &delta, argv[0]);
-    Frame *f = frame_of_realm(ctx);
+    /* (the frame whose global it is called on: another window's history, an opener's win.history.back(), is that window's) */
+    Frame *f = NULL;
+    if (JS_IsObject(this_val))
+        for (Frame *q = g_frames; q && !f; q = q->next)
+            if (SAFE_VALID(q->ctx) && GC_VALUE_GET_HANDLE(JS_GetGlobalObject(q->ctx)) == GC_VALUE_GET_HANDLE(this_val)) f = q;
+    if (!f) f = frame_of_realm(ctx);
     if (!f || !f->hist || !delta) return JS_FALSE;
     int to = f->hist_i + delta;
     if (to < 0 || to >= f->hist_n) return JS_FALSE;
     snprintf(f->url, sizeof f->url, "%s", f->hist[to].url);
     f->traverse = delta;
     f->state = FRAME_PENDING;
-    timer_anim_wake(ctx);
+    timer_anim_wake(SAFE_VALID(f->ctx) ? f->ctx : ctx);
     return JS_TRUE;
+}
+
+/* __cyberFrameHist(): this window's frame's documents, { index, list: [{ url, key, id }] }; null for the page's */
+static GCValue js_frame_hist(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    (void)this_val; (void)argc; (void)argv;
+    Frame *f = frame_of_realm(ctx);
+    if (!f || !f->hist || f->hist_n < 1 || f->popup) return JS_NULL;
+    GCValue o = JS_NewObject(ctx), l = JS_NewArray(ctx);
+    for (int i = 0; i < f->hist_n; i++) {
+        GCValue e = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, e, "url", JS_NewString(ctx, f->hist[i].url));
+        JS_SetPropertyStr(ctx, e, "key", JS_NewString(ctx, f->hist[i].key));
+        JS_SetPropertyStr(ctx, e, "id", JS_NewString(ctx, f->hist[i].id));
+        JS_SetPropertyUint32(ctx, l, (uint32_t)i, e);
+    }
+    JS_SetPropertyStr(ctx, o, "index", JS_NewInt32(ctx, f->hist_i));
+    JS_SetPropertyStr(ctx, o, "list", l);
+    return o;
+}
+/* __cyberFrameHistSet(url, key, id, prune): this document's current entry; prune: no documents after it any more */
+static GCValue js_frame_hist_set(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    (void)this_val;
+    Frame *f = frame_of_realm(ctx);
+    if (!f || !f->hist || f->hist_i >= f->hist_n || argc < 3) return JS_UNDEFINED;
+    FrameDoc *d = &f->hist[f->hist_i];
+    const char *u = JS_ToCString(ctx, argv[0]), *k = JS_ToCString(ctx, argv[1]), *i = JS_ToCString(ctx, argv[2]);
+    if (u) snprintf(d->url, sizeof d->url, "%s", u);
+    if (k) snprintf(d->key, sizeof d->key, "%s", k);
+    if (i) snprintf(d->id, sizeof d->id, "%s", i);
+    if (u) JS_FreeCString(ctx, u);
+    if (k) JS_FreeCString(ctx, k);
+    if (i) JS_FreeCString(ctx, i);
+    if (argc > 3 && JS_ToBool(ctx, argv[3]) > 0) {
+        for (int j = f->hist_i + 1; j < f->hist_n; j++) frame_doc_drop(&f->hist[j]);
+        f->hist_n = f->hist_i + 1;
+    }
+    return JS_UNDEFINED;
 }
 
 /* __cyberSharedHub(): one object for the page and all its frames and popups (BroadcastChannel's registry), on the page's global */
@@ -2646,7 +3338,8 @@ static GCValue js_frame_allow(JSContextHandle ctx, GCValue this_val, int argc, G
     if (!f || f->popup || !dom_valid(f->iframe) || argc < 1) return JS_NULL;
     const char *al = dom_get_attr_str(f->iframe, "allow");
     const char *feat = JS_ToCString(ctx, argv[0]);
-    if (!al || !feat) return JS_NULL;
+    if (!feat) return JS_NULL;
+    if (!al) al = "";
     size_t fl = strlen(feat);
     for (const char *p = al; *p; ) {
         while (*p == ' ' || *p == ';' || *p == '\t' || *p == '\n') p++;
@@ -2661,6 +3354,8 @@ static GCValue js_frame_allow(JSContextHandle ctx, GCValue this_val, int argc, G
         }
         p = *e ? e + 1 : e;
     }
+    /* (allowfullscreen: as allow="fullscreen *", HTML 4.8.5) */
+    if (!strcasecmp(feat, "fullscreen") && dom_get_attr_str(f->iframe, "allowfullscreen")) return JS_NewString(ctx, "*");
     return JS_NULL;
 }
 static GCValue js_frame_chain_hidden(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
@@ -2681,6 +3376,136 @@ static GCValue js_frame_chain_hidden(JSContextHandle ctx, GCValue this_val, int 
         f = frame_of_realm(f->parent);
     }
     return JS_FALSE;
+}
+
+/* __cyberAncestorOrigins(): the origins of the documents this frame is nested in, nearest first, whatever their
+ * origin (location.ancestorOrigins, a secure context's ancestors) */
+static GCValue js_ancestor_origins(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    (void)this_val; (void)argc; (void)argv;
+    GCValue arr = JS_NewArray(ctx);
+    uint32_t n = 0;
+    for (Frame *f = frame_of_realm(ctx); f && !f->popup && SAFE_VALID(f->parent) && n < 64; f = frame_of_realm(f->parent)) {
+        char *o = realm_opaque(f->parent) ? strdup("null") : realm_origin(f->parent);
+        JS_SetPropertyUint32(ctx, arr, n++, JS_NewString(ctx, o ? o : "null"));
+        free(o);
+    }
+    return arr;
+}
+
+/* __cyberParentPolicy(): the parent document's permissions policy as its own realm computed it (permissions_policy.js),
+ * JSON {origin, inherited, declared}; null for none (a top-level document, a popup) */
+static GCValue js_parent_policy(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    (void)this_val; (void)argc; (void)argv;
+    Frame *f = frame_of_realm(ctx);
+    if (!f || f->popup || !SAFE_VALID(f->parent)) return JS_NULL;
+    static const char src[] =
+        "(function () { try { var p = __cyberPPDoc(document); return JSON.stringify({ origin: p.origin, inherited: p.inherited, declared: p.declared }); }"
+        " catch (e) { return null; } })()";
+    GCValue r = JS_Eval(f->parent, src, sizeof src - 1, "<parent_policy>", JS_EVAL_TYPE_GLOBAL);
+    if (JS_IsException(r)) { JS_GetException(f->parent); return JS_NULL; }
+    if (!JS_IsString(r)) return JS_NULL;
+    size_t n = 0;
+    const char *c = JS_ToCStringLen(f->parent, &n, r);
+    if (!c) { JS_GetException(f->parent); return JS_NULL; }
+    GCValue out = JS_NewStringLen(ctx, c, n);
+    JS_FreeCString(f->parent, c);
+    return out;
+}
+
+/* __cyberParentCsp(): the parent document's CSP list as its realm holds it (csp.js serialize), for a local-scheme
+ * document with an opaque origin, which cannot reach it; null for none */
+static GCValue js_parent_csp(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    (void)this_val; (void)argc; (void)argv;
+    Frame *f = frame_of_realm(ctx);
+    if (!f || f->popup || !SAFE_VALID(f->parent)) return JS_NULL;
+    static const char src[] = "(function () { try { return __cyberCsp.serialize(); } catch (e) { return null; } })()";
+    GCValue r = JS_Eval(f->parent, src, sizeof src - 1, "<parent_csp>", JS_EVAL_TYPE_GLOBAL);
+    if (JS_IsException(r)) { JS_GetException(f->parent); return JS_NULL; }
+    if (!JS_IsString(r)) return JS_NULL;
+    size_t n = 0;
+    const char *c = JS_ToCStringLen(f->parent, &n, r);
+    if (!c) { JS_GetException(f->parent); return JS_NULL; }
+    GCValue out = JS_NewStringLen(ctx, c, n);
+    JS_FreeCString(f->parent, c);
+    return out;
+}
+
+/* __cyberPrefetch(url, referrerNote "|policy|referrer"): a speculation rule's prefetch, fetched now with
+ * Sec-Purpose: prefetch and kept for the next navigation to it; true when it was */
+static GCValue js_prefetch(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    (void)this_val;
+    if (argc < 1) return JS_FALSE;
+    const char *u = JS_ToCString(ctx, argv[0]);
+    if (!u) { JS_GetException(ctx); return JS_FALSE; }
+    const char *note = argc > 1 && JS_IsString(argv[1]) ? JS_ToCString(ctx, argv[1]) : NULL;
+    char key[2048];
+    snprintf(key, sizeof key, "%s", u);
+    char *h = strchr(key, '#');
+    if (h) *h = 0;
+    bool ok = false;
+    if (prefetched_for(key)) ok = true;
+    else {
+        char *origin = realm_origin(ctx);
+        HttpRequestContext was;
+        http_request_context_get(&was);
+        http_request_context_set(HTTP_MODE_FRAME, origin);
+        free(origin);
+        if (note && note[0]) http_note_url_destination(key, note);
+        extern void http_next_extra_header(const char *h);
+        /* (its rules' tags, Sec-Speculation-Tags, a structured list made by platform_api.js) */
+        const char *tags_ = argc > 2 && JS_IsString(argv[2]) ? JS_ToCString(ctx, argv[2]) : NULL;
+        char xh_[1100];
+        if (tags_ && tags_[0] && !strpbrk(tags_, "\r\n")) snprintf(xh_, sizeof xh_, "Sec-Purpose: prefetch\r\nSec-Speculation-Tags: %s", tags_);
+        else snprintf(xh_, sizeof xh_, "Sec-Purpose: prefetch");
+        if (tags_) JS_FreeCString(ctx, tags_);
+        http_next_extra_header(xh_);
+        HttpBuffer buf = {0};
+        char err[256] = {0};
+        ok = http_get_to_memory(key, &buf, err, sizeof err) && buf.data;
+        /* (only a 2xx response is kept, Speculation Rules "prefetch" step: anything else not used) */
+        if (ok) { int st_ = 0; if (buf.headers && !strncmp(buf.headers, "HTTP/", 5)) { const char *sp_ = strchr(buf.headers, ' '); if (sp_) st_ = atoi(sp_ + 1); } if (st_ && (st_ < 200 || st_ > 299)) ok = false; }
+        http_request_context_set(was.mode, was.initiator);
+        if (ok) {
+            Prefetched *p = &g_prefetched[g_prefetched_next];
+            g_prefetched_next = (g_prefetched_next + 1) % 16;
+            if (p->full) http_free_buffer(&p->buf);
+            snprintf(p->url, sizeof p->url, "%s", key);
+            snprintf(p->final_url, sizeof p->final_url, "%s", http_last_url()[0] ? http_last_url() : key);
+            p->buf = buf;
+            p->full = true;
+        } else http_free_buffer(&buf);
+    }
+    JS_FreeCString(ctx, u);
+    if (note) JS_FreeCString(ctx, note);
+    return ok ? JS_TRUE : JS_FALSE;
+}
+
+/* __cyberFramePost(url, body ArrayBuffer, contentType): this realm's frame navigates to url with a POST of body (a form
+ * submission into it); false when this realm is no frame's */
+static GCValue js_frame_post(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    (void)this_val;
+    Frame *f = frame_of_realm(ctx);
+    if (!f || argc < 3 || f->closing) return JS_FALSE;
+    const char *u = JS_ToCString(ctx, argv[0]);
+    if (!u) { JS_GetException(ctx); return JS_FALSE; }
+    size_t n = 0;
+    uint8_t *b = JS_GetArrayBuffer(ctx, &n, argv[1]);
+    if (!b) { JS_GetException(ctx); n = 0; }
+    const char *t = JS_ToCString(ctx, argv[2]);
+    snprintf(f->url, sizeof(f->url), "%s", u);
+    frame_referrer_from(f, ctx);
+    f->post_body = (uint8_t *)malloc(n + 1);
+    if (f->post_body) { if (n) memcpy(f->post_body, b, n); f->post_len = n; }
+    snprintf(f->post_type, sizeof f->post_type, "%s", t ? t : "");
+    {
+        char *o_ = realm_origin(ctx);
+        snprintf(f->post_origin, sizeof f->post_origin, "%s", o_ && o_[0] ? o_ : "null");
+        free(o_);
+    }
+    f->state = FRAME_PENDING;
+    JS_FreeCString(ctx, u);
+    if (t) JS_FreeCString(ctx, t);
+    return JS_TRUE;
 }
 
 /* __cyberDomain(): this realm's document.domain as set, or null; __cyberDomain(v): set it */
@@ -2713,6 +3538,20 @@ static GCValue js_pp_header(JSContextHandle ctx, GCValue this_val, int argc, GCV
     Frame *f = frame_of_realm(ctx);
     return JS_NewString(ctx, f ? f->pp : g_page_pp);
 }
+/* __cyberFaceDefine(name): a form-associated custom element's name defined (dom_api.c dom_face_define) */
+static GCValue js_face_define(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    (void)this_val;
+    extern void dom_face_define(const char *name);
+    const char *n = argc > 0 ? JS_ToCString(ctx, argv[0]) : NULL;
+    if (n) { dom_face_define(n); JS_FreeCString(ctx, n); }
+    return JS_UNDEFINED;
+}
+/* __cyberCalHeader(): this realm's document's Connection-Allowlist header (csp.js) */
+static GCValue js_cal_header(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    (void)this_val; (void)argc; (void)argv;
+    Frame *f = frame_of_realm(ctx);
+    return JS_NewString(ctx, f ? f->cal : g_page_cal);
+}
 static GCValue js_csp_headers(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
     (void)this_val; (void)argc; (void)argv;
     Frame *f = frame_of_realm(ctx);
@@ -2735,6 +3574,8 @@ void frame_api_install(JSContextHandle ctx, GCValue global) {
     extern GCValue js_meta_pending(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv);
     JS_DefinePropertyValueStr(ctx, global, "__cyberMetaPending", JS_NewCFunction(ctx, js_meta_pending, "__cyberMetaPending", 1), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, global, "__cyberCspHeaders", JS_NewCFunction(ctx, js_csp_headers, "__cyberCspHeaders", 0), JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, global, "__cyberCalHeader", JS_NewCFunction(ctx, js_cal_header, "__cyberCalHeader", 0), JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, global, "__cyberFaceDefine", JS_NewCFunction(ctx, js_face_define, "__cyberFaceDefine", 1), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, global, "__cyberPPHeader", JS_NewCFunction(ctx, js_pp_header, "__cyberPPHeader", 0), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, global, "__cyberSwNavDone", JS_NewCFunction(ctx, js_sw_nav_done, "__cyberSwNavDone", 4), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, global, "__cyberReferrerPolicy", JS_NewCFunction(ctx, js_referrer_policy, "__cyberReferrerPolicy", 0), JS_PROP_CONFIGURABLE);
@@ -2742,10 +3583,17 @@ void frame_api_install(JSContextHandle ctx, GCValue global) {
     JS_DefinePropertyValueStr(ctx, global, "__cyberStopFrames", JS_NewCFunction(ctx, js_stop_frames, "__cyberStopFrames", 0), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, global, "__cyberFrameAllow", JS_NewCFunction(ctx, js_frame_allow, "__cyberFrameAllow", 1), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, global, "__cyberFrameChainHidden", JS_NewCFunction(ctx, js_frame_chain_hidden, "__cyberFrameChainHidden", 0), JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, global, "__cyberAncestorOrigins", JS_NewCFunction(ctx, js_ancestor_origins, "__cyberAncestorOrigins", 0), JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, global, "__cyberParentPolicy", JS_NewCFunction(ctx, js_parent_policy, "__cyberParentPolicy", 0), JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, global, "__cyberParentCsp", JS_NewCFunction(ctx, js_parent_csp, "__cyberParentCsp", 0), JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, global, "__cyberPrefetch", JS_NewCFunction(ctx, js_prefetch, "__cyberPrefetch", 2), JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, global, "__cyberFramePost", JS_NewCFunction(ctx, js_frame_post, "__cyberFramePost", 3), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, global, "__cyberSharedHub", JS_NewCFunction(ctx, js_shared_hub, "__cyberSharedHub", 0), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, global, "__cyberTabNavigate", JS_NewCFunction(ctx, js_tab_navigate, "__cyberTabNavigate", 1), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, global, "__cyberWindowById", JS_NewCFunction(ctx, js_window_by_id, "__cyberWindowById", 1), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, global, "__cyberFrameTraverse", JS_NewCFunction(ctx, js_frame_traverse, "__cyberFrameTraverse", 1), JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, global, "__cyberFrameHist", JS_NewCFunction(ctx, js_frame_hist, "__cyberFrameHist", 0), JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, global, "__cyberFrameHistSet", JS_NewCFunction(ctx, js_frame_hist_set, "__cyberFrameHistSet", 4), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, global, "__cyberFrameClose", JS_NewCFunction(ctx, js_frame_close, "__cyberFrameClose", 0), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, global, "__cyberFrameNavigate", JS_NewCFunction(ctx, js_frame_navigate_to, "__cyberFrameNavigate", 1), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, global, "__cyberInputInto", JS_NewCFunction(ctx, js_input_into, "__cyberInputInto", 6), JS_PROP_CONFIGURABLE);

@@ -48,6 +48,7 @@ static uint32_t g_seq;
 static bool g_dirty;
 static uint32_t g_lost[64];         /* contexts lost while waiting */
 static int g_nlost;
+static int g_nlive;          /* (the live WebGL contexts, live_add below) */
 
 void webgpu_bridge_set(const WebgpuBridge *b) { g_bridge = b; }
 
@@ -69,8 +70,10 @@ bool webgpu_canvas_has_frame(uint32_t node) {
     return false;
 }
 
+/* (g_state -2: the web-GPU process went away, idle or crashed; the next context asks for a new one, once) */
 static bool connected(void) {
-    if (g_state == 0) g_state = g_bridge && g_bridge->connect() ? 1 : -1;
+    if (g_state == -2) g_nlive = 0;     /* (a new process: none of the old contexts there) */
+    if (g_state == 0 || g_state == -2) g_state = g_bridge && g_bridge->connect() ? 1 : -1;
     return g_state > 0;
 }
 
@@ -82,7 +85,7 @@ static uint8_t *wait_reply(uint16_t type, uint32_t ctx, uint32_t seq, uint32_t *
         const uint8_t *b;
         uint32_t n;
         if (!g_bridge->recv(&t, &b, &n)) {
-            g_state = -1;               /* the web-GPU process is gone: every context is lost */
+            g_state = -2;               /* the web-GPU process is gone: every context is lost; a new one for the next */
             return NULL;
         }
         if (t == WT_LOST && n == sizeof(TwContext)) {
@@ -109,6 +112,28 @@ static GCValue n_available(JSContextHandle ctx, GCValue this_val, int argc, GCVa
     return JS_NewBool(ctx, connected());
 }
 
+/* (the WebGL contexts made and not destroyed, oldest first: past GL_LIVE_MAX the oldest is lost, as browsers lose
+ * the oldest of too many active contexts; pages of this process that never destroyed theirs leave room so) */
+#define GL_LIVE_MAX 16
+static uint32_t g_live[GL_LIVE_MAX + 1];
+static int g_nlive;
+static void live_drop(uint32_t id) {
+    for (int i = 0; i < g_nlive; i++)
+        if (g_live[i] == id) { memmove(g_live + i, g_live + i + 1, (size_t)(g_nlive - i - 1) * sizeof(uint32_t)); g_nlive--; return; }
+}
+static void live_add(uint32_t id) {
+    live_drop(id);
+    g_live[g_nlive++] = id;
+    if (g_nlive > GL_LIVE_MAX) {
+        uint32_t old = g_live[0];
+        memmove(g_live, g_live + 1, (size_t)(g_nlive - 1) * sizeof(uint32_t));
+        g_nlive--;
+        TwContext q = { old };
+        g_bridge->send(TW_DESTROY, &q, sizeof(q), NULL, 0);
+        if (g_nlost < 64) g_lost[g_nlost++] = old;
+    }
+}
+
 /* glCreate(ctx, version, w, h, flags): true, or why not. */
 static GCValue n_gl_create(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
     (void)this_val;
@@ -116,13 +141,18 @@ static GCValue n_gl_create(JSContextHandle ctx, GCValue this_val, int argc, GCVa
     for (int i = 0; i < 5 && i < argc; i++) JS_ToUint32(ctx, &v[i], argv[i]);
     if (!connected()) return JS_NewString(ctx, "no web-GPU process");
     TwGlCreate q = { v[0], v[1], v[2], v[3], v[4] };
-    if (!g_bridge->send(TW_GL_CREATE, &q, sizeof(q), NULL, 0)) return JS_NewString(ctx, "the web-GPU process is gone");
+    if (!g_bridge->send(TW_GL_CREATE, &q, sizeof(q), NULL, 0)) {
+        /* (it ended since: a new one, and the context made there) */
+        g_state = -2;
+        if (!connected() || !g_bridge->send(TW_GL_CREATE, &q, sizeof(q), NULL, 0)) return JS_NewString(ctx, "the web-GPU process is gone");
+    }
     uint32_t len = 0;
     uint8_t *r = wait_reply(WT_GL_CREATED, q.ctx, 0, &len);
     if (!r) return JS_NewString(ctx, "the web-GPU process is gone");
     WtCreated c;
     memcpy(&c, r, sizeof(c));
     GCValue out = c.ok ? JS_TRUE : JS_NewStringLen(ctx, (const char *)r + sizeof(c), len - sizeof(c));
+    if (c.ok) live_add(q.ctx);
     free(r);
     return out;
 }
@@ -197,6 +227,7 @@ static GCValue n_destroy(JSContextHandle ctx, GCValue this_val, int argc, GCValu
     (void)this_val;
     TwContext q = { 0 };
     if (argc > 0) JS_ToUint32(ctx, &q.ctx, argv[0]);
+    live_drop(q.ctx);
     if (connected()) g_bridge->send(TW_DESTROY, &q, sizeof(q), NULL, 0);
     return JS_UNDEFINED;
 }

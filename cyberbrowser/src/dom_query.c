@@ -870,10 +870,12 @@ int (*g_dom_query_validity)(NodeId el);
 int (*g_dom_query_formstate)(NodeId el);   /* (bits: 1 placeholder shown, 2 default, 4 in range, 8 out of range) */
 
 /* Whether s is a form control :enabled and :disabled apply to. */
+/* (the local names of form-associated custom elements, customElements.define with formAssociated: dom_api.c) */
+extern bool dom_face_tag(CssAtom t);
 static bool form_control(uint32_t s) {
     if (g_dom.ns[s] != DOM_NS_HTML) return false;
     for (int i = 0; i < 7; i++) if (g_dom.tag[s] == g_t_form[i]) return true;
-    return false;
+    return dom_face_tag(g_dom.tag[s]);
 }
 
 static const char *attr_val(uint32_t s, CssAtom a, uint32_t *len);
@@ -899,6 +901,8 @@ static bool control_disabled(uint32_t s) {
     }
     return false;
 }
+
+bool dom_control_disabled(NodeId id) { return dom_valid(id) && control_disabled(dom_slot(id)); }
 
 /* Each form control's, form's and fieldset's validity, as :valid and :invalid
  * match it in style (they can't ask script while styling); what changed is

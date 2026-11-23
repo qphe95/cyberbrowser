@@ -599,8 +599,18 @@ static void run_request(Client *c, const uint8_t *m, uint32_t len) {
     const char *method = (const char *)m + q.method, *url = (const char *)m + q.url;
     const char *initiator = (const char *)m + q.initiator;
     const char *headers[NET_HEADERS_MAX + 2];       /* (+2: the cache's validators) */
-    for (uint32_t i = 0; i < q.nheaders; i++) headers[i] = (const char *)m + q.header[i];
-    uint32_t nheaders = q.nheaders;
+    /* (fetch.js's request cache mode, X-Cyber-Cache (never sent): Fetch 4.6 "HTTP-network-or-cache fetch" step 8) */
+    char cmode[20] = "";
+    long long page_now = 0;
+    uint32_t nheaders = 0;
+    for (uint32_t i = 0; i < q.nheaders; i++) {
+        const char *h = (const char *)m + q.header[i];
+        if (!_strnicmp(h, "X-Cyber-Cache:", 14)) { sscanf(h + 14, " %19s %lld", cmode, &page_now); continue; }
+        headers[nheaders++] = h;
+    }
+    q.nheaders = nheaders;
+    bool m_reload = !strcmp(cmode, "reload"), m_nocache = !strcmp(cmode, "no-cache"), m_force = !strcmp(cmode, "force-cache"),
+         m_oic = !strcmp(cmode, "only-if-cached");
     /* The jar's cookies go with it unless it brings its own Cookie header
      * (empty: none), or it is a preflight (http_download.c). */
     bool credentialed = _stricmp(method, "OPTIONS") != 0;    for (uint32_t i = 0; i < q.nheaders; i++)
@@ -625,16 +635,57 @@ static void run_request(Client *c, const uint8_t *m, uint32_t len) {
     char err[512] = "";
     /* The HTTP cache (net_cache.h), in the tab's site's folder: a fresh entry
      * is the response; a stale one is asked about again (its validators). */
+    net_cache_context(c->site, page_now, !credentialed);
+    { extern void http_cookie_site(const char *site); http_cookie_site(c->site); }
     bool cacheable = c->site[0] && net_cache_request_ok(method, headers, q.nheaders);
     NetCached cached = { 0 };
     char inm[300], ims[100];
     bool ok;
     ULONGLONG t_start = GetTickCount64();
-    bool hit = cacheable && net_cache_lookup(c->site, url, headers, q.nheaders, &cached) && cached.fresh;
+    /* (reload: not looked up, but stored; no-cache: what is stored, asked about again; force-cache and only-if-cached:
+     * what is stored, fresh or not) */
+    bool storable = cacheable || (m_reload && c->site[0] && !strcmp(method, "GET"));
+    if (cacheable && !m_reload) net_cache_lookup(c->site, url, headers, q.nheaders, &cached);
+    /* (a partial response answers Range requests only) */
+    if (cached.found && cached.status == 206) net_cached_free(&cached);
+    if (m_nocache && cached.found) cached.fresh = false;
+    bool hit = cached.found && (cached.fresh || m_force || m_oic);
+    /* (a Range request: a stored response, whole or partial, that has its bytes, as a 206; a 206 kept) */
+    char range_v[128];
+    bool range_req = c->site[0] && !m_reload && net_cache_range_request(method, headers, q.nheaders, range_v, sizeof range_v);
+    HttpBuffer range_b = { 0 };
+    int range_status = 0;
+    bool range_hit = false;
+    if (range_req) {
+        NetCached rc = { 0 };
+        if (net_cache_lookup(c->site, url, headers, q.nheaders, &rc) && (rc.fresh || m_force || m_oic) && !m_nocache)
+            range_hit = net_cache_range(&rc, range_v, &range_b, &range_status);
+        net_cached_free(&rc);
+        if (range_hit) hit = true;
+    }
     ULONGLONG t_lookup = GetTickCount64() - t_start;
-    if (hit) {
+    /* (only-if-cached: a stored response, fresh or not, else a 504 without asking the network, RFC 9111 5.2.1.7) */
+    bool oic = c->site[0] && !strcmp(method, "GET") && net_cache_only_if_cached(headers, q.nheaders);
+    if (oic && !hit && cached.found) hit = true;
+    if (m_oic && !hit) {
+        ok = false;
+        status = 0;
+        snprintf(err, sizeof err, "only-if-cached: %s is not in the cache", url);
+    } else if (oic && !hit) {
+        static const char h504[] = "HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\n\r\n";
+        b.headers = (char *)malloc(sizeof h504);
+        if (b.headers) { memcpy(b.headers, h504, sizeof h504); b.headers_size = sizeof h504 - 1; }
+        b.data = (char *)calloc(1, 1);
+        status = 504;
+        ok = true;
+    } else if (range_hit) {
+        b = range_b;
+        status = range_status;
+        ok = true;
+    } else if (hit) {
         b = cached.b;
         memset(&cached.b, 0, sizeof(cached.b));
+        http_dict_register_cached(url, &b);
         status = cached.status;
         ok = true;
     } else {
@@ -659,7 +710,7 @@ static void run_request(Client *c, const uint8_t *m, uint32_t len) {
     char final_url[2048];
     /* (From the cache: no request was made, and where it ended is url.) */
     /* (http_download reports a 304 as a failure: here it is the answer.) */
-    bool from_cache = cacheable && cached.found && (cached.fresh || status == 304);
+    bool from_cache = hit || (cacheable && cached.found && status == 304) || (oic && status == 504 && !cached.found);
     snprintf(final_url, sizeof(final_url), "%s", !from_cache && http_last_url()[0] ? http_last_url() : url);
     if (cacheable && cached.found && !cached.fresh && status == 304) {
         /* Not modified: the stored response (kept fresh again if it may be). */
@@ -670,10 +721,22 @@ static void run_request(Client *c, const uint8_t *m, uint32_t len) {
         status = cached.status;
         ok = true;
         err[0] = 0;
-    } else if (ok && cacheable) {
-        if (status == 200 && !cached.fresh && !strcmp(final_url, url)) {
+    } else if (ok && range_req && !hit && status == 206 && !strcmp(final_url, url)) {
+        net_cache_store(c->site, url, headers, q.nheaders, status, &b);
+    } else if (ok && storable) {
+        if (!hit && !cached.fresh && !strcmp(final_url, url) && !oic) {
             net_cache_store(c->site, url, headers, q.nheaders, status, &b);
         }
+    }
+    /* (Clear-Site-Data: "cache" (and "*"): the site's HTTP cache emptied; its dictionaries, http_download.c) */
+    if (ok && c->site[0] && b.headers && !hit && http_clear_site_data_cache(url, b.headers, b.headers_size)) {
+        net_cache_clear_origin(c->site, url);
+    }
+    /* (an unsafe method's response that is no error: what it changed no longer stored, RFC 9111 4.4) */
+    if (ok && c->site[0] && strcmp(method, "GET") && strcmp(method, "HEAD") && strcmp(method, "OPTIONS") && strcmp(method, "TRACE") &&
+        status >= 200 && status < 400) {
+        net_cache_invalidate(c->site, url, &b);
+        if (!strcmp(method, "POST") || !strcmp(method, "PATCH")) net_cache_store_unsafe(c->site, url, headers, q.nheaders, status, &b);
     }
     net_cached_free(&cached);
     if (!ok && rd.elsewhere[0]) {

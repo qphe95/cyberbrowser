@@ -869,6 +869,10 @@
                 });
                 if (el.localName === 'output' && global.__cyberOutputReset) global.__cyberOutputReset(el);
             });
+            /* (its form-associated custom elements: their formResetCallback, HTML 4.13.7.7) */
+            faceOf(this).forEach(function (el) {
+                if (typeof el.formResetCallback === 'function') { try { el.formResetCallback(); } catch (e) { if (global.reportError) global.reportError(e); } }
+            });
         });
         /* (each control's, all of them: each invalid one fires its event) */
         function formValid() {
@@ -956,9 +960,21 @@
      * entry list" has them (without files or the _charset_ name) ---- */
     var FD_ENTRIES = Symbol('entries');
     /* (HTML "constructing the entry list", 4.10.21.4) */
+    /* (form-associated custom elements: in the entry list with the listed elements, in tree order) */
+    function faceOf(form) {
+        var ce = global.customElements, doc = form.ownerDocument, root = doc && rootOf(form) === doc ? doc : rootOf(form);
+        if (!ce || !root.querySelectorAll) return [];
+        return Array.prototype.filter.call(root.querySelectorAll('*'), function (e) {
+            if (e.localName.indexOf('-') < 0) return false;
+            var C = ce.get(e.localName);
+            return !!(C && C.formAssociated) && formOwner(e) === form;
+        });
+    }
     function formEntries(form, submitter) {
         var out = [];
-        elementsOf(form).forEach(function (el) {
+        var faces = faceOf(form), listed = elementsOf(form);
+        if (faces.length) listed = listed.concat(faces).sort(function (a, b) { return a === b ? 0 : (a.compareDocumentPosition(b) & 4) ? -1 : 1; });
+        listed.forEach(function (el) {
             if (el.matches('datalist *')) return;
             for (var a = el; a && a.nodeType === 1; a = a.parentNode)
                 if (a.hasAttributeNS(null, 'disabled') && (a === el || a.localName === 'fieldset')) return;
@@ -967,6 +983,14 @@
                 if (el !== submitter) return;
                 var pre = name ? name + '.' : '';
                 out.push([pre + 'x', '0'], [pre + 'y', '0']);
+                return;
+            }
+            if (faces.indexOf(el) >= 0) {
+                /* (its value from ElementInternals.setFormValue: a FormData's entries, else the value under its name) */
+                var fv = typeof global.__cyberFaceValue === 'function' ? global.__cyberFaceValue(el) : undefined;
+                if (fv === undefined || fv === null) return;
+                if (global.FormData && fv instanceof global.FormData) { fv.forEach(function (v, n) { out.push([n, v]); }); return; }
+                if (name) out.push([name, fv]);
                 return;
             }
             if (!name) return;
@@ -1054,6 +1078,18 @@
     method(FDP, 'values', function () { return this[FD_ENTRIES].map(function (e) { return e[1]; })[Symbol.iterator](); });
     Object.defineProperty(FDP, Symbol.iterator, { configurable: true, writable: true, value: FDP.entries });
     Object.defineProperty(FDP, Symbol.toStringTag, { configurable: true, value: 'FormData' });
+    /* (Web IDL: its operations enumerable, each its required arguments' count) */
+    [['append', 2], ['delete', 1], ['get', 1], ['getAll', 1], ['has', 1], ['set', 2], ['forEach', 1], ['entries', 0], ['keys', 0], ['values', 0]].forEach(function (p) {
+        var f = FDP[p[0]];
+        if (typeof f !== 'function') return;
+        var w = { [p[0]]: function () {
+            if (arguments.length < p[1]) throw new TypeError("Failed to execute '" + p[0] + "' on 'FormData': " + p[1] + ' argument' + (p[1] > 1 ? 's' : '') + ' required, but only ' + arguments.length + ' present.');
+            return f.apply(this, arguments);
+        } }[p[0]];
+        Object.defineProperty(w, 'length', { value: p[1] });
+        Object.defineProperty(FDP, p[0], { value: w, writable: true, enumerable: true, configurable: true });
+    });
+    Object.defineProperty(FDP, Symbol.iterator, { configurable: true, writable: true, value: FDP.entries });
     Object.defineProperty(global, 'FormData', { configurable: true, writable: true, value: FormData });
 
     /* Constraint validation (HTML 4.10.20): who's a candidate, and what's wrong
@@ -1670,11 +1706,9 @@
         } });
         var DETUA = Symbol('detailsUA');
         function detailsContentUsed(doc) {
-            var ss = doc.styleSheets;
-            for (var i = 0; ss && i < ss.length; i++) {
-                var o = ss[i].ownerNode;
-                if (o && o.localName === 'style' && /details-content/.test(o.textContent || '')) return true;
-            }
+            /* (the <style> elements themselves: reading styleSheets would load every link's sheet) */
+            var ss = doc.getElementsByTagName('style');
+            for (var i = 0; i < ss.length; i++) if (/details-content/.test(ss[i].textContent || '')) return true;
             return false;
         }
         var PERMUA = Symbol('permUA'), PERMKEY = Symbol('permUAkey');
@@ -1801,14 +1835,17 @@
         }, true);
         /* (style sheet links the parser made: their load events, once each, those script inserted fire natively) */
         var linkFired = typeof WeakSet === 'function' ? new WeakSet() : null;
-        global.addEventListener('load', function (e) { var t = e.target; if (linkFired && t && t.localName === 'link') linkFired.add(t); }, true);
+        var noteLink = function (e) { var t = e.target; if (linkFired && t && t.localName === 'link') linkFired.add(t); };
+        global.addEventListener('load', noteLink, true);
+        global.addEventListener('error', noteLink, true);
         global.addEventListener('DOMContentLoaded', function () {
             var doc = global.document;
             if (!doc || !linkFired) return;
             var links = Array.prototype.slice.call(doc.querySelectorAll('link[rel~="stylesheet" i][href]'));
             global.setTimeout(function () {
                 links.forEach(function (l) {
-                    if (linkFired.has(l) || !l.isConnected) return;
+                    /* (one the native loader took: its own load or error, then) */
+                    if (linkFired.has(l) || !l.isConnected || l.__cyber_sheet_loaded) return;
                     linkFired.add(l);
                     try { l.dispatchEvent(new global.Event('load')); } catch (e) { }
                 });
@@ -2194,7 +2231,7 @@
                 if (!cs1 || cs1.display === 'none') return;
                 var b1 = BLOCKISH.test(cs1.display);
                 if (b1) req(1);
-                walk(el, cs1.whiteSpace || ws, cs1.textTransform, cs1.visibility === 'visible');
+                walk(el, cs1.whiteSpace || ws, cs1.textTransform, (cs1.visibility !== 'hidden' && cs1.visibility !== 'collapse'));
                 if (b1) req(1);
             }
             function walk(node, ws, tt, vis) {
@@ -2207,7 +2244,7 @@
                     if (!cs) continue;
                     var disp = cs.display;
                     if (disp === 'none') continue;
-                    var cvis = cs.visibility === 'visible';
+                    var cvis = (cs.visibility !== 'hidden' && cs.visibility !== 'collapse');
                     var cws = cs.whiteSpace || (cs.whiteSpaceCollapse === 'preserve' ? 'pre' : 'normal');
                     var ctt = cs.textTransform;
                     if (disp === 'contents') { walk(c, cws, ctt, cvis); continue; }
@@ -2241,7 +2278,7 @@
                 }
             }
             var rcs = csOf(root);
-            walk(root, rcs ? (rcs.whiteSpace || 'normal') : 'normal', rcs ? rcs.textTransform : 'none', !rcs || rcs.visibility === 'visible');
+            walk(root, rcs ? (rcs.whiteSpace || 'normal') : 'normal', rcs ? rcs.textTransform : 'none', !rcs || (rcs.visibility !== 'hidden' && rcs.visibility !== 'collapse'));
             /* (required line breaks: none at the ends, the largest of a run) */
             var s = '', pending = 0, started = false;
             popSpaces();
@@ -2665,6 +2702,14 @@
                     if (!(v instanceof FileList)) throw new TypeError("Failed to set the 'files' property on 'HTMLInputElement': The provided value is not of type 'FileList'.");
                     lists.set(this, v);
                 } });
+            /* (a file input's value: its first file's name after the fakepath prefix, HTML "filename" value mode) */
+            var vd = Object.getOwnPropertyDescriptor(IP, 'value');
+            if (vd && vd.get) Object.defineProperty(IP, 'value', { configurable: true, enumerable: vd.enumerable,
+                get: function () {
+                    if (inputType(this) === 'file') { var l = lists.get(this); return l && l.length ? 'C:' + String.fromCharCode(92) + 'fakepath' + String.fromCharCode(92) + l[0].name : ''; }
+                    return vd.get.call(this);
+                },
+                set: vd.set ? function (v) { if (inputType(this) === 'file' && String(v) === '') lists.set(this, make([])); return vd.set.call(this, v); } : undefined });
         }
     })();
 

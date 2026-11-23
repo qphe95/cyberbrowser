@@ -397,7 +397,7 @@ function allowsPI(c, target) {
     return true;
 }
 function sanitizeCore(node, p) {
-    var kids = Array.prototype.slice.call(node.childNodes);
+    var kids = Array.prototype.slice.call(node.childNodes), replaced = false;
     for (var i = 0; i < kids.length; i++) {
         var child = kids[i];
         if (child.parentNode !== node) continue;
@@ -414,6 +414,7 @@ function sanitizeCore(node, p) {
             var frag = child.ownerDocument.createDocumentFragment();
             while (child.firstChild) frag.appendChild(child.firstChild);
             node.replaceChild(frag, child);
+            replaced = true;
             continue;
         }
         if (ns === HTML && ln === 'template' && child.content) sanitizeCore(child.content, p);
@@ -426,13 +427,23 @@ function sanitizeCore(node, p) {
         }
         sanitizeCore(child, p);
     }
+    /* (an element replaced by its children: the text that meets around it, one node) */
+    if (replaced) {
+        for (var k = node.firstChild; k; ) {
+            var nx = k.nextSibling;
+            if (k.nodeType === 3 && nx && nx.nodeType === 3) { k.data += nx.data; node.removeChild(nx); continue; }
+            k = nx;
+        }
+    }
 }
 function sanitize(node, c) { if (c) sanitizeCore(node, prepare(c)); }
 
 /* ---- parsing for insertion ---- */
 var inertDoc = null;
 function inert() { return inertDoc || (inertDoc = global.document.implementation.createHTMLDocument('')); }
-function parseFragment(target, ctxEl, html) {
+/* (cfg: sanitized by it while still in the inert document, before the nodes are adopted: no image loads, no element
+ * upgrades for what the sanitizer takes out; noDsd: declarative shadow roots only after sanitizing) */
+function parseFragment(target, ctxEl, html, noDsd, cfg) {
     var doc = target.nodeType === 9 ? target : target.ownerDocument;
     var idoc = inert();
     var el = ctxEl && ctxEl.nodeType === 1 ? ctxEl : null;
@@ -440,9 +451,17 @@ function parseFragment(target, ctxEl, html) {
     if (el && el.namespaceURI === HTML && el.localName === 'html') ctx = idoc.createElement('body');
     (globalThis.__cyberTTBypass || function (f) { return f(); })(function () { ctx.innerHTML = html; });
     var src = ctx.localName === 'template' && ctx.namespaceURI === HTML ? ctx.content : ctx;
+    if (cfg !== undefined) {
+        var ifrag = idoc.createDocumentFragment();
+        while (src.firstChild) ifrag.appendChild(src.firstChild);
+        if (!noDsd) declarativeShadowRoots(ifrag);
+        sanitize(ifrag, cfg);
+        if (noDsd) declarativeShadowRoots(ifrag);
+        src = ifrag;
+    }
     var frag = doc.createDocumentFragment();
     while (src.firstChild) frag.appendChild(doc.adoptNode(src.firstChild));
-    declarativeShadowRoots(frag);
+    if (cfg === undefined && !noDsd) declarativeShadowRoots(frag);
     return frag;
 }
 /* (declarative shadow roots, HTML 13.2.6.4.7: as the parser does when a template with shadowrootmode closes, innermost
@@ -469,6 +488,8 @@ function declarativeShadowRoots(root) {
                 slotAssignment: String(t.getAttribute('shadowrootslotassignment') || '').toLowerCase() === 'manual' ? 'manual' : 'named' });
         } catch (e) { return; }
         try { Object.defineProperty(sr, '__cyber_declarative', { value: true, configurable: true, writable: true }); } catch (e) { }
+        /* (shadowrootcustomelementregistry: its registry null till initialize, platform_api.js) */
+        if (t.hasAttribute('shadowrootcustomelementregistry') && typeof global.__cyberShadowRegistryNull === 'function') global.__cyberShadowRegistryNull(sr);
         var c = t.content;
         while (c.firstChild) sr.appendChild(c.firstChild);
         t.parentNode.removeChild(t);
@@ -485,11 +506,14 @@ function runScriptsIn(nodes) {
     list.forEach(function (s) {
         if (!s.isConnected || !s.parentNode) return;
         var n = s.ownerDocument.createElementNS(s.namespaceURI, s.localName);
-        for (var i = 0; i < s.attributes.length; i++) {
-            var a = s.attributes[i];
-            if (a.namespaceURI) n.setAttributeNS(a.namespaceURI, a.name, a.value); else n.setAttribute(a.name, a.value);
-        }
-        n.textContent = s.textContent;
+        /* (the parser's script made again: its text trusted, Trusted Types [[ScriptText]]) */
+        (globalThis.__cyberTTBypass || function (f) { return f(); })(function () {
+            for (var i = 0; i < s.attributes.length; i++) {
+                var a = s.attributes[i];
+                if (a.namespaceURI) n.setAttributeNS(a.namespaceURI, a.name, a.value); else n.setAttribute(a.name, a.value);
+            }
+            n.textContent = s.textContent;
+        });
         s.parentNode.replaceChild(n, s);
     });
 }
@@ -509,6 +533,10 @@ function hierarchyCheck(self, how, name) {
     var beside = how === 'before' || how === 'after' || how === 'replace';
     if (how !== 'set' && isHtmlEl(beside ? self.parentNode : self))
         throw new global.DOMException("Failed to execute '" + name + "': cannot insert into the html element.", 'HierarchyRequestError');
+    /* (beside a template's own child, not its contents': no context to parse in) */
+    var p_ = beside ? self.parentNode : null;
+    if (p_ && p_.nodeType === 1 && p_.localName === 'template' && p_.namespaceURI === HTML)
+        throw new global.DOMException("Failed to execute '" + name + "': the parent is a template element.", 'HierarchyRequestError');
 }
 function insertHTML(self, how, html, options, safe, name) {
     var beside = how === 'before' || how === 'after' || how === 'replace';
@@ -518,8 +546,7 @@ function insertHTML(self, how, html, options, safe, name) {
     /* (a template: into its contents, parsed in its context) */
     if (!beside && self.nodeType === 1 && self.localName === 'template' && self.namespaceURI === HTML && self.content) {
         var c0 = configFromOptions(options, safe, name);
-        var f0 = parseFragment(self.content, self, html);
-        sanitize(f0, c0);
+        var f0 = parseFragment(self.content, self, html, false, c0);
         var tc = self.content;
         if (how === 'set') { while (tc.firstChild) tc.removeChild(tc.firstChild); tc.appendChild(f0); }
         else if (how === 'append') tc.appendChild(f0);
@@ -527,11 +554,12 @@ function insertHTML(self, how, html, options, safe, name) {
         return;
     }
     if (beside && parent.nodeType === 9) throw new global.DOMException("Failed to execute '" + name + "': the parent is a document.", 'HierarchyRequestError');
+    /* (a fragment, not a shadow root: no context element to parse in) */
+    if (beside && parent.nodeType === 11 && !parent.host && parent.ownerDocument && parent.ownerDocument.defaultView) throw new global.DOMException("Failed to execute '" + name + "': the parent is a document fragment.", 'HierarchyRequestError');
     var ctx = contextOf(parent);
     var c = configFromOptions(options, safe, name);
     if (safe && isScriptEl(ctx)) return;
-    var frag = parseFragment(self, ctx, html);
-    sanitize(frag, c);
+    var frag = parseFragment(self, ctx, html, false, c);
     var nodes = Array.prototype.slice.call(frag.childNodes);
     if (how === 'set') { while (self.firstChild) self.removeChild(self.firstChild); self.appendChild(frag); }
     else if (how === 'append') self.appendChild(frag);
@@ -593,7 +621,10 @@ function streamHTML(self, how, options, safe, name) {
     var beside = how === 'before' || how === 'after' || how === 'replace';
     hierarchyCheck(self, how, name);
     var parent = beside ? self.parentNode : self;
-    if (safe && parent && isScriptEl(contextOf(parent)))
+    /* (a shadow root or a template's contents may be the parent; a document or another fragment not) */
+    if (beside && parent && (parent.nodeType === 9 || (parent.nodeType === 11 && !parent.host && parent.ownerDocument && parent.ownerDocument.defaultView)))
+        throw new global.DOMException("Failed to execute '" + name + "': the parent is a " + (parent.nodeType === 9 ? 'document' : 'document fragment') + '.', 'HierarchyRequestError');
+    if (parent && isScriptEl(contextOf(parent)))
         throw new global.DOMException("Failed to execute '" + name + "': cannot stream into a script element.", 'NotSupportedError');
     var c = configFromOptions(options, safe, name);
     var tmpl = !beside && self.nodeType === 1 && self.localName === 'template' && self.namespaceURI === HTML && self.content ? self : null;
@@ -608,19 +639,60 @@ function streamHTML(self, how, options, safe, name) {
     var ctx = parent ? contextOf(parent) : null;
     if (tmpl) { parent = tmpl.content; ctx = tmpl; if (how === 'set') while (parent.firstChild) parent.removeChild(parent.firstChild); ref = how === 'prepend' ? parent.firstChild : null; }
     var buffer = '', placed = [], done = false;
+    /* (each write: the markup so far parsed again, and what it adds over the last parse merged into the nodes in place,
+     * as the parser grows its tree; new nodes go in at the insertion point, text after text joins it) */
+    var textOf = typeof WeakMap === 'function' ? new WeakMap() : null;
+    var same = function (l, n) {
+        return l.nodeType === n.nodeType && (l.nodeType !== 1 || (l.localName === n.localName && l.namespaceURI === n.namespaceURI));
+    };
+    var grow = function (l, d) {
+        var last = textOf && textOf.has(l) ? textOf.get(l) : l.data;
+        if (d !== last) {
+            if (d.indexOf(last) === 0) l.appendData(d.slice(last.length));
+            else l.replaceData(Math.max(0, l.data.length - last.length), last.length, d);
+        }
+        if (textOf) textOf.set(l, d);
+    };
+    var kids = function (n) { return Array.prototype.slice.call((n.localName === 'template' && n.content ? n.content : n).childNodes); };
+    var merge = function (lp, lives, news, before) {
+        var out = [];
+        for (var i = 0; i < news.length; i++) {
+            var n = news[i], l = lives[i];
+            if (l && l.parentNode === lp && same(l, n)) {
+                if (n.nodeType === 3) grow(l, n.data);
+                else if (n.nodeType === 8) { if (l.data !== n.data) l.data = n.data; }
+                else if (n.nodeType === 1) merge(l.localName === 'template' && l.content ? l.content : l, kids(l), kids(n), null);
+                out.push(l);
+                continue;
+            }
+            var at = before && before.parentNode === lp ? before : null;
+            var prev = at ? at.previousSibling : lp.lastChild;
+            if (n.nodeType === 3 && prev && prev.nodeType === 3 && out.indexOf(prev) < 0) {
+                prev.appendData(n.data);
+                if (textOf) textOf.set(prev, n.data);
+                out.push(prev);
+                continue;
+            }
+            lp.insertBefore(n, at);
+            out.push(n);
+        }
+        return out;
+    };
     var render = function () {
         if (!parent || (safe && isScriptEl(ctx))) return;
-        placed.forEach(function (n) { if (n.parentNode === parent) parent.removeChild(n); });
-        var frag = parseFragment(parent, ctx, buffer);
-        sanitize(frag, c);
-        placed = Array.prototype.slice.call(frag.childNodes);
-        parent.insertBefore(frag, ref && ref.parentNode === parent ? ref : null);
+        /* (its declarative shadow roots after sanitizing: a template whose shadowrootmode went stays a template) */
+        var frag = parseFragment(parent, ctx, buffer, true, c);
+        placed = merge(parent, placed, Array.prototype.slice.call(frag.childNodes), ref);
     };
     return new global.WritableStream({
         write: function (chunk) {
             if (done) return;
             if (typeof chunk === 'symbol') throw TE("Failed to write to '" + name + "': a Symbol cannot be converted to a string.");
-            buffer += htmlString(chunk);
+            var s0 = htmlString(chunk);
+            /* (the insertion point gone from the parent: nothing more can go in) */
+            if (ref && ref.parentNode !== parent)
+                throw new global.DOMException("Failed to write to '" + name + "': the reference node is no longer a child of the parent.", 'HierarchyRequestError');
+            buffer += s0;
             render();
         },
         close: function () { done = true; if (runScripts) runScriptsIn(placed); },
@@ -630,6 +702,11 @@ function streamHTML(self, how, options, safe, name) {
 function putStream(protos, name, how, safe) {
     var f = { f: function (options) {
         if (!(this instanceof global.Node)) throw TE('Illegal invocation');
+        var tt = global.__cyberTrustedTypes;
+        if (!safe && tt && tt.streamOptions) {
+            var bes = how === 'before' || how === 'after' || how === 'replace';
+            options = tt.streamOptions(options, (bes ? 'Node' : global.ShadowRoot && this instanceof global.ShadowRoot ? 'ShadowRoot' : 'Element') + ' ' + name);
+        }
         return streamHTML(this, how, options, safe, name);
     } }.f;
     Object.defineProperty(f, 'name', { value: name });

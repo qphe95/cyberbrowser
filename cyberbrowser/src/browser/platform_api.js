@@ -31,9 +31,20 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'isSecureContext')) {
             if (me === undefined) {
                 var h = '';
                 try { h = new w.URL(u).hostname; } catch (e) { }
-                me = sc === 'https' || sc === 'wss' || sc === 'file' || h === 'localhost' || h === '127.0.0.1' || h === '[::1]' || /\.localhost$/.test(h);
+                /* (data: URLs potentially trustworthy too, Secure Contexts 3.1: an https document's data: frame is secure) */
+                me = sc === 'https' || sc === 'wss' || sc === 'file' || (sc === 'data' && ((!!w.parent && w.parent !== w) || w.__cyberCreatorSecure === true)) || h === 'localhost' || h === '127.0.0.1' || h === '[::1]' || /\.localhost$/.test(h);
             }
-            if (me && w.parent && w.parent !== w) me = secureNow(w.parent);
+            if (me && w.parent && w.parent !== w) {
+                if (w !== global || typeof global.__cyberAncestorOrigins !== 'function') me = secureNow(w.parent);
+                else {
+                    /* (a cross-origin parent: its origin, and its ancestors', from the frame chain) */
+                    me = global.__cyberAncestorOrigins().every(function (o) {
+                        var h_ = '';
+                        try { h_ = new w.URL(o).hostname; } catch (e) { }
+                        return /^(https|wss|file):/i.test(o) || h_ === 'localhost' || h_ === '127.0.0.1' || h_ === '[::1]' || /\.localhost$/.test(h_);
+                    });
+                }
+            }
             return !!me;
         } catch (e) { return false; }
     };
@@ -54,6 +65,84 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'isSecureContext')) {
         return typeof prevBeforeS === 'function' ? prevBeforeS.apply(this, arguments) : undefined;
     };
 }
+/* Speculation Rules: a <script type="speculationrules"> connected (dom_api.c): its list rules' prefetches, each
+ * https URL fetched with Sec-Purpose: prefetch for the next navigation to it (frame_api.c __cyberPrefetch) */
+if (win && !Object.getOwnPropertyDescriptor(global, '__cyberSpeculationRules')) {
+    /* (the prefetches asked for in one task, each URL's tags from every rule naming it: one request each, its
+     * Sec-Speculation-Tags their structured list, deduplicated and sorted, null first) */
+    var specQueue = null;
+    var tagOk = function (t) { return typeof t === 'string' && /^[\x20-\x7e]*$/.test(t); };
+    var sfString = function (t) { return '"' + t.replace(/[\\"]/g, function (c) { return '\\' + c; }) + '"'; };
+    var flush = function () {
+        var q = specQueue;
+        specQueue = null;
+        Object.keys(q).forEach(function (u) {
+            var x = q[u], tags = Object.keys(x.tags).sort(function (p, r) { return p === '\u0000' ? -1 : r === '\u0000' ? 1 : p < r ? -1 : p > r ? 1 : 0; });
+            var hv = tags.map(function (t) { return t === '\u0000' ? 'null' : sfString(t); }).join(', ');
+            /* (a cross-site prefetch: no tags, they are the referring site's) */
+            var siteOf = function (h) { var p = String(h).split('.'); return p.slice(-2).join('.'); };
+            try { if (siteOf(new global.URL(u).hostname) !== siteOf(global.location.hostname)) hv = ''; } catch (e) { }
+            var info = typeof global.__cyberReferrerInfo === 'function' ? global.__cyberReferrerInfo(null) : '';
+            var bar = info.indexOf('|'), pol = x.pol || (bar > 0 ? info.slice(0, bar) : 'strict-origin-when-cross-origin');
+            var ref = bar >= 0 ? info.slice(bar + 1) : '';
+            try { if (typeof global.__cyberPrefetch === 'function') global.__cyberPrefetch(u, ref && ref !== '-' ? '|' + pol + '|' + ref : '', hv); } catch (e) { }
+        });
+    };
+    Object.defineProperty(global, '__cyberSpeculationRules', { configurable: true, value: function (script) {
+        var rules;
+        var fail = function () {
+            /* (an invalid rule set: the script's error event, as a task) */
+            global.setTimeout(function () { try { script.dispatchEvent(new global.Event('error')); } catch (e) { } }, 0);
+        };
+        try { rules = JSON.parse(String(script.textContent)); } catch (e) { fail(); return; }
+        if (!rules || typeof rules !== 'object' || Array.isArray(rules)) { fail(); return; }
+        if ('tag' in rules && !tagOk(rules.tag)) { fail(); return; }
+        var setTag = 'tag' in rules ? rules.tag : null;
+        var list = Array.isArray(rules.prefetch) ? rules.prefetch : [];
+        var doc = script.ownerDocument || global.document;
+        var POL = ['no-referrer', 'no-referrer-when-downgrade', 'same-origin', 'origin', 'strict-origin', 'origin-when-cross-origin', 'strict-origin-when-cross-origin', 'unsafe-url'];
+        var urls = [];
+        list.forEach(function (r) {
+            if (!r || typeof r !== 'object') return;
+            var src = r.source !== undefined ? r.source : r.urls !== undefined ? 'list' : r.where !== undefined ? 'document' : '';
+            if (src !== 'list' || !Array.isArray(r.urls)) return;
+            if ('tag' in r && !tagOk(r.tag)) return;
+            var tag = 'tag' in r ? r.tag : setTag;
+            var pol = '';
+            if (r.referrer_policy !== undefined) { if (POL.indexOf(String(r.referrer_policy)) < 0) return; pol = String(r.referrer_policy); }
+            r.urls.forEach(function (u) {
+                var abs;
+                try { abs = new global.URL(String(u), doc.baseURI); } catch (e) { return; }
+                if (abs.protocol !== 'https:') return;
+                urls.push({ url: abs.href.replace(/#.*$/, ''), pol: pol, tag: tag });
+            });
+        });
+        if (!urls.length) return;
+        if (!specQueue) { specQueue = {}; global.setTimeout(flush, 0); }
+        urls.forEach(function (x) {
+            var e = specQueue[x.url] || (specQueue[x.url] = { pol: x.pol, tags: {} });
+            e.tags[x.tag === null ? '\u0000' : x.tag] = 1;
+        });
+    } });
+}
+/* (media.remote, Remote Playback: the IDL bundle's RemotePlayback, loaded when first asked for; disableRemotePlayback reflected) */
+if (win && global.HTMLMediaElement && !Object.getOwnPropertyDescriptor(global.HTMLMediaElement.prototype, 'remote')) (function () {
+    var MP = global.HTMLMediaElement.prototype;
+    var g = function () {
+        if (!(this instanceof global.HTMLMediaElement)) throw new TypeError('Illegal invocation');
+        void global.RemotePlayback;
+        return typeof global.__cyberRemoteOf === 'function' ? global.__cyberRemoteOf(this) : null;
+    };
+    Object.defineProperty(g, 'name', { value: 'get remote' });
+    Object.defineProperty(MP, 'remote', { get: g, enumerable: true, configurable: true });
+    if (!Object.getOwnPropertyDescriptor(MP, 'disableRemotePlayback')) {
+        var dg = function () { if (!(this instanceof global.HTMLMediaElement)) throw new TypeError('Illegal invocation'); return this.hasAttribute('disableremoteplayback'); };
+        var ds = function (v) { if (!(this instanceof global.HTMLMediaElement)) throw new TypeError('Illegal invocation'); if (v) this.setAttribute('disableremoteplayback', ''); else this.removeAttribute('disableremoteplayback'); };
+        Object.defineProperty(dg, 'name', { value: 'get disableRemotePlayback' });
+        Object.defineProperty(ds, 'name', { value: 'set disableRemotePlayback' });
+        Object.defineProperty(MP, 'disableRemotePlayback', { get: dg, set: ds, enumerable: true, configurable: true });
+    }
+})();
 /* crossOriginIsolated (HTML 8.4.1; a worker's is its own) */
 if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
     var coiGet = function () { return typeof global.__cyberCOI === 'function' && !!global.__cyberCOI(); };
@@ -80,11 +169,13 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
         /* (the listeners: once the DOM event system is in, dom_events.js runs after this; form_controls.js calls it) */
         Object.defineProperty(global, '__cyberActivationListen', { configurable: true, value: function () {
             ['keydown', 'mousedown', 'pointerdown', 'pointerup', 'mouseup', 'touchend'].forEach(function (t) {
-                global.addEventListener(t, function (e) { if (e.isTrusted && !(t === 'keydown' && e.key === 'Escape')) { last = now(); ever = true; } }, true);
+                global.addEventListener(t, function (e) { if (e.isTrusted && !(t === 'keydown' && e.key === 'Escape')) { last = now(); ever = true; if (typeof global.__cyberCloseWatchActivation === 'function') global.__cyberCloseWatchActivation(); } }, true);
             });
         } });
         Object.defineProperty(global, '__cyberTransientActivation', { configurable: true, value: function () { return now() - last < 5000; } });
         Object.defineProperty(global, '__cyberConsumeActivation', { configurable: true, value: function () { last = -Infinity; } });
+        /* (test APIs' "simulate user activation": as an input event would) */
+        Object.defineProperty(global, '__cyberActivate', { configurable: true, value: function () { last = now(); ever = true; if (typeof global.__cyberCloseWatchActivation === 'function') global.__cyberCloseWatchActivation(); } });
         function UserActivation() { throw new TypeError('Illegal constructor'); }
         var UP = UserActivation.prototype;
         Object.defineProperty(UP, 'hasBeenActive', { configurable: true, enumerable: true, get: function hasBeenActive() { return ever; } });
@@ -367,19 +458,43 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             Object.defineProperty(SAS.prototype, Symbol.toStringTag, { value: 'SVGAnimatedString', configurable: true });
             Object.defineProperty(global, 'SVGAnimatedString', { value: SAS, writable: true, configurable: true, enumerable: false });
         }
-        var EL = Symbol('svgHrefElement');
+        var EL = Symbol('svgHrefElement'), ATTR = Symbol('svgAnimatedStringAttr');
         if (!Object.getOwnPropertyDescriptor(SAS.prototype, 'baseVal')) {
-            var cur = function (el) { var v = el.getAttribute('href'); if (v === null) v = el.getAttributeNS(XL, 'href'); return v === null ? '' : v; };
+            /* (the attribute it reflects: href (else xlink:href), or another's, class, target, in, result) */
+            var cur = function (o) {
+                var el = o[EL], a = o[ATTR] || 'href', v = el.getAttribute(a);
+                if (v === null && a === 'href') v = el.getAttributeNS(XL, 'href');
+                return v === null ? '' : v;
+            };
             Object.defineProperty(SAS.prototype, 'baseVal', { enumerable: true, configurable: true,
-                get: { get: function baseVal() { var el = this[EL]; if (!el) throw new TypeError('Illegal invocation'); return cur(el); } }.get,
+                get: { get: function baseVal() { if (!this || !this[EL]) throw new TypeError('Illegal invocation'); return cur(this); } }.get,
                 set: { set: function baseVal(v) {
-                    var el = this[EL]; if (!el) throw new TypeError('Illegal invocation');
-                    if (!el.hasAttribute('href') && el.hasAttributeNS(XL, 'href')) el.setAttributeNS(XL, 'xlink:href', String(v));
-                    else el.setAttribute('href', String(v));
+                    var el = this && this[EL]; if (!el) throw new TypeError('Illegal invocation');
+                    var a = this[ATTR] || 'href';
+                    if (a === 'href' && !el.hasAttribute('href') && el.hasAttributeNS(XL, 'href')) el.setAttributeNS(XL, 'xlink:href', String(v));
+                    else el.setAttribute(a, String(v));
                 } }.set });
             Object.defineProperty(SAS.prototype, 'animVal', { enumerable: true, configurable: true,
-                get: { get: function animVal() { var el = this[EL]; if (!el) throw new TypeError('Illegal invocation'); return cur(el); } }.get });
+                get: { get: function animVal() { if (!this || !this[EL]) throw new TypeError('Illegal invocation'); return cur(this); } }.get });
+            ['baseVal', 'animVal'].forEach(function (k) {
+                var d = Object.getOwnPropertyDescriptor(SAS.prototype, k);
+                Object.defineProperty(d.get, 'name', { value: 'get ' + k });
+                if (d.set) Object.defineProperty(d.set, 'name', { value: 'set ' + k });
+            });
         }
+        var sasOf = function (el, key, attr) {
+            if (!el[key]) { var o = Object.create(SAS.prototype); Object.defineProperty(o, EL, { value: el }); Object.defineProperty(o, ATTR, { value: attr }); Object.defineProperty(el, key, { value: o }); }
+            return el[key];
+        };
+        /* (SVGElement.className, SVGAElement.target: SVGAnimatedStrings of class and target) */
+        [['SVGElement', 'className', 'class'], ['SVGAElement', 'target', 'target']].forEach(function (p) {
+            var C = global[p[0]];
+            if (typeof C !== 'function' || !C.prototype || Object.prototype.hasOwnProperty.call(C.prototype, p[1])) return;
+            var key = Symbol('svg_' + p[1]);
+            Object.defineProperty(C.prototype, p[1], { enumerable: true, configurable: true,
+                get: { [p[1]]: function () { if (!(this instanceof C)) throw new TypeError('Illegal invocation'); return sasOf(this, key, p[2]); } }[p[1]] });
+            Object.defineProperty(Object.getOwnPropertyDescriptor(C.prototype, p[1]).get, 'name', { value: 'get ' + p[1] });
+        });
     /* (SVG 2's element interfaces, bare: what they have is SVGElement's for now) */
     if (global.document && global.SVGElement) plainInterfaces([
         ['SVGGraphicsElement', 'SVGElement'], ['SVGGeometryElement', 'SVGGraphicsElement'], ['SVGSVGElement', 'SVGGraphicsElement'],
@@ -410,6 +525,7 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
                     if (!this[HREFS]) { var o = Object.create(SAS.prototype); Object.defineProperty(o, EL, { value: this }); Object.defineProperty(this, HREFS, { value: o }); }
                     return this[HREFS];
                 } }.get });
+            Object.defineProperty(Object.getOwnPropertyDescriptor(C.prototype, 'href').get, 'name', { value: 'get href' });
         });
     })();
 
@@ -418,7 +534,8 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
     var VE = global.HTMLVideoElement;
     if (HE && VE && VE.prototype) {
         if (typeof global.HTMLAudioElement !== 'function') {
-            var AE = function () { illegal(); };
+            /* (a customized built-in's super(): the element made as HTMLVideoElement's constructor makes it, for new.target) */
+            var AE = function () { if (new.target && new.target !== AE) { var el_ = Reflect.construct(VE, [], new.target); if (el_ && Object.getPrototypeOf(el_) !== new.target.prototype) Object.setPrototypeOf(el_, new.target.prototype); return el_; } illegal(); };
             Object.defineProperty(AE, 'name', { value: 'HTMLAudioElement' });
             AE.prototype = Object.create(HE.prototype);
             var videoOnly = ['constructor', 'width', 'height', 'videoWidth', 'videoHeight', 'poster', 'playsInline',
@@ -676,8 +793,11 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
         list.forEach(function (s) {
             if (!s.isConnected || !s.parentNode) return;
             var n = s.ownerDocument.createElement('script');
-            for (var i = 0; i < s.attributes.length; i++) n.setAttribute(s.attributes[i].name, s.attributes[i].value);
-            n.text = s.text;
+            /* (the parser's script made again: its text as the parser gave it, trusted, Trusted Types [[ScriptText]]) */
+            (globalThis.__cyberTTBypass || function (f) { return f(); })(function () {
+                for (var i = 0; i < s.attributes.length; i++) n.setAttribute(s.attributes[i].name, s.attributes[i].value);
+                n.text = s.text;
+            });
             s.parentNode.replaceChild(n, s);
         });
     };
@@ -794,9 +914,10 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
         return s;
     }
     function blobType(t) {
-        var m = t === t.trim() ? b_parseMime(t) : null;
-        if (m) return b_serializeMime(m);
-        return /[^\x20-\x7e]/.test(t) ? '' : t.toLowerCase();
+        /* (one that doesn't parse: '' -- mimesniff's parsing tests, against File-constructor's one "nonparsable") */
+        if (t === '') return '';
+        var m = b_parseMime(t);
+        return m ? b_serializeMime(m) : '';
     }
     function Blob(parts, options) {
         if (!new.target) throw new TypeError("Failed to construct 'Blob': Please use the 'new' operator");
@@ -805,7 +926,8 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
          * its own first: half a surrogate pair in a part is a replacement) */
         var flush = function () {
             if (!text.length) return;
-            var c = new global.TextEncoder().encode(text.join(''));
+            var joined = text.join(''), c = new global.TextEncoder().encode(joined);
+            Object.defineProperty(c, '__cyberText', { value: joined });
             text = [];
             chunks.push(c);
             size += c.length;
@@ -823,12 +945,31 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
                 chunks.push(c);
                 size += c.length;
             }
-            flush();
         }
+        /* (BlobPropertyBag: a dictionary, its members in order, endings then type) */
+        if (options !== undefined && options !== null && typeof options !== 'object' && typeof options !== 'function')
+            throw new TypeError("Failed to construct 'Blob': The provided value is not of type 'BlobPropertyBag'.");
+        var endingsV = options !== undefined && options !== null ? options.endings : undefined;
+        var endings = 'transparent';
+        if (endingsV !== undefined) {
+            endings = String(endingsV);
+            if (endings !== 'transparent' && endings !== 'native')
+                throw new TypeError("Failed to construct 'Blob': Failed to read the 'endings' property from 'BlobPropertyBag': The provided value '" + endings + "' is not a valid enum value of type EndingType.");
+        }
+        var typeV = options !== undefined && options !== null ? options.type : undefined;
+        var type = typeV !== undefined ? String(typeV) : '';
+        /* (endings "native": each string part's line breaks the platform's) */
+        if (endings === 'native') {
+            var nl = /^Win/.test(String(global.navigator && global.navigator.platform || '')) ? '\r\n' : '\n';
+            text = text.map(function (t) { return t.replace(/\r\n|\r|\n/g, nl); });
+            chunks = chunks.map(function (c) { return c.__cyberText !== undefined ? new global.TextEncoder().encode(c.__cyberText.replace(/\r\n|\r|\n/g, nl)) : c; });
+            size = 0;
+            chunks.forEach(function (c) { size += c.length; });
+        }
+        flush();
         var bytes = new Uint8Array(size), at = 0;
         chunks.forEach(function (c) { bytes.set(c, at); at += c.length; });
         blobBytes.set(this, bytes);
-        var type = options !== undefined && options !== null && options.type !== undefined ? String(options.type) : '';
         Object.defineProperty(this, '__type', { value: rawBlobType !== null ? rawBlobType : blobType(type) });
     }
     Object.defineProperty(Blob.prototype, 'size', { configurable: true, enumerable: true, get: function () { return bytesOfBlob(this).length; } });
@@ -841,7 +982,10 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             return v < 0 ? Math.max(n + v, 0) : Math.min(v, n);
         };
         var from = rel(start, 0), to = rel(end, n);
-        return new Blob([by.subarray(from, Math.max(from, to))], { type: contentType === undefined ? '' : contentType });
+        /* (slice's type: File API's rule, lowercase, '' when not printable ASCII -- not the constructors' parse) */
+        var ct = contentType === undefined ? '' : String(contentType);
+        rawBlobType = /[^ -~]/.test(ct) ? '' : ct.toLowerCase();
+        try { return new Blob([by.subarray(from, Math.max(from, to))]); } finally { rawBlobType = null; }
     }], ['text', function text() {
         try { return Promise.resolve(new global.TextDecoder().decode(bytesOfBlob(this))); } catch (e) { return Promise.reject(e); }
     }], ['arrayBuffer', function arrayBuffer() {
@@ -851,6 +995,9 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
     }], ['stream', function stream() {
         var by = bytesOfBlob(this);
         return new global.ReadableStream({ start: function (c) { if (by.length) c.enqueue(by.slice()); c.close(); } });
+    }], ['textStream', function textStream() {
+        /* (its bytes as UTF-8 text, a stream of strings) */
+        return this.stream().pipeThrough(new global.TextDecoderStream());
     }]].forEach(function (m) { Object.defineProperty(Blob.prototype, m[0], { configurable: true, enumerable: true, writable: true, value: m[1] }); });
     Object.defineProperty(Blob.prototype, Symbol.toStringTag, { value: 'Blob', configurable: true });
     /* (a Blob's bytes for the engine: blob: URLs of images; undefined for anything else) */
@@ -885,8 +1032,17 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
                  'Float32Array', 'Float64Array', 'BigInt64Array', 'BigUint64Array', 'DataView'];
     /* (the MessagePorts a transfer moves: passed through as they are) */
     var curPorts = null;
+    var curStreams = null, STREAM_TAG = /^\[object (ReadableStream|WritableStream|TransformStream)\]$/;
     function wire(v, seen) {
         if (curPorts && v && typeof v === 'object') { var pi = curPorts.indexOf(v); if (pi >= 0) return { tp: pi }; }
+        /* (a stream in the transfer list: its transfer steps, a port for the other end; one not in it can't be cloned) */
+        if (v && typeof v === 'object' && STREAM_TAG.test(Object.prototype.toString.call(v)) && global.__cyberStreams && global.__cyberStreams.transferOut) {
+            if (seen.has(v)) return { r: seen.get(v) };
+            if (!curStreams || curStreams.indexOf(v) < 0) throw new global.DOMException('Failed to execute \'structuredClone\': ' + Object.prototype.toString.call(v).slice(8, -1) + ' object could not be cloned.', 'DataCloneError');
+            var sid = seen.size;
+            seen.set(v, sid);
+            return { xsr: global.__cyberStreams.transferOut(v), i: sid };
+        }
         switch (typeof v) {
         case 'undefined': return { u: 1 };
         case 'boolean': case 'string': return v;
@@ -975,6 +1131,12 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             if (!bw) throw cloneError(kind);
             return { i: id, ib: bw };
         }
+        case 'CryptoKey': {
+            /* (a key: its state by id for the realms of this heap, webcrypto.js) */
+            var kw = typeof global.__cyberCryptoKeyWire === 'function' ? global.__cyberCryptoKeyWire(v) : null;
+            if (kw === null) throw cloneError(kind);
+            return { i: id, ck: kw };
+        }
         case 'FileSystemFileHandle': case 'FileSystemDirectoryHandle': {
             /* (a handle: its kind and path in its origin's file system, fs.js) */
             var fw = typeof global.__cyberFsWire === 'function' ? global.__cyberFsWire(v) : null;
@@ -1001,6 +1163,7 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
     function unwire(w, made) {
         if (w === null || typeof w !== 'object') return w;
         if (w.tp !== undefined && curPorts) return curPorts[w.tp];
+        if (w.xsr !== undefined) { var st = global.__cyberStreams.transferIn(w.xsr); made[w.i] = st; return st; }
         if (w.u) return undefined;
         if (w.n !== undefined) return w.n === 'NaN' ? NaN : w.n === '-0' ? -0 : w.n === 'Infinity' ? Infinity : -Infinity;
         if (w.b !== undefined) return BigInt(w.b);
@@ -1054,6 +1217,8 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             v = made[w.i] = global.__cyberBitmapMake(w.ib);
         } else if (w.ei !== undefined && typeof global.__cyberElementImageMake === 'function') {
             v = made[w.i] = global.__cyberElementImageMake(w.ei);
+        } else if (w.ck !== undefined && typeof global.__cyberCryptoKeyMake === 'function') {
+            v = made[w.i] = global.__cyberCryptoKeyMake(w.ck);
         } else if (w.fsh !== undefined && typeof global.__cyberFsMake === 'function') {
             v = made[w.i] = global.__cyberFsMake(w.fsh);
         } else if (w.bl !== undefined) {
@@ -1083,15 +1248,17 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             if (seenT.has(t)) throw new global.DOMException("Failed to execute 'structuredClone': ArrayBuffer at index is a duplicate of an earlier ArrayBuffer.", 'DataCloneError');
             seenT.add(t);
             var tag = Object.prototype.toString.call(t), isAB = tag === '[object ArrayBuffer]', isPort = tag === '[object MessagePort]';
+            if (STREAM_TAG.test(tag)) return;
             if (!isAB && !isPort) throw new global.DOMException("Failed to execute 'structuredClone': Value at index is not a transferable type.", 'DataCloneError');
             if (isAB && t.detached === true) throw new global.DOMException("Failed to execute 'structuredClone': An ArrayBuffer is detached and could not be cloned.", 'DataCloneError');
             if (isPort && t.__cyberDetached) throw new global.DOMException("Failed to execute 'structuredClone': A MessagePort is detached and could not be transferred.", 'DataCloneError');
         });
         var ports = list.filter(function (t) { return Object.prototype.toString.call(t) === '[object MessagePort]'; });
-        var wasPorts = curPorts;
+        var wasPorts = curPorts, wasStreams = curStreams;
         curPorts = ports;
+        curStreams = list.filter(function (t) { return STREAM_TAG.test(Object.prototype.toString.call(t)); });
         var out;
-        try { out = unwire(wire(value, new Map()), []); } finally { curPorts = wasPorts; }
+        try { out = unwire(wire(value, new Map()), []); } finally { curPorts = wasPorts; curStreams = wasStreams; }
         list.forEach(function (t) { try { if (typeof t.transfer === 'function') t.transfer(); } catch (e) { } });
         return out;
     } });
@@ -1185,6 +1352,33 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
         });
         Object.defineProperty(FileReader.prototype, Symbol.toStringTag, { value: 'FileReader', configurable: true });
         expose('FileReader', FileReader);
+        /* FileReaderSync (File API 6.5): workers only, the blob's bytes at once */
+        if (global.__cyberRealmKind >= 1 && typeof global.FileReaderSync !== 'function') {
+            var FileReaderSync = function FileReaderSync() {
+                if (!new.target) throw new TypeError("Failed to construct 'FileReaderSync': Please use the 'new' operator");
+                return Object.create(new.target.prototype);
+            };
+            var syncBytes = function (b, k) {
+                var by = global.__cyberBlobBytes(b);
+                if (by === undefined) throw new TypeError("Failed to execute '" + k + "' on 'FileReaderSync': parameter 1 is not of type 'Blob'.");
+                return by;
+            };
+            var syncMethods = {
+                readAsArrayBuffer: function readAsArrayBuffer(blob) { return syncBytes(blob, 'readAsArrayBuffer').slice().buffer; },
+                readAsBinaryString: function readAsBinaryString(blob) { return binaryOf(syncBytes(blob, 'readAsBinaryString')); },
+                readAsText: function readAsText(blob, encoding) {
+                    var by = syncBytes(blob, 'readAsText');
+                    try { return new global.TextDecoder(encoding === undefined ? 'utf-8' : String(encoding)).decode(by); }
+                    catch (e) { return new global.TextDecoder().decode(by); }
+                },
+                readAsDataURL: function readAsDataURL(blob) { var by = syncBytes(blob, 'readAsDataURL'); return 'data:' + (blob.type || 'application/octet-stream') + ';base64,' + global.btoa(binaryOf(by)); }
+            };
+            Object.keys(syncMethods).forEach(function (k) {
+                Object.defineProperty(FileReaderSync.prototype, k, { configurable: true, enumerable: true, writable: true, value: syncMethods[k] });
+            });
+            Object.defineProperty(FileReaderSync.prototype, Symbol.toStringTag, { value: 'FileReaderSync', configurable: true });
+            expose('FileReaderSync', FileReaderSync);
+        }
     }
 
     /* A <?xml-stylesheet?> in a document's prolog: its sheet (LinkStyle, its
@@ -1714,7 +1908,7 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             if (!(doc instanceof global.Document)) throw new TypeError('Illegal invocation');
             if (!doc.defaultView) return null;
             if (x < 0 || y < 0 || x > global.innerWidth || y > global.innerHeight) return null;
-            var el = doc.elementFromPoint(x, y);
+            var el = global.__cyberRawElementFromPoint ? global.__cyberRawElementFromPoint(doc, x, y) : doc.elementFromPoint(x, y);
             if (!el) return null;
             var ln = (el.localName || '').toLowerCase();
             /* (a textarea: the place in its value, by its lines and its font) */
@@ -1782,6 +1976,25 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             }
             return best || [el.firstChild && el.firstChild.nodeType === 3 ? el.firstChild : el, 0];
         };
+        /* (a hit's element as root (null: the document) sees it: a slot showing slotted text stands for that text's parent, the
+         * host; one in a shadow tree under root, its host, and so on up) */
+        var noRetarget = false;
+        var hitRetarget = function (hit, root) {
+            if (!hit) return hit;
+            if (hit.localName === 'slot' && typeof hit.assignedNodes === 'function') {
+                var an = hit.assignedNodes();
+                var r0 = hit.getRootNode();
+                if (an.length && global.ShadowRoot && r0 instanceof global.ShadowRoot && an.every(function (n) { return n.nodeType === 3; })) hit = r0.host;
+            }
+            for (var g = 0; hit && g < 64; g++) {
+                var r = hit.getRootNode();
+                if (!(global.ShadowRoot && r instanceof global.ShadowRoot) || r === root) return hit;
+                if (root) { for (var n = root; n; n = n.host ? n.host.getRootNode() : null) { if (n === r) return hit; if (!n.host) break; } }
+                hit = r.host;
+            }
+            return hit;
+        };
+        Object.defineProperty(global, '__cyberHitRetarget', { configurable: true, value: hitRetarget });
         /* (elementFromPoint: Document.prototype's, as cssom-view has it, not the document's own) */
         if (DocP && global.document && Object.prototype.hasOwnProperty.call(global.document, 'elementFromPoint')) {
             var efp = global.document.elementFromPoint;
@@ -1790,8 +2003,15 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
                     if (!(this instanceof global.Document)) throw new TypeError('Illegal invocation');
                     if (arguments.length < 2) throw new TypeError("Failed to execute 'elementFromPoint' on 'Document': 2 arguments required, but only " + arguments.length + ' present.');
                     if (!isFinite(+x) || !isFinite(+y)) throw new TypeError("Failed to execute 'elementFromPoint' on 'Document': The provided double value is non-finite.");
-                    return efp.call(this, x, y);
+                    /* (the hit retargeted against the document: a shadow tree's element is its host's, DOM "retarget") */
+                    var hit0 = efp.call(this, x, y);
+                    return noRetarget ? hit0 : hitRetarget(hit0, null);
                 } });
+            /* (the hit itself, through whatever wraps elementFromPoint (SVG shapes), not retargeted) */
+            Object.defineProperty(global, '__cyberRawElementFromPoint', { configurable: true, value: function (d, x, y) {
+                noRetarget = true;
+                try { return DocP.elementFromPoint.call(d, x, y); } finally { noRetarget = false; }
+            } });
             delete global.document.elementFromPoint;
         }
         var coord = function (v, name) {
@@ -1823,10 +2043,53 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
          * points, hit tests and boxes; text by its font's measure ---- */
         var SvgP = global.SVGElement && global.SVGElement.prototype;
         if (SvgP && !SvgP.getBBox) (function () {
-            var num = function (el, a, d) { var v = parseFloat(el.getAttribute(a)); return isFinite(v) ? v : d; };
+            /* (an attribute as SMIL animation has it now: svg_dom.js __cyberSmilVals, smil.js) */
+            var sa = function (el, a) {
+                var sv = global.__cyberSmilVals, m = sv && sv.get(el);
+                var v = m && Object.prototype.hasOwnProperty.call(m, a) ? m[a] : el.getAttribute(a);
+                if (a === 'transform' && m && m.__motion) v = m.__motion + ' ' + (v || '');
+                return v;
+            };
+            var num = function (el, a, d) { var v = parseFloat(sa(el, a)); return isFinite(v) ? v : d; };
             /* (a path's d: its subpaths, each { p: [[x, y]...], z: closed }) */
+            /* (path data by the SVG grammar, each command with all its numbers: an error stops it there, the segments before it kept;
+             * arc flags a single 0 or 1, no separator needed; it starts with a moveto or is nothing) */
+            var pathSegs = function (d) {
+                var str = String(d || ''), i = 0, n = str.length, segs = [];
+                var ARGS = { M: 2, L: 2, H: 1, V: 1, C: 6, S: 4, Q: 4, T: 2, A: 7, Z: 0 };
+                var ws = function () { while (i < n && (str[i] === ' ' || str[i] === '\t' || str[i] === '\n' || str[i] === '\r' || str[i] === '\f')) i++; };
+                var num = function () { var m = /^[-+]?(?:\d*\.\d+|\d+\.?)(?:[eE][-+]?\d+)?/.exec(str.slice(i)); if (!m) return null; i += m[0].length; return +m[0]; };
+                var flag = function () { if (str[i] === '0' || str[i] === '1') return +str[i++]; return null; };
+                var cmd = null, first = true;
+                for (;;) {
+                    ws();
+                    if (i >= n) break;
+                    var ch = str[i];
+                    if (/[MmLlHhVvCcSsQqTtAaZz]/.test(ch)) {
+                        if (first && ch !== 'M' && ch !== 'm') break;
+                        cmd = ch; first = false; i++;
+                    } else if (!cmd || cmd === 'z' || cmd === 'Z') break;
+                    var C = cmd.toUpperCase(), k = ARGS[C];
+                    if (!k) { segs.push([cmd, []]); continue; }
+                    var args = [], ok = true;
+                    for (var q = 0; q < k; q++) {
+                        ws();
+                        if (q > 0 && str[i] === ',') { i++; ws(); }
+                        var v = C === 'A' && (q === 3 || q === 4) ? flag() : num();
+                        if (v === null) { ok = false; break; }
+                        args.push(v);
+                    }
+                    if (!ok) break;
+                    segs.push([cmd, args]);
+                    if (C === 'M') cmd = cmd === 'm' ? 'l' : 'L';
+                    var j = i; ws();
+                    if (str[i] === ',') { i++; ws(); if (i >= n || /[A-Za-z]/.test(str[i])) break; } else i = j;
+                }
+                return segs;
+            };
             var pathPolys = function (d) {
-                var toks = String(d || '').match(/[MmLlHhVvCcSsQqTtAaZz]|[-+]?(?:\d*\.\d+|\d+\.?)(?:[eE][-+]?\d+)?/g) || [];
+                var toks = [];
+                pathSegs(d).forEach(function (sg) { toks.push(sg[0]); for (var q = 0; q < sg[1].length; q++) toks.push(sg[1][q]); });
                 var out = [], cur = null, x = 0, y = 0, sx = 0, sy = 0, cmd = '', i = 0, lcx = 0, lcy = 0, lq = null;
                 var n = function () { return +toks[i++]; };
                 var to = function (nx, ny) { if (!cur) { cur = { p: [[x, y]], z: false }; out.push(cur); } cur.p.push([nx, ny]); x = nx; y = ny; };
@@ -1881,7 +2144,7 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             };
             var shapePolys = function (el) {
                 var ln = el.localName, k, pts;
-                if (ln === 'path') return pathPolys(el.getAttribute('d'));
+                if (ln === 'path') return pathPolys(sa(el, 'd'));
                 if (ln === 'rect') {
                     var x = num(el, 'x', 0), y = num(el, 'y', 0), w = num(el, 'width', 0), h = num(el, 'height', 0);
                     return w > 0 && h > 0 ? [{ p: [[x, y], [x + w, y], [x + w, y + h], [x, y + h], [x, y]], z: true }] : [];
@@ -1895,7 +2158,7 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
                 }
                 if (ln === 'line') return [{ p: [[num(el, 'x1', 0), num(el, 'y1', 0)], [num(el, 'x2', 0), num(el, 'y2', 0)]], z: false }];
                 if (ln === 'polyline' || ln === 'polygon') {
-                    var v = String(el.getAttribute('points') || '').match(/[-+]?(?:\d*\.\d+|\d+\.?)(?:[eE][-+]?\d+)?/g) || [];
+                    var v = String(sa(el, 'points') || '').match(/[-+]?(?:\d*\.\d+|\d+\.?)(?:[eE][-+]?\d+)?/g) || [];
                     pts = [];
                     for (k = 0; k + 1 < v.length; k += 2) pts.push([+v[k], +v[k + 1]]);
                     if (ln === 'polygon' && pts.length) pts.push(pts[0].slice());
@@ -1938,7 +2201,7 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             var ctmOf = function (el) {
                 var m = [1, 0, 0, 1, 0, 0];
                 for (var a = el; a && a.nodeType === 1 && !(a !== el && a.localName === 'svg'); a = a.parentNode)
-                    if (a.localName !== 'svg') m = mul(parseTransform(a.getAttribute('transform')), m);
+                    if (a.localName !== 'svg') m = mul(parseTransform(sa(a, 'transform')), m);
                 return m;
             };
             var fontOf = function (el) {
@@ -1965,7 +2228,67 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
                 return [0, 0];
             };
             /* (the box of el in its own user space; null: nothing) */
+            /* (an <image>'s box: x, y and its used size, CSS 2 10.3.2/10.6.2 for a replaced element: the image's natural size and
+             * ratio where width or height is auto, 300x150 as the default object size) */
+            var natCache = {};
+            var naturalOf = function (url) {
+                if (Object.prototype.hasOwnProperty.call(natCache, url)) return natCache[url];
+                var n = { w: null, h: null, r: null };
+                var m = /^data:image\/svg\+xml(;[^,]*)?,(.*)$/i.exec(url);
+                if (m) {
+                    var txt = m[2];
+                    try { txt = /;base64/i.test(m[1] || '') ? global.atob(txt) : decodeURIComponent(txt); } catch (e) { }
+                    var root = /<svg\b[^>]*>/i.exec(txt), tag = root ? root[0] : '';
+                    var at = function (k) { var q = new RegExp('\\s' + k + '\\s*=\\s*["\']([^"\']*)["\']', 'i').exec(tag); return q ? q[1] : null; };
+                    var len = function (v) { if (v === null) return null; var q = /^\s*([0-9.]+)\s*(px)?\s*$/.exec(v); return q ? parseFloat(q[1]) : null; };
+                    n.w = len(at('width')); n.h = len(at('height'));
+                    var vb = at('viewBox'), vv = vb ? vb.trim().split(/[\s,]+/).map(Number) : null;
+                    if (n.w && n.h) n.r = n.w / n.h;
+                    else if (vv && vv.length === 4 && vv[2] > 0 && vv[3] > 0) n.r = vv[2] / vv[3];
+                } else if (url) {
+                    try {
+                        var im = global.document.createElement('img');
+                        im.src = url;
+                        if (im.naturalWidth > 0 && im.naturalHeight > 0) { n.w = im.naturalWidth; n.h = im.naturalHeight; n.r = n.w / n.h; }
+                        else return n;   /* (not here yet: asked again later) */
+                    } catch (e) { }
+                }
+                natCache[url] = n;
+                return n;
+            };
+            var imageBox = function (el) {
+                var cs = el.isConnected ? global.getComputedStyle(el) : null;
+                var dim = function (k) {
+                    var v = cs ? cs[k] : el.getAttribute(k);
+                    /* (a computed auto that is the attribute's: the presentation attribute, unless the style says auto) */
+                    if (v === 'auto' && el.getAttribute(k) !== null && !(el.style && el.style[k] === 'auto')) v = el.getAttribute(k);
+                    if (v === null || v === undefined || v === '' || v === 'auto') return null;
+                    var q = parseFloat(v);
+                    return isFinite(q) && q >= 0 ? q : null;
+                };
+                var w = dim('width'), h = dim('height');
+                if (w === null || h === null) {
+                    var href = el.getAttribute('href');
+                    if (href === null) href = el.getAttributeNS('http://www.w3.org/1999/xlink', 'href');
+                    var url = '';
+                    try { url = href ? new global.URL(href, el.baseURI).href : ''; } catch (e) { url = ''; }
+                    var n = naturalOf(url), r = n.r;
+                    if (w === null && h === null) {
+                        if (n.w !== null && n.h !== null) { w = n.w; h = n.h; }
+                        else if (n.w !== null && r) { w = n.w; h = w / r; }
+                        else if (n.h !== null && r) { h = n.h; w = h * r; }
+                        else if (r) { w = 300; h = w / r; }
+                        else { w = n.w !== null ? n.w : 300; h = n.h !== null ? n.h : 150; }
+                    } else if (w === null) w = r ? h * r : n.w !== null ? n.w : 300;
+                    else h = r ? w / r : n.h !== null ? n.h : 150;
+                }
+                /* (an image of no area: nothing, SVG 2 "get the bounding box") */
+                if (!(w > 0) || !(h > 0)) return null;
+                var x = parseFloat(el.getAttribute('x')) || 0, y = parseFloat(el.getAttribute('y')) || 0;
+                return [x, y, x + w, y + h];
+            };
             var ownBox = function (el) {
+                if (el.localName === 'image') return imageBox(el);
                 var ps = shapePolys(el), b = null, add = function (p) {
                     if (!b) b = [p[0], p[1], p[0], p[1]];
                     else { b[0] = Math.min(b[0], p[0]); b[1] = Math.min(b[1], p[1]); b[2] = Math.max(b[2], p[0]); b[3] = Math.max(b[3], p[1]); }
@@ -1979,9 +2302,11 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
                 /* (a group: its children's, each by its transform) */
                 for (var c = el.firstElementChild; c; c = c.nextElementSibling) {
                     if (c.localName === 'defs' || c.localName === 'style' || c.localName === 'title' || c.localName === 'desc') continue;
+                    /* (what is not rendered: not in it) */
+                    if (c.getAttribute('display') === 'none' || (c.isConnected && global.getComputedStyle(c).display === 'none')) continue;
                     var cb = ownBox(c);
                     if (!cb) continue;
-                    var m = parseTransform(c.getAttribute('transform'));
+                    var m = parseTransform(sa(c, 'transform'));
                     [[cb[0], cb[1]], [cb[2], cb[1]], [cb[0], cb[3]], [cb[2], cb[3]]].forEach(function (p) { add(apply(m, p)); });
                 }
                 return b;
@@ -2007,6 +2332,11 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             def('getTotalLength', function getTotalLength() { return polysLength(geom(this, 'getTotalLength')); });
             def('getPointAtLength', function getPointAtLength(d) {
                 var ps = geom(this, 'getPointAtLength'), left = Math.max(0, +d || 0), last = null;
+                /* (an empty path: no point on it, SVG 2 SVGGeometryElement.getPointAtLength) */
+                var ln_ = (this.localName || '').toLowerCase();
+                var empty_ = !ps.some(function (sp) { return sp.p.length > 0; }) ||
+                             ((ln_ === 'rect' || ln_ === 'circle' || ln_ === 'ellipse') && !(polysLength(ps) > 0));
+                if (empty_) throw new global.DOMException("Failed to execute 'getPointAtLength' on 'SVGGeometryElement': The element's path is empty.", 'InvalidStateError');
                 for (var s = 0; s < ps.length; s++) {
                     var p = ps[s].p.slice();
                     if (ps[s].z && p.length) p.push(p[0]);
@@ -2050,8 +2380,64 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
                     return false;
                 });
             });
-            def('getBBox', function getBBox() {
-                var b = ownBox(this);
+            /* (not rendered: display none here or above, or in a defs, clipPath, mask, pattern, marker or symbol (a symbol
+             * itself too): an empty box, as browsers give) */
+            var bboxHidden = function (el) {
+                for (var n = el; n && n.nodeType === 1; n = n.parentNode) {
+                    var ln = n.localName;
+                    if (n !== el && (ln === 'defs' || ln === 'clipPath' || ln === 'mask' || ln === 'pattern' || ln === 'marker')) return true;
+                    if (ln === 'symbol') return true;
+                    if (n.getAttribute('display') === 'none') return true;
+                    try { if (n.isConnected && global.getComputedStyle(n).display === 'none') return true; } catch (e) { }
+                    if (ln === 'svg' && n.namespaceURI === 'http://www.w3.org/2000/svg' && !(n.parentNode && n.parentNode.namespaceURI === 'http://www.w3.org/2000/svg')) break;
+                }
+                return false;
+            };
+            /* (the stroke's outline: each segment widened by half the stroke width, its ends by the line cap) */
+            var strokeBox = function (el, b) {
+                var ps = shapePolys(el);
+                var cs = el.isConnected ? global.getComputedStyle(el) : null;
+                if (!ps || !cs || cs.stroke === 'none') return b;
+                var sw = parseFloat(cs.strokeWidth);
+                if (!(sw > 0)) return b;
+                var hw = sw / 2, cap = cs.strokeLinecap, q = b ? b.slice() : null;
+                var add = function (x, y) {
+                    if (!q) q = [x, y, x, y];
+                    else { q[0] = Math.min(q[0], x); q[1] = Math.min(q[1], y); q[2] = Math.max(q[2], x); q[3] = Math.max(q[3], y); }
+                };
+                ps.forEach(function (sp) {
+                    var p = sp.p.slice();
+                    if (sp.z && p.length) p.push(p[0]);
+                    if (p.length === 1 || (p.length === 2 && p[0][0] === p[1][0] && p[0][1] === p[1][1])) {
+                        /* (a zero-length segment: its cap only) */
+                        if (cap === 'round' || cap === 'square') { add(p[0][0] - hw, p[0][1] - hw); add(p[0][0] + hw, p[0][1] + hw); }
+                        return;
+                    }
+                    for (var k = 1; k < p.length; k++) {
+                        var a = p[k - 1], c = p[k], dx = c[0] - a[0], dy = c[1] - a[1], l = Math.hypot(dx, dy);
+                        if (!l) continue;
+                        var nx = -dy / l * hw, ny = dx / l * hw, ex = dx / l * hw, ey = dy / l * hw;
+                        add(a[0] + nx, a[1] + ny); add(a[0] - nx, a[1] - ny); add(c[0] + nx, c[1] + ny); add(c[0] - nx, c[1] - ny);
+                        var first = k === 1 && !sp.z, last = k === p.length - 1 && !sp.z;
+                        if (cap === 'square') {
+                            if (first) { add(a[0] - ex + nx, a[1] - ey + ny); add(a[0] - ex - nx, a[1] - ey - ny); }
+                            if (last) { add(c[0] + ex + nx, c[1] + ey + ny); add(c[0] + ex - nx, c[1] + ey - ny); }
+                        } else if (cap === 'round') {
+                            if (first) { add(a[0] - hw, a[1] - hw); add(a[0] + hw, a[1] + hw); }
+                            if (last) { add(c[0] - hw, c[1] - hw); add(c[0] + hw, c[1] + hw); }
+                        }
+                        if (sp.z || (k > 1)) { add(a[0] - hw, a[1] - hw); add(a[0] + hw, a[1] + hw); }   /* (a join: its round's extent) */
+                    }
+                });
+                return q;
+            };
+            def('getBBox', function getBBox(options) {
+                if (bboxHidden(this)) return new global.DOMRect(0, 0, 0, 0);
+                var o = options && typeof options === 'object' ? options : {};
+                var fill = o.fill === undefined ? true : !!o.fill;
+                var b = fill || !o.stroke ? ownBox(this) : null;
+                if (!fill && !o.stroke) b = null;
+                if (o.stroke) b = strokeBox(this, b);
                 return b ? new global.DOMRect(b[0], b[1], b[2] - b[0], b[3] - b[1]) : new global.DOMRect(0, 0, 0, 0);
             });
             def('getCTM', function getCTM() { var m = ctmOf(this); return new global.DOMMatrix(m); });
@@ -2196,7 +2582,29 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             add('SVGTextContentElement', 'getRotationOfChar', 1, function getRotationOfChar(i) {
                 if (arguments.length < 1) throw new TypeError("Failed to execute 'getRotationOfChar' on 'SVGTextContentElement': 1 argument required, but only 0 present.");
                 if ((i >>> 0) >= this.getNumberOfChars()) throw new global.DOMException('Index out of range', 'IndexSizeError');
-                return 0;
+                i = i >>> 0;
+                /* (its rotate value, the last one for those after, from it or the text it is in; and the glyph's orientation: in
+                 * vertical text a sideways glyph turned 90, an upright one (CJK, or text-orientation upright) not; sideways-rl
+                 * and sideways-lr turn every glyph) */
+                var txt = String(this.textContent || '').replace(/[\t\n\r]/g, ' ').replace(/ +/g, ' ').replace(/^ /, '');
+                var ch = Array.from(txt)[i] || '';
+                var rot = 0;
+                for (var e = this; e && e.nodeType === 1; e = e.parentElement) {
+                    var ra = e.getAttribute('rotate');
+                    if (ra === null) { if (e.localName === 'text') break; continue; }
+                    var list = ra.trim().split(/[\s,]+/).map(Number).filter(function (v) { return isFinite(v); });
+                    if (list.length) rot = list[Math.min(i, list.length - 1)];
+                    break;
+                }
+                var cs = null;
+                try { cs = global.getComputedStyle(this); } catch (x) { }
+                var wm = cs ? cs.writingMode : 'horizontal-tb', to = cs ? cs.textOrientation : 'mixed';
+                var upright = /[\u1100-\u11ff\u2e80-\u9fff\uac00-\ud7af\uf900-\ufaff\uff00-\uffef]/.test(ch);
+                var turn = 0;
+                if (wm === 'vertical-rl' || wm === 'vertical-lr') turn = to === 'upright' || (to !== 'sideways' && upright) ? 0 : 90;
+                else if (wm === 'sideways-rl') turn = 90;
+                else if (wm === 'sideways-lr') turn = -90;
+                return rot + turn;
             });
             add('SVGTextContentElement', 'selectSubString', 2, function selectSubString(start, n) {
                 if (arguments.length < 2) throw new TypeError("Failed to execute 'selectSubString' on 'SVGTextContentElement': 2 arguments required, but only " + arguments.length + ' present.');
@@ -2213,9 +2621,39 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
                 for (var i = 0; i < all.length; i++) if (all[i].id === id) return all[i];
                 return null;
             });
+            /* (WebIDL operations: a this of the interface, and their required arguments: TypeErrors) */
+            [['SVGGraphicsElement', [['getBBox', 0], ['getCTM', 0], ['getScreenCTM', 0]]],
+             ['SVGGeometryElement', [['getTotalLength', 0], ['getPointAtLength', 1], ['isPointInFill', 0], ['isPointInStroke', 0]]],
+             ['SVGTextContentElement', [['getNumberOfChars', 0], ['getComputedTextLength', 0], ['getSubStringLength', 2], ['getStartPositionOfChar', 1],
+                                        ['getEndPositionOfChar', 1], ['getExtentOfChar', 1], ['getRotationOfChar', 1], ['getCharNumAtPosition', 0], ['selectSubString', 2]]],
+             ['SVGSVGElement', [['createSVGNumber', 0], ['createSVGLength', 0], ['createSVGAngle', 0], ['createSVGPoint', 0], ['createSVGMatrix', 0],
+                                ['createSVGRect', 0], ['createSVGTransform', 0], ['createSVGTransformFromMatrix', 0], ['getIntersectionList', 2], ['getEnclosureList', 2],
+                                ['checkIntersection', 2], ['checkEnclosure', 2], ['deselectAll', 0], ['suspendRedraw', 1], ['unsuspendRedraw', 1],
+                                ['unsuspendRedrawAll', 0], ['forceRedraw', 0], ['getElementById', 1]]]].forEach(function (e) {
+                var C = global[e[0]], T = C && C.prototype;
+                if (!T) return;
+                e[1].forEach(function (m) {
+                    var d = Object.getOwnPropertyDescriptor(T, m[0]);
+                    if (!d || typeof d.value !== 'function' || d.value.__svgChecked) return;
+                    var f = d.value, n = m[1], name = m[0], iface = e[0];
+                    var w = { [name]: function () {
+                        if (!(this instanceof C)) throw new TypeError('Illegal invocation');
+                        if (arguments.length < n) throw new TypeError("Failed to execute '" + name + "' on '" + iface + "': " + n + ' argument' + (n > 1 ? 's' : '') + ' required, but only ' + arguments.length + ' present.');
+                        return f.apply(this, arguments);
+                    } }[name];
+                    Object.defineProperty(w, 'length', { value: n });
+                    Object.defineProperty(w, '__svgChecked', { value: true });
+                    Object.defineProperty(T, name, { value: w, writable: true, enumerable: true, configurable: true });
+                });
+            });
             /* (SVGElement's interface object inherits Element's) */
             if (global.Element && Object.getPrototypeOf(global.SVGElement) !== global.Element) {
                 try { Object.setPrototypeOf(global.SVGElement, global.Element); } catch (e) { }
+            }
+            /* (SVGAElement is an SVGGraphicsElement: its transform, getBBox, requiredExtensions) */
+            var GE_ = global.SVGGraphicsElement, AE_ = global.SVGAElement;
+            if (GE_ && AE_ && AE_.prototype && Object.getPrototypeOf(AE_.prototype) !== GE_.prototype) {
+                try { Object.setPrototypeOf(AE_.prototype, GE_.prototype); Object.setPrototypeOf(AE_, GE_); } catch (e) { }
             }
         })();
         var ElP = global.Element && global.Element.prototype;
@@ -4226,6 +4664,11 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
                 return { m: [1, 0, 0, 1, 0, 0], x: tr.left, y: tr.top, w: tr.width, h: tr.height };
             }
             if (!node || node.nodeType !== 1) throw new TypeError("Failed to execute '" + fname + "': not a geometry node");
+            /* (an SVG element without a CSS box: its bounding box through its screen CTM, svg_dom.js) */
+            if (typeof global.__cyberSvgGeom === 'function' && node.namespaceURI === 'http://www.w3.org/2000/svg') {
+                var sg = global.__cyberSvgGeom(node);
+                if (sg) return sg;
+            }
             var v = node.isConnected ? global.__cyberBoxMap(node) : null;
             if (!v) throw new DOMException('The node has no box.', 'InvalidStateError');
             var cs = global.getComputedStyle(node);
@@ -4629,55 +5072,143 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             Object.defineProperty(P, name, { configurable: true, enumerable: true, writable: true, value: fn });
         }
         function invalidState(msg) { return new global.DOMException(msg, 'InvalidStateError'); }
-        /* (fullscreen: the element in the top layer over the whole viewport, as a modal is shown, its style the UA sheet's
-         * [data-cyber-fs] rules; document.fullscreenElement, fullscreenchange) */
+        /* Fullscreen (WHATWG Fullscreen): this document's fullscreen element stack, its top in the top layer over the
+         * viewport as a modal is shown (the UA sheet's [data-cyber-fs] rules); a frame's request puts its iframe in
+         * its parent's stack too (__cyberFsAncestor); fullscreenchange at each changed element, then the promise */
         (function () {
             var EP = global.Element && global.Element.prototype, DocP = global.Document && global.Document.prototype;
             if (!EP || !DocP) return;
-            var FS = null;
+            var STACK = [];
+            var top_ = function () { for (var i = STACK.length - 1; i >= 0; i--) if (STACK[i].isConnected) return STACK[i]; return null; };
+            var mark = function () {
+                STACK.forEach(function (el) { el.removeAttribute('data-cyber-fs'); });
+                var t = top_();
+                if (t) t.setAttribute('data-cyber-fs', '');
+            };
             var fsOwn = function (d) { try { var od = Object.getOwnPropertyDescriptor(d, 'fullscreenElement'); if (od && od.configurable) delete d.fullscreenElement; } catch (e) { } };
-            Object.defineProperty(DocP, 'fullscreenElement', { configurable: true, enumerable: true, get: function () { return FS && FS.ownerDocument === this && FS.isConnected ? FS : null; } });
-            Object.defineProperty(DocP, 'fullscreenEnabled', { configurable: true, enumerable: true, get: function () { return true; } });
-            var fire = function (el) {
-                var d = el.ownerDocument;
-                global.setTimeout(function () {
-                    try { (el.isConnected ? el : d).dispatchEvent(new global.Event('fullscreenchange', { bubbles: true, composed: true })); } catch (e) { }
-                }, 0);
+            var nop = function () { };
+            var feGet = function fullscreenElement() { var t = top_(); return t && t.ownerDocument === this ? t : null; };
+            Object.defineProperty(DocP, 'fullscreenElement', { configurable: true, enumerable: true, get: feGet, set: nop });
+            var policyOk = function (d) {
+                var w = d.defaultView;
+                if (!w) return false;
+                try { if (typeof w.__cyberPermissionsPolicyAllows === 'function' && !w.__cyberPermissionsPolicyAllows('fullscreen')) return false; } catch (e) { }
+                try { var fe = w.frameElement; if (fe && fe.localName === 'iframe' && !fe.hasAttribute('allowfullscreen') && !/(^|;)\s*fullscreen\b/.test(fe.getAttribute('allow') || '')) { if (!(typeof w.__cyberPermissionsPolicyAllows === 'function')) return false; } } catch (e) { }
+                return true;
             };
-            var leave = function () {
-                var el = FS;
-                if (!el) return null;
-                FS = null;
-                el.removeAttribute('data-cyber-fs');
+            var enabledGet = function fullscreenEnabled() { return !!this.defaultView && policyOk(this); };
+            Object.defineProperty(DocP, 'fullscreenEnabled', { configurable: true, enumerable: true, get: enabledGet, set: nop });
+            Object.defineProperty(DocP, 'fullscreen', { configurable: true, enumerable: true, get: function fullscreen() { return !!feGet.call(this); }, set: nop });
+            var SRP_ = global.ShadowRoot && global.ShadowRoot.prototype;
+            if (SRP_) Object.defineProperty(SRP_, 'fullscreenElement', { configurable: true, enumerable: true, get: function fullscreenElement() {
+                var t = top_();
+                for (var n = t; n; ) {
+                    var r = n.getRootNode ? n.getRootNode() : null;
+                    if (r === this) return n;
+                    if (!r || !r.host) return null;
+                    n = r.host;
+                }
+                return null;
+            }, set: nop });
+            var evt = function (target, type) {
+                var ev = new global.Event(type, { bubbles: true, composed: true });
+                try { if (typeof global.__cyberDispatchTrusted === 'function') global.__cyberDispatchTrusted(target, ev); else target.dispatchEvent(ev); } catch (e) { }
+            };
+            var changed = function (els) {
+                els.forEach(function (el) { evt(el.isConnected ? el : el.ownerDocument, 'fullscreenchange'); });
+            };
+            var ready = function (el) {
+                var ns = el.namespaceURI, d = el.ownerDocument;
+                if (!(ns === 'http://www.w3.org/1999/xhtml' || (ns === 'http://www.w3.org/2000/svg' && el.localName === 'svg') || (ns === 'http://www.w3.org/1998/Math/MathML' && el.localName === 'math'))) return false;
+                if (!el.isConnected || !d || !d.defaultView) return false;
+                if (el.localName === 'dialog' && el.hasAttribute('open') && elState(el, ST_MODAL) && !el.hasAttribute('data-cyber-fs')) return false;
+                if (elState(el, ST_POPOVER)) return false;
+                try { if (d.defaultView.document !== d) return false; } catch (e) { return false; }
+                return policyOk(d);
+            };
+            /* (enter: el to the top of this document's stack, its iframe in the parent's; the elements changed) */
+            var enter = function (el) {
+                var changedEls = [];
+                var i = STACK.indexOf(el);
+                if (top_() !== el) {
+                    if (i >= 0) STACK.splice(i, 1);
+                    STACK.push(el);
+                    if (typeof global.__cyberHidePopoversFor === 'function') { try { global.__cyberHidePopoversFor(el); } catch (e) { } }
+                    elState(el, ST_MODAL, true);
+                    changedEls.push(el);
+                }
+                mark();
+                return changedEls;
+            };
+            var unstack = function (el) {
+                var i = STACK.indexOf(el);
+                if (i < 0) return false;
+                STACK.splice(i, 1);
                 if (el.localName !== 'dialog' || !el.hasAttribute('open')) elState(el, ST_MODAL, false);
-                return el;
+                el.removeAttribute('data-cyber-fs');
+                return true;
             };
-            method(EP, 'requestFullscreen', function requestFullscreen() {
+            var parentHook = function (w) {
+                try { var fe = w.frameElement, pw = fe && fe.ownerDocument && fe.ownerDocument.defaultView; return pw && pw !== w && typeof pw.__cyberFsAncestor === 'function' ? { fe: fe, fn: pw.__cyberFsAncestor } : null; } catch (e) { return null; }
+            };
+            /* (a child frame's request or exit: its iframe in (or out of) this document's stack, then this frame's parent's) */
+            Object.defineProperty(global, '__cyberFsAncestor', { configurable: true, value: function (iframe, entering) {
+                var ch;
+                if (entering) ch = enter(iframe);
+                else { ch = unstack(iframe) ? [iframe] : []; mark(); }
+                var up = parentHook(global);
+                if (up) up.fn(up.fe, entering && !!top_());
+                if (ch.length) global.setTimeout(function () { changed(ch); }, 0);
+            } });
+            var fail = function (el, rej, msg) {
+                global.setTimeout(function () { evt(el.isConnected ? el : (el.ownerDocument || global.document), 'fullscreenerror'); rej(new TypeError(msg)); }, 0);
+            };
+            method(EP, 'requestFullscreen', function requestFullscreen(options) {
                 var el = this;
                 return new global.Promise(function (res, rej) {
-                    if (!el.isConnected || !el.ownerDocument || !el.ownerDocument.defaultView) { rej(new TypeError('The element is not connected.')); return; }
-                    /* (a showing popover, a modal dialog: not made fullscreen) */
-                    if (elState(el, ST_POPOVER) || (el.localName === 'dialog' && elState(el, ST_MODAL))) { rej(new TypeError('The element is already in the top layer.')); return; }
+                    if (options !== undefined && options !== null && typeof options === 'object' && options.navigationUI !== undefined &&
+                        ['auto', 'show', 'hide'].indexOf(String(options.navigationUI)) < 0) {
+                        rej(new TypeError("Failed to execute 'requestFullscreen' on 'Element': The provided value '" + options.navigationUI + "' is not a valid enum value of type FullscreenNavigationUI."));
+                        return;
+                    }
+                    var activated = typeof global.__cyberTransientActivation === 'function' && global.__cyberTransientActivation();
+                    if (!ready(el)) { fail(el, rej, 'The element is not ready to be made fullscreen.'); return; }
+                    if (!activated) { fail(el, rej, 'Permissions check failed: requestFullscreen needs a user gesture.'); return; }
+                    if (typeof global.__cyberConsumeActivation === 'function') global.__cyberConsumeActivation();
                     fsOwn(el.ownerDocument);
-                    /* (the popovers shown: hidden, up to its topmost popover ancestor, as for a modal dialog) */
-                    if (typeof global.__cyberHidePopoversFor === 'function') { try { global.__cyberHidePopoversFor(el); } catch (e) { } }
-                    if (FS && FS !== el) leave();
-                    FS = el;
-                    el.setAttribute('data-cyber-fs', '');
-                    elState(el, ST_MODAL, true);
-                    fire(el);
-                    global.setTimeout(res, 0);
+                    global.setTimeout(function () {
+                        if (!el.isConnected) { evt(el.ownerDocument, 'fullscreenerror'); rej(new TypeError('The element is no longer connected.')); return; }
+                        var ch = enter(el);
+                        var up = parentHook(global);
+                        if (up) up.fn(up.fe, true);
+                        changed(ch);
+                        res(undefined);
+                    }, 0);
                 });
             });
             if (!EP.webkitRequestFullscreen) method(EP, 'webkitRequestFullscreen', function webkitRequestFullscreen() { return this.requestFullscreen(); });
+            /* (exit: the top of the stack out; the one below, if any, becomes the fullscreen element; with only one, fully out) */
             method(DocP, 'exitFullscreen', function exitFullscreen() {
                 var d = this;
                 return new global.Promise(function (res, rej) {
                     fsOwn(d);
-                    var el = leave();
-                    if (!el) { rej(new TypeError('Not in fullscreen.')); return; }
-                    fire(el);
-                    global.setTimeout(res, 0);
+                    if (!d.defaultView) { rej(new TypeError('The document is not active.')); return; }
+                    var t = top_();
+                    if (!t || t.ownerDocument !== d) { rej(new TypeError('Not in fullscreen.')); return; }
+                    global.setTimeout(function () {
+                        var gone = [];
+                        var t2 = top_();
+                        if (!t2) { res(undefined); return; }
+                        /* (a fullscreen iframe whose own document has a fullscreen element: that one's stack emptied first) */
+                        if (STACK.filter(function (e) { return e.isConnected; }).length <= 1) {
+                            STACK.slice().forEach(function (e) { if (unstack(e)) gone.push(e); });
+                        } else if (unstack(t2)) gone.push(t2);
+                        mark();
+                        var up = parentHook(global);
+                        if (up && !top_()) up.fn(up.fe, false);
+                        changed(gone);
+                        res(undefined);
+                    }, 0);
                 });
             });
         })();
@@ -4781,11 +5312,37 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             /* (the close watchers: open dialogs and auto/hint popovers, newest last; Escape asks the newest to close,
              * a click outside a closedby=any dialog closes it, HTML 6.x close watchers and dialog light dismiss) */
             var CW = [];
-            var cwRemove = function (el) { var i = CW.indexOf(el); if (i >= 0) CW.splice(i, 1); };
+            /* (the close watcher manager: its groups, how many may be, whether the next user activation allows another;
+             * history-action activation used up by a prevented close request, HTML 6.x) */
+            var CWG = { groups: [], allowed: 1, next: true, haUsed: false };
+            var grpRemove = function (el) {
+                for (var g = CWG.groups.length - 1; g >= 0; g--) {
+                    var gi = CWG.groups[g].indexOf(el);
+                    if (gi >= 0) { CWG.groups[g].splice(gi, 1); if (!CWG.groups[g].length) CWG.groups.splice(g, 1); }
+                }
+            };
+            var grpAdd = function (el) {
+                grpRemove(el);
+                if (CWG.groups.length < CWG.allowed) CWG.groups.push([el]);
+                else CWG.groups[CWG.groups.length - 1].push(el);
+                CWG.next = true;
+            };
+            Object.defineProperty(global, '__cyberCloseWatchActivation', { configurable: true, value: function () {
+                CWG.haUsed = false;
+                if (CWG.next) { CWG.allowed++; CWG.next = false; }
+            } });
+            Object.defineProperty(global, '__cyberCloseWatchCanPrevent', { configurable: true, value: function (requireHA) {
+                if (!requireHA) return true;
+                var ha = typeof global.__cyberTransientActivation === 'function' && global.__cyberTransientActivation() && !CWG.haUsed;
+                return CWG.groups.length < CWG.allowed && ha;
+            } });
+            Object.defineProperty(global, '__cyberCloseWatchConsume', { configurable: true, value: function () { CWG.haUsed = true; } });
+            var cwRemove = function (el) { var i = CW.indexOf(el); if (i >= 0) CW.splice(i, 1); grpRemove(el); };
             var cwWatched = new WeakSet();
             var cwAdd = function (el) {
                 cwRemove(el);
                 CW.push(el);
+                grpAdd(el);
                 var doc = el.ownerDocument;
                 if (!doc || cwWatched.has(doc) || typeof doc.addEventListener !== 'function') return;
                 cwWatched.add(doc);
@@ -4793,23 +5350,39 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
                 /* (dialogs opened by their open attribute: watched too, the dialog setup steps) */
                 var adopt = function () {
                     var ods = doc.querySelectorAll('dialog[open]');
-                    for (var oi = 0; oi < ods.length; oi++) if (CW.indexOf(ods[oi]) < 0) CW.push(ods[oi]);
+                    for (var oi = 0; oi < ods.length; oi++) if (CW.indexOf(ods[oi]) < 0) { CW.push(ods[oi]); grpAdd(ods[oi]); }
                 };
                 doc.addEventListener('keydown', function (e) {
                     if ((e.key !== 'Escape' && e.key !== 'Esc') || e.defaultPrevented) return;
                     adopt();
-                    for (var i = CW.length - 1; i >= 0; i--) {
-                        var w = CW[i];
-                        if (w.ownerDocument !== doc) continue;
-                        if (w.localName === 'dialog') {
-                            if (!w.hasAttribute('open')) { CW.splice(i, 1); continue; }
-                            if (w.closedBy !== 'none') { try { w.requestClose(); } catch (x) { } }
-                            return;
-                        }
-                        if (global.CloseWatcher && w instanceof global.CloseWatcher) { if (w.__cyberActive && w.__cyberActive()) { w.requestClose(); return; } CW.splice(i, 1); continue; }
-                        if (typeof global.__cyberPopoverEscape === 'function' && global.__cyberPopoverEscape(w)) return;
-                        CW.splice(i, 1);
+                    /* (gone ones out first: closed dialogs, inactive watchers, hidden popovers) */
+                    CW.slice().forEach(function (w) {
+                        var gone = w.localName === 'dialog' ? !w.hasAttribute('open') : global.CloseWatcher && w instanceof global.CloseWatcher ? !(w.__cyberActive && w.__cyberActive()) : false;
+                        if (gone) cwRemove(w);
+                    });
+                    /* (HTML "process close watchers": the last group's, newest first, each asked with history-action
+                     * activation required; one that prevents it stops the rest) */
+                    var group = null;
+                    for (var gi = CWG.groups.length - 1; gi >= 0 && !group; gi--) {
+                        var cand = CWG.groups[gi].filter(function (w) { return w.ownerDocument === doc; });
+                        if (cand.length) group = cand;
                     }
+                    if (!group) return;
+                    for (var i = group.length - 1; i >= 0; i--) {
+                        var w = group[i], go = true;
+                        if (w.localName === 'dialog') {
+                            if (w.closedBy === 'none') { go = false; }
+                            else if (typeof global.__cyberDialogCloseReq === 'function') go = global.__cyberDialogCloseReq(w, global.__cyberCloseWatchCanPrevent(true));
+                            else { try { w.requestClose(); } catch (x) { } }
+                        } else if (global.CloseWatcher && w instanceof global.CloseWatcher) {
+                            go = w.__cyberRequest ? w.__cyberRequest(true) : true;
+                        } else if (typeof global.__cyberPopoverEscape === 'function') {
+                            global.__cyberPopoverEscape(w);
+                            cwRemove(w);
+                        }
+                        if (!go) break;
+                    }
+                    if (CWG.allowed > 1) CWG.allowed--;
                 }, false);
                 var topDialog = function () {
                     adopt();
@@ -4933,6 +5506,16 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
                 if (!isDialog(this)) throw new TypeError('Illegal invocation');
                 closeDialog(this, rv);
             });
+            /* (a dialog's close watcher asked to close by Escape: its cancel event cancelable if it can prevent it) */
+            Object.defineProperty(global, '__cyberDialogCloseReq', { configurable: true, value: function (d, canPrevent) {
+                if (!d.hasAttribute('open')) return true;
+                if (!d.dispatchEvent(new global.Event('cancel', { cancelable: !!canPrevent }))) {
+                    if (typeof global.__cyberCloseWatchConsume === 'function') global.__cyberCloseWatchConsume();
+                    return false;
+                }
+                closeDialog(d);
+                return true;
+            } });
             method(DP, 'requestClose', function (rv) {
                 if (!isDialog(this)) throw new TypeError('Illegal invocation');
                 if (!this.hasAttribute('open')) return;
@@ -5382,6 +5965,54 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             return out;
         } });
 
+    /* ---- ShadowRoot.elementFromPoint / elementsFromPoint (DocumentOrShadowRoot): the hit, retargeted against the root ---- */
+    var SRP = global.ShadowRoot && global.ShadowRoot.prototype;
+    if (SRP && DOCP && !('elementFromPoint' in SRP)) (function () {
+        var incl = function (root, b) {
+            for (var n = b; n; n = n.parentNode || (global.ShadowRoot && n instanceof global.ShadowRoot ? n.host : null)) if (n === root) return true;
+            return false;
+        };
+        var retarget = function (a, b) {
+            while (a) {
+                var r = a.getRootNode();
+                if (!(global.ShadowRoot && r instanceof global.ShadowRoot) || incl(r, b)) return a;
+                a = r.host;
+            }
+            return a;
+        };
+        var docOf = function (sr) {
+            if (!(sr instanceof global.ShadowRoot)) throw new TypeError('Illegal invocation');
+            return sr.host && sr.host.ownerDocument;
+        };
+        var num = function (v, m) {
+            v = +v;
+            if (!isFinite(v)) throw new TypeError("Failed to execute '" + m + "' on 'ShadowRoot': The provided double value is non-finite.");
+            return v;
+        };
+        Object.defineProperty(SRP, 'elementFromPoint', { configurable: true, enumerable: true, writable: true, value: function elementFromPoint(x, y) {
+            if (arguments.length < 2) throw new TypeError("Failed to execute 'elementFromPoint' on 'ShadowRoot': 2 arguments required, but only " + arguments.length + ' present.');
+            var d = docOf(this);
+            x = num(x, 'elementFromPoint'); y = num(y, 'elementFromPoint');
+            if (!d || !this.host.isConnected) return null;
+            var hit = global.__cyberRawElementFromPoint ? global.__cyberRawElementFromPoint(d, x, y) : DOCP.elementFromPoint.call(d, x, y);
+            if (hit && global.__cyberHitRetarget && hit.localName === 'slot') hit = global.__cyberHitRetarget(hit, this);
+            return hit ? retarget(hit, this) : null;
+        } });
+        Object.defineProperty(SRP, 'elementsFromPoint', { configurable: true, enumerable: true, writable: true, value: function elementsFromPoint(x, y) {
+            if (arguments.length < 2) throw new TypeError("Failed to execute 'elementsFromPoint' on 'ShadowRoot': 2 arguments required, but only " + arguments.length + ' present.');
+            var d = docOf(this);
+            x = num(x, 'elementsFromPoint'); y = num(y, 'elementsFromPoint');
+            var out = [];
+            if (!d || !this.host.isConnected) return out;
+            /* (the hit and the boxes it is in, flat tree upward, each retargeted, once) */
+            for (var e = global.__cyberRawElementFromPoint ? global.__cyberRawElementFromPoint(d, x, y) : DOCP.elementFromPoint.call(d, x, y); e; e = e.assignedSlot || e.parentElement || (e.parentNode && e.parentNode.host) || null) {
+                var t = retarget(e, this);
+                if (t && out.indexOf(t) < 0) out.push(t);
+            }
+            return out;
+        } });
+    })();
+
     /* ---- DocumentFragment (and ShadowRoot).getElementById (DOM 4.2.4) ---- */
     var DFP = global.DocumentFragment && global.DocumentFragment.prototype;
     if (DFP && typeof DFP.getElementById !== 'function')
@@ -5610,8 +6241,109 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             for (var k = 0; k < MATH_ITALIC.length; k += 3) if (c >= MATH_ITALIC[k] && c < MATH_ITALIC[k] + MATH_ITALIC[k + 2]) o = MATH_ITALIC[k + 1] + c - MATH_ITALIC[k];
             return o === null ? t : String.fromCodePoint(o);
         });
-        if (typeof s.modify !== 'function') define(s, 'modify', function modify() {});
+        /* (Selection.modify(): the focus moved by a character, word or line boundary in text order, within the editing host or
+         * the body; "right"/"left" by the paragraph's direction; a move collapses, an extend keeps the anchor) */
+        if (typeof s.modify !== 'function') define(s, 'modify', function modify(alter, direction, granularity) {
+            alter = String(alter).toLowerCase(); direction = String(direction).toLowerCase(); granularity = String(granularity).toLowerCase();
+            if ((alter !== 'move' && alter !== 'extend') || !/^(forward|backward|left|right)$/.test(direction)) return;
+            if (!/^(character|word|sentence|line|paragraph|lineboundary|sentenceboundary|paragraphboundary|documentboundary)$/.test(granularity)) return;
+            /* (by a line, paragraph or sentence: not here, the caret stays) */
+            if (granularity === 'line' || granularity === 'paragraph' || granularity === 'sentence') return;
+            if (!this.rangeCount) return;
+            var fn = this.focusNode, fo = this.focusOffset, an = this.anchorNode, ao = this.anchorOffset;
+            if (!fn) return;
+            var d = fn.ownerDocument || global.document;
+            var host = null;
+            for (var p = fn.nodeType === 1 ? fn : fn.parentNode; p && p.nodeType === 1; p = p.parentNode) if (p.isContentEditable && (!p.parentNode || !p.parentNode.isContentEditable)) host = p;
+            var root = host || d.body || d.documentElement;
+            if (!root) return;
+            var blockOf = function (n) {
+                for (var q = n.nodeType === 1 ? n : n.parentNode; q && q !== root; q = q.parentNode) {
+                    if (q.nodeType !== 1) continue;
+                    var dsp = ''; try { dsp = global.getComputedStyle(q).display; } catch (e) { }
+                    if (!/^inline/.test(dsp)) return q;
+                }
+                return root;
+            };
+            var dirEl = blockOf(fn), rtl = false;
+            try { rtl = global.getComputedStyle(dirEl.nodeType === 1 ? dirEl : root).direction === 'rtl'; } catch (e) { }
+            var fwd = direction === 'forward' || (direction === 'right' && !rtl) || (direction === 'left' && rtl);
+            /* (the root's visible text nodes, in order) */
+            var texts = [], w = d.createTreeWalker(root, 4);
+            while (w.nextNode()) {
+                var t = w.currentNode, pe = t.parentElement, vis = true;
+                for (var q2 = pe; q2 && q2 !== root.parentNode; q2 = q2.parentElement) {
+                    try { if (global.getComputedStyle(q2).display === 'none') { vis = false; break; } } catch (e) { }
+                }
+                if (vis && host && pe && !pe.isContentEditable) vis = false;
+                if (vis) texts.push(t);
+            }
+            if (!texts.length) return;
+            /* (the focus as a text position: its node and offset) */
+            var ti = -1, off = 0;
+            if (fn.nodeType === 3) { ti = texts.indexOf(fn); off = fo; }
+            if (ti < 0) {
+                var after = fn.nodeType === 3 ? fn : fn.childNodes[fo] || null;
+                for (var k = 0; k < texts.length; k++) {
+                    var rel = after ? after.compareDocumentPosition(texts[k]) : fn.compareDocumentPosition(texts[k]);
+                    if (after ? (texts[k] === after || (rel & 4) || (rel & 16)) : (rel & 4) && !(rel & 16)) { ti = k; off = 0; break; }
+                }
+                if (ti < 0) { ti = texts.length - 1; off = texts[ti].length; }
+            }
+            /* (a move with something selected: to its end or start, not further, for a character) */
+            if (alter === 'move' && !this.isCollapsed && granularity === 'character') {
+                var r0 = this.getRangeAt(0);
+                if (fwd) this.collapse(r0.endContainer, r0.endOffset); else this.collapse(r0.startContainer, r0.startOffset);
+                return;
+            }
+            var all = texts.map(function (x) { return x.data; }), gpos = 0;
+            for (var k2 = 0; k2 < ti; k2++) gpos += all[k2].length;
+            gpos += off;
+            var flat = all.join(''), len = flat.length, np = gpos;
+            var isSp = function (c) { return /\s/.test(c); }, isWord = function (c) { return /[\p{L}\p{N}_]/u.test(c); };
+            if (granularity === 'character') {
+                if (fwd) { np = Math.min(len, gpos + 1); if (np < len && /[\uDC00-\uDFFF]/.test(flat[np])) np++; }
+                else { np = Math.max(0, gpos - 1); if (np > 0 && /[\uDC00-\uDFFF]/.test(flat[np])) np--; }
+            } else if (granularity === 'word') {
+                if (fwd) { while (np < len && !isWord(flat[np])) np++; while (np < len && isWord(flat[np])) np++; }
+                else { while (np > 0 && !isWord(flat[np - 1])) np--; while (np > 0 && isWord(flat[np - 1])) np--; }
+            } else if (granularity === 'documentboundary') np = fwd ? len : 0;
+            else {
+                /* (a line, paragraph or sentence boundary: the ends of the focus's block) */
+                var blk = blockOf(texts[ti]), lo = 0, hi = len, acc = 0, first = true;
+                for (var k3 = 0; k3 < texts.length; k3++) {
+                    var inb = blk.contains(texts[k3]);
+                    if (inb && first) { lo = acc; first = false; }
+                    if (inb) hi = acc + all[k3].length;
+                    acc += all[k3].length;
+                }
+                np = fwd ? hi : lo;
+            }
+            /* (back to a text node and offset: at a node's end rather than the next one's start, going forward) */
+            var acc2 = 0, nn = texts[texts.length - 1], no = nn.length;
+            for (var k4 = 0; k4 < texts.length; k4++) {
+                var L = all[k4].length;
+                if (np < acc2 + L || (np === acc2 + L && (fwd || k4 === texts.length - 1 || np === acc2 + L && !fwd && false))) { nn = texts[k4]; no = np - acc2; break; }
+                acc2 += L;
+            }
+            if (alter === 'move') this.collapse(nn, no);
+            else this.setBaseAndExtent(an, ao, nn, no);
+        });
     })(SelP);
+    /* (each member on a selection only: another this, a TypeError, WebIDL's brand check) */
+    Object.getOwnPropertyNames(SelP).forEach(function (k) {
+        if (k === 'constructor') return;
+        var pd = Object.getOwnPropertyDescriptor(SelP, k);
+        var brand = function (t) { if (t === null || (typeof t !== 'object' && typeof t !== 'function') || !Object.prototype.hasOwnProperty.call(t, SEL_DIR)) throw new TypeError('Illegal invocation'); };
+        var wrap = function (f) {
+            var w = { w: function () { brand(this); return f.apply(this, arguments); } }.w;
+            Object.defineProperty(w, 'name', { value: f.name, configurable: true });
+            Object.defineProperty(w, 'length', { value: f.length, configurable: true });
+            return w;
+        };
+        if (typeof pd.value === 'function') { pd.value = wrap(pd.value); Object.defineProperty(SelP, k, pd); }
+        else if (pd.get) { pd.get = wrap(pd.get); if (pd.set) pd.set = wrap(pd.set); Object.defineProperty(SelP, k, pd); }
+    });
     Object.defineProperty(SelectionIface, 'prototype', { writable: false });
     if (!global.Selection && win) Object.defineProperty(global, 'Selection', { value: SelectionIface, writable: true, configurable: true });
     if (typeof winGetSelection === 'function') {
@@ -5841,16 +6573,26 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
     });
     function PerformanceMark(name, options) {
         if (!new.target) throw new TypeError("Constructor PerformanceMark requires 'new'");
+        if (arguments.length < 1) throw new TypeError("Failed to construct 'PerformanceMark': 1 argument required, but only 0 present.");
         name = String(name);
+        /* (options a dictionary: a number or other primitive, a TypeError) */
+        if (options !== undefined && options !== null && typeof options !== 'object' && typeof options !== 'function')
+            throw new TypeError("Failed to construct 'PerformanceMark': The provided value is not of type 'PerformanceMarkOptions'.");
+        /* (a PerformanceTiming attribute's name: not a mark's, in a window, User Timing 3 "mark" step 1) */
+        if (global.document && global.Window && global instanceof global.Window && TIMING.indexOf(name) >= 0)
+            throw new (global.DOMException || SyntaxError)("Failed to construct 'PerformanceMark': '" + name + "' is part of the PerformanceTiming interface, and cannot be used as a mark name.", 'SyntaxError');
         var start = options && options.startTime !== undefined ? Number(options.startTime) : nativeNow();
+        if (!isFinite(start)) throw new TypeError("Failed to construct 'PerformanceMark': The provided double value is non-finite.");
         if (start < 0) throw new TypeError('startTime must not be negative');
         var detail = options && options.detail !== undefined ? structuredCloneOr(options.detail) : null;
         return entry(PerformanceMark.prototype, name, 'mark', start, 0, detail);
     }
     PerformanceMark.prototype = Object.create(PerformanceEntry.prototype);
     define(PerformanceMark.prototype, 'constructor', PerformanceMark);
+    Object.defineProperty(PerformanceMark.prototype, Symbol.toStringTag, { value: 'PerformanceMark', configurable: true });
     function PerformanceMeasure() { illegal(); }
     PerformanceMeasure.prototype = Object.create(PerformanceEntry.prototype);
+    Object.defineProperty(PerformanceMeasure.prototype, Symbol.toStringTag, { value: 'PerformanceMeasure', configurable: true });
     define(PerformanceMeasure.prototype, 'constructor', PerformanceMeasure);
     [PerformanceMark, PerformanceMeasure].forEach(function (C) {
         Object.defineProperty(C.prototype, 'detail', {
@@ -5882,12 +6624,12 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             if (!v) throw new (global.DOMException || Error)("The '" + m + "' timing is not available.", 'InvalidAccessError');
             return v - Number(t.navigationStart);
         }
-        throw new SyntaxError("The mark '" + m + "' does not exist.");
+        throw new (global.DOMException || SyntaxError)("Failed to execute 'measure' on 'Performance': The mark '" + m + "' does not exist.", 'SyntaxError');
     }
 
     /* Observers (Performance Timeline 2): each with what it has queued. */
     /* (this realm's start: the process has served other pages) */
-    var observers = [], resources = [], resourcesSeen = global.__cyberResourceEntries ? global.__cyberResourceEntries() : 0;
+    var observers = [], resources = [], resourcesSeen = win ? -1 : (global.__cyberResourceEntries ? global.__cyberResourceEntries(-2) : 0);   /* (a window's: from the first look, its frame's start (frame_api.c __cyberRtStart) or the page's (layout_api.c); not at setup, which a snapshot keeps) */
     function queueFor(o) {
         if (o.scheduled) return;
         o.scheduled = true;
@@ -5902,6 +6644,7 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
     function deliver(e) {
         for (var i = 0; i < observers.length; i++) {
             var o = observers[i];
+            if (e.entryType === 'event' && !(e.duration >= (o.dt || 104))) continue;
             if (o.active && o.types.indexOf(e.entryType) >= 0) { o.queue.push(e); queueFor(o); }
         }
     }
@@ -5931,7 +6674,7 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
                       beacon: 'beacon', manifest: 'link', worker: 'other', sharedworker: 'other', report: 'other' };
     rtGet('initiatorType', function (d) { return d.dest ? INITIATOR[d.dest] || 'other' : 'other'; });
     rtGet('nextHopProtocol', function (d) { return d.tao === false ? '' : 'http/1.1'; });
-    rtGet('deliveryType', function () { return ''; });
+    rtGet('deliveryType', function (d) { return d && d.entryType === 'navigation' && global.__cyberNavPrefetched ? 'navigational-prefetch' : ''; });
     rtGet('renderBlockingStatus', function () { return 'non-blocking'; });
     /* (MIME Sniffing "minimize a supported MIME type": JavaScript, JSON and XML types each one; a supported one its
      * essence; anything else "") */
@@ -5952,8 +6695,99 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
     rtGet('encodedBodySize', function (d) { return d.tao === false || !d.size ? 0 : d.size; });
     rtGet('decodedBodySize', function (d) { return d.tao === false || !d.size ? 0 : d.size; });
     rtGet('transferSize', function (d) { return d.tao === false ? 0 : (d.size || 0) + 300; });
-    var NO_TIMING = [];
+    var NO_TIMING = Object.freeze([]);
     rtGet('serverTiming', function () { return NO_TIMING; });
+    /* (Service Worker static routing's timings: no router here) */
+    ['workerRouterEvaluationStart', 'workerCacheLookupStart'].forEach(function (k) { rtGet(k, function () { return 0; }); });
+    ['workerMatchedRouterSource', 'workerFinalRouterSource'].forEach(function (k) { rtGet(k, function () { return ''; }); });
+    /* (Server Timing: the interface; no response's Server-Timing header reaches the log) */
+    function PerformanceServerTiming() { illegal(); }
+    var PSTP = PerformanceServerTiming.prototype;
+    ['name', 'duration', 'description'].forEach(function (k) {
+        var g = function () { if (!this || !this._st) throw new TypeError('Illegal invocation'); return this._st[k]; };
+        Object.defineProperty(g, 'name', { value: 'get ' + k });
+        Object.defineProperty(PSTP, k, { get: g, enumerable: true, configurable: true });
+    });
+    Object.defineProperty(PSTP, 'toJSON', { writable: true, enumerable: true, configurable: true, value: function toJSON() {
+        if (!this || !this._st) throw new TypeError('Illegal invocation');
+        return { name: this._st.name, duration: this._st.duration, description: this._st.description };
+    } });
+    Object.defineProperty(PSTP, Symbol.toStringTag, { value: 'PerformanceServerTiming', configurable: true });
+    expose('PerformanceServerTiming', PerformanceServerTiming);
+    /* (Navigation Timing 1: PerformanceTiming and PerformanceNavigation, performance.timing and .navigation; the times the
+     * engine's own timing object keeps) */
+    if (win && !(global.__cyberRealmKind >= 1) && perf && typeof global.PerformanceTiming !== 'function') (function () {
+        var native = perf.timing, nativeNav = perf.navigation;
+        function PerformanceTiming() { illegal(); }
+        var PTP = PerformanceTiming.prototype;
+        /* (what the engine's object doesn't have: the document's times, from its time origin, its own events as they come;
+         * the fetch's phases at the origin, no redirects nor unload of another document known) */
+        var seen = {};
+        var originEpoch = function () { if (!seen.o) seen.o = Math.round(Date.now() - nativeNow()); return seen.o; };
+        var nowEpoch = function () { return Math.round(originEpoch() + nativeNow()); };
+        onWin('DOMContentLoaded', function () { if (!seen.dclS) { seen.domInteractive = seen.dclS = nowEpoch(); } }, true);
+        onWin('DOMContentLoaded', function () { if (!seen.dclE) seen.dclE = Math.max(nowEpoch(), seen.dclS || 0); });
+        onWin('load', function () { if (!seen.loadS) seen.domComplete = seen.loadS = nowEpoch(); }, true);
+        onWin('load', function () { if (!seen.loadE) seen.loadE = Math.max(nowEpoch(), seen.loadS || 0); });
+        var synth = function (k) {
+            /* (before its DOMContentLoaded, its own: what its realm's clock says; after, just before it, a reload's later) */
+            var o = seen.dclS ? seen.dclS - 2 : originEpoch();
+            if (!o) return 0;
+            switch (k) {
+            case 'navigationStart': case 'fetchStart': case 'domainLookupStart': case 'domainLookupEnd': case 'connectStart':
+            case 'connectEnd': case 'requestStart': return o;
+            case 'secureConnectionStart': return /^https:/.test(String(global.location && global.location.protocol)) ? o : 0;
+            case 'responseStart': case 'responseEnd': case 'domLoading': return o + 1;
+            case 'domInteractive': return seen.domInteractive || 0;
+            case 'domContentLoadedEventStart': return seen.dclS || 0;
+            case 'domContentLoadedEventEnd': return seen.dclE || 0;
+            case 'domComplete': return seen.domComplete || 0;
+            case 'loadEventStart': return seen.loadS || 0;
+            case 'loadEventEnd': return seen.loadE || 0;
+            }
+            return 0;
+        };
+        TIMING.forEach(function (k) {
+            var g = function () { if (!(this instanceof PerformanceTiming)) throw new TypeError('Illegal invocation'); var v = native ? Number(native[k]) : 0; if (!v) v = synth(k); return isFinite(v) ? v : 0; };
+            Object.defineProperty(g, 'name', { value: 'get ' + k });
+            Object.defineProperty(PTP, k, { get: g, enumerable: true, configurable: true });
+        });
+        define(PTP, 'toJSON', function toJSON() {
+            if (!(this instanceof PerformanceTiming)) throw new TypeError('Illegal invocation');
+            var o = {}, self = this;
+            TIMING.forEach(function (k) { o[k] = self[k]; });
+            return o;
+        });
+        Object.defineProperty(PTP, Symbol.toStringTag, { value: 'PerformanceTiming', configurable: true });
+        expose('PerformanceTiming', PerformanceTiming);
+        var timingObj = Object.create(PTP);
+        function PerformanceNavigation() { illegal(); }
+        var PNP = PerformanceNavigation.prototype;
+        [['TYPE_NAVIGATE', 0], ['TYPE_RELOAD', 1], ['TYPE_BACK_FORWARD', 2], ['TYPE_RESERVED', 255]].forEach(function (c) {
+            Object.defineProperty(PerformanceNavigation, c[0], { value: c[1], enumerable: true });
+            Object.defineProperty(PNP, c[0], { value: c[1], enumerable: true });
+        });
+        var ng = function (k, f) {
+            var g = function () { if (!(this instanceof PerformanceNavigation)) throw new TypeError('Illegal invocation'); return f(); };
+            Object.defineProperty(g, 'name', { value: 'get ' + k });
+            Object.defineProperty(PNP, k, { get: g, enumerable: true, configurable: true });
+        };
+        ng('type', function () { var t = nativeNav ? Number(nativeNav.type) : 0; return t === 1 || t === 2 ? t : 0; });
+        ng('redirectCount', function () { return nativeNav ? Number(nativeNav.redirectCount) >>> 0 : 0; });
+        define(PNP, 'toJSON', function toJSON() {
+            if (!(this instanceof PerformanceNavigation)) throw new TypeError('Illegal invocation');
+            return { type: this.type, redirectCount: this.redirectCount };
+        });
+        Object.defineProperty(PNP, Symbol.toStringTag, { value: 'PerformanceNavigation', configurable: true });
+        expose('PerformanceNavigation', PerformanceNavigation);
+        var navObj = Object.create(PNP);
+        [['timing', timingObj], ['navigation', navObj]].forEach(function (p) {
+            try { if (Object.getOwnPropertyDescriptor(perf, p[0])) delete perf[p[0]]; } catch (e) { }
+            var g = { [p[0]]: function () { return p[1]; } }[p[0]];
+            Object.defineProperty(g, 'name', { value: 'get ' + p[0] });
+            Object.defineProperty(PerfProto, p[0], { get: g, enumerable: true, configurable: true });
+        });
+    })();
     /* (Navigation Timing 2: the document's navigation, one entry, its times performance.timing's since navigationStart) */
     function PerformanceNavigationTiming() { illegal(); }
     PerformanceNavigationTiming.prototype = Object.create(PerformanceResourceTiming.prototype, { constructor: { value: PerformanceNavigationTiming, writable: true, configurable: true } });
@@ -5995,7 +6829,11 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
     var RES_KEYS = ['name', 'entryType', 'startTime', 'duration', 'initiatorType', 'deliveryType', 'nextHopProtocol', 'renderBlockingStatus', 'contentType', 'contentEncoding',
                     'workerStart', 'redirectStart', 'redirectEnd', 'fetchStart', 'domainLookupStart', 'domainLookupEnd', 'connectStart', 'connectEnd', 'secureConnectionStart',
                     'requestStart', 'finalResponseHeadersStart', 'firstInterimResponseStart', 'responseStart', 'responseEnd', 'transferSize', 'encodedBodySize', 'decodedBodySize', 'responseStatus'];
-    define(PerformanceResourceTiming.prototype, 'toJSON', function toJSON() { if (!this._d) throw new TypeError('Illegal invocation'); return navJSON(this, RES_KEYS); });
+    Object.defineProperty(PerformanceResourceTiming.prototype, 'toJSON', { writable: true, enumerable: true, configurable: true, value: function toJSON() { if (!this._d) throw new TypeError('Illegal invocation'); return navJSON(this, RES_KEYS); } });
+    RES_KEYS.push('workerRouterEvaluationStart', 'workerCacheLookupStart', 'workerMatchedRouterSource', 'workerFinalRouterSource');
+    [[PerformanceResourceTiming, 'PerformanceResourceTiming'], [PerformanceNavigationTiming, 'PerformanceNavigationTiming']].forEach(function (p) {
+        if (!Object.getOwnPropertyDescriptor(p[0].prototype, Symbol.toStringTag)) Object.defineProperty(p[0].prototype, Symbol.toStringTag, { value: p[1], configurable: true });
+    });
     define(PNTP, 'toJSON', function toJSON() {
         if (!(this instanceof PerformanceNavigationTiming) || !this._d) throw new TypeError('Illegal invocation');
         var o = navJSON(this, RES_KEYS.concat(NAV_ATTRS, ['type', 'redirectCount', 'criticalCHRestart']));
@@ -6004,6 +6842,13 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
         return o;
     });
     var navEntry = null;
+    /* (the navigation entry queued for observers once its load event is done, Navigation Timing 2 "the end") */
+    if (win) onWin('load', function () {
+        global.setTimeout(function () {
+            var ne = navigationEntries();
+            if (ne.length) deliver(ne[0]);
+        }, 0);
+    });
     function navigationEntries() {
         if (!win || !global.document) return [];
         if (!navEntry) {
@@ -6016,6 +6861,7 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
     /* What has been fetched since the last look. */
     function pollResources() {
         if (!global.__cyberResourceEntries) return;
+        if (resourcesSeen < 0) resourcesSeen = typeof global.__cyberRtStart === 'number' ? global.__cyberRtStart : global.__cyberResourceEntries();
         var got = global.__cyberResourceEntries(resourcesSeen), origin = perf.timeOrigin || 0;
         for (var i = 0; i + 7 < got.length; i += 8) {
             var e = entry(PerformanceResourceTiming.prototype, got[i], 'resource', Math.max(0, got[i + 1] - origin), Math.max(0, got[i + 2] - got[i + 1]));
@@ -6042,7 +6888,10 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
         name = String(name);
         return this._e.filter(function (x) { return x.name === name && (type === undefined || x.entryType === String(type)); });
     });
-    var SUPPORTED_TYPES = win ? ['mark', 'measure', 'navigation', 'resource'] : ['mark', 'measure', 'resource'];
+    var SUPPORTED_TYPES = win ? (global.__cyberRealmKind >= 1 ? ['mark', 'measure', 'navigation', 'resource'] : ['event', 'first-input', 'mark', 'measure', 'navigation', 'resource']) : ['mark', 'measure', 'resource'];
+    var eventBuffer = [], firstInputs = [];
+    /* (entry types a later block keeps: their buffers, whether performance.getEntries* shows them, what an observe tells them) */
+    var extraBuf = {}, extraTimeline = {}, observeHooks = [];
     var PO_STATE = new WeakMap();
     function PerformanceObserver(callback) {
         if (!(this instanceof PerformanceObserver)) throw new TypeError("Failed to construct 'PerformanceObserver': Please use the 'new' operator");
@@ -6067,9 +6916,16 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             if (o.types.indexOf(t) < 0) o.types = o.types.concat([t]);
         }
         if (!o.active) { o.active = true; observers.push(o); }
+        /* (Event Timing: the observer's durationThreshold, 16 at least, 104 when not given) */
+        if (opt.durationThreshold !== undefined || o.types.indexOf('event') >= 0) {
+            var dt = opt.durationThreshold === undefined ? 104 : Number(opt.durationThreshold);
+            o.dt = Math.max(16, isFinite(dt) ? dt : 104);
+        }
+        for (var hk = 0; hk < observeHooks.length; hk++) { try { observeHooks[hk](o.types, hasType && opt.buffered); } catch (e) { } }
         if (hasType && opt.buffered) {
             pollResources();
-            var old = opt.type === 'mark' ? marks : opt.type === 'measure' ? measures : opt.type === 'navigation' ? navigationEntries() : resources;
+            var old = extraBuf[opt.type] ? extraBuf[opt.type]() : opt.type === 'mark' ? marks : opt.type === 'measure' ? measures : opt.type === 'navigation' ? navigationEntries() :
+                      opt.type === 'event' ? eventBuffer.filter(function (x) { return x.duration >= o.dt; }) : opt.type === 'first-input' ? firstInputs : resources;
             for (var i = 0; i < old.length; i++) if (o.queue.indexOf(old[i]) < 0) o.queue.push(old[i]);
             if (o.queue.length) queueFor(o);
         }
@@ -6092,13 +6948,618 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
     Object.defineProperty(PerformanceObserver, 'supportedEntryTypes', { configurable: true, enumerable: true,
         get: function () { return Object.freeze(SUPPORTED_TYPES.slice()); } });
 
+    /* ---- Event Timing (W3C): PerformanceEventTiming entries for input events, first-input, performance.eventCounts ---- */
+    if (win && !(global.__cyberRealmKind >= 1)) (function () {
+        var TYPES = {};
+        ['auxclick', 'click', 'contextmenu', 'dblclick', 'mousedown', 'mouseenter', 'mouseleave', 'mouseout', 'mouseover', 'mouseup',
+         'pointerover', 'pointerenter', 'pointerdown', 'pointerup', 'pointercancel', 'pointerout', 'pointerleave', 'gotpointercapture',
+         'lostpointercapture', 'touchstart', 'touchend', 'touchcancel', 'keydown', 'keypress', 'keyup', 'beforeinput', 'input',
+         'compositionstart', 'compositionupdate', 'compositionend', 'dragstart', 'dragend', 'dragenter', 'dragleave', 'dragover', 'drop'].forEach(function (t) { TYPES[t] = 1; });
+        function PerformanceEventTiming() { illegal(); }
+        PerformanceEventTiming.prototype = Object.create(PerformanceEntry.prototype);
+        define(PerformanceEventTiming.prototype, 'constructor', PerformanceEventTiming);
+        Object.defineProperty(PerformanceEventTiming.prototype, Symbol.toStringTag, { value: 'PerformanceEventTiming', configurable: true });
+        ['processingStart', 'processingEnd', 'cancelable', 'interactionId'].forEach(function (k) {
+            var g = function () { if (!this || !this._d || !(k in this._d)) throw new TypeError('Illegal invocation'); return this._d[k]; };
+            Object.defineProperty(g, 'name', { value: 'get ' + k });
+            Object.defineProperty(PerformanceEventTiming.prototype, k, { get: g, enumerable: true, configurable: true });
+        });
+        var tg = function () { if (!this || !this._d) throw new TypeError('Illegal invocation'); var t = this._d.target; return t && t.isConnected ? t : null; };
+        Object.defineProperty(tg, 'name', { value: 'get target' });
+        Object.defineProperty(PerformanceEventTiming.prototype, 'target', { get: tg, enumerable: true, configurable: true });
+        define(PerformanceEventTiming.prototype, 'toJSON', function toJSON() {
+            var d = this._d;
+            return { name: d.name, entryType: d.entryType, startTime: d.startTime, duration: d.duration, processingStart: d.processingStart,
+                     processingEnd: d.processingEnd, cancelable: d.cancelable, interactionId: d.interactionId };
+        });
+        expose('PerformanceEventTiming', PerformanceEventTiming);
+        /* EventCounts: a readonly maplike of every type, 0 to begin with */
+        var counts = new Map();
+        Object.keys(TYPES).forEach(function (t) { counts.set(t, 0); });
+        function EventCounts() { illegal(); }
+        var ECP = EventCounts.prototype;
+        Object.defineProperty(ECP, Symbol.toStringTag, { value: 'EventCounts', configurable: true });
+        var ec = Object.create(ECP);
+        var chk = function (o) { if (o !== ec) throw new TypeError('Illegal invocation'); };
+        var sz = function () { chk(this); return counts.size; };
+        Object.defineProperty(sz, 'name', { value: 'get size' });
+        Object.defineProperty(ECP, 'size', { get: sz, enumerable: true, configurable: true });
+        [['get', 1], ['has', 1], ['keys', 0], ['values', 0], ['entries', 0], ['forEach', 1]].forEach(function (m) {
+            var f = { [m[0]]: function (x, y) {
+                chk(this);
+                if (m[0] === 'forEach') { var self = this; counts.forEach(function (v, k) { x.call(y, v, k, self); }); return undefined; }
+                return counts[m[0]](x);
+            } }[m[0]];
+            Object.defineProperty(f, 'length', { value: m[1] });
+            Object.defineProperty(ECP, m[0], { value: f, writable: true, enumerable: true, configurable: true });
+        });
+        Object.defineProperty(ECP, Symbol.iterator, { value: ECP.entries, writable: true, configurable: true });
+        expose('EventCounts', EventCounts);
+        var ecg = function () { return ec; };
+        Object.defineProperty(ecg, 'name', { value: 'get eventCounts' });
+        Object.defineProperty(PerfProto, 'eventCounts', { get: ecg, enumerable: true, configurable: true });
+        /* (interactions: a key press, or a tap or click: one id for its events) */
+        var nextId = 1000 + Math.floor(Math.random() * 1000), keyId = 0, ptrId = 0, interactions = 0;
+        var icg = function () { return interactions; };
+        Object.defineProperty(icg, 'name', { value: 'get interactionCount' });
+        Object.defineProperty(PerfProto, 'interactionCount', { get: icg, enumerable: true, configurable: true });
+        var idOf = function (type) {
+            switch (type) {
+            case 'keydown': keyId = (nextId += 7); return keyId;
+            case 'keypress': return keyId;
+            case 'keyup': { var k = keyId; if (k) interactions++; keyId = 0; return k; }
+            case 'pointerdown': ptrId = (nextId += 7); return ptrId;
+            case 'pointerup': return ptrId;
+            case 'click': { var p = ptrId; if (p) interactions++; else { p = (nextId += 7); interactions++; } ptrId = 0; return p; }
+            default: return 0;
+            }
+        };
+        var timing = function (ev, target, ps, pe) {
+            var type = ev.type;
+            counts.set(type, (counts.get(type) || 0) + 1);
+            var start = ev.timeStamp;
+            if (!(start <= ps)) start = ps;
+            var raw = pe - start, dur = Math.max(0, Math.round(raw / 8) * 8);
+            if (dur < raw - 4) dur += 8;
+            var d = { name: type, entryType: 'event', startTime: start, duration: dur, detail: null, processingStart: ps, processingEnd: pe,
+                      cancelable: !!ev.cancelable, interactionId: idOf(type), target: ev.target && ev.target.nodeType ? ev.target : target };
+            var e = Object.create(PerformanceEventTiming.prototype);
+            Object.defineProperty(e, '_d', { value: d });
+            if (!firstInputs.length && (type === 'keydown' || type === 'pointerdown' || type === 'mousedown' || type === 'click')) {
+                var f = Object.create(PerformanceEventTiming.prototype);
+                var fd = {};
+                for (var k in d) fd[k] = d[k];
+                fd.entryType = 'first-input';
+                Object.defineProperty(f, '_d', { value: fd });
+                firstInputs.push(f);
+                deliver(f);
+            }
+            if (dur >= 16) {
+                if (dur >= 104 && eventBuffer.length < 150) eventBuffer.push(e);
+                deliver(e);
+            }
+        };
+        timing.types = TYPES;
+        Object.defineProperty(global, '__cyberEventTiming', { configurable: true, value: timing });
+    })();
+
+    /* ---- Layout Instability: while a layout-shift observer is active, each frame's element boxes against the last
+     * frame's; the unstable ones' old and new visual rects make the impact region ---- */
+    if (win && !(global.__cyberRealmKind >= 1) && global.document && typeof global.requestAnimationFrame === 'function') (function () {
+        var doc = global.document;
+        if (SUPPORTED_TYPES.indexOf('layout-shift') < 0) { SUPPORTED_TYPES.push('layout-shift'); SUPPORTED_TYPES.sort(); }
+        var buf = [];
+        extraBuf['layout-shift'] = function () { return buf; };
+        var LS = function LayoutShift() { illegal(); };
+        LS.prototype = Object.create(PerformanceEntry.prototype, { constructor: { value: LS, writable: true, configurable: true } });
+        var LSA = function LayoutShiftAttribution() { illegal(); };
+        var A = new WeakMap();
+        var g = function (P, k, C, f) {
+            var fn = function () { if (!(this instanceof C)) throw new TypeError('Illegal invocation'); return f(this); };
+            Object.defineProperty(fn, 'name', { value: 'get ' + k });
+            Object.defineProperty(P, k, { get: fn, enumerable: true, configurable: true });
+        };
+        g(LS.prototype, 'value', LS, function (e) { return e._d.value; });
+        g(LS.prototype, 'hadRecentInput', LS, function (e) { return e._d.recent; });
+        g(LS.prototype, 'lastInputTime', LS, function (e) { return e._d.lastInput; });
+        g(LS.prototype, 'sources', LS, function (e) { return e._d.sources; });
+        define(LS.prototype, 'toJSON', function toJSON() {
+            if (!(this instanceof LS)) throw new TypeError('Illegal invocation');
+            return { name: this.name, entryType: this.entryType, startTime: this.startTime, duration: this.duration, value: this.value,
+                     hadRecentInput: this.hadRecentInput, lastInputTime: this.lastInputTime, sources: this.sources };
+        });
+        g(LSA.prototype, 'node', LSA, function (a) { var n = A.get(a).node; return n && n.isConnected ? n : null; });
+        g(LSA.prototype, 'previousRect', LSA, function (a) { return A.get(a).prev; });
+        g(LSA.prototype, 'currentRect', LSA, function (a) { return A.get(a).cur; });
+        define(LSA.prototype, 'toJSON', function toJSON() {
+            if (!(this instanceof LSA)) throw new TypeError('Illegal invocation');
+            return { node: this.node, previousRect: this.previousRect, currentRect: this.currentRect };
+        });
+        Object.defineProperty(LS.prototype, Symbol.toStringTag, { value: 'LayoutShift', configurable: true });
+        Object.defineProperty(LSA.prototype, Symbol.toStringTag, { value: 'LayoutShiftAttribution', configurable: true });
+        expose('LayoutShift', LS);
+        expose('LayoutShiftAttribution', LSA);
+        var on = false, scheduled = false, prev = null, lastInput = 0, dirty = false;
+        ['keydown', 'pointerdown', 'mousedown'].forEach(function (t) {
+            (function (f) { if (eventsIn) f(); else afterEvents.push(f); })(function () { global.addEventListener(t, function (e) { if (e.isTrusted) lastInput = nativeNow(); }, true); });
+        });
+        var vw = function () { return doc.documentElement.clientWidth || global.innerWidth; };
+        var vh = function () { return doc.documentElement.clientHeight || global.innerHeight; };
+        var snap = function () {
+            var m = new Map(), root = doc.documentElement;
+            if (!root) return m;
+            var sx = global.scrollX || 0, sy = global.scrollY || 0;
+            var all = root.querySelectorAll('body, body *');
+            for (var i = 0; i < all.length && i < 3000; i++) {
+                var el = all[i];
+                if (/^(script|style|link|meta|template|head|title)$/.test(el.localName)) continue;
+                var r = el.getBoundingClientRect();
+                if (!(r.width > 0 || r.height > 0)) continue;
+                var cs = global.getComputedStyle(el);
+                if (cs.position === 'fixed' || cs.position === 'sticky' || cs.visibility === 'hidden' || parseFloat(cs.opacity) === 0) continue;
+                m.set(el, [r.left + sx, r.top + sy, r.width, r.height, r.left, r.top]);
+            }
+            return m;
+        };
+        var clipV = function (x, y, w, h) {
+            var x0 = Math.max(0, x), y0 = Math.max(0, y), x1 = Math.min(vw(), x + w), y1 = Math.min(vh(), y + h);
+            return x1 > x0 && y1 > y0 ? [x0, y0, x1, y1] : null;
+        };
+        /* (the area of a union of rectangles: compressed coordinates) */
+        var unionArea = function (rs) {
+            if (!rs.length) return 0;
+            var xs = [], ys = [];
+            rs.forEach(function (r) { xs.push(r[0], r[2]); ys.push(r[1], r[3]); });
+            xs = xs.sort(function (a, b) { return a - b; }).filter(function (v, i, a) { return !i || v !== a[i - 1]; });
+            ys = ys.sort(function (a, b) { return a - b; }).filter(function (v, i, a) { return !i || v !== a[i - 1]; });
+            var area = 0;
+            for (var i = 0; i + 1 < xs.length; i++) for (var j = 0; j + 1 < ys.length; j++) {
+                var cx = (xs[i] + xs[i + 1]) / 2, cy = (ys[j] + ys[j + 1]) / 2;
+                for (var k = 0; k < rs.length; k++) { var r = rs[k]; if (cx > r[0] && cx < r[2] && cy > r[1] && cy < r[3]) { area += (xs[i + 1] - xs[i]) * (ys[j + 1] - ys[j]); break; } }
+            }
+            return area;
+        };
+        var frame = function () {
+            scheduled = false;
+            if (!on || !dirty) return;
+            dirty = false;
+            var cur;
+            try { cur = snap(); } catch (e) { return; }
+            if (prev) {
+                var rects = [], dist = 0, srcs = [], sx = global.scrollX || 0, sy = global.scrollY || 0;
+                cur.forEach(function (c, el) {
+                    var p = prev.get(el);
+                    if (!p) return;
+                    var dx = c[0] - p[0], dy = c[1] - p[1];
+                    if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5) return;
+                    var pv = clipV(p[0] - sx, p[1] - sy, p[2], p[3]), cv = clipV(c[4], c[5], c[2], c[3]);
+                    if (!pv && !cv) return;
+                    if (pv) rects.push(pv);
+                    if (cv) rects.push(cv);
+                    dist = Math.max(dist, Math.abs(dx), Math.abs(dy));
+                    srcs.push({ el: el, p: p, c: c, area: (pv ? (pv[2] - pv[0]) * (pv[3] - pv[1]) : 0) + (cv ? (cv[2] - cv[0]) * (cv[3] - cv[1]) : 0) });
+                });
+                if (rects.length) {
+                    var W = vw(), H = vh();
+                    var value = (unionArea(rects) / (W * H)) * (Math.min(dist, Math.max(W, H)) / Math.max(W, H));
+                    if (value > 0) {
+                        var now = nativeNow();
+                        var e = entry(LS.prototype, '', 'layout-shift', now, 0);
+                        e._d.value = value;
+                        e._d.recent = lastInput > 0 && now - lastInput < 500;
+                        e._d.lastInput = lastInput;
+                        var DR = global.DOMRectReadOnly;
+                        e._d.sources = Object.freeze(srcs.sort(function (a, b) { return b.area - a.area; }).slice(0, 5).map(function (x) {
+                            var a = Object.create(LSA.prototype);
+                            A.set(a, { node: x.el, prev: DR ? new DR(x.p[0] - sx, x.p[1] - sy, x.p[2], x.p[3]) : null, cur: DR ? new DR(x.c[4], x.c[5], x.c[2], x.c[3]) : null });
+                            return a;
+                        }));
+                        buf.push(e);
+                        deliver(e);
+                    }
+                }
+            }
+            prev = cur;
+        };
+        function kick() {
+            if (scheduled || !on) return;
+            scheduled = true;
+            global.requestAnimationFrame(frame);
+        }
+        observeHooks.push(function (types) {
+            if (types.indexOf('layout-shift') < 0 || on) return;
+            on = true;
+            try { prev = snap(); } catch (e) { prev = null; }
+            /* (a frame only after a change: what moves boxes) */
+            var mark = function () { dirty = true; kick(); };
+            if (typeof global.MutationObserver === 'function')
+                new global.MutationObserver(mark).observe(doc, { childList: true, subtree: true, attributes: true, characterData: true });
+            global.addEventListener('resize', mark);
+            global.addEventListener('scroll', function () { kick(); }, true);
+        });
+    })();
+
+    /* ---- Device Orientation and Motion: requestPermission, the window's handlers; a listener starts its sensors
+     * (idl_apis2_impl.js __cyberDeviceStart, the virtual sensors') ---- */
+    if (win && global.document) (function () {
+        var KINDS = { deviceorientation: 1, deviceorientationabsolute: 1, devicemotion: 1 };
+        Object.defineProperty(global, '__cyberDeviceListen', { configurable: true, value: function (type) {
+            if (!KINDS[type]) return;
+            void global.Accelerometer;
+            if (typeof global.__cyberDeviceStart === 'function') global.__cyberDeviceStart(type);
+        } });
+        var perm = function (names) {
+            var get = global.__cyberPermissionGet;
+            if (typeof get !== 'function') return 'granted';
+            var st = names.map(function (n) { return get(n); });
+            if (st.indexOf('denied') >= 0) return 'denied';
+            if (st.indexOf('prompt') >= 0) return null;
+            return 'granted';
+        };
+        /* (the event interfaces may come later than this: installed again once they are there) */
+        var installRP = function () {
+        [['DeviceOrientationEvent', function (absolute) { return absolute ? ['accelerometer', 'gyroscope', 'magnetometer'] : ['accelerometer', 'gyroscope']; }],
+         ['DeviceMotionEvent', function () { return ['accelerometer', 'gyroscope']; }]].forEach(function (p) {
+            var C = global[p[0]];
+            if (typeof C !== 'function' || typeof C.requestPermission === 'function') return;
+            var f = { requestPermission: function () {
+                var r = perm(p[1](arguments[0] === true));
+                if (r) return Promise.resolve(r);
+                /* (prompting needs transient activation; here the user's answer is granted) */
+                var act = typeof global.__cyberTransientActivation === 'function' && global.__cyberTransientActivation();
+                if (!act) return Promise.reject(new global.DOMException('requestPermission requires transient activation', 'NotAllowedError'));
+                return Promise.resolve('granted');
+            } }.requestPermission;
+            Object.defineProperty(f, 'length', { value: 0 });
+            Object.defineProperty(C, 'requestPermission', { value: f, writable: true, enumerable: true, configurable: true });
+        });
+        };
+        installRP();
+        Object.defineProperty(global, '__cyberInstallDeviceRP', { configurable: true, value: installRP });
+        global.setTimeout(installRP, 0);
+        /* (ondeviceorientation, ondeviceorientationabsolute, ondevicemotion: the window's event handlers) */
+        Object.keys(KINDS).forEach(function (type) {
+            var k = 'on' + type, held = null, wrap = null;
+            if (Object.getOwnPropertyDescriptor(global, k)) return;
+            var g = { [k]: function () { return held; } }[k], st = { [k]: function (v) {
+                if (wrap) { global.removeEventListener(type, wrap); wrap = null; }
+                held = typeof v === 'function' || (v !== null && typeof v === 'object') ? v : null;
+                if (typeof held === 'function') { var h = held; wrap = function (e) { var r = h.call(global, e); if (r === false) e.preventDefault(); }; global.addEventListener(type, wrap); }
+            } }[k];
+            Object.defineProperty(g, 'name', { value: 'get ' + k });
+            Object.defineProperty(st, 'name', { value: 'set ' + k });
+            Object.defineProperty(global, k, { get: g, set: st, enumerable: true, configurable: true });
+        });
+    })();
+
+    /* ---- the page's visibility, as a window minimized and restored would change it (testdriver's minimize_window and
+     * set_window_rect, __cyberSetPageHidden): document.hidden and visibilityState, a visibilitychange event, a
+     * visibility-state entry (HTML "update the visibility state") ---- */
+    if (win && global.document) (function () {
+        var doc = global.document, hidden = false, buf = [];
+        if (SUPPORTED_TYPES.indexOf('visibility-state') < 0) { SUPPORTED_TYPES.push('visibility-state'); SUPPORTED_TYPES.sort(); }
+        extraBuf['visibility-state'] = function () { return buf; };
+        var VSE = global.VisibilityStateEntry;
+        Object.defineProperty(global, '__cyberSetPageHidden', { configurable: true, value: function (h) {
+            h = !!h;
+            if (h === hidden) return false;
+            hidden = h;
+            try {
+                Object.defineProperty(doc, 'hidden', { configurable: true, enumerable: true, get: function () { return hidden; } });
+                Object.defineProperty(doc, 'visibilityState', { configurable: true, enumerable: true, get: function () { return hidden ? 'hidden' : 'visible'; } });
+            } catch (e) { }
+            var now = nativeNow();
+            if (typeof VSE === 'function') {
+                /* (its members PerformanceEntry's) */
+                ['name', 'entryType', 'startTime', 'duration'].forEach(function (k) { if (Object.prototype.hasOwnProperty.call(VSE.prototype, k)) delete VSE.prototype[k]; });
+                var e = entry(VSE.prototype, hidden ? 'hidden' : 'visible', 'visibility-state', now, 0);
+                buf.push(e);
+                deliver(e);
+            }
+            try { doc.dispatchEvent(new global.Event('visibilitychange', { bubbles: true })); } catch (e) { }
+            return true;
+        } });
+    })();
+
+    /* ---- Paint Timing (first-paint, first-contentful-paint), Largest Contentful Paint, Element Timing: at rendering
+     * opportunities (animation frames) after something changed; LCP and element candidates are measured only while an
+     * observer of theirs is active (or asks for what is buffered) ---- */
+    if (win && !(global.__cyberRealmKind >= 1) && global.document && typeof global.requestAnimationFrame === 'function') (function () {
+        var doc = global.document;
+        ['element', 'largest-contentful-paint', 'paint'].forEach(function (t) { if (SUPPORTED_TYPES.indexOf(t) < 0) SUPPORTED_TYPES.push(t); });
+        SUPPORTED_TYPES.sort();
+        var paintBuf = [], lcpBuf = [], elBuf = [];
+        /* (paint entries looked for when asked, or by frames while an observer of them is active: frames of their own on every
+         * page shift what pages that schedule by animation frames do) */
+        extraBuf.paint = function () {
+            if (!fcp) { var n0 = nativeNow(); if (n0 - lastPaintCheck >= 50) { lastPaintCheck = n0; try { checkPaint(n0); } catch (e) { } } }
+            return paintBuf;
+        }; extraTimeline.paint = true;
+        extraBuf['largest-contentful-paint'] = function () { process(); return lcpBuf; };
+        extraBuf.element = function () { process(); return elBuf; };
+        var getter = function (P, k, C, f) {
+            var g = function () { if (!(this instanceof C) || !this._d) throw new TypeError('Illegal invocation'); return f(this._d); };
+            Object.defineProperty(g, 'name', { value: 'get ' + k });
+            Object.defineProperty(P, k, { get: g, enumerable: true, configurable: true });
+        };
+        var iface = function (name, attrs, json) {
+            var C = { [name]: function () { illegal(); } }[name];
+            C.prototype = Object.create(PerformanceEntry.prototype, { constructor: { value: C, writable: true, configurable: true } });
+            Object.keys(attrs).forEach(function (k) { getter(C.prototype, k, C, attrs[k]); });
+            define(C.prototype, 'toJSON', function toJSON() {
+                if (!(this instanceof C) || !this._d) throw new TypeError('Illegal invocation');
+                var o = { name: this.name, entryType: this.entryType, startTime: this.startTime, duration: this.duration }, self = this;
+                json.forEach(function (k) { var v = self[k]; o[k] = v; });
+                return o;
+            });
+            Object.defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
+            expose(name, C);
+            return C;
+        };
+        /* (PaintTimingMixin: paintTime the entry's time, no presentation time) */
+        var MIXIN = { paintTime: function (d) { return d.startTime; }, presentationTime: function () { return null; } };
+        var withMixin = function (o) { Object.keys(MIXIN).forEach(function (k) { o[k] = MIXIN[k]; }); return o; };
+        var connected = function (el) { return el && el.isConnected && el.ownerDocument === doc ? el : null; };
+        var PPT = iface('PerformancePaintTiming', withMixin({}), ['paintTime', 'presentationTime']);
+        var LCP = iface('LargestContentfulPaint', withMixin({ renderTime: function (d) { return d.renderTime; }, loadTime: function (d) { return d.loadTime; },
+            size: function (d) { return d.size; }, id: function (d) { return d.id; }, url: function (d) { return d.url; }, element: function (d) { return connected(d.el); } }),
+            ['size', 'renderTime', 'loadTime', 'id', 'url', 'paintTime', 'presentationTime']);
+        var PET = iface('PerformanceElementTiming', withMixin({ renderTime: function (d) { return d.renderTime; }, loadTime: function (d) { return d.loadTime; },
+            intersectionRect: function (d) { return d.rect; }, identifier: function (d) { return d.identifier; }, naturalWidth: function (d) { return d.nw; },
+            naturalHeight: function (d) { return d.nh; }, id: function (d) { return d.id; }, element: function (d) { return connected(d.el); }, url: function (d) { return d.url; } }),
+            ['renderTime', 'loadTime', 'intersectionRect', 'identifier', 'naturalWidth', 'naturalHeight', 'id', 'url', 'paintTime', 'presentationTime']);
+
+        /* (what is rendered and seen: a box, not hidden by visibility or opacity on the way up) */
+        var visibleEl = function (el) {
+            if (!el || !el.isConnected) return false;
+            for (var e = el; e && e.nodeType === 1; e = e.parentElement || (e.getRootNode && e.getRootNode().host) || null) {
+                var cs = global.getComputedStyle(e);
+                if (!cs || cs.display === 'none') return false;
+                if (e === el && (cs.visibility === 'hidden' || cs.visibility === 'collapse')) return false;
+                if (parseFloat(cs.opacity) === 0) return false;
+            }
+            return true;
+        };
+        var vw = function () { return doc.documentElement ? doc.documentElement.clientWidth || global.innerWidth : global.innerWidth; };
+        var vh = function () { return doc.documentElement ? doc.documentElement.clientHeight || global.innerHeight : global.innerHeight; };
+        var clip = function (r) {
+            var x0 = Math.max(0, r.left), y0 = Math.max(0, r.top), x1 = Math.min(vw(), r.right), y1 = Math.min(vh(), r.bottom);
+            return x1 > x0 && y1 > y0 ? [x0, y0, x1, y1] : null;
+        };
+        var textRect = function (el) {
+            /* (its own text nodes' boxes: the union) */
+            var u = null;
+            for (var c = el.firstChild; c; c = c.nextSibling) {
+                if (c.nodeType !== 3 || !/\S/.test(c.data)) continue;
+                var r;
+                try { var rg = doc.createRange(); rg.selectNodeContents(c); r = rg.getBoundingClientRect(); } catch (e) { r = null; }
+                if (!r || !(r.width > 0) || !(r.height > 0)) continue;
+                if (!u) u = { left: r.left, top: r.top, right: r.right, bottom: r.bottom };
+                else { u.left = Math.min(u.left, r.left); u.top = Math.min(u.top, r.top); u.right = Math.max(u.right, r.right); u.bottom = Math.max(u.bottom, r.bottom); }
+            }
+            return u;
+        };
+        var bgUrl = function (el) {
+            var cs = global.getComputedStyle(el), b = cs && cs.backgroundImage;
+            var m = b && /url\(\s*(["']?)([^"')]*)\1\s*\)/.exec(b);
+            return m ? m[2] : null;
+        };
+        var imgUrl = function (el) {
+            var n = el.localName;
+            if (n === 'img') return el.currentSrc || el.src || '';
+            if (n === 'image') { var h = el.getAttribute('href'); if (h === null) h = el.getAttributeNS('http://www.w3.org/1999/xlink', 'href'); try { return h ? new global.URL(h, el.baseURI).href : ''; } catch (e) { return ''; } }
+            if (n === 'video') return el.poster || '';
+            if (n === 'input') return el.src || '';
+            return '';
+        };
+        var loaded = function (el) {
+            if (el.localName === 'img') return el.complete && el.naturalWidth > 0;
+            if (el.localName === 'video') return !!el.poster || el.readyState >= 2;
+            return true;
+        };
+
+        /* ---- first paint, first contentful paint ---- */
+        var fp = null, fcp = null, scheduled = false, inputSeen = false, lastPaintCheck = -1e9;
+        var drawn = new WeakSet();
+        var HCP = global.HTMLCanvasElement && global.HTMLCanvasElement.prototype;
+        if (HCP && typeof HCP.getContext === 'function') {
+            var gc0 = HCP.getContext;
+            define(HCP, 'getContext', function getContext(type) {
+                var r = gc0.apply(this, arguments);
+                if (r && !fcp) { drawn.add(this); kick(); }
+                return r;
+            });
+            Object.defineProperty(HCP.getContext, 'length', { value: 1 });
+        }
+        var contentful = function () {
+            var root = doc.documentElement;
+            if (!root) return null;
+            /* (text) */
+            var tw = doc.createTreeWalker(root, 4), t, nt = 0;
+            while ((t = tw.nextNode()) && nt++ < 5000) {
+                if (!/\S/.test(t.data)) continue;
+                var p = t.parentElement;
+                if (!p || /^(script|style|title|noscript|template|head)$/.test(p.localName)) continue;
+                if (!visibleEl(p)) continue;
+                var r = textRect(p);
+                if (r && clip(r)) return true;
+            }
+            var all = root.querySelectorAll('img, image, video, canvas, svg, input, *[style*="background"], *[class]');
+            for (var i = 0; i < all.length; i++) {
+                var el = all[i], n = el.localName, r2 = el.getBoundingClientRect();
+                if (!(r2.width > 0 && r2.height > 0) || !clip(r2)) continue;
+                if ((n === 'img' || n === 'image' || n === 'video') && loaded(el) && visibleEl(el)) return true;
+                if (n === 'canvas' && drawn.has(el) && visibleEl(el)) return true;
+                if (n === 'input' && el.value && /^(text|search|email|url|tel|number|password|)$/.test(el.type) && visibleEl(el)) return true;
+                if (n === 'svg' && el.querySelector('rect, circle, ellipse, line, path, polygon, polyline, text, image, use') && visibleEl(el)) return true;
+                if (bgUrl(el) && visibleEl(el)) return true;
+            }
+            return false;
+        };
+        var painted = function () {
+            /* (anything: a background other than the canvas's, a border) */
+            var b = doc.body, de = doc.documentElement;
+            var col = function (el) { var cs = el && global.getComputedStyle(el); return cs && cs.backgroundColor && !/^(transparent|rgba\(0, 0, 0, 0\))$/.test(cs.backgroundColor); };
+            if (col(de) || col(b)) return true;
+            var all = de ? de.querySelectorAll('body *') : [];
+            for (var i = 0; i < all.length && i < 2000; i++) {
+                var el = all[i];
+                if (/^(script|style|link|meta|template)$/.test(el.localName)) continue;
+                var r = el.getBoundingClientRect();
+                if (!(r.width > 0 && r.height > 0) || !clip(r)) continue;
+                var cs = global.getComputedStyle(el);
+                if ((col(el) || parseFloat(cs.borderTopWidth) > 0 || parseFloat(cs.borderLeftWidth) > 0 || cs.boxShadow !== 'none') && visibleEl(el)) return true;
+            }
+            return false;
+        };
+        var addPaint = function (name, t) {
+            var e = entry(PPT.prototype, name, 'paint', t, 0);
+            paintBuf.push(e);
+            deliver(e);
+        };
+        var checkPaint = function (now) {
+            var c = contentful();
+            if (c) {
+                if (!fp) { fp = now; addPaint('first-paint', now); }
+                fcp = now;
+                addPaint('first-contentful-paint', now);
+                return;
+            }
+            if (!fp && painted()) { fp = now; addPaint('first-paint', now); }
+        };
+
+        /* ---- LCP and element candidates ---- */
+        var lcpOn = false, elOn = false, lcpSize = 0, loads = [], reportedEl = new WeakSet(), lcpEls = new WeakMap();
+        var textTimes = new WeakMap();
+        (function (f) { if (eventsIn) f(); else afterEvents.push(f); })(function () { doc.addEventListener('load', function (e) {
+            var el = e.target;
+            if (!el || el.nodeType !== 1 || !/^(img|image|video|input)$/.test(el.localName)) return;
+            loads.push({ el: el, t: nativeNow() });
+            if (loads.length > 500) loads.shift();
+            if (lcpOn || elOn || el.hasAttribute('elementtiming')) kick();
+        }, true); });
+        var stopOnInput = function (e) {
+            if (!e.isTrusted || inputSeen) return;
+            if (e.type === 'scroll' || e.type === 'keydown' || e.type === 'pointerdown' || e.type === 'mousedown' || e.type === 'click') inputSeen = true;
+        };
+        (function (f) { if (eventsIn) f(); else afterEvents.push(f); })(function () { ['keydown', 'pointerdown', 'mousedown', 'click'].forEach(function (t) { global.addEventListener(t, stopOnInput, true); }); });
+        var loadTimeOf = function (el) {
+            for (var i = loads.length - 1; i >= 0; i--) if (loads[i].el === el) return loads[i].t;
+            return null;
+        };
+        var imageSize = function (el, r) {
+            var c = clip(r);
+            if (!c) return 0;
+            var a = (c[2] - c[0]) * (c[3] - c[1]);
+            /* (an upscaled image counts by its natural size) */
+            var nw = el.naturalWidth, nh = el.naturalHeight;
+            if (nw > 0 && nh > 0 && r.width * r.height > nw * nh) a = a * (nw * nh) / (r.width * r.height);
+            return Math.round(a);
+        };
+        var addLcp = function (el, size, rt, lt, url) {
+            if (size <= lcpSize) return;
+            lcpSize = size;
+            var e = entry(LCP.prototype, '', 'largest-contentful-paint', rt, 0);
+            var d = e._d;
+            d.renderTime = rt; d.loadTime = lt; d.size = size; d.id = el.id || ''; d.url = url || ''; d.el = el;
+            lcpBuf.push(e);
+            deliver(e);
+        };
+        var addEl = function (el, kind, rt, lt, rect, url) {
+            if (reportedEl.has(el)) return;
+            reportedEl.add(el);
+            var e = entry(PET.prototype, kind, 'element', rt, 0);
+            var d = e._d;
+            d.renderTime = rt; d.loadTime = lt; d.identifier = el.getAttribute('elementtiming') || ''; d.id = el.id || ''; d.el = el; d.url = url || '';
+            d.nw = kind === 'image-paint' ? (el.naturalWidth || 0) : 0; d.nh = kind === 'image-paint' ? (el.naturalHeight || 0) : 0;
+            d.rect = global.DOMRectReadOnly ? new global.DOMRectReadOnly(rect[0], rect[1], rect[2] - rect[0], rect[3] - rect[1]) : null;
+            if (elBuf.length < 150) elBuf.push(e);
+            deliver(e);
+        };
+        var process = function () {
+            if (!fcp && !fp) return;
+            var now = nativeNow();
+            var root = doc.documentElement;
+            if (!root) return;
+            /* (images, posters, SVG images, image inputs and background images) */
+            var imgs = root.querySelectorAll('img, image, video, input[type=image]');
+            for (var i = 0; i < imgs.length; i++) {
+                var el = imgs[i];
+                if (!loaded(el) || !visibleEl(el)) continue;
+                var lt = loadTimeOf(el);
+                if (lt === null) lt = now;
+                var r = el.getBoundingClientRect(), url = imgUrl(el);
+                if (el.hasAttribute('elementtiming') && !reportedEl.has(el)) { var c = clip(r) || [r.left, r.top, r.left, r.top]; addEl(el, 'image-paint', now, lt, c, url); }
+                if (lcpOn && !inputSeen && !lcpEls.has(el)) { lcpEls.set(el, 1); addLcp(el, imageSize(el, r), now, lt, url); }
+            }
+            /* (text: the elements holding it) */
+            var tw = doc.createTreeWalker(root, 4), t, seen = new Set();
+            while ((t = tw.nextNode())) {
+                if (!/\S/.test(t.data)) continue;
+                var p = t.parentElement;
+                if (!p || seen.has(p) || /^(script|style|title|noscript|template|head|option)$/.test(p.localName)) continue;
+                seen.add(p);
+                var timed = p.hasAttribute('elementtiming') && !reportedEl.has(p);
+                if (!timed && !(lcpOn && !inputSeen && !lcpEls.has(p))) continue;
+                if (!visibleEl(p)) continue;
+                var tr = textRect(p);
+                if (!tr) continue;
+                var cl = clip(tr);
+                var tt = textTimes.get(p);
+                if (tt === undefined) { tt = now; textTimes.set(p, tt); }
+                if (timed) addEl(p, 'text-paint', tt, 0, cl || [tr.left, tr.top, tr.left, tr.top], '');
+                if (lcpOn && !inputSeen && !lcpEls.has(p) && cl) { lcpEls.set(p, 1); addLcp(p, Math.round((cl[2] - cl[0]) * (cl[3] - cl[1])), tt, 0, ''); }
+            }
+        };
+        observeHooks.push(function (types) {
+            if (types.indexOf('paint') >= 0) paintOn = true;
+            if (types.indexOf('largest-contentful-paint') >= 0) lcpOn = true;
+            if (types.indexOf('element') >= 0) elOn = true;
+            if (lcpOn || elOn) watch();
+            if (paintOn || lcpOn || elOn) kick();
+        });
+        var frame = function () {
+            scheduled = false;
+            var now = nativeNow();
+            try {
+                if (!fcp && now - lastPaintCheck >= 100) { lastPaintCheck = now; checkPaint(now); }
+                /* (at most every 50 ms, LCP for the page's first 20 s) */
+                if ((fcp || fp) && now - lastProc >= 50 && ((lcpOn && now - (lcpT0 < 0 ? (lcpT0 = now) : lcpT0) < 20000) || elOn || doc.querySelector('[elementtiming]'))) { lastProc = now; process(); }
+                else if ((lcpOn || elOn) && now - lastProc < 50) again = true;
+            } catch (e) { }
+            if (again) { again = false; kick(); }
+            else if (!fcp && doc.readyState !== 'complete') kick();
+            else if (!fcp && framesAfterLoad++ < 600) kick();
+        };
+        var framesAfterLoad = 0, lastProc = -1e9, again = false, paintOn = false, lcpT0 = -1;
+        function kick() {
+            if (scheduled || !(paintOn || lcpOn || elOn)) return;
+            scheduled = true;
+            global.requestAnimationFrame(frame);
+        }
+        /* (changes in the document, while LCP or element timing is observed: maybe a new candidate; until FCP the frames
+         * look by themselves, no observer: one costs every mutation of a page) */
+        var mo = null;
+        function watch() {
+            if (mo || typeof global.MutationObserver !== 'function') return;
+            mo = new global.MutationObserver(function () { kick(); });
+            mo.observe(doc, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['class', 'style', 'src', 'hidden'] });
+        }
+        /* (no frame asked for at setup: a snapshot of it keeps no timers) */
+        (function (f) { if (eventsIn) f(); else afterEvents.push(f); })(function () {
+            doc.addEventListener('DOMContentLoaded', function () { kick(); });
+            global.addEventListener('load', function () { framesAfterLoad = 0; kick(); });
+        });
+    })();
     define(PerfProto, 'mark', function mark(name, options) {
+        if (arguments.length < 1) throw new TypeError("Failed to execute 'mark' on 'Performance': 1 argument required, but only 0 present.");
         var e = new PerformanceMark(name, options);
         marks.push(e);
         deliver(e);
         return e;
     });
     define(PerfProto, 'measure', function measure(name, start, end) {
+        if (arguments.length < 1) throw new TypeError("Failed to execute 'measure' on 'Performance': 1 argument required, but only 0 present.");
         name = String(name);
         var s, e, detail = null;
         /* (an options dictionary with none of its members counts as no start) */
@@ -6143,6 +7604,9 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
         if (type === 'measure') return measures.slice();
         if (type === 'resource') { pollResources(); return resources.slice(); }
         if (type === 'navigation') return navigationEntries();
+        if (type === 'first-input') return firstInputs.slice();
+        if (type === 'event') return [];
+        if (extraBuf[type]) return extraTimeline[type] ? extraBuf[type]().slice() : [];
         return nativeByType ? nativeByType.call(this, type) : [];
     });
     define(PerfProto, 'getEntriesByName', function getEntriesByName(name, type) {
@@ -6155,8 +7619,20 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             return x.entryType !== 'mark' && x.entryType !== 'measure' && x.entryType !== 'resource' && x.entryType !== 'navigation';
         }) : [];
         pollResources();
-        return navigationEntries().concat(other, marks, measures, resources).sort(byTime);
+        var xs = [];
+        Object.keys(extraTimeline).forEach(function (t) { if (extraTimeline[t]) xs = xs.concat(extraBuf[t]()); });
+        return navigationEntries().concat(other, marks, measures, resources, xs).sort(byTime);
     });
+    /* (the resource timing buffer: cleared, sized; no bufferfull event as the buffer never fills) */
+    if (!('clearResourceTimings' in PerfProto)) Object.defineProperty(PerfProto, 'clearResourceTimings', { writable: true, enumerable: true, configurable: true,
+        value: function clearResourceTimings() { pollResources(); resources.length = 0; } });
+    if (!('setResourceTimingBufferSize' in PerfProto)) Object.defineProperty(PerfProto, 'setResourceTimingBufferSize', { writable: true, enumerable: true, configurable: true,
+        value: function setResourceTimingBufferSize(n) { if (!arguments.length) throw new TypeError("Failed to execute 'setResourceTimingBufferSize' on 'Performance': 1 argument required, but only 0 present."); } });
+    if (!('onresourcetimingbufferfull' in PerfProto)) (function () {
+        var slot = Symbol('onresourcetimingbufferfull');
+        Object.defineProperty(PerfProto, 'onresourcetimingbufferfull', { enumerable: true, configurable: true,
+            get: function () { return this[slot] || null; }, set: function (f) { this[slot] = typeof f === 'function' ? f : null; } });
+    })();
     expose('PerformanceObserver', PerformanceObserver);
     expose('PerformanceObserverEntryList', PerformanceObserverEntryList);
     expose('PerformanceResourceTiming', PerformanceResourceTiming);
@@ -6164,14 +7640,24 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
     expose('PerformanceEntry', PerformanceEntry);
     expose('PerformanceMark', PerformanceMark);
     expose('PerformanceMeasure', PerformanceMeasure);
+    /* (the interface objects' own [[Prototype]]: their parents', WebIDL 3.7.1) */
+    [[PerformanceResourceTiming, PerformanceEntry], [PerformanceMark, PerformanceEntry], [PerformanceMeasure, PerformanceEntry]].concat(win ? [[PerformanceNavigationTiming, PerformanceResourceTiming]] : []).forEach(function (p) {
+        try { if (Object.getPrototypeOf(p[0]) !== p[1]) Object.setPrototypeOf(p[0], p[1]); } catch (e) { }
+    });
 
     /* ---- the accessibility tree's role and name of an element (HTML-AAM, accname 1.2) ---- */
     var ARIA_ROLES = ('alert alertdialog application article banner blockquote button caption cell checkbox code columnheader ' +
         'combobox complementary contentinfo definition deletion dialog directory document emphasis feed figure form generic grid ' +
         'gridcell group heading img insertion link list listbox listitem log main mark marquee math menu menubar menuitem ' +
         'menuitemcheckbox menuitemradio meter navigation none note option paragraph presentation progressbar radio radiogroup ' +
-        'region row rowgroup rowheader scrollbar search searchbox separator slider spinbutton status strong subscript ' +
-        'superscript switch tab table tablist tabpanel term textbox time timer toolbar tooltip tree treegrid treeitem').split(' ');
+        'region row rowgroup rowheader scrollbar search searchbox sectionfooter sectionheader separator slider spinbutton status strong subscript ' +
+        'superscript switch tab table tablist tabpanel term textbox time timer toolbar tooltip tree treegrid treeitem image ' +
+        /* (DPUB-AAM's and Graphics-AAM's roles) */
+        'doc-abstract doc-acknowledgments doc-afterword doc-appendix doc-backlink doc-biblioentry doc-bibliography doc-biblioref ' +
+        'doc-chapter doc-colophon doc-conclusion doc-cover doc-credit doc-credits doc-dedication doc-endnote doc-endnotes ' +
+        'doc-epigraph doc-epilogue doc-errata doc-example doc-footnote doc-foreword doc-glossary doc-glossref doc-index ' +
+        'doc-introduction doc-noteref doc-notice doc-pagebreak doc-pagefooter doc-pageheader doc-pagelist doc-part doc-preface ' +
+        'doc-prologue doc-pullquote doc-qna doc-subtitle doc-tip doc-toc graphics-document graphics-object graphics-symbol').split(' ');
     function axHidden(el) {
         for (var n = el; n && n.nodeType === 1; n = n.parentElement) {
             if (n.hasAttribute('hidden') || n.getAttribute('aria-hidden') === 'true') return true;
@@ -6228,9 +7714,28 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
         };
         return bad(root);
     }
-    function axRole(el) {
+    /* (HTML-AAM's minimum role: a generic element that is draggable, autofocused or a popover, a group) */
+    function axMinimum(el, role) {
+        if (role && role !== 'generic' && role !== 'none' && role !== 'presentation') return role;
+        if (el.namespaceURI !== 'http://www.w3.org/1999/xhtml') return role;
+        if (el.hasAttribute('autofocus') || el.hasAttribute('draggable') || el.hasAttribute('popover')) return 'group';
+        return role;
+    }
+    function axAriaNamed(el) {
+        var l = el.getAttribute('aria-label');
+        if (l && /\S/.test(l)) return true;
+        var lb = el.getAttribute('aria-labelledby');
+        if (lb && /\S/.test(lb)) {
+            var d = el.ownerDocument;
+            return lb.trim().split(/\s+/).some(function (id) { var t = d.getElementById(id); return t && /\S/.test(t.textContent || ''); });
+        }
+        return false;
+    }
+    function axRole(el) { return axMinimum(el, axRole0(el)); }
+    function axRole0(el) {
         var explicit = (el.getAttribute('role') || '').trim().toLowerCase().split(/\s+/);
-        for (var i = 0; i < explicit.length; i++) if (ARIA_ROLES.indexOf(explicit[i]) >= 0) return explicit[i];
+        /* (img: ARIA 1.3's image, its synonym) */
+        for (var i = 0; i < explicit.length; i++) if (ARIA_ROLES.indexOf(explicit[i]) >= 0) return explicit[i] === 'img' ? 'image' : explicit[i];
         /* (a custom element's default role: its ElementInternals') */
         var ir = global.__cyberInternalsAria ? global.__cyberInternalsAria(el, 'role') : null;
         if (ir) {
@@ -6249,9 +7754,26 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
         case 'h1': case 'h2': case 'h3': case 'h4': case 'h5': case 'h6': return 'heading';
         case 'nav': return 'navigation';
         case 'main': return 'main';
-        case 'header': return axSectioning(el) ? 'generic' : 'banner';
-        case 'footer': return axSectioning(el) ? 'generic' : 'contentinfo';
-        case 'aside': return 'complementary';
+        case 'header': return axSectioning(el) ? (axAriaNamed(el) ? 'sectionheader' : 'generic') : 'banner';
+        case 'footer': return axSectioning(el) ? (axAriaNamed(el) ? 'sectionfooter' : 'generic') : 'contentinfo';
+        /* (an aside in sectioning content other than main's: complementary only when named) */
+        case 'aside': {
+            var sc_ = false;
+            for (var ap = el.parentElement; ap; ap = ap.parentElement) if (/^(article|aside|nav|section)$/.test(ap.localName)) { sc_ = true; break; }
+            return sc_ && !axAriaNamed(el) && !(el.getAttribute('title') || '').trim() ? 'generic' : 'complementary';
+        }
+        case 'address': case 'hgroup': return 'group';
+        case 'code': return 'code';
+        case 'del': case 's': return 'deletion';
+        case 'ins': return 'insertion';
+        case 'dfn': return 'term';
+        case 'em': return 'emphasis';
+        case 'mark': return 'mark';
+        case 'strong': return 'strong';
+        case 'sub': return 'subscript';
+        case 'sup': return 'superscript';
+        case 'time': return 'time';
+        case 'dir': return 'list';
         case 'section': return axName(el) ? 'region' : 'generic';
         case 'form': return 'form';
         case 'search': return 'search';
@@ -6266,7 +7788,8 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             var lst = mo && menuTreeBad(mo);
             return tag === 'menuitem' ? (lst ? 'listitem' : 'menuitem') : tag === 'menuitemradio' ? (lst ? 'radio' : 'menuitemradio') : (lst ? 'checkbox' : 'menuitemcheckbox');
         }
-        case 'li': return 'listitem';
+        /* (a li outside a list: generic) */
+        case 'li': { var lp = el.parentElement, lr = lp ? axRole(lp) : ''; return lp && (/^(ul|ol|menu|dir)$/.test(lp.localName) && lr !== 'none' && lr !== 'presentation' || lr === 'list' || lr === 'directory') ? 'listitem' : 'generic'; }
         case 'table': return 'table';
         case 'caption': return 'caption';
         case 'thead': case 'tbody': case 'tfoot': return 'rowgroup';
@@ -6276,7 +7799,17 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
         case 'dialog': return 'dialog';
         case 'fieldset': case 'details': case 'optgroup': return 'group';
         case 'figure': return 'figure';
-        case 'img': return el.getAttribute('alt') === '' ? 'presentation' : 'img';
+        /* (alt="": none, unless aria-label or aria-labelledby names it, HTML-AAM) */
+        case 'img': {
+            var alt_ = el.getAttribute('alt');
+            /* (alt empty or white space: none, unless aria-label or aria-labelledby names it; no source and no name: generic) */
+            if (alt_ !== null && !/\S/.test(alt_)) return axAriaNamed(el) ? 'image' : 'none';
+            if (alt_ === null && !el.hasAttribute('src') && !el.hasAttribute('srcset')) {
+                var named_ = axAriaNamed(el) || /\S/.test(el.getAttribute('title') || '');
+                return named_ ? 'image' : 'generic';
+            }
+            return 'image';
+        }
         case 'hr': return 'separator';
         case 'p': return 'paragraph';
         case 'progress': return 'progressbar';
@@ -6291,7 +7824,7 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
         case 'blockquote': return 'blockquote';
         case 'input':
             if (/^(button|submit|reset|image)$/.test(type)) return 'button';
-            if (type === 'checkbox') return 'checkbox';
+            if (type === 'checkbox') return el.hasAttribute('switch') ? 'switch' : 'checkbox';
             if (type === 'radio') return 'radio';
             if (type === 'range') return 'slider';
             if (type === 'number') return 'spinbutton';
@@ -6303,29 +7836,104 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
         return '';
     }
     var NAME_FROM_CONTENT = /^(button|cell|checkbox|columnheader|gridcell|heading|link|menuitem|menuitemcheckbox|menuitemradio|option|radio|row|rowheader|switch|tab|tooltip|treeitem|caption|term|listitem)$/;
+    /* (a ::before/::after's text: its content's strings and attr()s, or its alternative text after "/" (CSS Content 3)) */
+    function axPseudo(el, which) {
+        var cs;
+        try { cs = global.getComputedStyle(el, which); } catch (e) { return ''; }
+        var v = cs && cs.content;
+        if (!v || v === 'none' || v === 'normal') return '';
+        var toks = [], i = 0, n = v.length, alt = -1;
+        while (i < n) {
+            var ch = v[i];
+            if (ch === '"' || ch === "'") {
+                var j = i + 1, str = '';
+                while (j < n && v[j] !== ch) { if (v[j] === '\\' && j + 1 < n) { j++; } str += v[j]; j++; }
+                toks.push(str); i = j + 1; continue;
+            }
+            if (ch === '/') { alt = toks.length; toks.push(null); i++; continue; }
+            var m = /^attr\(\s*([^\s),]+)[^)]*\)/i.exec(v.slice(i));
+            if (m) { var av = el.getAttribute(m[1]); toks.push(av === null ? '' : av); i += m[0].length; continue; }
+            var f = /^[a-z-]+\([^)]*\)/i.exec(v.slice(i));
+            if (f) { toks.push(''); i += f[0].length; continue; }
+            i++;
+        }
+        var part = alt >= 0 ? toks.slice(alt + 1) : toks;
+        var t = part.filter(function (x) { return x !== null; }).join('');
+        var block = cs && /^(block|flex|grid|list-item|table)/.test(cs.display);
+        return block ? ' ' + t + ' ' : t;
+    }
+    function axTransform(t, el) {
+        var tt = '';
+        try { tt = el && global.getComputedStyle ? global.getComputedStyle(el).textTransform : ''; } catch (e) { tt = ''; }
+        if (tt === 'uppercase') return t.toUpperCase();
+        if (tt === 'lowercase') return t.toLowerCase();
+        if (tt === 'capitalize') return t.replace(/(^|[^\w'])(\w)/g, function (m0, a, b) { return a + b.toUpperCase(); });
+        return t;
+    }
+    /* (an embedded control's value: a text field's or combobox's text, a listbox's or select's chosen option, a range's,
+     * a slider's or spinbutton's aria-valuetext or aria-valuenow; null for what is no embedded control) */
+    function axEmbeddedValue(c) {
+        var html = c.namespaceURI === 'http://www.w3.org/1999/xhtml', role = (c.getAttribute('role') || '').trim().split(/\s+/)[0];
+        var ln = c.localName, ct = (c.getAttribute('type') || 'text').toLowerCase();
+        if (role === 'slider' || role === 'spinbutton') return c.getAttribute('aria-valuetext') || c.getAttribute('aria-valuenow') || '';
+        if (html && (ln === 'textarea' || (ln === 'input' && /^(text|search|tel|url|email|number|range|)$/.test(ct)))) return String(c.value || '');
+        if (html && ln === 'select') {
+            var so = c.selectedOptions && c.selectedOptions[0];
+            return so ? axClean(axText(so, true)) : '';
+        }
+        if (role === 'combobox' || role === 'textbox') return axClean(axText(c, false));
+        if (role === 'listbox') {
+            var sel = c.querySelector('[role=option][aria-selected=true]');
+            return sel ? axClean(axText(sel, false)) : '';
+        }
+        return null;
+    }
     function axText(node, referenced) {
         var out = '';
+        var el0 = node.nodeType === 1 ? node : null;
+        if (el0 && el0.isConnected) out += axPseudo(el0, '::before');
         for (var c = node.firstChild; c; c = c.nextSibling) {
-            if (c.nodeType === 3) out += c.data;
+            if (c.nodeType === 3) out += el0 ? axTransform(c.data, el0) : c.data;
             else if (c.nodeType === 1) {
                 if (!referenced && axHidden(c)) continue;
                 if (c.localName === 'title' && c.namespaceURI === 'http://www.w3.org/2000/svg') continue;
-                var sub = c.getAttribute('aria-label') || axText(c, referenced);
+                if (c === axRootEl) continue;
+                /* (an embedded control: its value, before its own label, accname 2C) */
+                var sub = axEmbeddedValue(c);
+                if (sub === null) sub = c.getAttribute('aria-label');
+                if (!sub && (c.localName === 'img' || (c.localName === 'input' && c.type === 'image'))) sub = c.getAttribute('alt') || '';
+                if (!sub) sub = axText(c, referenced);
                 var cs = global.getComputedStyle ? global.getComputedStyle(c) : null;
-                var block = cs && /^(block|flex|grid|list-item|table)/.test(cs.display);
+                var block = cs && /^(block|flex|grid|list-item|table|inline-block|inline-flex|inline-grid|inline-table)/.test(cs.display);
                 out += block ? ' ' + sub + ' ' : sub;
             }
         }
+        if (el0 && el0.isConnected) out += axPseudo(el0, '::after');
         return out;
     }
-    function axClean(t) { return String(t || '').replace(/\s+/g, ' ').trim(); }
+    /* (ASCII white space only: a no-break space kept, accname's whitespace normalization) */
+    function axClean(t) { return String(t || '').replace(/[ \t\n\f\r]+/g, ' ').replace(/^ | $/g, ''); }
+    /* (the element whose name is being computed: inside its own label, it gives nothing of itself) */
+    var axRootEl = null;
     function axName(el) {
+        var prevRoot = axRootEl;
+        axRootEl = el;
+        try { return axNameOf(el); } finally { axRootEl = prevRoot; }
+    }
+    function axNameOf(el) {
         var doc = el.ownerDocument;
         var by = (el.getAttribute('aria-labelledby') || '').trim();
         if (by) {
             var parts = by.split(/\s+/).map(function (id) {
                 var r = doc.getElementById(id);
-                return r ? axClean(r.getAttribute('aria-label') || axText(r, true)) : '';
+                if (!r) return '';
+                var al_ = r.getAttribute('aria-label');
+                if (al_ && al_.trim()) return axClean(al_);
+                /* (a labelled control: its label's text, as its own name is) */
+                if (r !== el && r.labels && r.labels.length && /^(input|select|textarea|meter|progress|output)$/.test(r.localName))
+                    return axClean(Array.prototype.map.call(r.labels, function (l) { return axText(l, false); }).join(' '));
+                /* (its hidden parts count only when it is hidden itself, accname 2A) */
+                return axClean(axText(r, axHidden(r)));
             }).filter(Boolean);
             if (parts.length) return parts.join(' ');
         }
@@ -6337,6 +7945,15 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             var lt = axClean(labels.map(function (l) { return axText(l, false); }).join(' '));
             if (lt) return lt;
             if (tag === 'input' && /^(button|submit|reset)$/.test((el.type || '').toLowerCase())) return axClean(el.value);
+            /* (a text field: its title, else its placeholder, else aria-placeholder, HTML-AAM) */
+            if (tag === 'textarea' || (tag === 'input' && /^(text|email|tel|url|search|number|password|)$/.test((el.getAttribute('type') || '').toLowerCase()))) {
+                var tt_ = axClean(el.getAttribute('title'));
+                if (tt_) return tt_;
+                var ph_ = axClean(el.getAttribute('placeholder'));
+                if (ph_) return ph_;
+                var ap_ = axClean(el.getAttribute('aria-placeholder'));
+                if (ap_) return ap_;
+            }
         }
         if (tag === 'img' || (tag === 'input' && el.type === 'image')) { var alt = el.getAttribute('alt'); if (alt) return axClean(alt); }
         if (el.namespaceURI === 'http://www.w3.org/2000/svg') {
@@ -6346,7 +7963,7 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
         if (tag === 'fieldset') { var lg = el.querySelector('legend'); if (lg) return axClean(axText(lg, false)); }
         if (tag === 'figure') { var fc = el.querySelector('figcaption'); if (fc) return axClean(axText(fc, false)); }
         var role = axRoleOnly(el);
-        if (NAME_FROM_CONTENT.test(role)) { var tc = axClean(axText(el, false)); if (tc) return tc; }
+        if (NAME_FROM_CONTENT.test(role) && tag !== 'dfn') { var tc = axClean(axText(el, false)); if (tc) return tc; }
         return axClean(el.getAttribute('title'));
     }
     var axDepth = 0;
@@ -7258,6 +8875,8 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
                 var ca = mediaParent(t).getAttribute('crossorigin'), self0 = global.location.origin;
                 var opts = ca === null ? { mode: 'no-cors', credentials: 'include' } :
                            String(ca).toLowerCase() === 'use-credentials' ? { mode: 'cors', credentials: 'include' } : { mode: 'cors', credentials: 'same-origin' };
+                /* (its request's destination: track, Fetch Metadata) */
+                opts[Symbol.for('cyber.destination')] = 'track';
                 var crossAt = function (u) { try { var o = new global.URL(u).origin; return o !== self0 && !/^(data|blob):/.test(u); } catch (e) { return false; } };
                 global.fetch(url, opts).then(function (r) {
                     if (!r.ok && r.status !== 0) throw new Error('status');
@@ -7708,10 +9327,18 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             try { target = r.url === null ? doc.URL : new global.URL(r.url, doc.baseURI).href; } catch (e) { return; }
             armed = true;
             var go = function () {
-                global.setTimeout(function () {
-                    if (doc.defaultView !== global) return;
-                    try { global.location.replace(target); } catch (e) { }
-                }, r.time * 1000);
+                var start = function () {
+                    global.setTimeout(function () {
+                        if (doc.defaultView !== global) return;
+                        try { global.location.replace(target); } catch (e) { }
+                    }, r.time * 1000);
+                };
+                /* (in a frame whose parent is still being parsed: its element's load event waits for that parse
+                 * (frame_api.c later_js), and the refresh comes after it) */
+                var pd = null;
+                try { pd = global.parent && global.parent !== global ? global.parent.document : null; } catch (e) { pd = null; }
+                if (pd && pd.readyState === 'loading') pd.addEventListener('DOMContentLoaded', function () { global.setTimeout(start, 0); }, { once: true });
+                else start();
             };
             if (doc.readyState === 'complete') go(); else onWin('load', go);
         }
@@ -7720,13 +9347,18 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             if (root.localName === 'meta') consider(root);
             if (root.firstElementChild && root.querySelectorAll) { var l = root.querySelectorAll('meta[http-equiv]'); for (var i = 0; i < l.length && !armed; i++) consider(l[i]); }
         }
+        var wide = { childList: true, subtree: true, attributes: true, attributeFilter: ['http-equiv', 'content'] };
         var mo = new global.MutationObserver(function (recs) {
+            var rewide = false;
             for (var i = 0; i < recs.length && !armed; i++) {
                 var r = recs[i];
                 if (r.type === 'attributes') consider(r.target);
                 else for (var k = 0; k < r.addedNodes.length; k++) scan(r.addedNodes[k]);
+                /* (a new document element, document.open's: the whole tree watched again, what is written comes in pieces) */
+                if (r.type === 'childList' && r.target === doc && r.addedNodes.length) rewide = true;
             }
             if (armed) mo.disconnect();
+            else if (rewide) mo.observe(doc, wide);
         });
         mo.observe(doc, { childList: true, subtree: true, attributes: true, attributeFilter: ['http-equiv', 'content'] });
         scan(doc);
@@ -7741,6 +9373,7 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             mo.disconnect();
             mo.observe(doc.head, { childList: true, subtree: true, attributes: true, attributeFilter: ['http-equiv', 'content'] });
             if (doc.body) mo.observe(doc.body, { childList: true });   /* (and the body's own children: cheap, and what script appends there) */
+            mo.observe(doc, { childList: true });
         });
     })();
 
@@ -7934,6 +9567,12 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             else if (u.protocol === 'https:') u.protocol = 'wss:';
             if (u.protocol !== 'ws:' && u.protocol !== 'wss:') throw new global.DOMException("Failed to construct 'WebSocket': The URL's scheme must be either 'http', 'https', 'ws', or 'wss'. '" + u.protocol + "' is not allowed.", 'SyntaxError');
             if (u.hash) throw new global.DOMException("Failed to construct 'WebSocket': The URL contains a fragment identifier ('" + u.hash + "'). Fragment identifiers are not allowed in WebSocket URLs.", 'SyntaxError');
+            /* (upgrade-insecure-requests: a ws: URL made wss:, CSP UIR 'upgrade a request') */
+            if (u.protocol === 'ws:' && global.__cyberCsp && typeof global.__cyberCsp.uir === 'function' && global.__cyberCsp.uir()) {
+                var uu = new global.URL('wss:' + u.href.slice(3));
+                if (uu.port === '80') uu.port = '';
+                u = uu;
+            }
             /* (WebSocketInit: a dictionary of protocols and a target address space, else the protocols themselves) */
             var tas = null;
             if (protocols !== null && typeof protocols === 'object' && typeof protocols[Symbol.iterator] !== 'function') {
@@ -8261,7 +9900,8 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
                 var loc = global.location;
                 if (loc && Object.getOwnPropertyDescriptor(loc, 'ancestorOrigins')) {
                     var anc = [];
-                    try { for (var w = global; w.parent && w.parent !== w; w = w.parent) anc.push(w.parent.location.origin); } catch (e) { }
+                    if (typeof global.__cyberAncestorOrigins === 'function') { try { anc = global.__cyberAncestorOrigins(); } catch (e) { } }
+                    else try { for (var w = global; w.parent && w.parent !== w; w = w.parent) anc.push(w.parent.location.origin); } catch (e) { }
                     var ao = makeList(anc);
                     Object.defineProperty(loc, 'ancestorOrigins', { configurable: true, enumerable: true, get: function ancestorOrigins() { return ao; } });
                 }
@@ -8269,6 +9909,38 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
         }
     })();
 
+    /* ---- VTTRegion (WebVTT 7.2) ---- */
+    if (typeof global.VTTRegion !== 'function') (function () {
+        var RS = new WeakMap();
+        var st = function (o) { var v = RS.get(o); if (!v) throw new TypeError('Illegal invocation'); return v; };
+        var VTTRegion = function VTTRegion() {
+            if (!new.target) throw new TypeError("Failed to construct 'VTTRegion': Please use the 'new' operator");
+            var self = Object.create(new.target.prototype);
+            RS.set(self, { id: '', width: 100, lines: 3, regionAnchorX: 0, regionAnchorY: 100, viewportAnchorX: 0, viewportAnchorY: 100, scroll: '' });
+            return self;
+        };
+        Object.defineProperty(VTTRegion.prototype, Symbol.toStringTag, { value: 'VTTRegion', configurable: true });
+        var acc = function (k, set) {
+            var g = function () { return st(this)[k]; }, sf = function (v) { set(st(this), v); };
+            Object.defineProperty(g, 'name', { value: 'get ' + k });
+            Object.defineProperty(sf, 'name', { value: 'set ' + k });
+            Object.defineProperty(VTTRegion.prototype, k, { get: g, set: sf, enumerable: true, configurable: true });
+        };
+        var pct = function (k) {
+            acc(k, function (s, v) {
+                var n = Number(v);
+                if (!isFinite(n)) throw new TypeError("Failed to set the '" + k + "' property on 'VTTRegion': The provided double value is non-finite.");
+                if (n < 0 || n > 100) throw new global.DOMException("Failed to set the '" + k + "' property on 'VTTRegion': The value provided (" + n + ') is outside the range [0, 100].', 'IndexSizeError');
+                s[k] = n;
+            });
+        };
+        acc('id', function (s, v) { s.id = String(v); });
+        pct('width');
+        acc('lines', function (s, v) { s.lines = Number(v) >>> 0; });
+        pct('regionAnchorX'); pct('regionAnchorY'); pct('viewportAnchorX'); pct('viewportAnchorY');
+        acc('scroll', function (s, v) { v = String(v); if (v === '' || v === 'up') s.scroll = v; });
+        Object.defineProperty(global, 'VTTRegion', { value: VTTRegion, writable: true, configurable: true });
+    })();
     /* ---- VTTCue (WebVTT): a TextTrackCue with its settings and text ---- */
     (function () {
         var TTC = global.TextTrackCue;
@@ -8466,7 +10138,8 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
                         if (ans === XMLNS_NS) {
                             if (a.value === XML_NS || (a.prefix === null && ignoreDef) ||
                                 (a.prefix !== null && (!Object.prototype.hasOwnProperty.call(local, a.localName) || local[a.localName] !== a.value))) continue;
-                            cp = 'xmlns';
+                            /* (xmlns="..." itself: no prefix) */
+                            cp = a.prefix === null ? null : 'xmlns';
                         } else if (cp === null) {
                             cp = 'ns' + (ctr.i++);
                             addPrefix(mp, cp, ans);
@@ -9018,9 +10691,134 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
                     } catch (e) { return 'null'; }
                 },
                 set: function (v) { Object.defineProperty(global, 'origin', { value: v, writable: true, configurable: true, enumerable: true }); } });
+            /* (the getter kept: fetch and storage use the environment's origin, which a script's own "var origin" does not change) */
+            Object.defineProperty(global, '__cyberOriginGet', { configurable: true, value: Object.getOwnPropertyDescriptor(global, 'origin').get });
         }
     })();
 
+    /* ---- text fragments (URL Fragment Text Directives): the fragment directive (":~:") taken out of the document's URL,
+     * its text directives matched against the page's text and the first match scrolled into view ---- */
+    (function () {
+        var d = global.document;
+        if (!d || !win || !global.location || !global.history) return;
+        var FD = function FragmentDirective() { throw new TypeError('Illegal constructor'); };
+        Object.defineProperty(FD.prototype, Symbol.toStringTag, { value: 'FragmentDirective', configurable: true });
+        Object.defineProperty(global, 'FragmentDirective', { value: FD, writable: true, configurable: true });
+        var fdObj = Object.create(FD.prototype);
+        var DP = global.Document && global.Document.prototype;
+        if (DP && !('fragmentDirective' in DP)) {
+            var fdg = function () { if (!(this instanceof global.Document)) throw new TypeError('Illegal invocation'); return fdObj; };
+            Object.defineProperty(fdg, 'name', { value: 'get fragmentDirective' });
+            Object.defineProperty(DP, 'fragmentDirective', { get: fdg, enumerable: true, configurable: true });
+        }
+        var dec = function (s) { try { return decodeURIComponent(s); } catch (e) { return null; } };
+        var dirs = [], elementFrag = '';
+        var parse = function (directive) {
+        /* (each text=: [prefix-,]start[,end][,-suffix]; a malformed one ignored) */
+        directive.split('&').forEach(function (p) {
+            if (p.slice(0, 5) !== 'text=') return;
+            var parts = p.slice(5).split(',');
+            var prefix = null, suffix = null;
+            if (parts.length && /-$/.test(parts[0])) prefix = parts.shift().slice(0, -1);
+            if (parts.length && /^-/.test(parts[parts.length - 1])) suffix = parts.pop().slice(1);
+            if (parts.length < 1 || parts.length > 2 || !parts[0]) return;
+            if (parts.some(function (x) { return /^-|-$/.test(x); })) return;
+            var t = { prefix: prefix !== null ? dec(prefix) : null, start: dec(parts[0]), end: parts.length > 1 ? dec(parts[1]) : null, suffix: suffix !== null ? dec(suffix) : null };
+            if (t.start === null || (parts.length > 1 && t.end === null) || (prefix !== null && t.prefix === null) || (suffix !== null && t.suffix === null)) return;
+            if (t.end === '' || t.prefix === '' || t.suffix === '') return;
+            dirs.push(t);
+        });
+        };
+        var norm = function (s) { return String(s).replace(/\s+/g, ' ').toLowerCase(); };
+        var wordc = function (c) { return !!c && /[\p{L}\p{N}_]/u.test(c); };
+        /* (the page's visible text: each text node's, whitespace runs one space, a space between blocks) */
+        var build = function () {
+            var text = '', map = [];
+            var visible = function (n) {
+                for (var e = n.parentElement; e; e = e.parentElement) {
+                    var ln = e.localName;
+                    if (ln === 'script' || ln === 'style' || ln === 'noscript' || ln === 'template' || ln === 'title') return false;
+                    var cs;
+                    try { cs = global.getComputedStyle(e); } catch (x) { return false; }
+                    if (cs.display === 'none' || cs.visibility === 'hidden' || cs.contentVisibility === 'hidden') return false;
+                }
+                return true;
+            };
+            var last = null;
+            var w = d.createTreeWalker(d.body || d.documentElement, 4);
+            while (w.nextNode()) {
+                var t = w.currentNode;
+                if (!t.data || !visible(t)) continue;
+                var blk = null;
+                for (var e = t.parentElement; e; e = e.parentElement) { var cs2 = global.getComputedStyle(e); if (!/^inline/.test(cs2.display)) { blk = e; break; } }
+                if (last && blk !== last && text && text[text.length - 1] !== ' ') { text += ' '; map.push(null); }
+                last = blk;
+                for (var i = 0; i < t.data.length; i++) {
+                    var c = t.data[i];
+                    if (/\s/.test(c)) { if (!text || text[text.length - 1] === ' ') continue; c = ' '; }
+                    text += c.toLowerCase();
+                    map.push([t, i]);
+                }
+            }
+            return { text: text, map: map };
+        };
+        var findAt = function (hay, needle, from) {
+            for (var p = hay.indexOf(needle, from); p >= 0; p = hay.indexOf(needle, p + 1))
+                if (!wordc(hay[p - 1]) && !wordc(hay[p + needle.length])) return p;
+            return -1;
+        };
+        var run = function () {
+            /* (an HTML or plain text document's only) */
+            var ct_ = String(d.contentType || 'text/html');
+            if (!dirs.length || (ct_ !== 'text/html' && ct_ !== 'text/plain')) return false;
+            var b = build(), hay = b.text, done = false;
+            dirs.forEach(function (t) {
+                if (done) return;
+                var st = norm(t.start), en = t.end !== null ? norm(t.end) : null, pre = t.prefix !== null ? norm(t.prefix) : null, suf = t.suffix !== null ? norm(t.suffix) : null;
+                for (var p = findAt(hay, st, 0); p >= 0; p = findAt(hay, st, p + 1)) {
+                    if (pre !== null) {
+                        var before = hay.slice(0, p).replace(/ $/, '');
+                        if (before.slice(-pre.length) !== pre || wordc(before[before.length - pre.length - 1])) continue;
+                    }
+                    var stop = p + st.length;
+                    if (en !== null) { var q = findAt(hay, en, stop); if (q < 0) continue; stop = q + en.length; }
+                    if (suf !== null) {
+                        var after = hay.slice(stop).replace(/^ /, '');
+                        if (after.slice(0, suf.length) !== suf || wordc(after[suf.length])) continue;
+                    }
+                    var m = b.map[p] || b.map[p + 1];
+                    if (!m) continue;
+                    var el = m[0].parentElement;
+                    try { el.scrollIntoView({ block: 'center', inline: 'nearest' }); } catch (x) { }
+                    /* (the element it is in: the document's target, :target, HTML 7.4.6.3 for a text directive; by its id) */
+                    try { var tgt = el.closest('[id]'); if (tgt && tgt.id) { Object.defineProperty(global, '__cyberTextTargetId', { value: tgt.id, writable: true, configurable: true }); onWin('hashchange', function () { global.__cyberTextTargetId = ''; }); } } catch (x) { }
+                    done = true;
+                    break;
+                }
+            });
+            return done;
+        };
+        var ran = false;
+        var go = function () {
+            if (ran) return;
+            ran = true;
+            var href;
+            try { href = String(global.location.href); } catch (e) { return; }
+            var hi = href.indexOf('#');
+            if (hi < 0) return;
+            var frag = href.slice(hi + 1), di = frag.indexOf(':~:');
+            if (di < 0) return;
+            elementFrag = frag.slice(0, di);
+            /* (the URL without it) */
+            try { global.history.replaceState(global.history.state, '', href.slice(0, hi) + (elementFrag ? '#' + elementFrag : '')); } catch (e) { }
+            parse(frag.slice(di + 3));
+            if (!run() && elementFrag) {
+                var target = d.getElementById(dec(elementFrag) || elementFrag);
+                if (target) try { target.scrollIntoView(); } catch (x) { }
+            }
+        };
+        onWin('load', go, true);
+    })();
     /* ---- focusgroup (Open UI scoped focusgroup, tentative): arrow keys move focus among a group's items ---- */
     (function () {
         if (!global.document) return;
@@ -9770,7 +11568,8 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             var v = els.namedItem(k);
             return v === null ? undefined : v;
         };
-        var isForm = function (r) { return r && r.nodeType === 1 && r.localName === 'form' && r.namespaceURI === 'http://www.w3.org/1999/xhtml'; };
+        /* (a receiver that is no node, a subclass's prototype: not a form) */
+        var isForm = function (r) { try { return r && r.nodeType === 1 && r.localName === 'form' && r.namespaceURI === 'http://www.w3.org/1999/xhtml'; } catch (e) { return false; } };
         var px = new Proxy(HE.prototype, {
             get: function (t, k, r) {
                 if (typeof k === 'string' && !(k in t) && isForm(r)) { var v = named(r, k); if (v !== undefined) return v; }
@@ -10097,6 +11896,8 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             ga('labels', function (el) { if (!isFACE(el)) notFACE(); var d = el.ownerDocument, out = []; if (d) d.querySelectorAll('label').forEach(function (l) { if (l.htmlFor ? l.htmlFor === el.id : l.contains(el)) out.push(l); }); if (global.NodeList) Object.setPrototypeOf(out, global.NodeList.prototype); return out; });
             ga('states', function (el) { return this.__states || (this.__states = global.__cyberNewStateSet ? global.__cyberNewStateSet() : new Set()); });
             op('setFormValue', 1, function (el, v, state) { if (!isFACE(el)) notFACE(); this.__value = v; this.__state = state; });
+            /* (form_controls.js: a form-associated custom element's submission value) */
+            Object.defineProperty(global, '__cyberFaceValue', { configurable: true, value: function (el) { var i = el && el[ATT]; return i ? i.__value : undefined; } });
             op('setValidity', 0, function (el, flags, msg) { if (!isFACE(el)) notFACE(); var v = { valid: true }; if (flags) for (var k in flags) if (flags[k]) { v[k] = true; v.valid = false; } this.__validity = v; this.__vmsg = v.valid ? '' : String(msg === undefined ? '' : msg); });
             op('checkValidity', 0, function (el) { if (!isFACE(el)) notFACE(); var ok = !this.__validity || this.__validity.valid; if (!ok) el.dispatchEvent(new global.Event('invalid', { cancelable: true })); return ok; });
             op('reportValidity', 0, function (el) { return eip.checkValidity.call(this); });
@@ -10170,6 +11971,10 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
                 if (!owner) throw new TypeError('Illegal invocation');
                 if (arguments.length < 2) throw new TypeError("Failed to execute 'parseFromString' on 'DOMParser': 2 arguments required, but only " + arguments.length + ' present.');
                 var d = new NDP().parseFromString(str, type);
+                /* (an XML type's: a Document, not an XMLDocument, DOM Parsing "parseFromString" creates a document) */
+                if (d && typeof d === 'object' && global.XMLDocument && d instanceof global.XMLDocument && global.Document) {
+                    try { Object.setPrototypeOf(d, global.Document.prototype); } catch (e) { }
+                }
                 if (d && typeof d === 'object') {
                     var u = owner.URL;
                     try { Object.defineProperty(d, '__cyber_url', { value: u, configurable: true }); } catch (e) { }
@@ -10179,6 +11984,15 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             Object.defineProperty(DPW.prototype, Symbol.toStringTag, { value: 'DOMParser', configurable: true });
             Object.defineProperty(global, 'DOMParser', { value: DPW, writable: true, configurable: true, enumerable: false });
         }
+        /* (customElementRegistry, HTML's scoped registries in their global form: a document's is its window's registry, or null
+         * without one; a node's, its document's) */
+        (function () {
+            var regOfDoc = function (d) { var w = d && d.defaultView; return w && w.customElements ? w.customElements : null; };
+            var def = function (P, f) { if (!P || Object.getOwnPropertyDescriptor(P, 'customElementRegistry')) return; var g = function () { return f(this); }; Object.defineProperty(g, 'name', { value: 'get customElementRegistry' }); Object.defineProperty(P, 'customElementRegistry', { get: g, enumerable: true, configurable: true }); };
+            def(global.Document && global.Document.prototype, function (d) { return regOfDoc(d); });
+            def(global.Element && global.Element.prototype, function (e) { return regOfDoc(e.ownerDocument); });
+            def(global.ShadowRoot && global.ShadowRoot.prototype, function (r) { return regOfDoc(r.ownerDocument); });
+        })();
         /* (the registry's operations: on its prototype, the instance's own ones moved there) */
         var reg = global.customElements, CER = global.CustomElementRegistry;
         if (reg && typeof CER === 'function' && CER.prototype && Object.getPrototypeOf(reg) === CER.prototype) {
@@ -10226,7 +12040,8 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             };
             var isConstructor = function (f) {
                 if (typeof f !== 'function') return false;
-                try { Reflect.construct(String, [], f); return true; } catch (e) { return false; }
+                /* (without reading its prototype: a proxy's construct trap only asks whether it is a constructor) */
+                try { new (new Proxy(f, { construct: function () { return {}; } }))(); return true; } catch (e) { return false; }
             };
             var DOMEx = function (m, n) { return new global.DOMException(m, n); };
             var specDefine = function define(name, constructor, options) {
@@ -10277,7 +12092,9 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
                 st.defs.set(name, constructor);
                 st.ctors.set(constructor, name);
                 if (ext !== undefined && ext !== null) Object.defineProperty(constructor, '__cyber_ce_extends', { value: ext, configurable: true });
-                var r = nDefine.apply(this, arguments);
+                /* (a scoped registry: its own definitions only, the window's native registry not told) */
+                var r = this === reg ? nDefine.apply(this, arguments) : undefined;
+                if (fa && typeof global.__cyberFaceDefine === 'function') global.__cyberFaceDefine(name);
                 /* (a customized built-in's elements already there, is="name" on the local name it extends) */
                 if (ext !== undefined && ext !== null && global.document && typeof global.__cyber_enqueueUpgradeReaction === 'function') {
                     try {
@@ -10296,7 +12113,7 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
                 var st = regState(this);
                 name = String(name);
                 if (st.defs.has(name)) return st.defs.get(name);
-                var v = nGet ? nGet.call(this, name) : undefined;
+                var v = nGet && this === reg ? nGet.call(this, name) : undefined;
                 return typeof v === 'function' && Object.prototype.hasOwnProperty.call(v, '__cyber_ce_name') && v.__cyber_ce_name === name ? v : undefined;
             };
             var specGetName = function getName(constructor) {
@@ -10325,6 +12142,170 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
                 Object.defineProperty(CP, m[0], { value: m[1], writable: true, enumerable: true, configurable: true });
             });
             void nWhen;
+            /* ---- scoped custom element registries (HTML "custom element registry" of nodes): new CustomElementRegistry()
+             * one of a shadow root's, an element's or a document's; definitions looked up in the node's registry
+             * (misc_api.c js_cyber_upgrade_element asks __cyberScopedCE once a scoped registry exists) ---- */
+            (function () {
+                var SCOPED = new WeakSet(), EL_REG = new WeakMap(), ROOT_REG = new WeakMap(), ROOTS = new WeakMap();
+                var createReg = null;
+                var upgradeNow = function (el) {
+                    if (typeof global.__cyber_upgradeElement !== 'function') return;
+                    try { global.__cyber_upgradeElement(el); } catch (e) { if (global.reportError) global.reportError(e); }
+                };
+                var docReg = function (d) { var w = d && d.defaultView; return w && w.customElements ? w.customElements : null; };
+                /* (a node's registry: its own, else its root's (a shadow root's or a document's)) */
+                var regOf = function (n) {
+                    if (!n) return null;
+                    if (n.nodeType === 9) return ROOT_REG.has(n) ? ROOT_REG.get(n) : docReg(n);
+                    if (n.nodeType === 11) {
+                        if (ROOT_REG.has(n)) return ROOT_REG.get(n);
+                        return n.host ? docReg(n.ownerDocument) : null;
+                    }
+                    if (EL_REG.has(n)) return EL_REG.get(n);
+                    var r = n.getRootNode ? n.getRootNode() : null;
+                    if (r && r !== n && (r.nodeType === 11 || r.nodeType === 9)) return regOf(r);
+                    return docReg(n.ownerDocument);
+                };
+                var wrapped = false;
+                var wrapAll = function () {
+                    if (wrapped) return;
+                    wrapped = true;
+                    /* (createElement(name, { customElementRegistry }): the element of that registry, its definition there) */
+                    ['createElement', 'createElementNS'].forEach(function (k) {
+                        var DP = global.Document && global.Document.prototype, f = DP && DP[k];
+                        if (typeof f !== 'function') return;
+                        var w = { [k]: function () {
+                            var o = arguments[k === 'createElement' ? 1 : 2];
+                            var r = regArg(o, "Failed to execute '" + k + "' on 'Document': ");
+                            if (r === undefined) { var e0 = f.apply(this, arguments); if (e0 && e0.nodeType === 1 && !EL_REG.has(e0)) EL_REG.set(e0, docReg(this)); return e0; }
+                            if (r !== null && SCOPED.has(r)) install();
+                            var prev = createReg;
+                            createReg = r;
+                            var el;
+                            try { el = f.apply(this, arguments); } finally { createReg = prev; }
+                            if (el && el.nodeType === 1) {
+                                EL_REG.set(el, r);
+                                if (r) { track(r, el); if (r !== reg && regState(r).defs.has(el.localName) && !el.__CE_upgraded) upgradeNow(el); }
+                            }
+                            return el;
+                        } }[k];
+                        Object.defineProperty(w, 'length', { value: f.length });
+                        Object.defineProperty(DP, k, { value: w, writable: true, enumerable: true, configurable: true });
+                    });
+                    /* (attachShadow({ customElementRegistry }): the shadow root's) */
+                    var EP = global.Element && global.Element.prototype, nAttach = EP && EP.attachShadow;
+                    if (typeof nAttach === 'function') {
+                        var aw = { attachShadow: function (init) {
+                            var r = regArg(init, "Failed to execute 'attachShadow' on 'Element': ");
+                            var sr = nAttach.apply(this, arguments);
+                            if (r !== undefined && sr) {
+                                ROOT_REG.set(sr, r);
+                                if (r) { track(r, sr); if (SCOPED.has(r)) install(); }
+                            }
+                            return sr;
+                        } }.attachShadow;
+                        Object.defineProperty(aw, 'length', { value: 1 });
+                        Object.defineProperty(EP, 'attachShadow', { value: aw, writable: true, enumerable: true, configurable: true });
+                    }
+                };
+                var install = function () {
+                    wrapAll();
+                    if (Object.getOwnPropertyDescriptor(global, '__cyberScopedCE')) return;
+                    Object.defineProperty(global, '__cyberScopedCE', { configurable: true, value: function (el) {
+                        var r = createReg !== null && !EL_REG.has(el) ? createReg : regOf(el);
+                        if (r === reg) return undefined;
+                        if (!r) return null;
+                        var d = regState(r).defs.get(el.localName);
+                        return d || null;
+                    } });
+                };
+                var NCER = function CustomElementRegistry() {
+                    if (!new.target) throw new TypeError("Failed to construct 'CustomElementRegistry': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
+                    var o = Object.create(new.target.prototype);
+                    SCOPED.add(o);
+                    install();
+                    return o;
+                };
+                NCER.prototype = CP;
+                Object.defineProperty(CP, 'constructor', { value: NCER, writable: true, configurable: true });
+                Object.defineProperty(global, 'CustomElementRegistry', { value: NCER, writable: true, configurable: true });
+                var track = function (r, root) { var s = ROOTS.get(r); if (!s) { s = new Set(); ROOTS.set(r, s); } s.add(root); };
+                /* (a scoped registry's candidates for a name: in the roots and elements that use it) */
+                var candidates = function (r, name) {
+                    var out = [];
+                    var s = ROOTS.get(r);
+                    if (s) s.forEach(function (root) {
+                        try { Array.prototype.forEach.call(root.querySelectorAll(name), function (el) { if (regOf(el) === r) out.push(el); }); } catch (e) { }
+                        if (root.nodeType === 1 && root.localName === name) out.push(root);
+                    });
+                    return out;
+                };
+                var origDefine = CP.define;
+                var sd = function define(name, constructor, options) {
+                    if (this === reg || !SCOPED.has(this)) return origDefine.apply(this, arguments);
+                    var st = regState(this);
+                    var had = st.defs.get(String(name));
+                    var r = origDefine.apply(this, arguments);
+                    if (had === undefined && st.defs.has(String(name))) {
+                        var self = this;
+                        candidates(this, String(name)).forEach(function (el) { if (!el.__CE_upgraded) upgradeNow(el); });
+                        void self;
+                    }
+                    return r;
+                };
+                Object.defineProperty(sd, 'length', { value: 2 });
+                Object.defineProperty(CP, 'define', { value: sd, writable: true, enumerable: true, configurable: true });
+                var origUpgrade = CP.upgrade;
+                var su = function upgrade(root) {
+                    if (this === reg || !SCOPED.has(this)) return origUpgrade ? origUpgrade.apply(this, arguments) : undefined;
+                    if (arguments.length < 1) throw new TypeError("Failed to execute 'upgrade' on 'CustomElementRegistry': 1 argument required, but only 0 present.");
+                    var self = this, list = [];
+                    var walk = function (n) {
+                        if (n.nodeType === 1) list.push(n);
+                        for (var c = n.firstChild; c; c = c.nextSibling) walk(c);
+                        if (n.nodeType === 1 && n.shadowRoot) walk(n.shadowRoot);
+                    };
+                    walk(root);
+                    list.forEach(function (el) { if (regOf(el) === self && regState(self).defs.has(el.localName) && !el.__CE_upgraded) upgradeNow(el); });
+                };
+                Object.defineProperty(su, 'length', { value: 1 });
+                Object.defineProperty(CP, 'upgrade', { value: su, writable: true, enumerable: true, configurable: true });
+                /* (initialize(root): the document or shadow root, and the elements under it, of null registry: this one's) */
+                var si = function initialize(root) {
+                    if (!(this instanceof NCER)) throw new TypeError("Failed to execute 'initialize' on 'CustomElementRegistry': Illegal invocation");
+                    if (arguments.length < 1 || root === null || typeof root !== 'object' || typeof root.nodeType !== 'number')
+                        throw new TypeError("Failed to execute 'initialize' on 'CustomElementRegistry': parameter 1 is not of type 'Node'.");
+                    var self = this;
+                    if ((root.nodeType === 9 || root.nodeType === 11) && regOf(root) === null) { ROOT_REG.set(root, self); track(self, root); }
+                    var list = [];
+                    var walk = function (n) {
+                        if (n.nodeType === 1 && regOf(n) === null) { EL_REG.set(n, self); list.push(n); }
+                        for (var c = n.firstChild; c; c = c.nextSibling) walk(c);
+                    };
+                    walk(root);
+                    if (root.nodeType === 1) track(self, root);
+                    if (SCOPED.has(self)) install();
+                    list.forEach(function (el) { if (regState(self).defs.has(el.localName) && !el.__CE_upgraded) upgradeNow(el); });
+                };
+                Object.defineProperty(si, 'length', { value: 1 });
+                Object.defineProperty(CP, 'initialize', { value: si, writable: true, enumerable: true, configurable: true });
+                /* (the customElementRegistry getters: the node's) */
+                [global.Document, global.Element, global.ShadowRoot].forEach(function (C) {
+                    if (!C || !C.prototype) return;
+                    var g = function () { return regOf(this); };
+                    Object.defineProperty(g, 'name', { value: 'get customElementRegistry' });
+                    Object.defineProperty(C.prototype, 'customElementRegistry', { get: g, enumerable: true, configurable: true });
+                });
+                var regArg = function (o, what) {
+                    if (!o || typeof o !== 'object' || !('customElementRegistry' in o)) return undefined;
+                    var r = o.customElementRegistry;
+                    if (r === undefined) return undefined;
+                    if (r !== null && !(r instanceof NCER)) throw new TypeError(what + "Failed to read the 'customElementRegistry' property: The provided value is not of type 'CustomElementRegistry'.");
+                    return r;
+                };
+                /* (a declarative shadow root with shadowrootcustomelementregistry: null till initialize) */
+                Object.defineProperty(global, '__cyberShadowRegistryNull', { configurable: true, value: function (sr) { ROOT_REG.set(sr, null); install(); } });
+            })();
         }
     })();
 
@@ -10487,7 +12468,9 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
         var ACT = Symbol('cwActive');
         var CWC = function CloseWatcher(options) {
             if (!new.target) throw new TypeError("Failed to construct 'CloseWatcher': Please use the 'new' operator");
-            var w = Reflect.construct(ET, [], new.target);
+            /* (the native EventTarget ignores new.target: the object given the subclass's prototype) */
+            var w = new global.EventTarget();
+            Object.setPrototypeOf(w, new.target.prototype);
             var doc = global.document;
             if (!doc || !doc.defaultView) throw new global.DOMException('The document is not fully active.', 'InvalidStateError');
             Object.defineProperty(w, ACT, { value: { on: true, running: false }, writable: true });
@@ -10507,15 +12490,22 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
         Object.setPrototypeOf(CWC, ET);
         var st = function (o) { if (!(o instanceof CWC) || !o[ACT]) throw new TypeError('Illegal invocation'); return o[ACT]; };
         var m = function (k, f) { Object.defineProperty(CWC.prototype, k, { value: f, writable: true, enumerable: true, configurable: true }); };
-        m('requestClose', function requestClose() {
-            var s = st(this);
-            if (!s.on || s.running) return;
+        /* (HTML "request to close": cancel, cancelable when it may prevent the close (with history-action activation,
+         * for Escape's); prevented, false and that activation used up; else closed, true) */
+        var request = function (w, requireHA) {
+            var s = st(w);
+            if (!s.on || s.running) return true;
+            var canPrevent = typeof global.__cyberCloseWatchCanPrevent === 'function' ? global.__cyberCloseWatchCanPrevent(requireHA) : !requireHA;
             s.running = true;
-            var go = this.dispatchEvent(new global.Event('cancel', { cancelable: false }));
+            var go = w.dispatchEvent(new global.Event('cancel', { cancelable: canPrevent }));
             s.running = false;
-            if (!go || !s.on) return;
-            this.close();
-        });
+            if (!go) { if (typeof global.__cyberCloseWatchConsume === 'function') global.__cyberCloseWatchConsume(); return false; }
+            if (!s.on) return true;
+            w.close();
+            return true;
+        };
+        m('requestClose', function requestClose() { request(this, false); });
+        Object.defineProperty(CWC.prototype, '__cyberRequest', { value: function (requireHA) { return request(this, !!requireHA); }, configurable: true });
         m('close', function close() {
             var s = st(this);
             if (!s.on) return;

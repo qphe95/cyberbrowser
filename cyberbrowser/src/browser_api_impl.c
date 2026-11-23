@@ -179,7 +179,7 @@ static GCValue js_html_script_element_supports(JSContextHandle ctx, GCValue this
     const char *type = JS_ToCString(ctx, argv[0]);
     bool supported = false;
     if (type) {
-        supported = (strcmp(type, "classic") == 0);
+        supported = !strcmp(type, "classic") || !strcmp(type, "module") || !strcmp(type, "importmap") || !strcmp(type, "speculationrules");
         JS_FreeCString(ctx, type);
     }
     return JS_NewBool(ctx, supported);
@@ -1650,7 +1650,7 @@ void init_browser_api_impl(JSContextHandle ctx, GCValue global) {
     JS_SetPropertyStr(ctx, window, "SVGAElement", svg_a_ctor);
     
     // HTMLTemplateElement constructor (needed by ShadyDOM polyfill)
-    GCValue template_ctor = JS_NewCFunction2(ctx, js_dummy_function, "HTMLTemplateElement", 0, JS_CFUNC_constructor, 0);
+    GCValue template_ctor = JS_NewCFunction2(ctx, js_html_element_constructor, "HTMLTemplateElement", 0, JS_CFUNC_constructor_or_func, 0);
     GCValue template_proto = JS_NewObject(ctx);
     JS_SetPrototype(ctx, template_proto, html_element_proto);
     JS_SetPropertyStr(ctx, template_proto, "constructor", template_ctor);
@@ -1658,7 +1658,7 @@ void init_browser_api_impl(JSContextHandle ctx, GCValue global) {
     JS_SetPropertyStr(ctx, global, "HTMLTemplateElement", template_ctor);
     
     // HTMLSlotElement constructor (needed by ShadyDOM polyfill)
-    GCValue slot_ctor = JS_NewCFunction2(ctx, js_dummy_function, "HTMLSlotElement", 0, JS_CFUNC_constructor, 0);
+    GCValue slot_ctor = JS_NewCFunction2(ctx, js_html_element_constructor, "HTMLSlotElement", 0, JS_CFUNC_constructor_or_func, 0);
     GCValue slot_proto = JS_NewObject(ctx);
     JS_SetPrototype(ctx, slot_proto, html_element_proto);
     JS_SetPropertyStr(ctx, slot_proto, "constructor", slot_ctor);
@@ -2266,11 +2266,8 @@ void init_browser_api_impl(JSContextHandle ctx, GCValue global) {
     /* Fullscreen API stubs: the player feature-detects document.fullscreenEnabled
      * (and vendor variants) and shows a "browser doesn't support full screen"
      * warning when missing.  Report support; the calls are no-ops. */
-    DEF_PROP_BOOL(ctx, document, "fullscreenEnabled", 1);
+    /* (the standard API: Document.prototype's, platform_api.js) */
     DEF_PROP_BOOL(ctx, document, "webkitFullscreenEnabled", 1);
-    JS_SetPropertyStr(ctx, document, "fullscreenElement", JS_NULL);
-    JS_SetPropertyStr(ctx, document, "exitFullscreen",
-        JS_NewCFunction(ctx, js_dummy_function, "exitFullscreen", 0));
     JS_SetPropertyStr(ctx, document, "webkitExitFullscreen",
         JS_NewCFunction(ctx, js_dummy_function, "webkitExitFullscreen", 0));
     DEF_FUNC(ctx, document, "createElement", js_document_create_element, 1);
@@ -3998,10 +3995,8 @@ void init_browser_api_impl(JSContextHandle ctx, GCValue global) {
     JS_SetPropertyStr(ctx, window, "ReadableStream", readable_stream_ctor);
     
     // PressureObserver
-    GCValue pressure_observer_ctor = JS_NewCFunction2(ctx, js_pressure_observer_constructor, "PressureObserver",
-        0, JS_CFUNC_constructor, 0);
-    JS_SetPropertyStr(ctx, global, "PressureObserver", pressure_observer_ctor);
-    JS_SetPropertyStr(ctx, window, "PressureObserver", pressure_observer_ctor);
+    /* (PressureObserver: the IDL bundle's, idl_apis2_impl.js; a stub here would keep a worker's from being defined) */
+    (void)js_pressure_observer_constructor;
     
     // Profiler
     GCValue profiler_ctor = JS_NewCFunction2(ctx, js_profiler_constructor, "Profiler",

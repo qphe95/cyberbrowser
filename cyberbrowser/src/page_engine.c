@@ -276,6 +276,13 @@ static bool module_blob_fetch(JSContextHandle ctx, const char *url, HttpBuffer *
     return true;
 }
 
+/* (a module's fetch: a module worker's credentials mode decides its cookies, worker_api.c) */
+extern bool worker_module_nocred(JSContextHandle ctx, const char *url);
+static bool module_get(JSContextHandle ctx, const char *url, HttpBuffer *buf, char *err, size_t errlen) {
+    if (worker_module_nocred(ctx, url)) { const char *hs[1] = { "Cookie:" }; return http_get_to_memory_with_headers(url, hs, 1, buf, err, errlen); }
+    return http_get_to_memory(url, buf, err, errlen);
+}
+
 /* JSModuleLoaderFunc2: a JSON, CSS or text module (import ... with { type }) made a module whose
  * default export is the parsed value, a constructed style sheet or the text; the rest as before. */
 static JSModuleDefHandle cyber_module_loader2(JSContextHandle ctx, const char *module_name, const char *attrs, void *opaque)
@@ -315,7 +322,7 @@ static JSModuleDefHandle cyber_module_loader2(JSContextHandle ctx, const char *m
             JS_ThrowTypeError(ctx, "could not fetch module '%s'", url);
             return (JSModuleDefHandle)(GC_HANDLE_NULL);
         }
-    } else if (!blob_ && (!http_get_to_memory(url, &buffer, err, sizeof(err)) || !buffer.data)) {
+    } else if (!blob_ && (!module_get(ctx, url, &buffer, err, sizeof(err)) || !buffer.data)) {
         if (buffer.data) free(buffer.data);
         JS_ThrowTypeError(ctx, "could not fetch module '%s'", url);
         return (JSModuleDefHandle)(GC_HANDLE_NULL);
@@ -383,7 +390,7 @@ static JSModuleDefHandle cyber_module_loader(JSContextHandle ctx, const char *mo
     }
     if (!blob_) http_note_url_destination(url, "script:cors");
     bool ok = blob_ || (csp == 2 ? dom_csp_fetch(ctx, "script", JS_NULL, 0, url, &buffer, err, sizeof err)
-                                 : http_get_to_memory(url, &buffer, err, sizeof(err)));
+                                 : module_get(ctx, url, &buffer, err, sizeof(err)));
     /* (an empty module is one) */
     if (ok && !buffer.data) { buffer.data = (char *)calloc(1, 1); buffer.size = 0; }
     if (!ok || !buffer.data) {
@@ -1983,6 +1990,8 @@ bool page_engine_reset(void) {
     frame_api_reset();
     media_api_reset();
     anim_api_reset();
+    { extern void http_preloads_reset(void); http_preloads_reset(); }
+    { extern long g_rt_realm_floor; g_rt_realm_floor = -1; }   /* (a page's preloads are its own) */
     layout_scroll_reset();
     {
         extern void computed_style_reset(void);
@@ -2051,6 +2060,8 @@ void page_set_viewport(int width, int height) {
     JS_SetPropertyStr(g_ctx, win, "outerWidth", JS_NewInt32(g_ctx, width));
     JS_SetPropertyStr(g_ctx, win, "outerHeight", JS_NewInt32(g_ctx, height));
     dom_request_relayout();
+    /* (the images whose srcset or <picture> pick may differ now: looked at after the next layout) */
+    { extern void image_api_env_changed(void); image_api_env_changed(); }
     if (g_css_print.on) return;   /* (printing: the page box, no resize of the window) */
     static const char fire[] = "window.dispatchEvent(new Event('resize'))";
     GCValue r = JS_Eval(g_ctx, fire, sizeof(fire) - 1, "<resize>", JS_EVAL_TYPE_GLOBAL);
@@ -2172,6 +2183,7 @@ void page_turn(bool run_timers, bool wait, int width, int height, PageTurn *out)
             page_frame_build(&g_frame, g_doc, g_loop_images, width, height);
             out->new_frame = g_frame.valid;
             page_scroll_clamp();
+            { extern void image_api_env_scan(JSContextHandle ctx); image_api_env_scan(g_ctx); }
             /* (their events want a turn) */
             if (anim_cancels_due()) timer_anim_wake(g_ctx);
         } else {

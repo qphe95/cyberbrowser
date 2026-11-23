@@ -8970,15 +8970,83 @@ function cyTargetRanges(host, inputType) {
     if (!sel || !sel.rangeCount) return null;
     var r = sel.getRangeAt(0);
     if (!r.collapsed) {
-        /* (a range's element boundaries: at the text they're next to, as browsers report them) */
+        /* (a range's element boundaries: into the editable content they're next to, as browsers report them: the start
+         * at its first text (or into a childless element: (<br>, 0)), the end after its last text (or after a childless
+         * element); a non-editable child stops them) */
         var sc = r.startContainer, so = r.startOffset, ec = r.endContainer, eo = r.endOffset;
-        if (sc.nodeType != Node.TEXT_NODE) { var st = sc.childNodes[so]; if (st && st.nodeType == Node.TEXT_NODE) { sc = st; so = 0; } }
-        if (ec.nodeType != Node.TEXT_NODE) { var et = ec.childNodes[eo - 1]; if (et && et.nodeType == Node.TEXT_NODE) { ec = et; eo = et.length; } }
+        /* (whole list items with more of the list after them, or a whole list with nothing in it but empty items: what goes
+         * is those elements, the range as it is; all of it editable) */
+        if (sc == ec && sc.nodeType == Node.ELEMENT_NODE && eo > so) {
+            var allEd = function (n) { if (n.nodeType == Node.ELEMENT_NODE && n.getAttribute('contenteditable') == 'false') return false; for (var c0 = n.firstChild; c0; c0 = c0.nextSibling) if (!allEd(c0)) return false; return true; };
+            var kept = false, other_ = false;
+            for (var wi = so; wi < eo; wi++) {
+                var wn = sc.childNodes[wi];
+                if (wn.nodeType == Node.TEXT_NODE && /^[ \t\n\r]*$/.test(wn.data)) continue;
+                if (wn.nodeType != Node.ELEMENT_NODE || !allEd(wn)) { other_ = true; break; }
+                if (/^(LI|DT|DD)$/.test(wn.nodeName) && eo < sc.childNodes.length) kept = true;
+                else if (/^(UL|OL|DL)$/.test(wn.nodeName) && !/[^ \t\n\r]/.test(wn.textContent)) kept = true;
+                else { other_ = true; break; }
+            }
+            if (kept && !other_) return [cyStatic(sc, so, ec, eo)];
+        }
+        /* (from the end of a list item to inside an item of the next list: the sole item of its list from its start,
+         * else up to the start of the item the end is in) */
+        if (sc.nodeType == Node.TEXT_NODE && so == sc.length && ec.nodeType == Node.TEXT_NODE && ec != sc) {
+            var itemOf = function (n) { for (var a1 = n.parentNode; a1 && a1 != host; a1 = a1.parentNode) if (a1.nodeType == Node.ELEMENT_NODE && /^(LI|DT|DD)$/.test(a1.nodeName)) return a1; return null; };
+            var si = itemOf(sc), ei = itemOf(ec);
+            if (si && ei && si.parentNode != ei.parentNode && si.parentNode && ei.parentNode && si.parentNode.nextElementSibling == ei.parentNode &&
+                si.lastChild == sc && ei.parentNode.children.length == 1 && ei.firstChild == ec) {
+                var sole = si.parentNode.children.length == 1;
+                if (sole) return [cyStatic(sc, 0, ec, eo)];
+                return [cyStatic(sc, so, ei, 0)];
+            }
+        }
+        /* (not into a table's parts; a childless element entered only once inside another) */
+        var cyInto = function (n) { return n.nodeType == Node.ELEMENT_NODE && isEditable(n) && !/^(TABLE|TBODY|THEAD|TFOOT|TR|TD|TH|CAPTION)$/.test(n.nodeName); };
+        for (var depth = 0; sc.nodeType != Node.TEXT_NODE; depth++) {
+            var st = sc.childNodes[so];
+            if (!st) break;
+            if (st.nodeType == Node.TEXT_NODE) { sc = st; so = 0; break; }
+            if (!cyInto(st)) break;
+            if (!st.firstChild) { if (depth > 0) { sc = st; so = 0; } break; }
+            sc = st; so = 0;
+        }
+        while (ec.nodeType != Node.TEXT_NODE) {
+            var et = ec.childNodes[eo - 1];
+            if (!et) break;
+            if (et.nodeType == Node.TEXT_NODE) { ec = et; eo = et.length; break; }
+            if (!cyInto(et) || !et.lastChild) break;
+            ec = et; eo = et.childNodes.length;
+        }
+        /* (an end at the start of a list item: at its first text's start) */
+        /* (only when the start is in no list the end's item is in) */
+        if (ec.nodeType == Node.ELEMENT_NODE && eo == 0 && /^(LI|DT|DD)$/.test(ec.nodeName) && ec.firstChild && ec.firstChild.nodeType == Node.TEXT_NODE) {
+            var shared = false;
+            for (var la = ec.parentNode; la && la != host && !shared; la = la.parentNode)
+                if (/^(UL|OL|DL)$/.test(la.nodeName) && la.contains(sc)) shared = true;
+            /* (and the start's list is itself in a list) */
+            var depthL = 0;
+            for (var lb = sc.parentNode; lb && lb != host; lb = lb.parentNode) if (/^(UL|OL|DL)$/.test(lb.nodeName)) depthL++;
+            if (!shared && depthL >= 2) { ec = ec.firstChild; eo = 0; }
+        }
         return [cyStatic(sc, so, ec, eo)];
     }
     if (!/^delete(Content(Backward|Forward)|WordBackward|WordForward)$/.test(inputType))
         return [cyStatic(r.startContainer, r.startOffset, r.endContainer, r.endOffset)];
     var back = /Backward$/.test(inputType), c = r.startContainer, o = r.startOffset;
+    /* (in an empty list item, the only item of its list: the whole list goes, the range around it in its parent) */
+    {
+        var li0 = null;
+        for (var a0 = c; a0 && a0 != host; a0 = a0.parentNode) if (a0.nodeType == Node.ELEMENT_NODE && /^(LI|DT|DD)$/.test(a0.nodeName)) { li0 = a0; break; }
+        if (li0 && !/[^ \t\n\r]/.test(li0.textContent) && !li0.querySelector('img,input,hr,table,iframe,video,audio,canvas,svg')) {
+            var L0 = li0.parentNode, items0 = 0;
+            for (var s0 = L0 && L0.firstChild; s0; s0 = s0.nextSibling) if (s0.nodeType == Node.ELEMENT_NODE || (s0.nodeType == Node.TEXT_NODE && /[^ \t\n\r]/.test(s0.data))) items0++;
+            if (L0 && L0 != host && /^(UL|OL|DL)$/.test(L0.nodeName) && items0 == 1 && L0.parentNode && (L0.parentNode == host || isEditable(L0.parentNode))) {
+                var P0 = L0.parentNode, i0 = Array.prototype.indexOf.call(P0.childNodes, L0);
+                return [cyStatic(P0, i0, P0, i0 + 1)];
+            }
+        }
+    }
     if (c.nodeType != Node.TEXT_NODE) {
         var t = cyLeafText(c, o, back);
         if (t) { c = t; o = back ? t.length : 0; }
@@ -9018,6 +9086,16 @@ function cyTargetRanges(host, inputType) {
         var sameBlock = cyBlockOf(other, host) == cyBlockOf(c, host);
         if (back) {
             if (sameBlock) { var w1 = whole(other, c, o); if (w1) return [w1]; }
+            /* (joining a list item to the one before: from the end of that one's content, before its trailing <br>s) */
+            if (!sameBlock && o == 0) {
+                var pb = cyBlockOf(other, host), cb = cyBlockOf(c, host);
+                if (pb && cb && /^(LI|DT|DD)$/.test(pb.nodeName) && /^(LI|DT|DD)$/.test(cb.nodeName) && pb.parentNode == cb.parentNode &&
+                    ((pb.lastChild && pb.lastChild.nodeName == 'BR') || cb.querySelector('br'))) {
+                    var k0 = pb.childNodes.length;
+                    while (k0 > 0 && pb.childNodes[k0 - 1].nodeName == 'BR') k0--;
+                    return [cyStatic(pb, k0, c, o)];
+                }
+            }
             if (!sameBlock) { if (o == 0 && !lead(c, c.length)) { var fv = c.data.search(/[^ \t\n\r]/); if (fv > 0 && lead(c, fv)) o = fv; } var ot = other.data.replace(/[ \t\n\r]+$/, '').length; return [cyStatic(other, ot < other.length ? ot : other.length, c, o)]; }
             return [cyStatic(other, other.length - 1, other, other.length)];
         }

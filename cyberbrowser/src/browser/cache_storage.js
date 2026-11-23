@@ -35,7 +35,7 @@ function methods(proto, list, brand, iname) {
 }
 
 /* ---- the origin's caches: { names: [..], map: { name: { entries: [{ req, res }] } } } ---- */
-function origin() { try { return String(global.origin); } catch (e) { return 'null'; } }
+function origin() { try { return String((global.__cyberOriginGet ? global.__cyberOriginGet() : global.location.origin)); } catch (e) { return 'null'; } }
 function store() {
     var sh = global.__cyberShared || (global.__cyberCacheLocal || (global.__cyberCacheLocal = {}));
     var all = sh.cacheStorage || (sh.cacheStorage = {});
@@ -120,6 +120,7 @@ function putItems(data, items) {
 }
 methods(Cache.prototype, {
     match: [function (request, o) {
+        if (arguments.length < 1) throw TE("Failed to execute 'match' on 'Cache': 1 argument required, but only 0 present.");
         return matchAll(cacheData(this), request, o).then(function (l) { return l.length ? l[0] : undefined; });
     }, 1],
     matchAll: [function (request, o) { return matchAll(cacheData(this), request, o); }, 0],
@@ -226,14 +227,21 @@ methods(CacheStorage.prototype, {
         s.names = s.names.filter(function (x) { return x !== n; });
         return P.resolve(true);
     }, 1],
-    keys: [function () { return P.resolve(store().names.slice()); }, 0]
+    /* (a storage bucket's caches are its own: storage_buckets.js asks with Symbol.for('cyber.bucketKeys')) */
+    keys: [function () { var l = store().names.slice(); return P.resolve(arguments[0] === Symbol.for('cyber.bucketKeys') ? l : l.filter(function (n) { return n.indexOf('__cyber_bucket_') !== 0; })); }, 0]
 }, function (c) { return CS.has(c); }, 'CacheStorage');
 iface('CacheStorage', CacheStorage);
 
 var caches = Object.create(CacheStorage.prototype);
 CS.add(caches);
-var get = function () { return caches; };
+var get = function () { if (this !== global && this !== undefined && this !== null) throw TE('Illegal invocation'); return caches; };
 Object.defineProperty(get, 'name', { value: 'get caches' });
-Object.defineProperty(global, 'caches', { get: get, enumerable: true, configurable: true });
+/* (a worker's: WorkerGlobalScope's prototype's attribute, the WindowOrWorkerGlobalScope mixin's) */
+var WGS = typeof global.WorkerGlobalScope === 'function' && global instanceof global.WorkerGlobalScope ? global.WorkerGlobalScope.prototype : null;
+if (WGS) {
+    get = function () { if (this !== undefined && this !== null && !(this instanceof global.WorkerGlobalScope)) throw TE('Illegal invocation'); return caches; };
+    Object.defineProperty(get, 'name', { value: 'get caches' });
+    Object.defineProperty(WGS, 'caches', { get: get, enumerable: true, configurable: true });
+} else Object.defineProperty(global, 'caches', { get: get, enumerable: true, configurable: true });
 if (global.__cyberSecureOnly) global.__cyberSecureOnly.push('Cache', 'CacheStorage', 'caches');
 })(typeof globalThis !== 'undefined' ? globalThis : this, typeof window !== 'undefined' ? window : undefined);

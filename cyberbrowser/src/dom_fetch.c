@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <ctype.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <time.h>
@@ -218,6 +219,84 @@ bool dom_fetch_script(const char *url, HttpBuffer *out, char *err, size_t err_le
     return ok;
 }
 
+/* ---- Subresource Integrity (SRI 3.3.5 "Does response match metadataList?") ---- */
+int mbedtls_sha256(const unsigned char *input, size_t ilen, unsigned char *output, int is224);
+int mbedtls_sha512(const unsigned char *input, size_t ilen, unsigned char *output, int is384);
+static void sri_b64(const unsigned char *in, size_t n, char *out) {
+    static const char T[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t k = 0;
+    for (size_t i = 0; i < n; i += 3) {
+        unsigned v = (unsigned)in[i] << 16 | (i + 1 < n ? (unsigned)in[i + 1] << 8 : 0) | (i + 2 < n ? in[i + 2] : 0);
+        out[k++] = T[v >> 18 & 63];
+        out[k++] = T[v >> 12 & 63];
+        out[k++] = i + 1 < n ? T[v >> 6 & 63] : '=';
+        out[k++] = i + 2 < n ? T[v & 63] : '=';
+    }
+    out[k] = 0;
+}
+static bool sri_ws(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f'; }
+bool dom_sri_match(const char *meta, const void *data, size_t n) {
+    if (!meta) return true;
+    /* (the tokens: alg-digest[?options]; the strongest algorithm among the valid ones decides) */
+    int best = 0;
+    char tok[256];
+    for (int pass = 0; pass < 2; pass++) {
+        const char *p = meta;
+        bool any = false;
+        while (*p) {
+            while (sri_ws(*p)) p++;
+            if (!*p) break;
+            size_t l = 0;
+            while (p[l] && !sri_ws(p[l])) l++;
+            if (l >= sizeof tok) { p += l; continue; }
+            memcpy(tok, p, l);
+            tok[l] = 0;
+            p += l;
+            char *q = strchr(tok, '?');
+            if (q) *q = 0;
+            int alg = !strncasecmp(tok, "sha256-", 7) ? 1 : !strncasecmp(tok, "sha384-", 7) ? 2 : !strncasecmp(tok, "sha512-", 7) ? 3 : 0;
+            if (!alg) continue;
+            /* (a digest that is not base64 or base64url, or none: the token is ignored) */
+            {
+                const char *c = tok + 7;
+                if (!*c) continue;
+                while (*c && (isalnum((unsigned char)*c) || *c == '+' || *c == '/' || *c == '-' || *c == '_')) c++;
+                while (*c == '=') c++;
+                if (*c) continue;
+            }
+            if (pass == 0) { if (alg > best) best = alg; continue; }
+            if (alg != best) continue;
+            any = true;
+            unsigned char h[64];
+            size_t hl = alg == 1 ? 32 : alg == 2 ? 48 : 64;
+            if (alg == 1) mbedtls_sha256((const unsigned char *)data, n, h, 0);
+            else mbedtls_sha512((const unsigned char *)data, n, h, alg == 2);
+            char enc[100];
+            sri_b64(h, hl, enc);
+            /* (the digest as given: base64 or base64url, padding optional) */
+            char want[128];
+            snprintf(want, sizeof want, "%s", tok + 7);
+            for (char *c = want; *c; c++) { if (*c == '-') *c = '+'; else if (*c == '_') *c = '/'; }
+            size_t wl = strlen(want), el = strlen(enc);
+            while (el && enc[el - 1] == '=') el--;
+            while (wl && want[wl - 1] == '=') wl--;
+            if (wl == el && !strncmp(want, enc, el)) return true;
+        }
+        if (pass == 1) return !any;
+        if (!best) return true;
+    }
+    return true;
+}
+/* (url's prefetched response matches meta: without taking it) */
+bool dom_fetch_sri_ok(const char *url, const char *meta) {
+    if (!url || !meta || !meta[0]) return true;
+    pthread_mutex_lock(&g_mu);
+    FetchEntry *e = find_entry(url);
+    bool ok = e && e->state == 2 ? (e->ok && dom_sri_match(meta, e->buf.data ? e->buf.data : "", e->buf.size)) : true;
+    pthread_mutex_unlock(&g_mu);
+    return ok;
+}
+
 bool dom_fetch_ready(const char *url) {
     if (!url) return false;
     pthread_mutex_lock(&g_mu);
@@ -235,6 +314,43 @@ int dom_fetch_outcome(const char *url) {
     int r = !e ? -1 : e->state < 2 ? 0 : e->ok ? 1 : 2;
     pthread_mutex_unlock(&g_mu);
     return r;
+}
+
+/* (a finished fetch that failed with an HTTP status: a response all the same, not a network error) */
+bool dom_fetch_http_error(const char *url) {
+    if (!url) return false;
+    pthread_mutex_lock(&g_mu);
+    FetchEntry *e = find_entry(url);
+    bool r = e && e->state >= 2 && !e->ok && !strncmp(e->err, "HTTP error", 10);
+    pthread_mutex_unlock(&g_mu);
+    return r;
+}
+
+/* (a finished fetch's response header, its first value; false without one) */
+bool dom_fetch_response_header(const char *url, const char *name, char *out, size_t cap) {
+    if (!url || !name || !cap) return false;
+    out[0] = 0;
+    bool found = false;
+    size_t nl = strlen(name);
+    pthread_mutex_lock(&g_mu);
+    FetchEntry *e = find_entry(url);
+    const char *h = e && e->state >= 2 ? e->buf.headers : NULL;
+    size_t hn = h ? e->buf.headers_size : 0;
+    for (size_t i = 0; h && i < hn && !found;) {
+        size_t j = i;
+        while (j < hn && h[j] != '\n') j++;
+        if (j - i > nl && !strncasecmp(h + i, name, nl) && h[i + nl] == ':') {
+            size_t v = i + nl + 1;
+            while (v < j && (h[v] == ' ' || h[v] == '\t')) v++;
+            size_t ve = j;
+            while (ve > v && (h[ve - 1] == '\r' || h[ve - 1] == ' ')) ve--;
+            snprintf(out, cap, "%.*s", (int)(ve - v), h + v);
+            found = true;
+        }
+        i = j + 1;
+    }
+    pthread_mutex_unlock(&g_mu);
+    return found;
 }
 
 bool dom_fetch_in_flight(const char *url) {

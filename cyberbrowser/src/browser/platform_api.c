@@ -125,6 +125,30 @@ static const char *sw_js =
 static const char *cookie_store_js =
 #include "cookie_store_js.inc"
 ;
+static const char *smil_js =
+#include "smil_js.inc"
+;
+static const char *importmap_js =
+#include "importmap_js.inc"
+;
+static const char *ai_js =
+#include "ai_js.inc"
+;
+static const char *storage_buckets_js =
+#include "storage_buckets_js.inc"
+;
+static const char *webmcp_js =
+#include "webmcp_js.inc"
+;
+static const char *scheduler_js =
+#include "scheduler_js.inc"
+;
+static const char *misc_apis_js =
+#include "misc_apis_js.inc"
+;
+static const char *reporting_js =
+#include "reporting_js.inc"
+;
 static const char *permissions_policy_js =
 #include "permissions_policy_js.inc"
 ;
@@ -499,7 +523,110 @@ static GCValue js_cookie_write(JSContextHandle ctx, GCValue this_val, int argc, 
     if (l) JS_FreeCString(ctx, l);
     return JS_UNDEFINED;
 }
+/* __cyberBrotliDecode(ArrayBuffer): [status, ArrayBuffer out, bytes used] (http_download.c http_brotli_decode) */
+static GCValue js_brotli_decode(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    (void)this_val;
+    extern int http_brotli_decode(const uint8_t *p, size_t n, uint8_t **out, size_t *out_len, size_t *used);
+    size_t n = 0;
+    uint8_t *p = argc > 0 ? JS_GetArrayBuffer(ctx, &n, argv[0]) : NULL;
+    if (!p && n) { JS_GetException(ctx); }
+    uint8_t *o = NULL;
+    size_t ol = 0, used = 0;
+    int st = http_brotli_decode(p ? p : (const uint8_t *)"", p ? n : 0, &o, &ol, &used);
+    GCValue a = JS_NewArray(ctx);
+    JS_SetPropertyUint32(ctx, a, 0, JS_NewInt32(ctx, st));
+    JS_SetPropertyUint32(ctx, a, 1, JS_NewArrayBufferCopy(ctx, o ? o : (const uint8_t *)"", ol));
+    JS_SetPropertyUint32(ctx, a, 2, JS_NewFloat64(ctx, (double)used));
+    free(o);
+    return a;
+}
+/* ---- WebCodecs' decoders (webcodecs.js): __cyberCodecSupported(video, codec); __cyberCodecOpen(video, codec,
+ * description ArrayBuffer or null, sampleRate, channels): an id, -1 none; __cyberCodecDecode(id, ArrayBuffer or null
+ * (flush), pts, duration): its outputs [{pts, duration, width, height | rate, channels, frames, data}], null an error;
+ * __cyberCodecClose(id) ---- */
+#include "media/media_buffer.h"
+#define CODEC_MAX 128
+static MediaCodec *g_codecs[CODEC_MAX];
+static int g_codec_rr;
+static GCValue js_codec_supported(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    (void)this_val;
+    if (argc < 2) return JS_FALSE;
+    int32_t v = 0;
+    JS_ToInt32(ctx, &v, argv[0]);
+    const char *c = JS_ToCString(ctx, argv[1]);
+    if (!c) { JS_GetException(ctx); return JS_FALSE; }
+    bool ok = media_codec_supported(v, c);
+    JS_FreeCString(ctx, c);
+    return ok ? JS_TRUE : JS_FALSE;
+}
+static GCValue js_codec_open(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    (void)this_val;
+    if (argc < 5) return JS_NewInt32(ctx, -1);
+    int32_t v = 0, rate = 0, ch = 0;
+    JS_ToInt32(ctx, &v, argv[0]);
+    JS_ToInt32(ctx, &rate, argv[3]);
+    JS_ToInt32(ctx, &ch, argv[4]);
+    const char *c = JS_ToCString(ctx, argv[1]);
+    if (!c) { JS_GetException(ctx); return JS_NewInt32(ctx, -1); }
+    size_t n = 0;
+    uint8_t *x = JS_IsObject(argv[2]) ? JS_GetArrayBuffer(ctx, &n, argv[2]) : NULL;
+    if (!x) { if (JS_IsObject(argv[2])) JS_GetException(ctx); n = 0; }
+    int slot = -1;
+    for (int i = 0; i < CODEC_MAX && slot < 0; i++) if (!g_codecs[i]) slot = i;
+    /* (all taken, by codecs pages never closed: the oldest one goes) */
+    if (slot < 0) { slot = g_codec_rr; g_codec_rr = (g_codec_rr + 1) % CODEC_MAX; media_codec_close(g_codecs[slot]); g_codecs[slot] = NULL; }
+    MediaCodec *m = slot >= 0 ? media_codec_open(v, c, x, n, rate, ch) : NULL;
+    JS_FreeCString(ctx, c);
+    if (!m) return JS_NewInt32(ctx, -1);
+    g_codecs[slot] = m;
+    return JS_NewInt32(ctx, slot);
+}
+static GCValue js_codec_decode(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    (void)this_val;
+    int32_t id = -1;
+    if (argc < 4 || JS_ToInt32(ctx, &id, argv[0]) || id < 0 || id >= CODEC_MAX || !g_codecs[id]) return JS_NULL;
+    double pts = 0, dur = 0;
+    JS_ToFloat64(ctx, &pts, argv[2]);
+    JS_ToFloat64(ctx, &dur, argv[3]);
+    size_t n = 0;
+    uint8_t *d = JS_IsObject(argv[1]) ? JS_GetArrayBuffer(ctx, &n, argv[1]) : NULL;
+    if (JS_IsObject(argv[1]) && !d) { JS_GetException(ctx); return JS_NULL; }
+    static MediaCodecFrame out[32];
+    int k = media_codec_decode(g_codecs[id], d ? d : NULL, d ? n : 0, (int64_t)pts, (int64_t)dur, out, 32);
+    if (k < 0) return JS_NULL;
+    GCValue arr = JS_NewArray(ctx);
+    for (int i = 0; i < k; i++) {
+        GCValue o = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, o, "pts", JS_NewFloat64(ctx, (double)out[i].pts));
+        JS_SetPropertyStr(ctx, o, "duration", JS_NewFloat64(ctx, (double)out[i].duration));
+        if (out[i].video) {
+            JS_SetPropertyStr(ctx, o, "width", JS_NewInt32(ctx, out[i].width));
+            JS_SetPropertyStr(ctx, o, "height", JS_NewInt32(ctx, out[i].height));
+        } else {
+            JS_SetPropertyStr(ctx, o, "rate", JS_NewInt32(ctx, out[i].rate));
+            JS_SetPropertyStr(ctx, o, "channels", JS_NewInt32(ctx, out[i].channels));
+            JS_SetPropertyStr(ctx, o, "frames", JS_NewInt32(ctx, out[i].frames));
+        }
+        JS_SetPropertyStr(ctx, o, "data", JS_NewArrayBufferCopy(ctx, out[i].data ? out[i].data : (const uint8_t *)"", out[i].size));
+        media_codec_frame_free(&out[i]);
+        JS_SetPropertyUint32(ctx, arr, (uint32_t)i, o);
+    }
+    return arr;
+}
+static GCValue js_codec_close(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    (void)this_val;
+    int32_t id = -1;
+    if (argc < 1 || JS_ToInt32(ctx, &id, argv[0]) || id < 0 || id >= CODEC_MAX || !g_codecs[id]) return JS_UNDEFINED;
+    media_codec_close(g_codecs[id]);
+    g_codecs[id] = NULL;
+    return JS_UNDEFINED;
+}
 static void ws_natives_install(JSContextHandle ctx, GCValue global) {
+    JS_DefinePropertyValueStr(ctx, global, "__cyberCodecSupported", JS_NewCFunction(ctx, js_codec_supported, "__cyberCodecSupported", 2), JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, global, "__cyberCodecOpen", JS_NewCFunction(ctx, js_codec_open, "__cyberCodecOpen", 5), JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, global, "__cyberCodecDecode", JS_NewCFunction(ctx, js_codec_decode, "__cyberCodecDecode", 4), JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, global, "__cyberCodecClose", JS_NewCFunction(ctx, js_codec_close, "__cyberCodecClose", 1), JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, global, "__cyberBrotliDecode", JS_NewCFunction(ctx, js_brotli_decode, "__cyberBrotliDecode", 1), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, global, "__cyberCookieList", JS_NewCFunction(ctx, js_cookie_list, "__cyberCookieList", 1), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, global, "__cyberCookieWrite", JS_NewCFunction(ctx, js_cookie_write, "__cyberCookieWrite", 2), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, global, "__cyberWsDone", JS_NewCFunction(ctx, js_ws_done, "__cyberWsDone", 0), JS_PROP_CONFIGURABLE);
@@ -557,6 +684,14 @@ void platform_api_install(JSContextHandle ctx, GCValue global, GCValue window)
     platform_api_run(ctx, cache_storage_js, "<cache_storage>", global, window);
     platform_api_run(ctx, sw_js, "<sw>", global, window);
     platform_api_run(ctx, cookie_store_js, "<cookie_store>", global, window);
+    platform_api_run(ctx, smil_js, "<smil>", global, window);
+    platform_api_run(ctx, importmap_js, "<importmap>", global, window);
+    platform_api_run(ctx, ai_js, "<ai>", global, window);
+    platform_api_run(ctx, storage_buckets_js, "<storage_buckets>", global, window);
+    platform_api_run(ctx, webmcp_js, "<webmcp>", global, window);
+    platform_api_run(ctx, scheduler_js, "<scheduler>", global, window);
+    platform_api_run(ctx, misc_apis_js, "<misc_apis>", global, window);
+    platform_api_run(ctx, reporting_js, "<reporting>", global, window);
     platform_api_run(ctx, permissions_policy_js, "<permissions_policy>", global, window);
     lazy_part(ctx, global, window, 1);
     lazy_part(ctx, global, window, 2);

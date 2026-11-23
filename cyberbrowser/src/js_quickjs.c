@@ -2058,6 +2058,7 @@ typedef struct NetReq {
     /* Settling (main thread only): a promise, or `done` (js_quickjs_net_get). */
     GCValue resolve, reject;
     bool cors_check, credentials_include;
+    bool frame_doc;             /* (a navigation's request: a frame's document, as frame_api.c's are) */
     bool preflight;             /* send a CORS preflight first (worker) */
     bool preflight_failed;      /* it failed: err says why */
     char origin[512];
@@ -2128,7 +2129,7 @@ static void net_req_run(NetReq *r)
      * itself): cors across origins, and the requesting document. */
     HttpRequestContext was;
     http_request_context_get(&was);
-    http_request_context_set(r->cors_check ? HTTP_MODE_CORS : HTTP_MODE_NO_CORS, r->origin);
+    http_request_context_set(r->frame_doc ? HTTP_MODE_FRAME : r->cors_check ? HTTP_MODE_CORS : HTTP_MODE_NO_CORS, r->origin);
     /* The preflight runs here too, off the main thread: it is a network
      * round trip like the request. */
     if (r->preflight &&
@@ -2189,7 +2190,7 @@ static void net_req_settle(JSContextHandle ctx, NetReq *r)
     bool ok = false;
     if (r->raw) {
         /* (any answer at all: the record; else a network error) */
-        if (r->status >= 100 && r->status < 600 && (r->ok || r->resp.headers)) {
+        if (r->status >= 100 && r->status < 1000 && (r->ok || r->resp.headers)) {
             value = JS_NewObject(ctx);
             JS_SetPropertyStr(ctx, value, "status", JS_NewInt32(ctx, r->status));
             JS_SetPropertyStr(ctx, value, "url", JS_NewString(ctx, r->url));
@@ -2209,7 +2210,7 @@ static void net_req_settle(JSContextHandle ctx, NetReq *r)
     if (r->preflight_failed) {
         platform_log(LOG_LEVEL_WARN, "js_fetch", "CORS preflight failed: %s", r->err);
         value = net_type_error(ctx, r->err);
-    } else if ((r->ok && r->resp.data && r->status >= 200 && r->status < 300) || (r->status >= 100 && r->status < 600)) {
+    } else if ((r->ok && r->resp.data && r->status >= 200 && r->status < 300) || (r->status >= 100 && r->status < 1000)) {
         /* (any status the server answered with: a response, its ok false when not 2xx; only a network error rejects, Fetch 4.x) */
         char cors_err[256] = {0};
         if (r->cors_check &&
@@ -2448,6 +2449,7 @@ GCValue js_cyber_http(JSContextHandle ctx, GCValue this_val, int argc, GCValue *
     req->raw = true;
     if (argc > 4 && JS_IsObject(argv[4])) {
         req->cors_check = JS_ToBool(ctx, JS_GetPropertyStr(ctx, argv[4], "cors"));
+        req->frame_doc = JS_ToBool(ctx, JS_GetPropertyStr(ctx, argv[4], "frame")) > 0;
         const char *o = JS_ToCString(ctx, JS_GetPropertyStr(ctx, argv[4], "origin"));
         if (o) { snprintf(req->origin, sizeof(req->origin), "%s", o); JS_FreeCString(ctx, o); }
     }
@@ -2456,7 +2458,7 @@ GCValue js_cyber_http(JSContextHandle ctx, GCValue this_val, int argc, GCValue *
     if (argc > 4 && JS_IsObject(argv[4]) && JS_ToBool(ctx, JS_GetPropertyStr(ctx, argv[4], "sync")) > 0) {
         net_req_run(req);
         GCValue value;
-        if (req->status >= 100 && req->status < 600 && (req->ok || req->resp.headers)) {
+        if (req->status >= 100 && req->status < 1000 && (req->ok || req->resp.headers)) {
             value = JS_NewObject(ctx);
             JS_SetPropertyStr(ctx, value, "status", JS_NewInt32(ctx, req->status));
             JS_SetPropertyStr(ctx, value, "url", JS_NewString(ctx, req->url));
@@ -2860,6 +2862,38 @@ static GCValue create_element_named(JSContextHandle ctx, GCValue this_val, uint3
                     if (!JS_ToBool(ctx, upgraded)) {
                         if (js_cyber_ce_upgrade_depth() < 8) {
                             js_cyber_upgrade_element(ctx, JS_UNDEFINED, 1, &elem);
+                            /* (HTML "create an element", synchronous: the constructed element may not have attributes,
+                             * children or a parent; with any, or a failed constructor, an HTMLUnknownElement, the
+                             * NotSupportedError reported) */
+                            bool failed_ = JS_ToBool(ctx, JS_GetPropertyStr(ctx, elem, "__CE_failed")) > 0;
+                            const char *why_ = NULL;
+                            if (!failed_) {
+                                if (dom_attr_count(el) > 0) why_ = "The result must not have attributes";
+                                else if (dom_first_child(el) != DOM_NULL) why_ = "The result must not have children";
+                                else if (dom_parent(el) != DOM_NULL) why_ = "The result must not have a parent";
+                            }
+                            if (failed_ || why_) {
+                                if (why_) {
+                                    GCValue exc_ = throw_dom_exception(ctx, "NotSupportedError", why_);
+                                    (void)exc_;
+                                    GCValue e_ = JS_GetException(ctx);
+                                    GCValue rep_ = JS_GetPropertyStr(ctx, global_obj, "reportError");
+                                    if (JS_IsFunction(ctx, rep_)) { GCValue rr_ = JS_Call(ctx, rep_, global_obj, 1, &e_); if (JS_IsException(rr_)) JS_GetException(ctx); }
+                                }
+                                /* (a new element, HTMLUnknownElement, of that name) */
+                                NodeId un_ = dom_create_element_str(local, ln, owner);
+                                if (!exact) dom_set_element_name(un_, ns, prefix, pn, local, ln);
+                                GCValue ue_ = dom_js(ctx, un_);
+                                if (JS_IsObject(ue_)) {
+                                    dom_node_set_owner_document(ctx, ue_, this_val);
+                                    JS_SetPropertyStr(ctx, ue_, "__CE_upgraded", JS_TRUE);
+                                    JS_SetPropertyStr(ctx, ue_, "__CE_failed", JS_TRUE);
+                                    GCValue uc_ = JS_GetPropertyStr(ctx, global_obj, "HTMLUnknownElement");
+                                    GCValue up_ = JS_IsObject(uc_) ? JS_GetPropertyStr(ctx, uc_, "prototype") : JS_UNDEFINED;
+                                    if (JS_IsObject(up_)) JS_SetPrototype(ctx, ue_, up_);
+                                    elem = ue_;
+                                }
+                            }
                         } else {
                             js_cyber_ce_enqueue_upgrade(ctx, JS_UNDEFINED, 1, &elem);
                             js_cyber_ce_schedule_flush(ctx);
@@ -3478,7 +3512,16 @@ GCValue js_quickjs_eval_module(JSContextHandle ctx, const char *src, size_t len,
 void js_quickjs_set_module_url(JSContextHandle ctx, JSModuleDefHandle m, const char *url)
 {
     GCValue meta = JS_GetImportMeta(ctx, m);
-    if (JS_IsObject(meta)) JS_SetPropertyStr(ctx, meta, "url", JS_NewString(ctx, url));
+    if (JS_IsObject(meta)) {
+        JS_SetPropertyStr(ctx, meta, "url", JS_NewString(ctx, url));
+        /* (import.meta.resolve, importmap.js) */
+        GCValue fn = JS_GetPropertyStr(ctx, JS_GetGlobalObject(ctx), "__cyberMetaResolve");
+        if (JS_IsFunction(ctx, fn)) {
+            GCValue args[2] = { meta, JS_NewString(ctx, url) };
+            GCValue r = JS_Call(ctx, fn, JS_UNDEFINED, 2, args);
+            if (JS_IsException(r)) JS_GetException(ctx);
+        }
+    }
     else if (JS_IsException(meta)) JS_GetException(ctx);
 }
 

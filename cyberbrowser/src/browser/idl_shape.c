@@ -232,6 +232,9 @@ GCValue idl_window_only_names(JSContextHandle ctx) {
     uint32_t k = 0;
     for (int i = 0; i < NIFACE; i++)
         if (!(k_idl_ifaces[i].flags & 4) && !(k_idl_ifaces[i].flags & 8)) JS_SetPropertyUint32(ctx, a, k++, JS_NewString(ctx, k_idl_ifaces[i].name));
+    /* (the window's UI events and VTTRegion: [Exposed=Window], whatever the engine made them as) */
+    static const char *const k_more[] = { "UIEvent", "FocusEvent", "WheelEvent", "InputEvent", "KeyboardEvent", "CompositionEvent", "VTTRegion" };
+    for (size_t i = 0; i < sizeof k_more / sizeof k_more[0]; i++) JS_SetPropertyUint32(ctx, a, k++, JS_NewString(ctx, k_more[i]));
     return a;
 }
 

@@ -80,7 +80,7 @@ function __cyberIdlInstall(global, impl, only) {
     var TE = function (m) { return new TypeError(m); };
     var worker = typeof global.importScripts === 'function' || global.__cyberRealmKind > 0;
     var S = new WeakMap(), made = {}, building = 0;
-    var secureCtx = global.isSecureContext;
+    var secureCtx = global.__cyberWorkerInsecure ? false : global.isSecureContext;
     if (typeof secureCtx !== 'boolean') { try { var lp = String(global.location.protocol), lh = String(global.location.hostname); secureCtx = lp === 'https:' || lp === 'wss:' || lh === 'localhost' || lh === '127.0.0.1' || global.__cyberWorkerInsecure !== true && worker && lp !== 'http:'; } catch (e) { secureCtx = !global.__cyberWorkerInsecure; } }
     var conv = function (t, v, nullable) {
         if (nullable && (v === null || v === undefined)) return null;

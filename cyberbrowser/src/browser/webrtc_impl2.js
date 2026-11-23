@@ -60,6 +60,118 @@ impl.RTCIceTransport = {
     getLocalCandidates: function (self, a, s) { return s.local ? [s.local] : []; },
     getRemoteCandidates: function (self, a, s) { return s.pc.remoteCandidates.slice(); }
 };
+/* (WebRTC ICE extension: an RTCIceTransport of its own, new RTCIceTransport(): gather, start, addRemoteCandidate, stop; two
+ * of this heap whose parameters and candidates were exchanged connect to each other) */
+(function () {
+    var ALONE = [];
+    var rnd = function (n) { var c = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/', o = ''; for (var i = 0; i < n; i++) o += c[Math.floor(Math.random() * 64)]; return o; };
+    var ICE_CHARS = /^[A-Za-z0-9+\/]*$/;
+    var base = impl.RTCIceTransport;
+    var wrap = function (k, f) { var b = base[k]; base[k] = function (self, a, s) { return s.alone ? f(self, a, s) : b(self, a, s); }; };
+    base.construct = function (self, a, s) {
+        s.alone = true; s.self = self; s.role = null; s.component = 'rtp'; s.state = 'new'; s.gatheringState = 'new';
+        s.ufrag = rnd(8); s.pwd = rnd(24); s.locals = []; s.remotes = []; s.remoteParams = null; s.closed = false; s.pair = null; s.started = false;
+        ALONE.push(s);
+    };
+    var closed = function (s, m) { if (s.closed) throw DE('InvalidStateError', "Failed to execute '" + m + "' on 'RTCIceTransport': The RTCIceTransport is closed."); };
+    var ev = function (t, type, cand) {
+        if (type === 'icecandidate') fire(t, type, global.RTCPeerConnectionIceEvent, { candidate: cand });
+        else fire(t, type);
+    };
+    var connect = function (s) {
+        if (!s.started || !s.remotes.length || s.state !== 'checking') return;
+        var peer = null;
+        ALONE.forEach(function (o) { if (o !== s && !o.closed && s.remoteParams && o.ufrag === s.remoteParams.usernameFragment && o.remoteParams && o.remoteParams.usernameFragment === s.ufrag) peer = o; });
+        if (!peer || !peer.started || !peer.remotes.length || !s.locals.length || !peer.locals.length) return;
+        [s, peer].forEach(function (x) {
+            if (x.connecting) return;
+            x.connecting = true;
+            task(function () {
+                if (x.closed) return;
+                x.pair = R.create('RTCIceCandidatePair', { local: x.locals[0], remote: x.remotes[0] });
+                ev(x.self, 'selectedcandidatepairchange');
+                x.state = 'connected';
+                ev(x.self, 'statechange');
+            });
+        });
+    };
+    base.gather = function (self, a, s) {
+        if (!s.alone) throw DE('InvalidStateError', 'This RTCIceTransport belongs to an RTCPeerConnection.');
+        closed(s, 'gather');
+        var o = a[0] === undefined || a[0] === null ? {} : a[0];
+        if (!isObj(o)) throw TE("Failed to execute 'gather' on 'RTCIceTransport': The provided value is not of type 'RTCIceGatherOptions'.");
+        var policy = o.gatherPolicy === undefined ? 'all' : String(o.gatherPolicy);
+        if (policy !== 'all' && policy !== 'relay') throw TE("Failed to read the 'gatherPolicy' property: The provided value '" + policy + "' is not a valid enum value of type RTCIceTransportPolicy.");
+        var servers = o.iceServers;
+        if (servers === null || (servers !== undefined && (!isObj(servers) || typeof servers[Symbol.iterator] !== 'function')))
+            throw TE("Failed to read the 'iceServers' property: The provided value cannot be converted to a sequence.");
+        var turn = false;
+        if (servers !== undefined) Array.from(servers).forEach(function (sv) {
+            if (!isObj(sv) || sv.urls === undefined) throw TE("Failed to read the 'urls' property from 'RTCIceServer': Required member is undefined.");
+            [].concat(typeof sv.urls === 'string' ? [sv.urls] : Array.from(sv.urls)).forEach(function (u) { if (/^turns?:/.test(String(u))) turn = true; });
+        });
+        if (s.gatheringState !== 'new') throw DE('InvalidStateError', "Failed to execute 'gather' on 'RTCIceTransport': gather() was already called.");
+        s.gatheringState = 'gathering';
+        task(function () {
+            if (s.closed) return;
+            if (policy === 'all') {
+                var port = 10000 + Math.floor(Math.random() * 50000);
+                var c = new global.RTCIceCandidate({ candidate: 'candidate:1 1 udp 2113937151 127.0.0.1 ' + port + ' typ host', sdpMid: '', sdpMLineIndex: 0, usernameFragment: s.ufrag });
+                s.locals.push(c);
+                ev(s.self, 'icecandidate', c);
+            }
+            task(function () {
+                if (s.closed) return;
+                ev(s.self, 'icecandidate', null);
+                s.gatheringState = 'complete';
+                ev(s.self, 'gatheringstatechange');
+                connect(s);
+            });
+        });
+    };
+    base.start = function (self, a, s) {
+        if (!s.alone) throw DE('InvalidStateError', 'This RTCIceTransport belongs to an RTCPeerConnection.');
+        closed(s, 'start');
+        var p = a[0] === undefined || a[0] === null ? {} : a[0];
+        if (!isObj(p)) throw TE("Failed to execute 'start' on 'RTCIceTransport': The provided value is not of type 'RTCIceParameters'.");
+        if (p.usernameFragment === undefined || p.password === undefined) throw TE("Failed to execute 'start' on 'RTCIceTransport': usernameFragment and password are required.");
+        var uf = String(p.usernameFragment), pw = String(p.password);
+        if (uf.length < 4 || uf.length > 256 || !ICE_CHARS.test(uf)) throw DE('SyntaxError', "Failed to execute 'start' on 'RTCIceTransport': The usernameFragment is invalid.");
+        if (pw.length < 22 || pw.length > 256 || !ICE_CHARS.test(pw)) throw DE('SyntaxError', "Failed to execute 'start' on 'RTCIceTransport': The password is invalid.");
+        var role = a[1] === undefined ? 'controlled' : String(a[1]);
+        if (role !== 'controlled' && role !== 'controlling') throw TE("Failed to execute 'start' on 'RTCIceTransport': The provided value '" + role + "' is not a valid enum value of type RTCIceRole.");
+        if (s.role !== null && s.role !== role) throw DE('InvalidStateError', "Failed to execute 'start' on 'RTCIceTransport': The role cannot change.");
+        if (s.remoteParams && (s.remoteParams.usernameFragment !== uf || s.remoteParams.password !== pw)) { s.remotes = []; s.state = 'new'; s.pair = null; }
+        s.role = role;
+        s.remoteParams = { usernameFragment: uf, password: pw };
+        s.started = true;
+        if (s.remotes.length && s.state === 'new') s.state = 'checking';
+        connect(s);
+    };
+    base.addRemoteCandidate = function (self, a, s) {
+        if (!s.alone) throw DE('InvalidStateError', 'This RTCIceTransport belongs to an RTCPeerConnection.');
+        closed(s, 'addRemoteCandidate');
+        var c = a[0] === undefined || a[0] === null ? {} : a[0];
+        var text = isObj(c) && c.candidate !== undefined ? String(c.candidate) : '';
+        if (!/^candidate:\S+ \d+ (udp|tcp) \d+ \S+ \d+ typ \w+/i.test(text)) throw DE('OperationError', "Failed to execute 'addRemoteCandidate' on 'RTCIceTransport': The candidate is invalid.");
+        var cand = global.RTCIceCandidate && c instanceof global.RTCIceCandidate ? c : new global.RTCIceCandidate({ candidate: text, sdpMid: c.sdpMid === undefined ? '' : c.sdpMid });
+        s.remotes.push(cand);
+        if (s.started && s.state === 'new') s.state = 'checking';
+        connect(s);
+    };
+    base.stop = function (self, a, s) {
+        if (!s.alone) return;
+        if (s.closed) return;
+        s.closed = true; s.state = 'closed'; s.pair = null;
+        var i = ALONE.indexOf(s);
+        if (i >= 0) ALONE.splice(i, 1);
+    };
+    wrap('getSelectedCandidatePair', function (self, a, s) { return s.closed ? null : s.pair; });
+    wrap('getLocalParameters', function (self, a, s) { return { usernameFragment: s.ufrag, password: s.pwd }; });
+    wrap('getRemoteParameters', function (self, a, s) { return s.remoteParams ? { usernameFragment: s.remoteParams.usernameFragment, password: s.remoteParams.password } : null; });
+    wrap('getLocalCandidates', function (self, a, s) { return s.locals.slice(); });
+    wrap('getRemoteCandidates', function (self, a, s) { return s.remotes.slice(); });
+})();
 impl.RTCSctpTransport = {};
 function setTransportState(t, st) {
     var s = slots(t);

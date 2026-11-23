@@ -39,10 +39,26 @@ void dom_request_relayout(void);
  * candidate, else src). */
 extern char *display_list_pick_source(NodeId id, double *dens_out);
 static double g_img_dens = 1.0;   /* (the last img_url_of's candidate density) */
+extern void display_list_pick_viewport(double w, double h);
 static char *img_url_of(NodeId id)
 {
     double dens = 1.0;
+    /* (an <img> with a srcset or in a <picture>, in a frame: its window's size for sizes and media) */
+    double fw = 0, fh = 0;
+    if (dom_get_attr_str(id, "srcset") || display_list_picture_srcset(id)) {
+        JSContextHandle rc = dom_realm_of_node(id);
+        if (SAFE_VALID(rc)) {
+            GCValue g = JS_GetGlobalObject(rc);
+            GCValue fr = JS_GetPropertyStr(rc, g, "__cyberFrameResized");
+            if (JS_IsFunction(rc, fr)) {
+                if (JS_ToFloat64(rc, &fw, JS_GetPropertyStr(rc, g, "innerWidth"))) { JS_GetException(rc); fw = 0; }
+                if (JS_ToFloat64(rc, &fh, JS_GetPropertyStr(rc, g, "innerHeight"))) { JS_GetException(rc); fh = 0; }
+            }
+        }
+    }
+    display_list_pick_viewport(fw, fh);
     char *picked = display_list_pick_source(id, &dens);
+    display_list_pick_viewport(0, 0);
     g_img_dens = dens;
     const char *src = picked;
     char *url = NULL;
@@ -53,6 +69,28 @@ static char *img_url_of(NodeId id)
     }
     free(picked);
     return url;
+}
+
+/* (img-src, csp.js __cyberCspImg: may id's document load url?  0 no: reported, its error event queued, never fetched) */
+static int img_csp(JSContextHandle ctx, NodeId id, const char *url, int fresh)
+{
+    JSContextHandle rc = dom_realm_of_node(id);
+    if (SAFE_VALID(rc)) ctx = rc;
+    if (!SAFE_VALID(ctx) || !url) return 1;
+    GCValue g = JS_GetGlobalObject(ctx);
+    GCValue fn = JS_GetPropertyStr(ctx, g, "__cyberCspImg");
+    if (!JS_IsFunction(ctx, fn)) return 1;
+    GCValue a[3] = { JS_NewString(ctx, url), JS_NULL, JS_NewInt32(ctx, fresh) };
+    int32_t v = 1;
+    for (int pass = 0; pass < 2; pass++) {
+        GCValue r = JS_Call(ctx, fn, g, 3, a);
+        if (JS_IsException(r)) { JS_GetException(ctx); return 1; }
+        if (JS_ToInt32(ctx, &v, r)) { JS_GetException(ctx); return 1; }
+        if (v != -1) break;
+        a[1] = dom_js(ctx, id);
+        if (!JS_IsObject(a[1])) return 1;
+    }
+    return v != 0;
 }
 
 static bool is_img(NodeId id)
@@ -110,6 +148,36 @@ static GCValue js_img_natural_height(JSContextHandle ctx, GCValue this_val, int 
 {
     (void)argc; (void)argv;
     return img_natural(ctx, this_val, true);
+}
+
+/* (an image's origin, scheme://host[:port]) */
+static void img_origin(const char *u, char *o, size_t cap)
+{
+    const char *s = strstr(u, "://");
+    if (!s) { snprintf(o, cap, "%s", u); return; }
+    const char *e = s + 3;
+    while (*e && *e != '/' && *e != '?' && *e != '#') e++;
+    snprintf(o, cap, "%.*s", (int)(e - u), u);
+}
+/* (an <img crossorigin>'s status: loaded from another origin, its response's CORS headers must allow the page, or
+ * it is a network error; -1) */
+static int img_cors_status(NodeId id, const char *url, int st)
+{
+    if (st <= 0 || !url || !id) return st;
+    const char *co = dom_get_attr_str(id, "crossorigin");
+    if (!co || strncmp(url, "http", 4)) return st;
+    extern const char *http_page_origin(void);
+    const char *mine = http_page_origin();
+    if (!mine || !mine[0]) return st;
+    char ro[512], acao[512];
+    img_origin(url, ro, sizeof ro);
+    if (!strcmp(ro, mine)) return st;
+    ImageCache *ic = display_list_get_image_cache();
+    bool acac = false;
+    if (!ic || !image_cache_cors(ic, url, acao, sizeof acao, &acac)) return st;
+    bool cred = !strcasecmp(co, "use-credentials");
+    bool ok = cred ? (acac && !strcmp(acao, mine)) : (!strcmp(acao, "*") || !strcmp(acao, mine));
+    return ok ? st : -1;
 }
 
 static GCValue js_img_complete(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv)
@@ -183,8 +251,10 @@ static GCValue img_set_attr(JSContextHandle ctx, GCValue this_val, const char *n
         char *url = img_url_of(id);
         if (url) {
             int w, h;
-            if (image_cache_status(ic, url) == 0) dom_note_request(ctx, this_val, url, dom_get_attr_str(id, "crossorigin") ? "image:cors" : "image");
-            image_cache_natural_size(ic, url, &w, &h);
+            if (img_csp(ctx, id, url, 1)) {
+                if (image_cache_status(ic, url) == 0) dom_note_request(ctx, this_val, url, dom_get_attr_str(id, "crossorigin") ? "image:cors" : "image");
+                image_cache_natural_size(ic, url, &w, &h);
+            }
             free(url);
         }
     }
@@ -259,8 +329,10 @@ void image_api_scan(JSContextHandle ctx)
         char *url = img_url_of(id);
         if (url) {
             int w, h;
-            if (image_cache_status(ic, url) == 0) dom_note_request(ctx, dom_js(ctx, id), url, dom_get_attr_str(id, "crossorigin") ? "image:cors" : "image");
-            image_cache_natural_size(ic, url, &w, &h);   /* starts the fetch */
+            if (img_csp(ctx, id, url, 0)) {
+                if (image_cache_status(ic, url) == 0) dom_note_request(ctx, dom_js(ctx, id), url, dom_get_attr_str(id, "crossorigin") ? "image:cors" : "image");
+                image_cache_natural_size(ic, url, &w, &h);   /* starts the fetch */
+            }
             free(url);
         }
     }
@@ -402,6 +474,31 @@ void image_api_attr_changed(uint32_t n, const char *name, const char *old_value,
         image_api_source_changed(dom_next_sibling(n));
 }
 
+/* HTML 4.8.4.3.5 "react to environment changes": after the viewport changed, an <img> whose srcset (or its
+ * <picture>'s sources) picks another URL than the one it loaded has its image data updated, a relevant mutation */
+static bool g_img_env;
+void image_api_env_changed(void) { g_img_env = true; }
+void image_api_env_scan(JSContextHandle ctx)
+{
+    if (!g_img_env) return;
+    g_img_env = false;
+    for (uint32_t s = 1; s < g_dom.count; s++) {
+        NodeId id = dom_id_of(s);
+        if (!dom_valid(id) || !is_img(id) || !dom_has_wrapper(id)) continue;
+        if (!display_list_picture_srcset(id) && !dom_get_attr_str(id, "srcset")) continue;
+        GCValue el = dom_js_existing(id);
+        if (!JS_IsObject(el)) continue;
+        GCValue fired = JS_GetPropertyStr(ctx, el, "__cyber_img_fired");
+        if (!JS_IsString(fired)) continue;
+        const char *f = JS_ToCString(ctx, fired);
+        char *u = img_url_of(id);
+        bool moved = f && u && strcmp(f, u) != 0;
+
+        free(u);
+        if (moved) image_api_relevant(id);
+    }
+}
+
 int image_api_tick(JSContextHandle ctx)
 {
     if (!g_relevant_n) return 0;
@@ -425,10 +522,13 @@ int image_api_tick(JSContextHandle ctx)
         /* (src="" : nothing to fetch, an error) */
         if (!url && ic && dom_get_attr_str(id, "src")) { fire(ctx, el, "error"); fired++; continue; }
         if (!url || !ic) { free(url); continue; }
-        int st = image_cache_status(ic, url);
+        if (!img_csp(ctx, id, url, 0)) { free(url); continue; }
+        int st = img_cors_status(id, url, image_cache_status(ic, url));
         if (st == 0) {
             /* (not here yet: its fetch's notify fires load; the element kept till then) */
             int w, h;
+            /* (its request: an image's, cors with a crossorigin attribute, the element's referrer policy) */
+            dom_note_request(ctx, el, url, dom_get_attr_str(id, "crossorigin") ? "image:cors" : "image");
             image_cache_natural_size(ic, url, &w, &h);
             pend_add(id, url, el);
             free(url);
@@ -488,8 +588,11 @@ void image_api_notify(JSContextHandle ctx, const char *url)
         bool match = u && strcmp(u, url) == 0;
         free(u);
         if (!match) continue;
+        if (!img_csp(ctx, id, url, 0)) continue;
+        int st_ = img_cors_status(id, url, st);
+        const char *type_ = st_ > 0 ? "load" : "error";
         /* (no wrapper: only a handler in its content attribute could hear it) */
-        bool attr_h = dom_get_attr_str(id, st > 0 ? "onload" : "onerror") != NULL;
+        bool attr_h = dom_get_attr_str(id, st_ > 0 ? "onload" : "onerror") != NULL;
         if (!dom_has_wrapper(id) && !attr_h) continue;
         nmatch++;
         GCValue el = dom_has_wrapper(id) ? dom_js_existing(id) : dom_js(ctx, id);
@@ -503,7 +606,7 @@ void image_api_notify(JSContextHandle ctx, const char *url)
         }
         JS_DefinePropertyValueStr(ctx, el, "__cyber_img_fired", JS_NewString(ctx, url),
                                   JS_PROP_CONFIGURABLE | JS_PROP_WRITABLE);
-        fire(ctx, el, type);
+        fire(ctx, el, type_);
         nfired++;
     }
     if (dbg) fprintf(stderr, "[IMG] %s %.100s: imgs=%d match=%d fired=%d\n", type, url, nimg, nmatch, nfired);

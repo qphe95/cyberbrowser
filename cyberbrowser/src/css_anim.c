@@ -1198,6 +1198,18 @@ void anim_seed(NodeId el, int ps, const AnimVal base[ANIM_NPROP])
 }
 
 bool g_anim_no_transitions;   /* (printing: no transition starts from the screen's style to the page's) */
+const char *anim_api_web_style(uint32_t el);
+/* (a property a script animation gives the element: no transition of it starts, the animation covers it) */
+static bool web_animated(NodeId el, int ps, const char *name)
+{
+    if (ps || !el) return false;
+    const char *w = anim_api_web_style(el);
+    if (!w) return false;
+    size_t n = strlen(name);
+    for (const char *q = w; (q = strstr(q, name)) != NULL; q += n)
+        if ((q == w || q[-1] == ' ' || q[-1] == ';') && q[n] == ':') return true;
+    return false;
+}
 void anim_box(NodeId el, int ps, const char *spec, const AnimVal base[ANIM_NPROP], bool detect, double now,
               AnimKeyframesFn kf, AnimFrameFn frame, void *ud, AnimVal cur[ANIM_NPROP], bool set[ANIM_NPROP])
 {
@@ -1267,6 +1279,7 @@ void anim_box(NodeId el, int ps, const char *spec, const AnimVal base[ANIM_NPROP
             /* (nor a length in em that moves with the font size a parent is transitioning) */
             bool len_ = p <= ANIM_BOTTOM || p == ANIM_WIDTH || p == ANIM_HEIGHT || (p >= ANIM_PADDING_TOP && p <= ANIM_BORDER_LEFT) || p == ANIM_LETTER_SPACING || p == ANIM_WORD_SPACING;
             if (len_ && !ps && dom_parent(el) && row_find(dom_parent(el), 0, K_TRANS, ANIM_FONT_SIZE, NULL) >= 0) continue;
+            if (web_animated(el, ps, k_props[p])) continue;
             t = row_new(el, ps, K_TRANS, p);
             if (t < 0) continue;
             A.a[t] = from;
@@ -1477,14 +1490,15 @@ int anim_docs(NodeId *out, int cap)
 
 /* ---- getAnimations() ---- */
 
-int anim_list(NodeId el, int *rows, int cap)
+/* (all: the ended ones that fill nothing too, not cancelled ones: a scroll-driven animation's driver brings them back) */
+int anim_list_all(NodeId el, int *rows, int cap, bool all)
 {
     int n = 0;
     /* (transitions first, then animations: CSS Transitions 2 / Animations 2
      * composite order) */
     for (int kind = K_TRANS; kind <= K_ANIM; kind++)
         FOR_ROWS(r, el)
-            if (A.kind[r] == kind && !(kind == K_ANIM && bit(A.ev_end, r) && (!(A.fill[r] & F_FORWARDS) || bit(A.killed, r))) && n < cap)
+            if (A.kind[r] == kind && !(kind == K_ANIM && bit(A.ev_end, r) && (bit(A.killed, r) || (!all && !(A.fill[r] & F_FORWARDS)))) && n < cap)
                 rows[n++] = r;
     /* (the list runs newest first) */
     for (int i = 0, j = n - 1; i < j; i++, j--) {
@@ -1493,6 +1507,8 @@ int anim_list(NodeId el, int *rows, int cap)
     }
     return n;
 }
+
+int anim_list(NodeId el, int *rows, int cap) { return anim_list_all(el, rows, cap, false); }
 
 uint32_t anim_row_gen(int r) { return r >= 0 && r < A.n ? A.gen[r] : 0; }
 

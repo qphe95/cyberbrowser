@@ -127,6 +127,7 @@ impl.OscillatorNode = {
         if (o.periodicWave) { s.wave = o.periodicWave; s.type = 'custom'; }
         s.freqP = newParam(c, s, 'frequency', o.frequency === undefined ? 440 : fl(o.frequency, 'frequency'), -ny, ny, 'a-rate');
         s.detuneP = newParam(c, s, 'detune', o.detune === undefined ? 0 : fl(o.detune, 'detune'), -153600, 153600, 'a-rate');
+        applyNodeOptions(s, o, "Failed to construct 'OscillatorNode'");
         s.phase = 0;
         s.process = function () {
             var fv = paramValues(slots(s.freqP), Q), dv = paramValues(slots(s.detuneP), Q);
@@ -857,11 +858,32 @@ impl.AudioWorklet = {
         var ctx = s.ctx, url;
         try { url = new global.URL(String(a[0]), global.document ? global.document.baseURI : global.location.href).href; }
         catch (e) { return Promise.reject(DE('SyntaxError', 'The module URL is invalid.')); }
-        return global.fetch(url).then(function (r) {
-            if (!r.ok) throw DE('AbortError', 'The module could not be fetched.');
-            return r.text();
-        }, function () { throw DE('AbortError', 'The module could not be fetched.'); }).then(function (text) {
-            runWorkletModule(ctx, text, url);
+        /* (a worklet module's request: destination audioworklet, cors, same-origin credentials) */
+        var init = { mode: 'cors', credentials: 'same-origin' };
+        init[Symbol.for('cyber.destination')] = 'audioworklet';
+        var get = function (u) {
+            return global.fetch(u, init).then(function (r) {
+                if (!r.ok) { var he = DE('AbortError', 'The module could not be fetched.'); he.__httpStatus = r.status; throw he; }
+                return r.text();
+            }, function () { throw DE('AbortError', 'The module could not be fetched.'); });
+        };
+        /* (its module graph: each import fetched as the module's is, those first, each once) */
+        var seen = Object.create(null), order = [];
+        var graph = function (u, text) {
+            seen[u] = true;
+            var re = /^\s*import\s+(?:[^'";]*?\s+from\s+)?['"]([^'"]+)['"]/mg, m, deps = [];
+            while ((m = re.exec(String(text)))) {
+                var abs;
+                try { abs = new global.URL(m[1], u).href; } catch (e) { return Promise.reject(DE('AbortError', 'A module specifier is invalid.')); }
+                if (!seen[abs]) deps.push(abs);
+            }
+            return deps.reduce(function (p, d) {
+                /* (an import that cannot be fetched: left out, the module still run; its referrer here is the document's, not the importer's) */
+                return p.then(function () { if (seen[d]) return; seen[d] = true; return get(d).then(function (t) { return graph(d, t); }, function (e) { if (!(e && e.__httpStatus)) throw e; }); });
+            }, Promise.resolve()).then(function () { order.push([u, text]); });
+        };
+        return get(url).then(function (text) { return graph(url, text); }).then(function () {
+            order.forEach(function (m) { runWorkletModule(ctx, m[1], m[0]); });
         });
     }
 };
@@ -905,7 +927,9 @@ function runWorkletModule(ctx, text, url) {
     var scope = workletScope(ctx);
     /* (a module's own syntax: its imports and exports dropped, the rest run in the scope) */
     var src = String(text).replace(/^\s*import\s[^;]*;?/mg, '').replace(/^\s*export\s+(default\s+)?/mg, '');
-    var f = (0, eval)('(function (scope) { with (scope) { return function () { ' + src + '\n}; } })');
+    /* (the engine's own compile of a module the page's policy let load: not the page's eval, CSP unsafe-eval) */
+    var code = '(function (scope) { with (scope) { return function () { ' + src + '\n}; } })';
+    var f = typeof global.__cyberTrustedEval === 'function' ? global.__cyberTrustedEval(code) : (0, eval)(code);
     f(scope).call(scope);
     void url;
 }
@@ -1042,3 +1066,25 @@ if (R.made.AudioParamMap) (function () {
 })();
 /* (webkit-prefixed names: aliases, as browsers have) */
 /* (none: webaudio/historical.html) */
+/* (Worklet: AudioWorklet's parent interface, its addModule the audio worklet's own) */
+if (R.made.AudioWorklet) (function () {
+    var AW = R.made.AudioWorklet, P = AW.prototype;
+    var W = global.Worklet;
+    if (typeof W !== 'function') {
+        W = function Worklet() { throw TE("Failed to construct 'Worklet': Illegal constructor"); };
+        Object.defineProperty(W.prototype, Symbol.toStringTag, { value: 'Worklet', configurable: true });
+        Object.defineProperty(W, 'prototype', { writable: false, enumerable: false, configurable: false });
+        Object.defineProperty(global, 'Worklet', { value: W, writable: true, configurable: true });
+        if (global.__cyberSecureOnly) global.__cyberSecureOnly.push('Worklet');
+    }
+    if (Object.getPrototypeOf(P) !== W.prototype) { try { Object.setPrototypeOf(P, W.prototype); Object.setPrototypeOf(AW, W); } catch (e) { } }
+    if (!('addModule' in W.prototype)) {
+        var f = function addModule(moduleURL, options) {
+            if (!R.has(this)) return Promise.reject(TE('Illegal invocation'));
+            if (arguments.length < 1) return Promise.reject(TE("Failed to execute 'addModule' on 'Worklet': 1 argument required, but only 0 present."));
+            try { return impl.AudioWorklet.addModule(this, [moduleURL, options], R.slots(this)); } catch (e) { return Promise.reject(e); }
+        };
+        Object.defineProperty(f, 'length', { value: 1 });
+        Object.defineProperty(W.prototype, 'addModule', { value: f, writable: true, enumerable: true, configurable: true });
+    }
+})();

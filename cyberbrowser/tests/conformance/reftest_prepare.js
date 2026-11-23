@@ -49,10 +49,22 @@ for (let i = 0; i < n; i++) {
             fs.utimesSync(to, st.atime, st.mtime);
         }
     }
+    /* (the web-GPU process's libraries, webgpu next to the executables: WebGL needs them, ANGLE) */
+    const wg = path.join(build, 'webgpu');
+    if (fs.existsSync(wg)) {
+        fs.mkdirSync(path.join(d, 'webgpu'), { recursive: true });
+        for (const f of fs.readdirSync(wg)) {
+            const from = path.join(wg, f), to = path.join(d, 'webgpu', f), st = fs.statSync(from);
+            let have = null;
+            try { have = fs.statSync(to); } catch (x) { }
+            if (!have || st.mtimeMs > have.mtimeMs) fs.copyFileSync(from, to);
+        }
+    }
     fs.rmSync(path.join(d, 'browser_data'), { recursive: true, force: true });
     fs.rmSync(path.join(d, 'logs'), { recursive: true, force: true });
     fs.mkdirSync(path.join(d, 'logs'));
-    let script = js ? 'open about:blank\n' : 'open about:blank\nviewport 800 600\n';
+    /* (TH_VIEWPORT=1: testharness pages in WPT's 800x600 viewport too) */
+    let script = js && !process.env.TH_VIEWPORT ? 'open about:blank\n' : 'open about:blank\nviewport 800 600\n';
     const origin = js ? `http://127.0.0.1:${+portArg + i}` : null;
     for (const l of mine) {
         const [k, url, ms, shot] = l.split(' ');

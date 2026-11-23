@@ -35,6 +35,9 @@ typedef struct NetCached {
     HttpBuffer b;                       /* its headers and body (malloc'd) */
     char etag[256], last_modified[64];  /* its validators ("" if none) */
     char vary[1024];                    /* the request's side of its Vary */
+    int64_t until, stored;              /* fresh until, stored when (ms since 1970) */
+    long long age0;                     /* its Age header when stored (s) */
+    bool must_revalidate;
 } NetCached;
 void net_cached_free(NetCached *c);
 
@@ -54,5 +57,23 @@ void net_cache_store(const char *site, const char *url, const char *const *req, 
 /* A 304 for url, whose entry is old: the entry, fresh again by the 304's
  * headers (rewritten); false if it can't be made so. */
 bool net_cache_revalidated(const char *site, const char *url, const HttpBuffer *b304, NetCached *old);
+
+/* A request's Cache-Control only-if-cached (RFC 9111 5.2.1.7). */
+bool net_cache_only_if_cached(const char *const *headers, uint32_t nheaders);
+/* After an unsafe method's non-error response: the stored responses for url and its Location and Content-Location
+ * (same origin) dropped, RFC 9111 4.4. */
+void net_cache_invalidate(const char *site, const char *url, const HttpBuffer *b);
+/* After a POST or PATCH's 200 whose Content-Location is url, with explicit freshness: kept for url's GETs (RFC 9111 3). */
+void net_cache_store_unsafe(const char *site, const char *url, const char *const *req, uint32_t nreq, int status,
+                            const HttpBuffer *b);
+/* The request this thread serves: its page's clock (ms since 1970; 0: this process's) and whether it goes without
+ * credentials (its entries kept apart from credentialed ones'). */
+void net_cache_context(const char *site, int64_t page_now_ms, bool anonymous);
+/* A GET that may use the cache but for its Range: that Range's value. */
+bool net_cache_range_request(const char *method, const char *const *headers, uint32_t nheaders, char *range, size_t cap);
+/* An entry's bytes for a Range as a 206 (out malloc'd), when it has them. */
+bool net_cache_range(const NetCached *c, const char *range, HttpBuffer *out, int *status);
+/* Clear-Site-Data's "cache": url's origin's entries in site's cache gone (a new generation of their keys). */
+void net_cache_clear_origin(const char *site, const char *url);
 
 #endif

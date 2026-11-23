@@ -1616,8 +1616,35 @@
     }
     /* (these change all at once) */
     var DISCRETE = /^(overflow-clip-margin|mask-border-source|border-image-source|list-style-image|background-image|mask-image|counter-increment|counter-reset|counter-set)$/;
+    /* (stroke-dasharray's lengths: each with its unit; null: none, or not a list of them) */
+    function dashList(v) {
+        v = String(v).trim();
+        if (!v || v === 'none') return null;
+        var out = [], ok = true;
+        v.split(/[\s,]+/).forEach(function (w) {
+            var m = /^([-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?)([a-z%]*)$/i.exec(w);
+            if (!m) { ok = false; return; }
+            out.push({ n: +m[1], u: m[2].toLowerCase() === 'px' ? '' : m[2].toLowerCase(), raw: m[2] });
+        });
+        return ok && out.length ? out : null;
+    }
+    function gcd(x, y) { while (y) { var t = y; y = x % y; x = t; } return x; }
     function interpolate(prop, a, b, t) {
         if (DISCRETE.test(prop)) return t < 0.5 ? a : b;
+        /* (stroke-dasharray: the two lists repeated to the same length, each pair of lengths interpolated, none below
+         * nothing; lengths of different kinds, or none: all at once, SVG 2 13.4.4) */
+        if (prop === 'stroke-dasharray') {
+            var da = dashList(a), db = dashList(b);
+            if (!da || !db) return t < 0.5 ? a : b;
+            var len = da.length * db.length / gcd(da.length, db.length), parts = [];
+            for (var di = 0; di < len; di++) {
+                var x = da[di % da.length], y = db[di % db.length];
+                if (x.u !== y.u) return t < 0.5 ? a : b;
+                var nv = Math.max(0, x.n + (y.n - x.n) * t);
+                parts.push(fmt(+nv.toFixed(6)) + (y.raw || x.raw));
+            }
+            return parts.join(' ');
+        }
         /* (display to or from none: shown all the way between) */
         if (prop === 'display' && a !== b && (String(a).trim() === 'none' || String(b).trim() === 'none'))
             return String(a).trim() === 'none' ? (t > 0 ? b : a) : (t < 1 ? a : b);
@@ -1922,7 +1949,12 @@
             return fn + '(' + fmt(n) + ')';
         });
     }
+    /* (smil.js: CSS values interpolated and added as these do) */
+    Object.defineProperty(global, '__cyberWAOps', { configurable: true, value: { interpolate: function (p, a, b, t) { return interpolate(p, a, b, t); },
+                                                                               add: function (p, u, v, how) { return addValues(p, u, v, how); } } });
     function addValues(prop, under, value, how) {
+        /* (stroke-dasharray is not additive: add and accumulate are replace) */
+        if (prop === 'stroke-dasharray') return value;
         /* (a size keyword and a length: the keyword's size with the length added; two keywords
          * don't add, the one added is what there is) */
         if (SIZE_PROP.test(prop) && typeof under === 'string' && typeof value === 'string') {
@@ -2796,9 +2828,16 @@
     }
     var RESERVED = { offset: 1, easing: 1, composite: 1 };
     /* (a keyframe's member that is a CSS property: its IDL attribute name, cssFloat / cssOffset, or a custom property) */
+    /* (properties whose animation type is "not animatable": never read from a keyframe, Web Animations 5.3.2) */
+    var KF_NOT_ANIMATABLE = { animation: 1, animationComposition: 1, animationDelay: 1, animationDirection: 1, animationDuration: 1, animationFillMode: 1,
+        animationIterationCount: 1, animationName: 1, animationPlayState: 1, animationTimingFunction: 1, animationTimeline: 1, animationRange: 1,
+        animationRangeStart: 1, animationRangeEnd: 1, transition: 1, transitionBehavior: 1, transitionDelay: 1, transitionDuration: 1,
+        transitionProperty: 1, transitionTimingFunction: 1, contain: 1, direction: 1, textCombineUpright: 1, textOrientation: 1,
+        unicodeBidi: 1, willChange: 1, writingMode: 1 };
     var kfProp = function (name) {
         if (name.indexOf('--') === 0) return true;
         if (name.indexOf('-') >= 0) return false;
+        if (KF_NOT_ANIMATABLE[name] === 1) return false;
         if (name === 'cssFloat' || name === 'cssOffset') return true;
         var P = global.CSSStyleDeclaration && global.CSSStyleDeclaration.prototype;
         if (!P) return true;
@@ -2859,6 +2898,8 @@
         /* a property-indexed keyframe */
         var byOffset = [];
         var offsets = input.offset, easings = input.easing, composites = input.composite;
+        /* (every easing given, used or not, a valid one, else a TypeError: Web Animations "process a keyframes argument") */
+        (Array.isArray(easings) ? easings : easings === undefined ? [] : [easings]).forEach(function (e) { parseEasing(e); });
         Object.keys(input).sort().forEach(function (name) {
             if (RESERVED[name] || !kfProp(name)) return;
             var values = input[name];
@@ -2887,7 +2928,7 @@
     function pseudoOf(v) {
         if (v === null || v === undefined) return null;
         v = String(v);
-        if (!/^::?(before|after|marker|first-line|first-letter|selection|view-transition|checkmark|picker-icon)/.test(v))
+        if (!/^::?(before|after|marker|first-line|first-letter|selection|view-transition|checkmark|picker-icon|placeholder|file-selector-button|backdrop|target-text|spelling-error|grammar-error|details-content|highlight\(|part\()/i.test(v))
             throw new global.DOMException('Invalid pseudo-element: ' + v, 'SyntaxError');
         return v === ':before' ? '::before' : v === ':after' ? '::after' : v;
     }
@@ -2936,12 +2977,19 @@
             hide(this, '_target', target._target);
             hide(this, '_pseudo', target._pseudo);
             hide(this, '_composite', target._composite);
+            if (target._iterComposite) Object.defineProperty(this, '_iterComposite', { value: target._iterComposite, configurable: true, writable: true });
         } else {
-            if (target !== null && !(target instanceof global.Element)) throw new TypeError('The target must be an Element or null');
+            if (target !== null && !(target instanceof global.Element || (target && typeof target === 'object' && target.nodeType === 1 && typeof target.getAttribute === 'function'))) throw new TypeError('The target must be an Element or null');
             hide(this, '_target', target);
             var opts = typeof options === 'object' && options !== null ? options : null;
             hide(this, '_pseudo', opts ? pseudoOf(opts.pseudoElement) : null);
             hide(this, '_composite', opts && opts.composite !== undefined ? frameComposite(opts.composite) : 'replace');
+            /* (iterationComposite, Web Animations 2: replace or accumulate) */
+            if (opts && opts.iterationComposite !== undefined) {
+                var icv = String(opts.iterationComposite);
+                if (icv !== 'replace' && icv !== 'accumulate') throw new TypeError("Failed to construct 'KeyframeEffect': The provided value '" + icv + "' is not a valid enum value of type IterationCompositeOperation.");
+                Object.defineProperty(this, '_iterComposite', { value: icv, configurable: true, writable: true });
+            }
             hide(this, '_t', timingOf(options));
             hide(this, '_frames', parseKeyframes(keyframes));
         }
@@ -2976,7 +3024,7 @@
     });
     setAccessors(KeyframeEffect.prototype, {
         target: [function () { return this._target; }, function (v) {
-            if (v !== null && !(v instanceof global.Element)) throw new TypeError('The target must be an Element or null');
+            if (v !== null && !(v instanceof global.Element || (v && typeof v === 'object' && v.nodeType === 1 && typeof v.getAttribute === 'function'))) throw new TypeError('The target must be an Element or null');
             var was = this._target;
             this._target = v;
             this._values = null;
@@ -3056,6 +3104,16 @@
             var spw = SIZE_PROP.test(prop) ? sizePctIndefinite(el, prop, resolve(a), resolve(b), a.value, b.value) : null;
             if (spw) out.set(prop, interpolate(prop, spw[0], spw[1], eased));
             else out.set(prop, eased === 0 && !ends ? resolve(a) : eased === 1 && !ends ? resolve(b) : interpolate(prop, sizeResolved(el, prop, resolve(a)), sizeResolved(el, prop, resolve(b)), eased));
+            /* (iteration composite accumulate: the last keyframe's value added once for each iteration before this one) */
+            if (effect._iterComposite === 'accumulate') {
+                var itn = 0;
+                try { itn = effect.getComputedTiming().currentIteration || 0; } catch (e) { itn = 0; }
+                if (itn > 0 && itn < 1e4) {
+                    var lp = pts[pts.length - 1], endv = lp.value === null ? under() : resolve(lp), acc = out.get(prop);
+                    for (var ik = 0; ik < itn && ik < 64; ik++) acc = addValues(prop, acc, endv, 'accumulate');
+                    out.set(prop, acc);
+                }
+            }
         });
     }
     function baseValue(effect, el, prop) {
@@ -3085,6 +3143,9 @@
     /* ---- applying: each target's effects, in order ---- */
     var animations = new Set(), dirtyTargets = new Set(), byTarget = new Map(), sequence = 0;
     var running = new Set(), events = [], applying = 0;
+    /* (animations on a progress-based timeline: sampled again whenever the timeline moves, scrolled, whatever their
+     * play state was last frame; finished at one end, they run again scrolled back) */
+    var progressLinked = new Set();
     function relevantOf(anim) {
         var e = anim._effect;
         return !!(e && e._target && !e._pseudo);
@@ -3097,7 +3158,7 @@
         tfEl = el;
         tfLast.delete(el);
         var list = [];
-        animations.forEach(function (a) { if (a._effect && a._effect._target === el && !a._effect._pseudo) list.push(a); });
+        animations.forEach(function (a) { if (a._effect && a._effect._target === el && !a._effect._pseudo && a._replace !== 'removed') list.push(a); });
         list.sort(function (x, y) { return x._seq - y._seq; });
         var values = new Map();
         /* (what is underneath is read without what is on top) */
@@ -3110,6 +3171,9 @@
         var text = '';
         values.forEach(function (v, p) { text += p + ': ' + v + '; '; });
         setStyle(el, text || null);
+        /* (sampled: its style read again later samples it again if the document changed since, getComputedStyle below) */
+        if (list.length && !el.__cyberWAT) hide(el, '__cyberWAT', true);
+        if (typeof global.__cyberDomStamp === 'function') hide(el, '__cyberWAStamp', global.__cyberDomStamp());
         applyPseudoBox(el, ['::before'], 1, '__cyberBfAnim');
         applyPseudoBox(el, ['::checkmark'], 3, '__cyberCmAnim');
         applyPseudoBox(el, ['::after'], 2, '__cyberAfAnim');
@@ -3150,6 +3214,23 @@
         if (ch < 0) { if (typeof global.__cyberPickerIconStyle === 'function') global.__cyberPickerIconStyle(el, pt); return; }
         setStyle(el, pt || null, ch);
     }
+    /* (Web Animations "responsive": an animated element's values are its context's now, its font size, its parent's,
+     * what is under them; its style read after a change: sampled again first) */
+    (function () {
+        var nGCS = global.getComputedStyle;
+        if (typeof nGCS !== 'function' || typeof global.__cyberDomStamp !== 'function') return;
+        var w = { getComputedStyle: function (el) {
+            if (el && el.__cyberWAT && !applying && el.__cyberWAStamp !== global.__cyberDomStamp()) {
+                try {
+                    animations.forEach(function (a) { if (a._effect && a._effect._target === el && a._effect._values) a._effect._values.base = {}; });
+                    applyTarget(el);
+                } catch (e) { }
+            }
+            return nGCS.apply(this, arguments);
+        } }.getComputedStyle;
+        Object.defineProperty(w, 'length', { value: nGCS.length });
+        Object.defineProperty(global, 'getComputedStyle', { value: w, writable: true, enumerable: true, configurable: true });
+    })();
     function applyDirty() {
         if (!dirtyTargets.size) return;
         var targets = Array.from(dirtyTargets);
@@ -3163,11 +3244,14 @@
     }
     function schedule(anim) {
         var state = anim.playState;
+        if (anim._timeline && anim._timeline._progress && state !== 'idle') { if (!progressLinked.has(anim)) { progressLinked.add(anim); wake(); } }
         if (anim._pendingPlay || anim._pendingPause || state === 'running') {
             running.add(anim);
             wake();
         } else {
             running.delete(anim);
+            /* (finished, seeked or changed while not running: replacement checked at the next update) */
+            if (state === 'finished') wake();
         }
     }
     function resolveWith(holder, name, value) {
@@ -3185,7 +3269,7 @@
     /* ---- timelines ---- */
     function AnimationTimeline() { throw new TypeError('Illegal constructor'); }
     setAccessors(AnimationTimeline.prototype, {
-        currentTime: [function () { return global.performance.now() - (this._origin || 0); }, undefined]
+        currentTime: [function () { return (typeof global.__cyberTimelineNow === 'function' ? global.__cyberTimelineNow() : global.performance.now()) - (this._origin || 0); }, undefined]
     });
     function DocumentTimeline(options) {
         if (!new.target) throw new TypeError("Constructor DocumentTimeline requires 'new'");
@@ -3264,11 +3348,11 @@
     }
     function insetOf(v) {
         if (v === undefined || v === 'auto') return [0, 0];
-        var parts = Array.isArray(v) ? v : String(v).trim().split(/s+/);
+        var parts = Array.isArray(v) ? v : String(v).trim().split(/\s+/);
         var px = function (x) {
             if (x === 'auto' || x === undefined) return 0;
             if (global.CSSUnitValue && x instanceof global.CSSUnitValue) return x.unit === 'px' ? x.value : 0;
-            var m = /^(-?[d.]+)px$/.exec(String(x));
+            var m = /^(-?[\d.]+)px$/.exec(String(x));
             if (m) return Number(m[1]);
             if (/^0$/.test(String(x))) return 0;
             throw new TypeError('Invalid inset');
@@ -3300,7 +3384,7 @@
         var size = vert ? er.height : er.width;
         var view = root ? (vert ? d.defaultView.innerHeight : d.defaultView.innerWidth) : (vert ? sc.clientHeight : sc.clientWidth);
         var start = off - view + this._inset[1], end = off + size - this._inset[0];
-        return { start: start, end: end, pos: r.pos, max: r.max };
+        return { start: start, end: end, pos: r.pos, max: r.max, size: size, view: view };
     } });
     Object.defineProperty(ViewTimeline.prototype, '_pct', { configurable: true, value: function () {
         var g = this._range();
@@ -3433,6 +3517,11 @@
             if (!anim._finishedSeen && !pending(anim)) {
                 anim._finishedSeen = true;
                 var d = anim._finished;
+                /* (the finish notification steps: the promise in a microtask, the finish event with the update's
+                 * events, after replaced animations are removed) */
+                global.queueMicrotask(function () {
+                    if (anim._finished === d && !d.settled && anim.playState === 'finished') resolveWith(anim, '_finished', anim);
+                });
                 events.push(function () {
                     if (anim._finished !== d) return;
                     if (!d.settled) resolveWith(anim, '_finished', anim);
@@ -3692,7 +3781,23 @@
             var e = this._effect;
             if (!e || !e._target) return;
             if (e._pseudo) throw new global.DOMException('The target is a pseudo-element', 'NoModificationAllowedError');
+            /* (a target with no style attribute: nothing to write to) */
+            var st0 = e._target.style;
+            if (!st0 || typeof st0.setProperty !== 'function') throw new global.DOMException('The target element has no style attribute.', 'NoModificationAllowedError');
+            /* (one not being rendered: disconnected, or itself or an ancestor display:none) */
+            if (!e._target.isConnected) throw new global.DOMException('The target element is not being rendered.', 'InvalidStateError');
+            for (var an = e._target; an && an.nodeType === 1; an = an.parentElement || (an.parentNode && an.parentNode.host) || null) {
+                var cd = '';
+                try { cd = global.getComputedStyle(an).display; } catch (x) { }
+                if (cd === 'none') throw new global.DOMException('The target element is not being rendered.', 'InvalidStateError');
+            }
             var c = computedTiming(e);
+            /* (outside its active interval: its value as though it filled both ways, as engines commit it) */
+            if (c.progress === null && e._t) {
+                var sf = e._t.fill;
+                e._t.fill = 'both';
+                try { c = computedTiming(e); } finally { e._t.fill = sf; }
+            }
             if (c.progress === null) return;
             var values = new Map();
             tfCommitting = true;
@@ -3758,7 +3863,7 @@
                     hide(this, '_cssEffect', null);
                 } else if (v instanceof KeyframeEffect) hide(this, '_cssEffect', v);
             }],
-            timeline: [function () { return this._noTimeline ? null : defaultTimeline; }, function (v) {
+            timeline: [function () { return this._noTimeline ? null : this._sdTimeline !== undefined ? this._sdTimeline : defaultTimeline; }, function (v) {
                 /* (no timeline: it stops running, cancelled) */
                 if (v === null) { if (!this._gone) this.cancel(); hide(this, '_noTimeline', true); }
                 else hide(this, '_noTimeline', false);
@@ -3825,6 +3930,212 @@
             commitStyles: function () { if (!this._gone) this._rec.commitStyles(); }
         });
     });
+    /* ---- scroll-driven CSS animations (Scroll-driven Animations 1): a CSS animation whose animation-timeline is
+     * scroll(), view() or a named timeline goes by that timeline's progress, its time-based duration made the whole
+     * of it; driven each frame, once any style has given an animation-timeline (css_parser.c) ---- */
+    (function () {
+        if (!global.document || typeof global.__cyberCssSawTimeline !== 'function') return;
+        var doc = global.document, gcs = function (el, ps) { return global.getComputedStyle(el, ps || null); };
+        /* (the top-level commas of a list) */
+        var splitList = function (v) {
+            var out = [], depth = 0, cur = '';
+            String(v || '').split('').forEach(function (c) {
+                if (c === '(') depth++;
+                else if (c === ')') depth--;
+                if (c === ',' && depth === 0) { out.push(cur.trim()); cur = ''; } else cur += c;
+            });
+            out.push(cur.trim());
+            return out;
+        };
+        var scrollerFor = function (el, which) {
+            if (which === 'root') return doc.scrollingElement || doc.documentElement;
+            if (which === 'self') return el;
+            for (var p = el.parentElement; p; p = p.parentElement) {
+                if (p === doc.documentElement || p === doc.body) break;
+                if (isScroller(p)) return p;
+            }
+            return doc.scrollingElement || doc.documentElement;
+        };
+        var cache = new WeakMap();
+        var cached = function (el, key, make) {
+            var m = cache.get(el);
+            if (!m) { m = {}; cache.set(el, m); }
+            if (!(key in m)) m[key] = make();
+            return m[key];
+        };
+        /* (a named timeline: the nearest declaring element among the subject and its ancestors, or within an ancestor
+         * whose timeline-scope names it) */
+        var declares = function (p, name) {
+            var cs = gcs(p);
+            var sn = splitList(cs.scrollTimelineName), si = sn.indexOf(name);
+            if (si >= 0) {
+                var ax = splitList(cs.scrollTimelineAxis);
+                return cached(p, 'S' + name + (ax[si] || ax[0] || 'block'), function () { return new ScrollTimeline({ source: p, axis: ax[si] || ax[0] || 'block' }); });
+            }
+            var vn = splitList(cs.viewTimelineName), vi = vn.indexOf(name);
+            if (vi >= 0) {
+                var vax = splitList(cs.viewTimelineAxis), vin = splitList(cs.viewTimelineInset);
+                var axis = vax[vi] || vax[0] || 'block', inset = vin[vi] || vin[0] || 'auto';
+                return cached(p, 'V' + name + axis + inset, function () { return new ViewTimeline({ subject: p, axis: axis, inset: inset }); });
+            }
+            return null;
+        };
+        var named = function (el, name) {
+            for (var p = el; p; p = p.parentElement) {
+                var d = declares(p, name);
+                if (d) return d;
+                var sc = splitList(gcs(p).timelineScope);
+                if (sc.indexOf(name) >= 0 || sc.indexOf('all') >= 0) {
+                    var all = p.querySelectorAll('*');
+                    for (var i = 0; i < all.length; i++) { var dd = declares(all[i], name); if (dd) return dd; }
+                    return null;
+                }
+            }
+            return null;
+        };
+        var timelineOf = function (el, spec) {
+            spec = String(spec || 'auto').trim();
+            if (spec === 'auto') return undefined;
+            if (spec === 'none') return null;
+            var m = /^scroll\((.*)\)$/.exec(spec);
+            if (m) {
+                var w = m[1].trim().split(/\s+/).filter(Boolean), which = 'nearest', axis = 'block';
+                w.forEach(function (x) { if (/^(nearest|root|self)$/.test(x)) which = x; else if (/^(block|inline|x|y)$/.test(x)) axis = x; });
+                var src = scrollerFor(el, which);
+                return cached(src, 'A' + axis + '|' + which + '|' + (which === 'self' ? '' : ''), function () { return new ScrollTimeline({ source: src, axis: axis }); });
+            }
+            m = /^view\((.*)\)$/.exec(spec);
+            if (m) {
+                var parts = m[1].trim().split(/\s+/).filter(Boolean), vaxis = 'block', ins = [];
+                parts.forEach(function (x) { if (/^(block|inline|x|y)$/.test(x)) vaxis = x; else ins.push(x); });
+                var inset = ins.length ? ins.join(' ') : 'auto';
+                return cached(el, 'W' + vaxis + inset, function () { return new ViewTimeline({ subject: el, axis: vaxis, inset: inset }); });
+            }
+            if (/^--/.test(spec)) return named(el, spec);
+            return undefined;
+        };
+        /* (a view timeline's named range at a percentage, as a scroll offset; a scroll timeline's offsets: of its range) */
+        var rangeEdge = function (tl, v, isEnd) {
+            v = String(v || 'normal').trim();
+            var vt = tl instanceof ViewTimeline, g = vt ? tl._range() : null;
+            var sc = tl._source || (vt ? null : null);
+            var max = 0;
+            if (vt) { if (!g) return null; max = g.max; }
+            else {
+                var src = tl._source;
+                if (!src || !isScroller(src)) return null;
+                var r = scrollRange(src, vertAxis(src, tl._axis));
+                max = r.max;
+            }
+            var lenTo = function (s, base) {
+                var mm = /^(-?[\d.]+)(px|%)$/.exec(s);
+                if (!mm) return null;
+                return mm[2] === '%' ? Number(mm[1]) / 100 * base : Number(mm[1]);
+            };
+            if (v === 'normal') return vt ? (isEnd ? g.end : g.start) : (isEnd ? max : 0);
+            if (!vt) { var o = lenTo(v, max); return o === null ? (isEnd ? max : 0) : o; }
+            var words = v.split(/\s+/), name = words[0], pctS = words[1];
+            if (!/^(cover|contain|entry|exit|entry-crossing|exit-crossing)$/.test(name)) { var o2 = lenTo(v, g.end - g.start); return o2 === null ? null : g.start + o2; }
+            var size = g.size, view = g.view;
+            var lo, hi;
+            switch (name) {
+            case 'cover': lo = g.start; hi = g.end; break;
+            case 'contain': lo = g.start + Math.min(size, view); hi = g.end - Math.min(size, view); if (hi < lo) { var t_ = lo; lo = hi; hi = t_; } break;
+            case 'entry': lo = g.start; hi = g.start + Math.min(size, view); break;
+            case 'exit': lo = g.end - Math.min(size, view); hi = g.end; break;
+            case 'entry-crossing': lo = g.start; hi = g.start + size; break;
+            case 'exit-crossing': lo = g.end - size; hi = g.end; break;
+            }
+            var frac = pctS === undefined ? (isEnd ? 1 : 0) : (/%$/.test(pctS) ? Number(pctS.slice(0, -1)) / 100 : null);
+            if (frac === null) { var o3 = lenTo(pctS, 0); return o3 === null ? null : lo + o3; }
+            return lo + (hi - lo) * frac;
+        };
+        var progress = function (tl, rs, re) {
+            if (!tl) return null;
+            var vt = tl instanceof ViewTimeline;
+            var pos;
+            if (vt) { var g = tl._range(); if (!g) return null; pos = g.pos; }
+            else {
+                var src = tl._source;
+                if (!src || !src.isConnected || !isScroller(src)) return null;
+                var r = scrollRange(src, vertAxis(src, tl._axis));
+                if (!(r.max > 0)) return null;
+                pos = r.pos;
+            }
+            var a = rangeEdge(tl, rs, false), b = rangeEdge(tl, re, true);
+            if (a === null || b === null || !(b > a)) return null;
+            return (pos - a) / (b - a);
+        };
+        var drive = function () {
+            if (!global.__cyberCssSawTimeline()) return;
+            var list = [];
+            /* (each element's CSS animations, the ended ones too: a duration-auto one ends at once, before it is driven) */
+            try {
+                var root = doc.documentElement, els = root ? [root].concat(Array.from(root.querySelectorAll('*'))) : [];
+                var nat = global.Element && global.Element.prototype && global.__cyberRowsOf;
+                els.forEach(function (el) {
+                    if (gcs(el).animationName === 'none') return;
+                    var rows = nat ? nat.call(el, true) : [];
+                    Array.from(rows).forEach(function (rec) { list.push(wrapRow(rec, el)); });
+                });
+            } catch (e) { return; }
+            list.forEach(function (a) {
+                var eff = a._cssEffect || a._effect;
+                if (!(a instanceof CSSAnimation) || a._gone || !eff) return;
+                var el = eff._target;
+                if (!el || !el.isConnected) return;
+                var cs = gcs(el, eff._pseudo);
+                var names = splitList(cs.animationName), at = names.indexOf(a.animationName);
+                if (at < 0) at = 0;
+                var pick = function (prop) { var l = splitList(cs[prop]); return l[at % l.length]; };
+                var tl = timelineOf(el, pick('animationTimeline'));
+                if (tl === undefined) {
+                    if (a._sdTimeline !== undefined) { hide(a, '_sdTimeline', undefined); rowOp(4, a._rec.row, a._rec.gen); touchRow(a); }
+                    return;
+                }
+                hide(a, '_sdTimeline', tl);
+                settleRow(a);
+                var v = rowTiming(a);
+                if (!v) return;
+                if (!v[5]) rowOp(3, a._rec.row, a._rec.gen);
+                /* (duration auto under a scroll timeline: the whole range, here a long fixed one) */
+                if (v[2] === 0 && tl) { rowOp(5, a._rec.row, a._rec.gen, 100000); v = rowTiming(a) || v; }
+                var p = tl ? progress(tl, pick('animationRangeStart'), pick('animationRangeEnd')) : null;
+                var total = v[1] + v[2] * (isFinite(v[3]) ? v[3] : 1);
+                /* (inactive: before its start, no effect unless it fills) */
+                /* (outside the range: before or after the active interval, no effect without a fill; its end inclusive) */
+                var t = p === null || p < 0 ? -1e9 : p > 1 ? total + 1e9 : p >= 1 ? total - 1e-6 : p * total;
+                rowOp(1, a._rec.row, a._rec.gen, t);
+                touchRow(a);
+            });
+        };
+        var looping = false, nraf = null, lastTs = null;
+        /* (each frame: driven once, the first time any frame callback of it runs) */
+        var driveAt = function (ts) { if (ts !== lastTs) { lastTs = ts; try { drive(); } catch (e) { } } };
+        /* (and again in its own callback: what the page changed in an earlier callback of the frame counts too) */
+        var loop = function (ts) {
+            lastTs = ts;
+            try { drive(); } catch (e) { }
+            nraf.call(global, loop);
+        };
+        var start = function () {
+            if (looping || !global.__cyberCssSawTimeline()) return false;
+            nraf = global.requestAnimationFrame;
+            if (typeof nraf !== 'function') return false;
+            looping = true;
+            /* (the page's frame callbacks see this frame's scroll-driven values, "update animations" coming before "run
+             * the animation frame callbacks") */
+            var raf = function requestAnimationFrame(cb) {
+                if (typeof cb !== 'function') return nraf.apply(this, arguments);
+                return nraf.call(global, function (ts) { driveAt(ts); return cb.call(this, ts); });
+            };
+            try { Object.defineProperty(global, 'requestAnimationFrame', { configurable: true, writable: true, enumerable: true, value: raf }); } catch (e) { }
+            nraf.call(global, loop);
+            return true;
+        };
+        /* (started once a timeline was seen: anim_api.c asks at the first frame after) */
+        Object.defineProperty(global, '__cyberScrollDrive', { configurable: true, value: function () { start(); } });
+    })();
     var DIRECTIONS = ['normal', 'reverse', 'alternate', 'alternate-reverse'], FILLS = ['none', 'forwards', 'backwards', 'both'];
     function wrapRow(rec, el) {
         var key = rec.row + ':' + rec.gen, a = wrappers.get(key);
@@ -3881,8 +4192,49 @@
         return a;
     }
 
+    /* "remove replaced animations" (Web Animations 4.5.x): a finished, filling animation whose every property later
+     * replaceable animations of its target animate too goes out of the effect stack, with a remove event */
+    function propsOfEffect(e) {
+        var props = {};
+        (e._frames || []).forEach(function (f) { Object.keys(frameLonghands(f)).forEach(function (p) { props[p] = true; }); });
+        return Object.keys(props);
+    }
+    function replaceable(a) {
+        if (a._replace !== 'active' || a._cssEffect || !a._effect || !a._effect._target) return false;
+        if (!a._timeline || a._timeline._progress) return false;
+        if (a.playState !== 'finished') return false;
+        var c = computedTiming(a._effect);
+        return c.progress !== null;
+    }
+    function removeReplaced() {
+        var byT = new Map(), any = false;
+        animations.forEach(function (a) {
+            var e = a._effect;
+            if (!e || !e._target || a._replace !== 'active') return;
+            var key = e._target, l = byT.get(key);
+            if (!l) byT.set(key, l = []);
+            l.push(a);
+            if (l.length > 1) any = true;
+        });
+        if (!any) return;
+        byT.forEach(function (list, target) {
+            if (list.length < 2) return;
+            list.sort(function (x, y) { return x._seq - y._seq; });
+            var covered = {};
+            for (var i = list.length - 1; i >= 0; i--) {
+                var a = list[i], rp = replaceable(a), props = propsOfEffect(a._effect);
+                if (rp && i < list.length - 1 && props.length && props.every(function (p) { return covered[(a._effect._pseudo || '') + '|' + p]; })) {
+                    a._replace = 'removed';
+                    dirtyTargets.add(target);
+                    (function (an) { events.push(function () { fire(an, 'remove', an.currentTime); }); })(a);
+                    continue;
+                }
+                if (rp) props.forEach(function (p) { covered[(a._effect._pseudo || '') + '|' + p] = true; });
+            }
+        });
+    }
     /* The event loop's turn (browser/anim_api.c): true while something still runs. */
-    Object.defineProperty(global, '__cyberWebAnimTick', { configurable: true, value: function () {
+    function settleEnds() {
         awaitingEnd.forEach(function (a) {
             var state = a.playState;
             if (state === 'finished') {
@@ -3898,6 +4250,9 @@
                 }
             }
         });
+    }
+    Object.defineProperty(global, '__cyberWebAnimTick', { configurable: true, value: function () {
+        settleEnds();
         running.forEach(function (a) { settlePending(a); });
         running.forEach(function (a) {
             if (a.playState === 'running' || a.playState === 'finished') {
@@ -3906,11 +4261,29 @@
             }
             if (!pending(a) && a.playState !== 'running') running.delete(a);
         });
+        progressLinked.forEach(function (a) {
+            if (a.playState === 'idle' || !a._timeline || !a._timeline._progress) { progressLinked.delete(a); return; }
+            var p = null;
+            try { p = typeof a._timeline._pct === 'function' ? a._timeline._pct() : null; } catch (e) { p = null; }
+            if (p === a._lastPct) return;
+            a._lastPct = p;
+            updateFinished(a, false);
+            if (a._effect && a._effect._target) dirtyTargets.add(a._effect._target);
+        });
+        /* (removing replaced animations changed YouTube's replay: nodes 3228, calls +14%; off until it is checked against a browser) */
+        /* (what finished in this update: its finished promise resolved in this update's microtask checkpoint) */
+        settleEnds();
+        removeReplaced();
         applyDirty();
+        return running.size > 0 || events.length > 0 || awaitingEnd.size > 0 || progressLinked.size > 0;
+    } });
+    /* (the update's rest, after its microtask checkpoint (anim_api.c): the events due dispatched, replaced animations
+     * removed before it, Web Animations "update animations and send events" steps 4-5) */
+    Object.defineProperty(global, '__cyberWebAnimTick2', { configurable: true, value: function () {
         var due = events;
         events = [];
         due.forEach(function (f) { try { f(); } catch (e) { global.setTimeout(function () { throw e; }, 0); } });
-        return running.size > 0 || events.length > 0 || awaitingEnd.size > 0;
+        return events.length > 0;
     } });
 
     /* ---- Element.animate, getAnimations ---- */
@@ -3942,6 +4315,7 @@
         return c.phase === 'before' || c.phase === 'active' || (state !== 'finished' && c.phase === 'active') || c.progress !== null;
     }
     var rowsOf = ELP.getAnimations;
+    if (rowsOf) Object.defineProperty(global, '__cyberRowsOf', { configurable: true, value: rowsOf });
     function nativeGetOf(el) {
         /* (style is up to date first: that's what starts them; a custom property's, by reading it) */
         if (el.isConnected) {
@@ -4017,6 +4391,115 @@
     });
     Object.defineProperty(AnimationPlaybackEvent.prototype, Symbol.toStringTag, { value: 'AnimationPlaybackEvent', configurable: true });
 
+    /* (Web IDL: Animation's id and event handlers attributes of its prototype; each interface's members check what
+     * they are called on, its operations their required arguments) */
+    (function () {
+        var AP = Animation.prototype;
+        ['id', 'onfinish', 'oncancel', 'onremove'].forEach(function (k) {
+            var slot = '_' + k + '_v';
+            var g = { [k]: function () { if (!(this instanceof Animation)) throw new TypeError('Illegal invocation'); return this[slot] === undefined ? (k === 'id' ? '' : null) : this[slot]; } }[k];
+            var st = { [k]: function (v) {
+                if (!(this instanceof Animation)) throw new TypeError('Illegal invocation');
+                hide(this, slot, k === 'id' ? String(v) : (typeof v === 'function' || (v !== null && typeof v === 'object') ? v : null));
+            } }[k];
+            Object.defineProperty(g, 'name', { value: 'get ' + k });
+            Object.defineProperty(st, 'name', { value: 'set ' + k });
+            Object.defineProperty(AP, k, { get: g, set: st, enumerable: true, configurable: true });
+        });
+        var guard = function (C, names) {
+            var P = C.prototype;
+            Object.getOwnPropertyNames(P).forEach(function (n) {
+                if (n === 'constructor' || n.charAt(0) === '_' || (names && names.indexOf(n) < 0)) return;
+                var d = Object.getOwnPropertyDescriptor(P, n);
+                if (!d || !d.configurable) return;
+                var chk = function (self) { if (!(self instanceof C)) throw new TypeError('Illegal invocation'); };
+                if (d.get || d.set) {
+                    var og = d.get, os = d.set;
+                    if (og) { d.get = { [n]: function () { chk(this); return og.call(this); } }[n]; Object.defineProperty(d.get, 'name', { value: 'get ' + n }); }
+                    if (os) { d.set = { [n]: function (v) { chk(this); return os.call(this, v); } }[n]; Object.defineProperty(d.set, 'name', { value: 'set ' + n }); }
+                    Object.defineProperty(P, n, d);
+                } else if (typeof d.value === 'function' && n !== 'id') {
+                    var of = d.value, len = of.length;
+                    var req = { updatePlaybackRate: 1, setKeyframes: 1 }[n] || 0;
+                    var w = { [n]: function () {
+                        if (!(this instanceof C)) throw new TypeError('Illegal invocation');
+                        if (arguments.length < req) throw new TypeError("Failed to execute '" + n + "': " + req + ' argument required, but only ' + arguments.length + ' present.');
+                        return of.apply(this, arguments);
+                    } }[n];
+                    Object.defineProperty(w, 'length', { value: req || len });
+                    d.value = w;
+                    Object.defineProperty(P, n, d);
+                }
+            });
+        };
+        guard(Animation, null);
+        guard(AnimationEffect, null);
+        guard(KeyframeEffect, null);
+        guard(AnimationTimeline, ['currentTime', 'duration']);
+    })();
+    /* ---- Web Animations 2's members the idl has: timeline.play, a trigger, overallProgress, group effects' links
+     * (an effect in no group: none), iterationComposite; the promise attributes reject for a wrong this; brand checks ---- */
+    (function () {
+        var bad = function () { return new TypeError('Illegal invocation'); };
+        var defM = function (P, k, f, len) {
+            Object.defineProperty(f, 'name', { value: k });
+            Object.defineProperty(f, 'length', { value: len });
+            Object.defineProperty(P, k, { value: f, writable: true, enumerable: true, configurable: true });
+        };
+        var defG = function (P, k, g, s) {
+            Object.defineProperty(g, 'name', { value: 'get ' + k });
+            if (s) Object.defineProperty(s, 'name', { value: 'set ' + k });
+            Object.defineProperty(P, k, { get: g, set: s, enumerable: true, configurable: true });
+        };
+        var AP = Animation.prototype, EP = AnimationEffect.prototype, KP = KeyframeEffect.prototype;
+        if (!('play' in AnimationTimeline.prototype)) defM(AnimationTimeline.prototype, 'play', function (effect) {
+            if (!(this instanceof AnimationTimeline)) throw bad();
+            var a = new Animation(effect === undefined ? null : effect, this);
+            a.play();
+            return a;
+        }, 0);
+        if (!('trigger' in AP)) {
+            var trig = new WeakMap();
+            defG(AP, 'trigger', function () { if (!(this instanceof Animation)) throw bad(); return trig.has(this) ? trig.get(this) : null; },
+                 function (v) { if (!(this instanceof Animation)) throw bad(); trig.set(this, v === undefined ? null : v); });
+        }
+        if (!('overallProgress' in AP)) defG(AP, 'overallProgress', function () {
+            if (!(this instanceof Animation)) throw bad();
+            var e = this.effect, ct = this.currentTime;
+            if (!e || ct === null || typeof ct !== 'number') return null;
+            var end = e.getComputedTiming().endTime;
+            if (!(end > 0)) return ct < 0 ? 0 : 1;
+            return Math.min(1, Math.max(0, ct / end));
+        });
+        ['parent', 'previousSibling', 'nextSibling'].forEach(function (k) {
+            if (!(k in EP)) defG(EP, k, function () { if (!(this instanceof AnimationEffect)) throw bad(); return null; });
+        });
+        ['before', 'after', 'replace'].forEach(function (k) {
+            if (!(k in EP)) defM(EP, k, function () { if (!(this instanceof AnimationEffect)) throw bad(); }, 0);
+        });
+        if (!('remove' in EP)) defM(EP, 'remove', function () { if (!(this instanceof AnimationEffect)) throw bad(); }, 0);
+        if (!('iterationComposite' in KP)) {
+            var ic = new WeakMap();
+            defG(KP, 'iterationComposite', function () { if (!(this instanceof KeyframeEffect)) throw bad(); return ic.get(this) || this._iterComposite || 'replace'; },
+                 function (v) { if (!(this instanceof KeyframeEffect)) throw bad(); v = String(v); if (v === 'replace' || v === 'accumulate') { ic.set(this, v); Object.defineProperty(this, '_iterComposite', { value: v, configurable: true, writable: true }); } });
+        }
+        ['ready', 'finished'].forEach(function (k) {
+            var d = Object.getOwnPropertyDescriptor(AP, k);
+            if (!d || !d.get) return;
+            var g0 = d.get;
+            defG(AP, k, function () { if (!(this instanceof Animation)) return Promise.reject(bad()); return g0.call(this); });
+        });
+        var brand = function (P, k, C) {
+            var f = P && P[k];
+            if (typeof f !== 'function' || !C) return;
+            var w = function () { if (!(this instanceof C)) throw bad(); return f.apply(this, arguments); };
+            defM(P, k, w, f.length);
+        };
+        brand(global.Document && global.Document.prototype, 'getAnimations', global.Document);
+        brand(global.ShadowRoot && global.ShadowRoot.prototype, 'getAnimations', global.ShadowRoot);
+        brand(global.Element && global.Element.prototype, 'getAnimations', global.Element);
+        brand(global.Element && global.Element.prototype, 'animate', global.Element);
+    })();
     expose('AnimationEffect', AnimationEffect);
     expose('KeyframeEffect', KeyframeEffect);
     expose('AnimationTimeline', AnimationTimeline);

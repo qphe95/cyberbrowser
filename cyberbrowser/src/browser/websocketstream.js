@@ -33,6 +33,8 @@ function WebSocketError(message, init) {
     if (init !== undefined && init !== null && typeof init !== 'object') throw TE("Failed to construct 'WebSocketError': The provided value is not of type 'WebSocketCloseInfo'.");
     var a = closeArgs(init ? init.closeCode : undefined, init ? init.reason : undefined, 'WebSocketError');
     var e = Reflect.construct(DE, [message, 'WebSocketError'], new.target);
+    /* (the DOMException constructor here makes its own prototype's: a subclass's put right) */
+    if (Object.getPrototypeOf(e) !== new.target.prototype) Object.setPrototypeOf(e, new.target.prototype);
     WSE.set(e, { closeCode: a.code, reason: a.reason });
     return e;
 }
@@ -44,6 +46,7 @@ Object.setPrototypeOf(WebSocketError, DE);
 });
 function wsError(message, code, reason) {
     var e = Reflect.construct(DE, [message, 'WebSocketError'], WebSocketError);
+    if (Object.getPrototypeOf(e) !== WebSocketError.prototype) Object.setPrototypeOf(e, WebSocketError.prototype);
     WSE.set(e, { closeCode: code === undefined ? null : code, reason: reason || '' });
     return e;
 }
@@ -69,7 +72,7 @@ function WebSocketStream(url, options) {
             signal = options.signal;
         }
     }
-    var s = { ws: null, opened: deferred(), closed: deferred(), wasOpen: false, closing: false, rc: null, wc: null, readable: null, writable: null, done: false };
+    var s = { ws: null, pending: 0, ise: null, opened: deferred(), closed: deferred(), wasOpen: false, closing: false, rc: null, wc: null, readable: null, writable: null, done: false };
     ST.set(this, s);
     if (signal && signal.aborted) {
         /* (the URL still checked: a bad one throws) */
@@ -112,9 +115,14 @@ function WebSocketStream(url, options) {
                 data = String(chunk);
             }
             ws.send(data);
-            /* (sent once what is buffered has gone) */
-            return new Promise(function (res) {
-                var check = function () { if (ws.bufferedAmount === 0 || ws.readyState !== WS.OPEN) res(); else global.setTimeout(check, 1); };
+            /* (sent once what is buffered has gone; the socket closing first, an InvalidStateError, the stream's error too) */
+            s.pending++;
+            return new Promise(function (res, rej) {
+                var check = function () {
+                    if (s.ise) { s.pending--; rej(s.ise); }
+                    else if (ws.bufferedAmount === 0) { s.pending--; res(); }
+                    else global.setTimeout(check, 1);
+                };
                 check();
             });
         },
@@ -135,18 +143,21 @@ function WebSocketStream(url, options) {
         var first = !s.done;
         s.done = true;
         var err = wsError('The WebSocket was closed.', e.code, e.reason);
+        /* (data not all sent: not a clean close, whatever the close frames said) */
+        var unsent = s.pending > 0 || ws.bufferedAmount > 0;
+        s.ise = new DE('The WebSocket was closed.', 'InvalidStateError');
         if (!s.wasOpen) {
             var fe = wsError('The WebSocket connection could not be established.', 1006, '');
             s.opened.reject(fe);
             s.closed.reject(fe);
-        } else if (e.wasClean) {
+        } else if (e.wasClean && !unsent) {
             s.closed.resolve({ closeCode: e.code, reason: e.reason });
             try { s.rc.close(); } catch (x) { }
-            try { s.wc.error(err); } catch (x) { }
+            try { s.wc.error(s.ise); } catch (x) { }
         } else {
             s.closed.reject(err);
             try { s.rc.error(err); } catch (x) { }
-            try { s.wc.error(err); } catch (x) { }
+            try { s.wc.error(s.ise); } catch (x) { }
         }
         void first;
     });

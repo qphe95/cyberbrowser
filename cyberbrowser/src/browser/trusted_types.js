@@ -46,6 +46,25 @@ function trustedClass(name) {
 var TrustedHTML = trustedClass('TrustedHTML'), TrustedScript = trustedClass('TrustedScript'), TrustedScriptURL = trustedClass('TrustedScriptURL');
 function make(C, name, value) { var o = Object.create(C.prototype); DATA.set(o, { type: name, value: value }); return o; }
 function isType(v, name) { var d = isObj(v) ? DATA.get(v) : null; return !!d && d.type === name; }
+/* fromLiteral (tentative): a template literal with no substitutions, its one string as the value (TrustedHTML's
+ * normalized: parsed and serialized) */
+[[TrustedHTML, 'TrustedHTML'], [TrustedScript, 'TrustedScript'], [TrustedScriptURL, 'TrustedScriptURL']].forEach(function (p) {
+    var C = p[0], name = p[1];
+    var f = { fromLiteral: function (templateStringsArray) {
+        var t = templateStringsArray;
+        var lit = isObj(t) && Array.isArray(t) && Object.isFrozen(t) && arguments.length === 1 && t.length === 1 &&
+                  Object.prototype.hasOwnProperty.call(t, 'raw') && Array.isArray(t.raw) && Object.isFrozen(t.raw) && t.raw.length === 1;
+        if (!lit) throw TE("Failed to execute 'fromLiteral' on '" + name + "': The argument is not a literal template string.");
+        var v = String(t[0]);
+        if (name === 'TrustedHTML' && global.document && global.document.createElement) {
+            var tp = global.document.createElement('template');
+            bypass++;
+            try { tp.innerHTML = v; v = tp.innerHTML; } finally { bypass--; }
+        }
+        return make(C, name, v);
+    } }.fromLiteral;
+    Object.defineProperty(C, 'fromLiteral', { value: f, writable: true, configurable: true, enumerable: true });
+});
 if (win) { var TrustedHTMLParserOptions = illegal('TrustedHTMLParserOptions'); iface('TrustedHTMLParserOptions', TrustedHTMLParserOptions); }
 
 /* ================================================================ policies */
@@ -55,6 +74,7 @@ iface('TrustedTypePolicy', TrustedTypePolicy);
 function ps(o) { var s = PS.get(o); if (!s) throw TE('Illegal invocation'); return s; }
 function create(self, key, C, name, args) {
     var s = ps(self), fn = s.options[key];
+    if (args.length < 1) throw TE("Failed to execute '" + key + "' on 'TrustedTypePolicy': 1 argument required, but only 0 present.");
     if (typeof fn !== 'function') throw TE("Failed to execute '" + key + "' on 'TrustedTypePolicy': Policy " + s.name + "'s TrustedTypePolicyOptions did not specify a '" + key + "' member.");
     var a = Array.prototype.slice.call(args);
     a[0] = String(a[0]);
@@ -98,7 +118,8 @@ function creationBlocked(name) {
         var allowDup = tokens.some(function (t) { return t.toLowerCase() === "'allow-duplicates'"; });
         var none = tokens.length === 0 || tokens.some(function (t) { return t.toLowerCase() === "'none'"; }) &&
             tokens.every(function (t) { return KEYWORD.test(t.toLowerCase()); });
-        var ok = !none && (tokens.indexOf('*') >= 0 || tokens.indexOf(name) >= 0);
+        /* (a token that is no tt-policy-name names nothing) */
+        var ok = !none && (tokens.indexOf('*') >= 0 || (tokens.indexOf(name) >= 0 && /^[A-Za-z0-9#=_\/@.%-]+$/.test(name)));
         if (ok && created.indexOf(name) >= 0 && !allowDup) ok = false;
         if (ok) return;
         if (csp && typeof csp.violate === 'function') csp.violate(p, 'trusted-types', 'trusted-types-policy', null, name);
@@ -110,7 +131,7 @@ var ON = null;
 function handlerNames() {
     if (ON) return ON;
     ON = Object.create(null);
-    ['HTMLElement', 'SVGElement', 'MathMLElement', 'Element', 'Document', 'Window', 'HTMLBodyElement', 'HTMLFrameSetElement', 'GlobalEventHandlers', 'WindowEventHandlers'].forEach(function (n) {
+    ['HTMLElement', 'SVGElement', 'SVGAnimationElement', 'MathMLElement', 'Element', 'Document', 'Window', 'HTMLBodyElement', 'HTMLFrameSetElement', 'GlobalEventHandlers', 'WindowEventHandlers'].forEach(function (n) {
         var C = global[n];
         var p = C && C.prototype;
         if (!p) return;
@@ -142,10 +163,11 @@ methods(TrustedTypePolicyFactory.prototype, {
         if (name === 'default') defaultPolicy = p;
         return p;
     },
-    isHTML: function (value) { return isType(value, 'TrustedHTML'); },
-    isScript: function (value) { return isType(value, 'TrustedScript'); },
-    isScriptURL: function (value) { return isType(value, 'TrustedScriptURL'); },
+    isHTML: function (value) { fchk(this, 'isHTML', arguments); return isType(value, 'TrustedHTML'); },
+    isScript: function (value) { fchk(this, 'isScript', arguments); return isType(value, 'TrustedScript'); },
+    isScriptURL: function (value) { fchk(this, 'isScriptURL', arguments); return isType(value, 'TrustedScriptURL'); },
     getAttributeType: function (tagName, attribute, elementNs, attrNs) {
+        if (this !== factory) throw TE('Illegal invocation');
         if (arguments.length < 2) throw TE("Failed to execute 'getAttributeType' on 'TrustedTypePolicyFactory': 2 arguments required.");
         var t = String(tagName).toLowerCase(), a = String(attribute).toLowerCase();
         var en = elementNs === undefined || elementNs === '' ? HTML_NS : nsOf(elementNs), an = nsOf(attrNs);
@@ -158,6 +180,7 @@ methods(TrustedTypePolicyFactory.prototype, {
         return null;
     },
     getPropertyType: function (tagName, property, elementNs) {
+        if (this !== factory) throw TE('Illegal invocation');
         if (arguments.length < 2) throw TE("Failed to execute 'getPropertyType' on 'TrustedTypePolicyFactory': 2 arguments required.");
         var t = String(tagName).toLowerCase(), p = String(property);
         var en = elementNs === undefined || elementNs === '' ? HTML_NS : nsOf(elementNs);
@@ -171,11 +194,16 @@ methods(TrustedTypePolicyFactory.prototype, {
     }
 }, { createPolicy: 1, isHTML: 1, isScript: 1, isScriptURL: 1, getAttributeType: 2, getPropertyType: 2 });
 getters(TrustedTypePolicyFactory.prototype, {
-    emptyHTML: function () { return emptyHTML; },
-    emptyScript: function () { return emptyScript; },
-    defaultPolicy: function () { return defaultPolicy; }
+    emptyHTML: function () { if (this !== factory) throw TE('Illegal invocation'); return emptyHTML; },
+    emptyScript: function () { if (this !== factory) throw TE('Illegal invocation'); return emptyScript; },
+    defaultPolicy: function () { if (this !== factory) throw TE('Illegal invocation'); return defaultPolicy; }
 });
-var getTT = function () { return factory; };
+/* (the factory's operations: on the factory, their required argument given) */
+function fchk(self, k, args) {
+    if (self !== factory) throw TE('Illegal invocation');
+    if (args.length < 1) throw TE("Failed to execute '" + k + "' on 'TrustedTypePolicyFactory': 1 argument required, but only 0 present.");
+}
+var getTT = function () { if (this !== undefined && this !== null && this !== global) throw TE('Illegal invocation'); return factory; };
 Object.defineProperty(getTT, 'name', { value: 'get trustedTypes' });
 Object.defineProperty(global, 'trustedTypes', { get: getTT, enumerable: true, configurable: true });
 /* ================================================================ sinks */
@@ -238,12 +266,45 @@ function parserOptions(html, options, sink, el) {
     var cpo = defaultPolicy ? PS.get(defaultPolicy).options.createParserOptions : null;
     if (typeof cpo === 'function') {
         var o = cpo.call(undefined, n, 'TrustedHTMLParserOptions', sink);
-        if (!isObj(o)) throw TE("Failed to execute '" + sink.split(' ').pop() + "': the default policy's createParserOptions did not return an object.");
+        /* (no object: a violation, an exception where enforced; reported only, the markup goes on as it would without) */
+        if (!isObj(o)) {
+            if (ttViolation(sink, '')) throw TE("Failed to execute '" + sink.split(' ').pop() + "': the default policy's createParserOptions did not return an object.");
+            return { html: compliant('TrustedHTML', html, sink, el), options: options };
+        }
         var rv = raw(html);
         return { html: rv !== null ? rv : String(html), options: o };
     }
     if (vet && ttViolation(sink, '')) throw TE("Failed to execute '" + sink.split(' ').pop() + "': This document requires 'TrustedHTMLParserOptions' for these parser options.");
     return { html: compliant('TrustedHTML', html, sink, el), options: options };
+}
+/* (a streaming unsafe sink's options: no markup to vet up front, so, enforced, the default policy's createParserOptions
+ * decides them, and without one it is a violation) */
+function streamOptions(options, sink) {
+    var od = isObj(options) ? DATA.get(options) : null;
+    if (od && od.type === 'TrustedHTMLParserOptions') return od.value;
+    if (bypass || !ttPolicies().length) return options;
+    var n = {};
+    if (isObj(options)) {
+        var san = options.sanitizer, rs = options.runScripts;
+        if (san !== undefined) {
+            var so = san;
+            if (global.Sanitizer && !(san instanceof global.Sanitizer) && typeof san !== 'string') { try { so = new global.Sanitizer(san); } catch (e) { so = san; } }
+            n.sanitizer = so;
+        }
+        if (rs !== undefined) n.runScripts = !!rs;
+    }
+    var cpo = defaultPolicy ? PS.get(defaultPolicy).options.createParserOptions : null;
+    var what = sink.split(' ').pop();
+    if (typeof cpo === 'function') {
+        var o = cpo.call(undefined, n, 'TrustedHTMLParserOptions', sink);
+        if (!isObj(o)) {
+            if (ttViolation(sink, '')) throw TE("Failed to execute '" + what + "': the default policy's createParserOptions did not return an object.");
+            return options;
+        }
+        return o;
+    }
+    if (ttViolation(sink, '')) throw TE("Failed to execute '" + what + "': This document requires 'TrustedHTMLParserOptions' assignment.");
+    return options;
 }
 function compliant(expected, input, sink, el, attr) {
     if (bypass) return String(input);
@@ -251,8 +312,8 @@ function compliant(expected, input, sink, el, attr) {
     /* (an HTML setter: the default policy's createParserOptions first, where it has one) */
     if (expected === 'TrustedHTML' && defaultPolicy && PARSE_SINKS[sink] && typeof PS.get(defaultPolicy).options.createParserOptions === 'function' && !xmlDocOf(el) && ttPolicies().length) {
         var po = PS.get(defaultPolicy).options.createParserOptions.call(undefined, {}, 'TrustedHTMLParserOptions', sink);
-        if (!isObj(po)) throw TE("Failed to set '" + sink + "': the default policy's createParserOptions did not return an object.");
-        if (hasSanitizer(po)) {
+        if (!isObj(po) && ttViolation(sink, '')) throw TE("Failed to set '" + sink + "': the default policy's createParserOptions did not return an object.");
+        if (isObj(po) && hasSanitizer(po)) {
             var dv = isObj(input) ? DATA.get(input) : null;
             return sanitizedMarkup(dv && dv.type === 'TrustedHTML' ? dv.value : String(input), po.sanitizer, el);
         }
@@ -285,6 +346,37 @@ function compliant(expected, input, sink, el, attr) {
     return s;
 }
 Object.defineProperty(global, '__cyberTTCompliant', { configurable: true, value: compliant });
+/* (document.write and writeln: TrustedHTML sinks, Trusted Types "Document write": the arguments joined, all TrustedHTML or else
+ * the whole text made compliant) */
+/* (run again each time the engine puts its own write methods in: html_media_extract.c install_document_write) */
+Object.defineProperty(global, '__cyberTTWrapWrite', { configurable: true, value: function () {
+    var DP = global.Document && global.Document.prototype, doc = global.document;
+    ['write', 'writeln'].forEach(function (k) {
+        [DP, doc].forEach(function (o) {
+            if (!o) return;
+            var pd = Object.getOwnPropertyDescriptor(o, k);
+            if (!pd || typeof pd.value !== 'function' || pd.value.__cyberTT) return;
+            var orig = pd.value;
+            var w = { w: function () {
+                if (bypass || !ttPolicies().length) return orig.apply(this, arguments);
+                var all = true, text = '';
+                for (var i = 0; i < arguments.length; i++) {
+                    var v = arguments[i], dv = isObj(v) ? DATA.get(v) : null;
+                    if (dv && dv.type === 'TrustedHTML') text += dv.value;
+                    else { all = false; text += String(v); }
+                }
+                if (!all) text = compliant('TrustedHTML', text, 'Document ' + k, this);
+                return orig.call(this, text);
+            } }.w;
+            Object.defineProperty(w, 'name', { value: k });
+            Object.defineProperty(w, 'length', { value: orig.length });
+            Object.defineProperty(w, '__cyberTT', { value: true });
+            pd.value = w;
+            Object.defineProperty(o, k, pd);
+        });
+    });
+} });
+global.__cyberTTWrapWrite();
 /* (setTimeout / setInterval with code: a TrustedScript's text, else the string made compliant for the sink) */
 Object.defineProperty(global, '__cyberTTTimer', { configurable: true, value: function (v, interval) {
     var d = isObj(v) ? DATA.get(v) : null;
@@ -292,6 +384,38 @@ Object.defineProperty(global, '__cyberTTTimer', { configurable: true, value: fun
     var sink = (win ? 'Window' : 'WorkerGlobalScope') + (interval ? ' setInterval' : ' setTimeout');
     return compliant('TrustedScript', v, sink, null);
 } });
+/* HTMLScriptElement's text, innerText and textContent: TrustedScript sinks that set the script's [[ScriptText]]
+ * (__cyberScriptTrust, dom_api.c: what a script runs unvetted); text set any other way is the default policy's to vet */
+(function () {
+    var SC = global.HTMLScriptElement, SP = SC && SC.prototype;
+    if (!SP || !global.Node) return;
+    var desc = function (o, k) { for (; o; o = Object.getPrototypeOf(o)) { var d = Object.getOwnPropertyDescriptor(o, k); if (d) return d; } return null; };
+    var tc = desc(global.Node.prototype, 'textContent'), it = global.HTMLElement ? desc(global.HTMLElement.prototype, 'innerText') : null;
+    var trust = function (el) { if (typeof global.__cyberScriptTrust === 'function') global.__cyberScriptTrust(el); };
+    var sinkSet = function (name, base) {
+        return { [name]: function (v) {
+            var t = v === null ? '' : compliant('TrustedScript', v, 'HTMLScriptElement ' + name, this);
+            base.call(this, t);
+            trust(this);
+        } }[name];
+    };
+    var def = function (name, base) {
+        if (!base || !base.set) return;
+        var g = base.get;
+        var setf = sinkSet(name, base.set);
+        Object.defineProperty(setf, 'name', { value: 'set ' + name });
+        Object.defineProperty(SP, name, { configurable: true, enumerable: true, get: g, set: setf });
+    };
+    def('textContent', tc);
+    def('innerText', it);
+    var src = desc(SP, 'src');
+    if (src && src.set) {
+        var ss = { src: function (v) { var c = compliant('TrustedScriptURL', v, 'HTMLScriptElement src', this); bypass++; try { src.set.call(this, c); } finally { bypass--; } } }.src;
+        Object.defineProperty(ss, 'name', { value: 'set src' });
+        Object.defineProperty(SP, 'src', { configurable: true, enumerable: true, get: src.get, set: ss });
+    }
+    if (tc) def('text', { get: function text() { return tc.get.call(this); }, set: tc.set });
+})();
 Object.defineProperty(global, '__cyberTTBypass', { configurable: true, value: function (f) { bypass++; try { return f(); } finally { bypass--; } } });
 
 /* (the engine's: a value's trusted type data, the default policy's) */
@@ -301,6 +425,7 @@ Object.defineProperty(global, '__cyberTrustedTypes', { configurable: true, value
     defaultPolicy: function () { return defaultPolicy; },
     required: function () { return !bypass && ttPolicies().length > 0; },
     parserOptions: parserOptions,
+    streamOptions: streamOptions,
     parserOptionsFn: function () { var f = defaultPolicy ? PS.get(defaultPolicy).options.createParserOptions : null; return typeof f === 'function' ? f : null; }
 } });
 })(typeof globalThis !== 'undefined' ? globalThis : this, typeof window !== 'undefined' ? window : undefined);

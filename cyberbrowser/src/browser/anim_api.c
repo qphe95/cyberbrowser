@@ -84,8 +84,23 @@ static struct { NodeId *el; char **text; uint32_t n, cap; } g_web_styles;
 static JSContextHandle g_web_realms[WEB_REALMS];
 static int g_web_realm_n;
 
+/* (SMIL's, smil.js __cyberAnimStyle(el, text, 6): kept under el | SMIL_KEY; what the cascade takes for el, SMIL's then
+ * Web Animations', under el | BOTH_KEY while SMIL has any) */
+#define SMIL_KEY 0x08000000u
+#define BOTH_KEY 0x04000000u
+static uint32_t g_smil_n;
+static const char *web_style_find(uint32_t key)
+{
+    for (uint32_t i = 0; i < g_web_styles.n; i++)
+        if (g_web_styles.el[i] == key) return g_web_styles.text[i];
+    return NULL;
+}
 const char *anim_api_web_style(uint32_t el)
 {
+    if (g_smil_n && !(el & 0xFC000000u)) {
+        const char *b = web_style_find(el | BOTH_KEY);
+        if (b) return b;
+    }
     for (uint32_t i = 0; i < g_web_styles.n; i++)
         if (g_web_styles.el[i] == el) return g_web_styles.text[i];
     return NULL;
@@ -96,6 +111,10 @@ void anim_api_reset(void)
     for (uint32_t i = 0; i < g_web_styles.n; i++) free(g_web_styles.text[i]);
     g_web_styles.n = 0;
     g_web_realm_n = 0;
+    g_smil_n = 0;
+    /* (a new page: its own styles say whether it has scroll-driven animations) */
+    extern bool g_css_saw_timeline;
+    g_css_saw_timeline = false;
 }
 
 /* (an element's ::marker's: keyed apart, by the top bit) */
@@ -104,7 +123,34 @@ const char *anim_api_web_marker_style(uint32_t el)
     return el ? anim_api_web_style(el | 0x80000000u) : NULL;
 }
 
-/* __cyberAnimStyle(el, text or null[, 5: its ::marker's]) */
+/* (the text kept under key; null: none) */
+static void anim_web_style_put(uint32_t key, const char *text)
+{
+    uint32_t i = 0;
+    while (i < g_web_styles.n && g_web_styles.el[i] != key) i++;
+    bool had = i < g_web_styles.n;
+    if (had) free(g_web_styles.text[i]);
+    if (!text) {
+        if (had) {
+            g_web_styles.n--;
+            g_web_styles.el[i] = g_web_styles.el[g_web_styles.n];
+            g_web_styles.text[i] = g_web_styles.text[g_web_styles.n];
+        }
+        return;
+    }
+    if (!had) {
+        if (g_web_styles.n == g_web_styles.cap) {
+            g_web_styles.cap = g_web_styles.cap ? g_web_styles.cap * 2 : 16;
+            g_web_styles.el = realloc(g_web_styles.el, g_web_styles.cap * sizeof(NodeId));
+            g_web_styles.text = realloc(g_web_styles.text, g_web_styles.cap * sizeof(char *));
+        }
+        g_web_styles.el[i] = key;
+        g_web_styles.n++;
+    }
+    g_web_styles.text[i] = strdup(text);
+}
+
+/* __cyberAnimStyle(el, text or null[, 5: its ::marker's; 6: SMIL's]) */
 static GCValue js_anim_style(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv)
 {
     (void)this_val;
@@ -113,7 +159,29 @@ static GCValue js_anim_style(JSContextHandle ctx, GCValue this_val, int argc, GC
     const char *text = argc > 1 && JS_IsString(argv[1]) ? JS_ToCString(ctx, argv[1]) : NULL;
     int32_t ps_ = 0;
     if (argc > 2) JS_ToInt32(ctx, &ps_, argv[2]);
-    NodeId key = ps_ == 5 ? (el | 0x80000000u) : ps_ == 1 ? (el | 0x40000000u) : ps_ == 2 ? (el | 0x20000000u) : ps_ == 3 ? (el | 0x10000000u) : el;
+    NodeId key = ps_ == 6 ? (el | SMIL_KEY) : ps_ == 5 ? (el | 0x80000000u) : ps_ == 1 ? (el | 0x40000000u) : ps_ == 2 ? (el | 0x20000000u) : ps_ == 3 ? (el | 0x10000000u) : el;
+    if (ps_ == 6 || ((ps_ == 0 || ps_ == 4) && g_smil_n)) {
+        /* (SMIL's or this element's Web Animations' changed: the two together again) */
+        if (ps_ == 6) {
+            bool had_ = web_style_find(key) != NULL;
+            if (text && !had_) g_smil_n++;
+            if (!text && had_ && g_smil_n) g_smil_n--;
+        }
+        anim_web_style_put(key, text);
+        const char *sm = web_style_find(el | SMIL_KEY), *wa = web_style_find(el);
+        char *both = NULL;
+        if (sm) {
+            size_t a = strlen(sm), b = wa ? strlen(wa) : 0;
+            both = (char *)malloc(a + b + 2);
+            if (both) { memcpy(both, sm, a); both[a] = ';'; if (b) memcpy(both + a + 1, wa, b); both[a + 1 + b] = 0; }
+        }
+        anim_web_style_put(el | BOTH_KEY, both);
+        free(both);
+        if (text) JS_FreeCString(ctx, text);
+        dom_mark_dirty(el, DOMF_DIRTY_ATTR);
+        dom_request_relayout();
+        return JS_UNDEFINED;
+    }
     uint32_t i = 0;
     while (i < g_web_styles.n && g_web_styles.el[i] != key) i++;
     bool had = i < g_web_styles.n;
@@ -191,6 +259,27 @@ static GCValue js_css_is_shorthand(JSContextHandle ctx, GCValue this_val, int ar
     return JS_NewBool(ctx, p && p->longhands);
 }
 
+/* __cyberCssSawTimeline(): whether any declaration so far gave animation-timeline a value other than auto (css_parser.c) */
+bool g_css_saw_timeline;
+static GCValue js_css_saw_timeline(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv)
+{
+    (void)this_val; (void)argc; (void)argv;
+    return JS_NewBool(ctx, g_css_saw_timeline);
+}
+/* __cyberDomStamp(): the document's change stamp (any mutation, a style attribute's too) */
+static GCValue js_dom_stamp(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv)
+{
+    (void)this_val; (void)argc; (void)argv;
+    extern uint64_t dom_change_stamp(void);
+    return JS_NewFloat64(ctx, (double)dom_change_stamp());
+}
+/* __cyberTimelineNow(): the document timeline's time, the frame's (timer_api.c) */
+static GCValue js_timeline_now(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv)
+{
+    (void)this_val; (void)argc; (void)argv;
+    extern double timer_frame_now(void);
+    return JS_NewFloat64(ctx, timer_frame_now());
+}
 /* __cyberAnimNow(): the time animations go by, in this task. */
 static GCValue js_anim_now(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv)
 {
@@ -368,6 +457,9 @@ void anim_api_install(JSContextHandle ctx, GCValue global)
     JS_DefinePropertyValueStr(ctx, global, "__cyberCssLonghands", JS_NewCFunction(ctx, js_css_longhands, "__cyberCssLonghands", 1), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, global, "__cyberCssExpand", JS_NewCFunction(ctx, js_css_expand, "__cyberCssExpand", 2), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, global, "__cyberAnimNow", JS_NewCFunction(ctx, js_anim_now, "__cyberAnimNow", 0), JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, global, "__cyberTimelineNow", JS_NewCFunction(ctx, js_timeline_now, "__cyberTimelineNow", 0), JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, global, "__cyberDomStamp", JS_NewCFunction(ctx, js_dom_stamp, "__cyberDomStamp", 0), JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, global, "__cyberCssSawTimeline", JS_NewCFunction(ctx, js_css_saw_timeline, "__cyberCssSawTimeline", 0), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, global, "__cyberAnimRunning", JS_NewCFunction(ctx, js_anim_running, "__cyberAnimRunning", 1), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, global, "__cyberAnimRow", JS_NewCFunction(ctx, js_anim_row, "__cyberAnimRow", 4), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, global, "__cyberRenderFeature", JS_NewCFunction(ctx, js_render_feature, "__cyberRenderFeature", 1), JS_PROP_CONFIGURABLE);
@@ -393,6 +485,15 @@ static void web_animations_tick(JSContextHandle ctx)
             g_anim_woke = NULL;
             timer_microtask_checkpoint(ctx);
             if (g_anim_woke == realm) more = true;   /* (what its finishing started: animations of its own) */
+            GCValue fn2 = JS_GetPropertyStr(realm, JS_GetGlobalObject(realm), "__cyberWebAnimTick2");
+            if (JS_IsFunction(realm, fn2)) {
+                GCValue r2 = JS_Call(realm, fn2, JS_UNDEFINED, 0, NULL);
+                if (JS_IsException(r2)) JS_GetException(realm);
+                else if (JS_ToBool(realm, r2) > 0) more = true;
+                g_anim_woke = NULL;
+                timer_microtask_checkpoint(ctx);
+                if (g_anim_woke == realm) more = true;
+            }
         }
         if (more) { i++; continue; }
         g_web_realms[i] = g_web_realms[--g_web_realm_n];
@@ -402,6 +503,13 @@ static void web_animations_tick(JSContextHandle ctx)
 
 /* A rendering opportunity: the events due, then (while anything runs) a
  * frame: the layout samples it again, and another turn comes. */
+/* (this turn's Web Animations update done already, before its animation frame callbacks: timer_api.c) */
+static bool g_web_ticked;
+void anim_api_update_before_raf(JSContextHandle ctx)
+{
+    g_web_ticked = false;
+    if (g_web_realm_n) { web_animations_tick(ctx); g_web_ticked = true; }
+}
 int anim_api_tick(JSContextHandle ctx)
 {
     /* (a frame's style pass: what it starts in script, with what a transition names) */
@@ -409,7 +517,15 @@ int anim_api_tick(JSContextHandle ctx)
         extern void computed_style_after_frame(JSContextHandle ctx);
         computed_style_after_frame(ctx);
     }
-    if (g_web_realm_n) web_animations_tick(ctx);
+    if (g_web_realm_n && !g_web_ticked) web_animations_tick(ctx);
+    g_web_ticked = false;
+    /* (scroll-driven CSS animations: their driver started once a style gave a timeline, web_animations.js) */
+    {
+        if (g_css_saw_timeline) {
+            GCValue fn = JS_GetPropertyStr(ctx, JS_GetGlobalObject(ctx), "__cyberScrollDrive");
+            if (JS_IsFunction(ctx, fn)) { GCValue r = JS_Call(ctx, fn, JS_UNDEFINED, 0, NULL); if (JS_IsException(r)) JS_GetException(ctx); }
+        }
+    }
     if (!anim_any()) return 0;
     /* (the other documents with transitions see their style changes: the
      * main one's frames lay it out, theirs only queries do) */
@@ -516,7 +632,9 @@ GCValue js_element_get_animations(JSContextHandle ctx, GCValue this_val, int arg
     NodeId el = dom_node_of(this_val);
     if (!el) return arr;
     int rows[64];
-    int n = anim_list(el, rows, 64);
+    /* (an argument true: the ended ones that fill nothing too, web_animations.js's scroll-driven driver) */
+    extern int anim_list_all(NodeId el, int *rows, int cap, bool all);
+    int n = anim_list_all(el, rows, 64, argc > 0 && JS_ToBool(ctx, argv[0]) > 0);
     for (int i = 0; i < n; i++) {
         int kind;
         const char *name;

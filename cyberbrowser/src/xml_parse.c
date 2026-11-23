@@ -24,6 +24,8 @@
 
 typedef struct Binding { char *prefix; char *uri; int depth; } Binding;   /* prefix NULL: the default */
 typedef struct Entity { char *name; char *text; size_t nl, tl; } Entity;  /* from the internal subset */
+/* (an <!ATTLIST> default: the element's and attribute's names, the value as decoded and normalized) */
+typedef struct AttDef { char *el; size_t ell; char *at; size_t atl; char *val; size_t vl; } AttDef;
 
 typedef struct P {
     const char *s, *e, *p;
@@ -40,6 +42,8 @@ typedef struct P {
     int nents;
     int ent_depth;          /* entity expansions open */
     bool html_ents;         /* an XHTML doctype: HTML's named references too */
+    AttDef *defs;           /* <!ATTLIST> defaults, the first declaration of each binding */
+    int ndefs;
 } P;
 
 static bool content(P *p, NodeId parent);
@@ -347,6 +351,73 @@ static bool doctype(P *p) {
                     }
                 }
             }
+            if (at(p, "<!ATTLIST") && p->p + 9 < p->e && is_ws(p->p[9])) {
+                p->p += 9;
+                skip_ws(p);
+                size_t el = name_len(p);
+                const char *en = p->p;
+                p->p += el;
+                while (el && p->p < p->e) {
+                    skip_ws(p);
+                    if (p->p >= p->e || *p->p == '>') break;
+                    size_t al = name_len(p);
+                    if (!al) break;
+                    const char *an = p->p;
+                    p->p += al;
+                    skip_ws(p);
+                    bool cdata = false;
+                    if (*p->p == '(') { while (p->p < p->e && *p->p != ')') p->p++; if (p->p < p->e) p->p++; }
+                    else {
+                        size_t tl = name_len(p);
+                        cdata = tl == 5 && !memcmp(p->p, "CDATA", 5);
+                        bool notation = tl == 8 && !memcmp(p->p, "NOTATION", 8);
+                        p->p += tl;
+                        if (notation) { skip_ws(p); if (p->p < p->e && *p->p == '(') { while (p->p < p->e && *p->p != ')') p->p++; if (p->p < p->e) p->p++; } }
+                    }
+                    skip_ws(p);
+                    if (at(p, "#REQUIRED")) { p->p += 9; continue; }
+                    if (at(p, "#IMPLIED")) { p->p += 8; continue; }
+                    if (at(p, "#FIXED")) { p->p += 6; skip_ws(p); }
+                    const char *tx;
+                    size_t tl2;
+                    if (p->p >= p->e || (*p->p != '"' && *p->p != '\'')) break;
+                    if (!literal(p, &tx, &tl2)) return false;
+                    /* (decoded as an attribute value is: its references, white space as spaces) */
+                    const char *sp = p->p, *se = p->e;
+                    p->p = tx; p->e = tx + tl2;
+                    size_t n = 0;
+                    bool dok = true;
+                    if (p->buf) p->buf[0] = 0;
+                    while (p->p < p->e) {
+                        char c = *p->p;
+                        if (c == '&') { if (!reference(p, &n, 0)) { dok = false; break; } continue; }
+                        if (c == '\t' || c == '\n' || c == '\r') { buf_put(p, &n, " ", 1); p->p++; continue; }
+                        buf_put(p, &n, p->p++, 1);
+                    }
+                    p->p = sp; p->e = se;
+                    if (!dok) return false;
+                    char *v = strndup(p->buf ? p->buf : "", n);
+                    if (!v) continue;
+                    /* (a tokenized type's: spaces collapsed and trimmed) */
+                    if (!cdata) {
+                        size_t w = 0;
+                        for (size_t r = 0; v[r]; r++) { if (v[r] == ' ' && (w == 0 || v[w - 1] == ' ')) continue; v[w++] = v[r]; }
+                        while (w && v[w - 1] == ' ') w--;
+                        v[w] = 0;
+                        n = w;
+                    }
+                    bool dup = false;
+                    for (int i = 0; i < p->ndefs; i++)
+                        dup |= p->defs[i].ell == el && !memcmp(p->defs[i].el, en, el) && p->defs[i].atl == al && !memcmp(p->defs[i].at, an, al);
+                    AttDef *nd = dup ? NULL : realloc(p->defs, (size_t)(p->ndefs + 1) * sizeof(AttDef));
+                    if (!nd) { free(v); continue; }
+                    p->defs = nd;
+                    AttDef *d = &nd[p->ndefs];
+                    d->el = strndup(en, el); d->ell = el; d->at = strndup(an, al); d->atl = al; d->val = v; d->vl = n;
+                    if (d->el && d->at) p->ndefs++;
+                    else { free(d->el); free(d->at); free(v); }
+                }
+            }
             /* (to the declaration's end) */
             char q = 0;
             for (; p->p < p->e; p->p++) {
@@ -422,6 +493,16 @@ static bool element(P *p, NodeId parent) {
             if (!n) { ok = fail(p, "a prefix bound to no namespace"); break; }
             bind(p, an + 6, al - 6, p->buf, n);
         }
+    }
+    /* (the attributes its <!ATTLIST>s default that it doesn't have) */
+    for (int d = 0; ok && d < p->ndefs; d++) {
+        AttDef *df = &p->defs[d];
+        if (df->ell != l || memcmp(df->el, qn, l)) continue;
+        bool have = false;
+        for (int i = 0; i < na && !have; i++) have = attrs[i].nl == df->atl && !memcmp(attrs[i].name, df->at, df->atl);
+        if (have) continue;
+        if (na == cap) { cap = cap ? cap * 2 : 8; attrs = realloc(attrs, (size_t)cap * sizeof(RawAttr)); }
+        attrs[na++] = (RawAttr){ df->at, df->atl, strndup(df->val, df->vl), df->vl };
     }
     NodeId el = DOM_NULL;
     if (ok) {

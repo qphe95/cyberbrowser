@@ -3491,7 +3491,11 @@
         initSheet(sh, el, text, { media: el.getAttribute('media') || '', title: el.getAttribute('title'), href: href });
         if (tag === 'link') {
             /* the sheet's text, when it can be read (same origin) */
-            try {
+            /* (same origin and already fetched for layout: that text, no second download) */
+            var cached;
+            try { cached = new URL(href, document.baseURI).origin === location.origin && typeof __cyberCachedSheetText === 'function' ? __cyberCachedSheetText(href) : undefined; } catch (e) { }
+            if (typeof cached === 'string') sh[SHEET].text = cached;
+            else try {
                 var x = new XMLHttpRequest();
                 x.open('GET', href, false);
                 x.send();

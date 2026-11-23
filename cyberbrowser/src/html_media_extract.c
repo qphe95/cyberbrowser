@@ -11,6 +11,7 @@
 #include "html_dom.h"
 #include "dom_store.h"
 #include "dom_js.h"
+#include "dom_wrap.h"
 #include "dom_parse.h"
 #include "http_download.h"
 #include "js_quickjs.h"
@@ -1025,7 +1026,7 @@ static void prefetch_script_src(const char *v, size_t vl)
     html_decode_entities(raw, vl);
     if (strncmp(raw, "//", 2) == 0) snprintf(url, sizeof(url), "https:%s", raw);
     else if (raw[0] == '/') snprintf(url, sizeof(url), "%s%s", cyber_get_origin_base(), raw);
-    else if (strncmp(raw, "http", 4) == 0) snprintf(url, sizeof(url), "%s", raw);
+    else if ((strncasecmp(raw, "http:", 5) == 0 || strncasecmp(raw, "https:", 6) == 0)) snprintf(url, sizeof(url), "%s", raw);
     else return;
     if (!is_unsafe_external_script(url)) { http_note_url_destination(url, "script"); dom_fetch_prefetch(url); }
 }
@@ -1181,7 +1182,7 @@ static bool resolve_parser_script_url(const char *raw, char *url, size_t cap) {
     }
     if (strncmp(raw, "//", 2) == 0) snprintf(url, cap, "https:%s", raw);
     else if (raw[0] == '/') snprintf(url, cap, "%s%s", cyber_get_origin_base(), raw);
-    else if (strncmp(raw, "http", 4) == 0) snprintf(url, cap, "%s", raw);
+    else if ((strncasecmp(raw, "http:", 5) == 0 || strncasecmp(raw, "https:", 6) == 0)) snprintf(url, cap, "%s", raw);
     else {
         /* A path relative to the document. */
         char *abs = wurl_resolve(g_cyber_start_url, raw);
@@ -1262,6 +1263,8 @@ static char *load_parser_script(NodeId node, size_t *out_len) {
                 url, ok ? "ok" : "fail", ok ? buffer.size : 0);
         extern bool dom_script_mime_blocked(const char *h, size_t n);
         if (ok && dom_script_mime_blocked(buffer.headers, buffer.headers ? buffer.headers_size : 0)) ok = false;
+        extern void dom_script_transcode(const char *h, size_t hn, char **data, size_t *size);
+        if (ok && html_script_type_kind(dom_get_attr_str(node, "type"), NULL) != 2) dom_script_transcode(buffer.headers, buffer.headers ? buffer.headers_size : 0, &buffer.data, &buffer.size);
         if (!ok || !buffer.data || !buffer.size) {
             LOG_WARN("Failed to fetch script %.200s: %s", url, error);
             http_free_buffer(&buffer);
@@ -1401,6 +1404,19 @@ static const char *page_base_url(void) {
 /* An inline <script type="importmap"> of the main page (an external one is
  * an error, HTML §4.12.1.1; a frame's would need a map per realm). */
 static void register_import_map(NodeId node) {
+    /* (the realm's own map, importmap.js: what import.meta.resolve goes by) */
+    {
+        JSContextHandle rc = dom_realm_of_node(node);
+        if (!SAFE_VALID(rc)) rc = g_js_context;
+        if (SAFE_VALID(rc)) {
+            GCValue fn = JS_GetPropertyStr(rc, JS_GetGlobalObject(rc), "__cyberImportMapScript");
+            GCValue el = dom_js(rc, node);
+            if (JS_IsFunction(rc, fn) && JS_IsObject(el)) {
+                GCValue r = JS_Call(rc, fn, JS_UNDEFINED, 1, &el);
+                if (JS_IsException(r)) JS_GetException(rc);
+            }
+        }
+    }
     if (!g_page || g_page->frame) return;
     const char *src = dom_get_attr_str(node, "src");
     if (src && src[0]) return;
@@ -1542,12 +1558,25 @@ static void dispatch_parser_script(HtmlPageStream *ps, GCValue script) {
     /* (an empty script with no src has not started: text given it later
      * runs, HTML "prepare the script element") */
     NodeId sn = dom_node_of(script);
+    extern void dom_tt_script_trust(JSContextHandle ctx, GCValue script);
     if (sn && !dom_first_child(sn) && dom_attr_index_qualified(sn, "src", 3) < 0) {
         g_dom.flags[dom_slot(sn)] &= (uint16_t)~DOMF_PARSER_SCRIPT;
         JS_SetPropertyStr(ps->ctx, script, "__cyber_parser_script", JS_FALSE);
+        dom_tt_script_trust(ps->ctx, script);
         return;
     }
     int kind = classify_parser_script(dom_node_of(script), url, sizeof(url));
+    /* (a type that is no script's: not started, HTML "prepare the script element" step 9, so it may run once inserted
+     * again with another type; its text as the parser gave it is trusted, Trusted Types [[ScriptText]]) */
+    if (kind == PS_SKIP && sn) {
+        const char *ty_ = dom_get_attr_str(sn, "type");
+        if (!(ty_ && !strcasecmp(ty_, "importmap")) && !parser_script_type_runs(ty_)) {
+            g_dom.flags[dom_slot(sn)] &= (uint16_t)~DOMF_PARSER_SCRIPT;
+            JS_SetPropertyStr(ps->ctx, script, "__cyber_parser_script", JS_FALSE);
+            dom_tt_script_trust(ps->ctx, script);
+            return;
+        }
+    }
     /* (an external script its document's policy blocks: not fetched; csp.js fires its error event) */
     int csp = 1;
     if (kind != PS_SKIP && url[0]) {
@@ -1658,12 +1687,17 @@ static GCValue js_document_proto_wl(JSContextHandle ctx, GCValue this_val, int a
 static GCValue js_document_proto_open(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv);
 static GCValue js_document_proto_close(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv);
 
+static struct HtmlPageStream *g_frame_write;
+static NodeId g_frame_write_doc;
 static GCValue js_document_write(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    /* (a frame's document another realm is writing: that stream, its own write methods notwithstanding) */
+    if (g_frame_write && g_frame_write_doc == dom_node_of(this_val)) return js_document_proto_w(ctx, this_val, argc, argv);
     if (!doc_is_streamed(ctx, this_val)) return js_document_proto_w(ctx, this_val, argc, argv);
     return js_document_write_common(ctx, argc, argv, false);
 }
 
 static GCValue js_document_writeln(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    if (g_frame_write && g_frame_write_doc == dom_node_of(this_val)) return js_document_proto_wl(ctx, this_val, argc, argv);
     if (!doc_is_streamed(ctx, this_val)) return js_document_proto_wl(ctx, this_val, argc, argv);
     return js_document_write_common(ctx, argc, argv, true);
 }
@@ -1675,8 +1709,33 @@ static GCValue js_document_open(JSContextHandle ctx, GCValue this_val, int argc,
     return this_val;
 }
 
-static struct HtmlPageStream *g_frame_write;
-static NodeId g_frame_write_doc;
+/* (what a frame's document.write left of a tag it had not finished: written with the next, or at close) */
+static char *g_fw_hold;
+static size_t g_fw_hold_n;
+static void frame_write_feed(const char *s, size_t n, bool all) {
+    size_t tn = g_fw_hold_n + n;
+    char *t = (char *)malloc(tn + 1);
+    if (!t) return;
+    if (g_fw_hold_n) memcpy(t, g_fw_hold, g_fw_hold_n);
+    if (n) memcpy(t + g_fw_hold_n, s, n);
+    t[tn] = 0;
+    free(g_fw_hold);
+    g_fw_hold = NULL;
+    g_fw_hold_n = 0;
+    size_t cut = tn;
+    if (!all) {
+        for (size_t i = tn; i > 0; i--) {
+            if (t[i - 1] == '>') break;
+            if (t[i - 1] == '<') { cut = i - 1; break; }
+        }
+    }
+    if (cut < tn) {
+        g_fw_hold = (char *)malloc(tn - cut + 1);
+        if (g_fw_hold) { memcpy(g_fw_hold, t + cut, tn - cut); g_fw_hold_n = tn - cut; }
+    }
+    if (cut && g_frame_write) html_page_stream_feed(g_frame_write, t, cut);
+    free(t);
+}
 static GCValue js_document_close(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) { if (g_frame_write && g_frame_write_doc == dom_node_of(this_val)) return js_document_proto_close(ctx, this_val, argc, argv);
     if (!doc_is_streamed(ctx, this_val)) return js_document_proto_close(ctx, this_val, argc, argv);
     if (g_opened && g_opened == g_page) {
@@ -1717,7 +1776,8 @@ static GCValue js_document_proto_write(JSContextHandle ctx, GCValue this_val, in
     if (!d || dom_kind(d) != DOM_K_DOCUMENT) return JS_ThrowTypeError(ctx, "Illegal invocation");
     if (dom_flags(d) & DOMF_XML_DOCUMENT)
         return throw_dom_exception(ctx, "InvalidStateError", "Only HTML documents support write().");
-    if (doc_is_streamed(ctx, this_val))
+    /* (a frame's document being written by another realm: its stream, though the page stream is the frame's meanwhile) */
+    if (!(g_frame_write && g_frame_write_doc == d) && doc_is_streamed(ctx, this_val))
         return js_document_write_common(ctx, argc, argv, newline != 0);
     if (!(g_frame_write && g_frame_write_doc == d) && !g_frame_write) {
         char fbase[2048];
@@ -1738,9 +1798,9 @@ static GCValue js_document_proto_write(JSContextHandle ctx, GCValue this_val, in
             size_t n = 0;
             const char *s = JS_ToCStringLen(ctx, &n, argv[i]);
             if (!s) return JS_EXCEPTION;
-            html_page_stream_feed(g_frame_write, s, n);
+            frame_write_feed(s, n, false);
         }
-        if (newline) html_page_stream_feed(g_frame_write, "\n", 1);
+        if (newline) frame_write_feed("\n", 1, false);
         return JS_UNDEFINED;
     }
     if (g_doc_write.doc != d) {
@@ -1785,6 +1845,7 @@ static GCValue js_document_proto_open(JSContextHandle ctx, GCValue this_val, int
 static GCValue js_document_proto_close(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
     (void)argc; (void)argv;
     if (g_frame_write && g_frame_write_doc == dom_node_of(this_val)) {
+        if (g_fw_hold_n) frame_write_feed("", 0, true);
         HtmlPageStream *ps = g_frame_write;
         g_frame_write = NULL;
         g_frame_write_doc = DOM_NULL;
@@ -1812,6 +1873,9 @@ static void install_document_write(JSContextHandle ctx, GCValue doc) {
     JS_SetPropertyStr(ctx, doc, "writeln", JS_NewCFunction(ctx, js_document_writeln, "writeln", 1));
     JS_SetPropertyStr(ctx, doc, "open", JS_NewCFunction(ctx, js_document_open, "open", 0));
     JS_SetPropertyStr(ctx, doc, "close", JS_NewCFunction(ctx, js_document_close, "close", 0));
+    /* (Trusted Types: its sinks wrapped round them, trusted_types.js) */
+    GCValue ttw = JS_GetPropertyStr(ctx, JS_GetGlobalObject(ctx), "__cyberTTWrapWrite");
+    if (JS_IsFunction(ctx, ttw)) { GCValue r = JS_Call(ctx, ttw, JS_UNDEFINED, 0, NULL); if (JS_IsException(r)) JS_GetException(ctx); }
 }
 
 static HtmlPageStream *page_stream_begin(JSContextHandle ctx, const char *base_url) {

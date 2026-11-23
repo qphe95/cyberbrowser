@@ -1599,6 +1599,15 @@ bool layout_query_pseudo_cascade(JSContextHandle ctx, GCValue element, int ps, L
             fn(ud, ds[d]->property, rv ? rv : ds[d]->value, ds[d]->important);
             free(rv);
         }
+        /* (its content: kept apart from the rest, the winner already; "" is the box a rule makes without one) */
+        if (!pass && (side == 1 || side == 2)) {
+            const char *ct = css_layout_pseudo_content(&g_lq_layout, idx, side);
+            if (ct && ct[0]) {
+                char *rv = css_layout_pseudo_resolve(&g_lq_layout, idx, "content", ct);
+                fn(ud, "content", rv ? rv : ct, false);
+                free(rv);
+            }
+        }
     }
     return true;
 }
@@ -2692,6 +2701,17 @@ int layout_scroll_tick(JSContextHandle ctx)
     return (int)n;
 }
 
+long g_rt_realm_floor = -1;
+long g_rt_page_start = -1;   /* (the log's length when the page began: page_engine.c) */
+/* __cyberCachedSheetText(url): a stylesheet layout already fetched, as text; undefined otherwise. */
+static GCValue js_cached_sheet_text(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    (void)this_val;
+    extern const char *css_layout_cached_sheet_source(const char *url);
+    const char *u = argc > 0 ? JS_ToCString(ctx, argv[0]) : NULL;
+    const char *t = u ? css_layout_cached_sheet_source(u) : NULL;
+    return t ? JS_NewString(ctx, t) : JS_UNDEFINED;
+}
+
 /* __cyberResourceEntries(from): the resources fetched from that index on:
  * [url, start, end, ...], times in ms since the epoch. */
 static GCValue js_resource_entries(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv)
@@ -2699,8 +2719,14 @@ static GCValue js_resource_entries(JSContextHandle ctx, GCValue this_val, int ar
     (void)this_val;
     int32_t from = 0;
     if (argc > 0) JS_ToInt32(ctx, &from, argv[0]);
-    /* (no argument: how many so far) */
-    if (argc == 0) return JS_NewFloat64(ctx, (double)http_resource_log_count());
+    /* (-2: how many there are now) */
+    if (from == -2) return JS_NewFloat64(ctx, (double)http_resource_log_count());
+    /* (no argument: how many so far; a frame's realm, from before its own document's Link header preloads) */
+    if (argc == 0) {
+        size_t c = http_resource_log_count();
+        if (g_rt_page_start >= 0 && (size_t)g_rt_page_start <= c) c = (size_t)g_rt_page_start;
+        return JS_NewFloat64(ctx, (double)c);
+    }
     GCValue out = JS_NewArray(ctx);
     char url[2048], mime[64], dest[24];
     double s, e;
@@ -2883,6 +2909,11 @@ static void define_accessor(JSContextHandle ctx, GCValue proto, const char *name
 void layout_api_install(JSContextHandle ctx, GCValue element_proto)
 {
     if (!JS_IsObject(element_proto)) return;
+    { extern GCValue js_tt_script_trust(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv);
+      JS_DefinePropertyValueStr(ctx, JS_GetGlobalObject(ctx), "__cyberScriptTrust",
+                                JS_NewCFunction(ctx, js_tt_script_trust, "__cyberScriptTrust", 1), JS_PROP_CONFIGURABLE); }
+    JS_DefinePropertyValueStr(ctx, JS_GetGlobalObject(ctx), "__cyberCachedSheetText",
+                              JS_NewCFunction(ctx, js_cached_sheet_text, "__cyberCachedSheetText", 1), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, JS_GetGlobalObject(ctx), "__cyberResourceEntries",
                               JS_NewCFunction(ctx, js_resource_entries, "__cyberResourceEntries", 1), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, JS_GetGlobalObject(ctx), "__cyberResourceAdd",

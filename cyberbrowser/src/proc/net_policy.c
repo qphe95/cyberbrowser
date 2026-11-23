@@ -110,7 +110,17 @@ static bool never_sniffed(const uint8_t *m, uint32_t n) {
            IS(m, n, "application/vnd.ms-excel") || IS(m, n, "application/vnd.ms-powerpoint") ||
            IS(m, n, "application/x-www-form-urlencoded") || IS(m, n, "text/event-stream") ||
            IS(m, n, "text/csv") || STARTS(m, n, "multipart/") ||
-           STARTS(m, n, "application/vnd.openxmlformats-");
+           STARTS(m, n, "application/vnd.openxmlformats-") ||
+           /* (the rest of ORB's opaque-blocklisted-never-sniffed MIME types) */
+           IS(m, n, "application/dash+xml") || IS(m, n, "application/msexcel") || IS(m, n, "application/mspowerpoint") ||
+           IS(m, n, "application/msword-template") || IS(m, n, "application/vnd.apple.mpegurl") ||
+           IS(m, n, "application/vnd.ces-quickpoint") || IS(m, n, "application/vnd.ces-quicksheet") ||
+           IS(m, n, "application/vnd.ces-quickword") || IS(m, n, "application/vnd.ms-excel.sheet.macroenabled.12") ||
+           IS(m, n, "application/vnd.ms-powerpoint.presentation.macroenabled.12") || IS(m, n, "application/vnd.ms-word") ||
+           IS(m, n, "application/vnd.ms-word.document.12") || IS(m, n, "application/vnd.ms-word.document.macroenabled.12") ||
+           IS(m, n, "application/vnd.msword") || IS(m, n, "application/vnd.presentation-openxml") ||
+           IS(m, n, "application/vnd.presentation-openxmlm") || IS(m, n, "application/vnd.spreadsheet-openxml") ||
+           IS(m, n, "application/vnd.wordprocessing-openxml") || IS(m, n, "audio/mpegurl") || IS(m, n, "text/vtt");
 }
 
 /* HTML, JSON or XML by type. */
@@ -315,6 +325,8 @@ int net_may_read(const NetRead *r) {
         return r->acao_site_len > 0 && net_same(r->acao_site, r->acao_site_len, r->tab_site, r->tab_site_len)
                    ? NET_READ_OK : NET_READ_ACAO;
     }
+    /* (a redirect: Fetch follows it; ORB looks at the response it ends in) */
+    if (r->status == 301 || r->status == 302 || r->status == 303 || r->status == 307 || r->status == 308) return NET_READ_OK;
     return orb_verdict(r->mime, r->mime_len, r->nosniff, r->status, r->body, r->body_len) == ORB_ALLOW
                ? NET_READ_OK : NET_READ_ORB;
 }

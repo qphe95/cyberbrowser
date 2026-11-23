@@ -36,6 +36,7 @@ bool media_buffer_append(MediaBuffer *mb, const uint8_t *data, size_t len, doubl
 
 /* A whole file (a plain video.src, ordinary MP4 or WebM rather than segments):
  * its samples and parameters.  False on bytes that cannot be parsed. */
+bool media_buffer_load_wav(MediaBuffer *mb, const uint8_t *d, size_t n);
 bool media_buffer_load_whole(MediaBuffer *mb, const uint8_t *data, size_t len);
 
 /* SourceBuffer.remove(): drop the samples presented in [start, end). */
@@ -62,5 +63,23 @@ bool media_buffer_frame_at(MediaBuffer *mb, double t, const uint8_t **rgba, int 
 /* Start decoding the frame at time t without waiting for it, so that a
  * later media_buffer_frame_at(t) finds it decoded. */
 void media_buffer_prefetch(MediaBuffer *mb, double t);
+
+/* WebCodecs' decoders: codec a WebCodecs codec string ("avc1.*", "vp09.*", "mp4a.40.2", "opus"), extra its
+ * description.  A decode's outputs: video I420 (Y w*h, then U and V of (w+1)/2 x (h+1)/2), audio f32-planar. */
+typedef struct MediaCodec MediaCodec;
+typedef struct {
+    int video;
+    int64_t pts, duration;
+    int width, height;
+    int rate, channels, frames;
+    uint8_t *data;
+    size_t size;
+} MediaCodecFrame;
+bool media_codec_supported(int video, const char *codec);
+MediaCodec *media_codec_open(int video, const char *codec, const uint8_t *extra, size_t extra_n, int rate, int channels);
+/* (d NULL: flush, the frames it held; the count of outputs, -1 a decoding error) */
+int media_codec_decode(MediaCodec *c, const uint8_t *d, size_t n, int64_t pts, int64_t dur, MediaCodecFrame *out, int max);
+void media_codec_frame_free(MediaCodecFrame *f);
+void media_codec_close(MediaCodec *c);
 
 #endif

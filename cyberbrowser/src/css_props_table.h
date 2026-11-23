@@ -802,6 +802,7 @@ static CssPropDef g_props[] = {
     L("overflow-wrap", "normal | break-word | anywhere", "normal", 1),
     L("overflow-x", "visible | hidden | clip | scroll | auto | overlay", "visible", 0),
     L("overflow-y", "visible | hidden | clip | scroll | auto | overlay", "visible", 0),
+    L("path-length", "none | <length [0,inf]>", "none", 0),   /* (SVG path-length, tentative) */
     S("overscroll-behavior", "<'overscroll-behavior-x'>{1,2}", "overscroll-behavior-x overscroll-behavior-y", CSS_SH_PAIR),
     L("overscroll-behavior-block", "contain | none | auto | chain", "auto", 0),
     L("overscroll-behavior-inline", "contain | none | auto | chain", "auto", 0),

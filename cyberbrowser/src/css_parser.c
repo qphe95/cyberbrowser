@@ -396,6 +396,8 @@ static bool css_declaration_add(CssRule *rule, const char *prop, size_t prop_len
     if (!strncasecmp(p, "transition", 10)) g_css_saw_transition = true;
     if (css_value_has_cq(v)) g_css_saw_container = true;   /* (container units: the sizes layout comes to) */
     if (!strncasecmp(p, "animation-composition", 21)) g_css_saw_composition = true;
+    /* (a scroll-driven animation's timeline: web_animations.js drives CSS animations by it from now on) */
+    if (!strcasecmp(p, "animation-timeline") && strcasecmp(v, "auto")) { extern bool g_css_saw_timeline; g_css_saw_timeline = true; }
     rule->declarations[rule->declaration_count].property = p;
     rule->declarations[rule->declaration_count].value = v;
     rule->declarations[rule->declaration_count].important = is_important;

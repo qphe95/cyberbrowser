@@ -23,9 +23,11 @@ function newPromise() {
 }
 function resolvedWith(v) { return new P(function (res) { res(v); }); }
 function rejectedWith(e) { return new P(function (_, rej) { rej(e); }); }
-function uponPromise(p, onF, onR) { return PThen.call(p, onF, onR); }
-function uponFulfillment(p, f) { return PThen.call(p, f); }
-function uponRejection(p, f) { return PThen.call(p, undefined, f); }
+/* (the spec's "upon" reactions make no promise of their own that could go unhandled: the one then() makes is marked handled) */
+function quiet(r) { PThen.call(r, undefined, function () { }); return r; }
+function uponPromise(p, onF, onR) { return quiet(PThen.call(p, onF, onR)); }
+function uponFulfillment(p, f) { return quiet(PThen.call(p, f)); }
+function uponRejection(p, f) { return quiet(PThen.call(p, undefined, f)); }
 function transformPromiseWith(p, onF, onR) { return PThen.call(p, onF, onR); }
 function setHandled(p) { PThen.call(p, undefined, function () { }); }
 function queueMicrotask_(f) { PThen.call(resolvedWith(undefined), f); }
@@ -2058,8 +2060,169 @@ iface('TransformStream', TransformStream, 0);
 iface('TransformStreamDefaultController', TransformStreamDefaultController, 0);
 iface('ByteLengthQueuingStrategy', ByteLengthQueuingStrategy, 1);
 iface('CountQueuingStrategy', CountQueuingStrategy, 1);
+/* ---- Transferable streams (Streams 8: cross-realm transform streams over a MessagePort) ---- */
+function xsPost(port, type, value) { port.postMessage({ type: type, value: value }); }
+function xsPostHandlingError(port, type, value) {
+    try { xsPost(port, type, value); return null; }
+    catch (e) { try { xsPost(port, 'error', e); } catch (e2) { } return e; }
+}
+function xsDisentangle(port) { try { port.close(); } catch (e) { } }
+function xsCloneError() { return DOMEx('Failed to deserialize the message', 'DataCloneError'); }
+function setUpCrossRealmTransformReadable(port) {
+    var controller;
+    port.addEventListener('message', function (ev) {
+        var d = ev.data;
+        if (!isObject(d)) return;
+        try {
+            if (d.type === 'chunk') readableStreamDefaultControllerEnqueue(controller, d.value);
+            else if (d.type === 'close') { readableStreamDefaultControllerClose(controller); xsDisentangle(port); }
+            else if (d.type === 'error') { readableStreamDefaultControllerError(controller, d.value); xsDisentangle(port); }
+        } catch (e) { }
+    });
+    port.addEventListener('messageerror', function () {
+        var err = xsCloneError();
+        xsPostHandlingError(port, 'error', err);
+        try { readableStreamDefaultControllerError(controller, err); } catch (e) { }
+        xsDisentangle(port);
+    });
+    port.start();
+    var stream = createReadableStream(function () { }, function () {
+        xsPostHandlingError(port, 'pull', undefined);
+        return resolvedWith(undefined);
+    }, function (reason) {
+        var r = xsPostHandlingError(port, 'error', reason);
+        xsDisentangle(port);
+        return r ? rejectedWith(r) : resolvedWith(undefined);
+    }, 0);
+    controller = slot(stream, 'controller');
+    return stream;
+}
+function setUpCrossRealmTransformWritable(port) {
+    var controller, backpressure = newPromise();
+    var release = function () { if (backpressure) { backpressure.resolve(undefined); backpressure = undefined; } };
+    port.addEventListener('message', function (ev) {
+        var d = ev.data;
+        if (!isObject(d)) return;
+        if (d.type === 'pull') release();
+        else if (d.type === 'error') { try { writableStreamDefaultControllerErrorIfNeeded(controller, d.value); } catch (e) { } release(); }
+    });
+    port.addEventListener('messageerror', function () {
+        var err = xsCloneError();
+        xsPostHandlingError(port, 'error', err);
+        try { writableStreamDefaultControllerErrorIfNeeded(controller, err); } catch (e) { }
+        xsDisentangle(port);
+    });
+    port.start();
+    var stream = createWritableStream(function () { }, function (chunk) {
+        if (!backpressure) { backpressure = newPromise(); backpressure.resolve(undefined); }
+        return transformPromiseWith(backpressure.promise, function () {
+            backpressure = newPromise();
+            var r = xsPostHandlingError(port, 'chunk', chunk);
+            if (r) { xsDisentangle(port); throw r; }
+        });
+    }, function () {
+        xsPostHandlingError(port, 'close', undefined);
+        xsDisentangle(port);
+        return resolvedWith(undefined);
+    }, function (reason) {
+        var r = xsPostHandlingError(port, 'error', reason);
+        xsDisentangle(port);
+        return r ? rejectedWith(r) : resolvedWith(undefined);
+    }, 1);
+    controller = slot(stream, 'controller');
+    return stream;
+}
+/* (the transfer steps: a record with the port the other end gets; and the transfer-receiving steps) */
+function streamTransferOut(v) {
+    if (isReadableStream(v)) {
+        if (isReadableStreamLocked(v)) throw DOMEx('A ReadableStream could not be cloned because it was locked', 'DataCloneError');
+        var mc = new global.MessageChannel(), w = setUpCrossRealmTransformWritable(mc.port1);
+        setHandled(readableStreamPipeTo(v, w, false, false, false));
+        return { xs: 'rs', port: mc.port2 };
+    }
+    if (isWritableStream(v)) {
+        if (isWritableStreamLocked(v)) throw DOMEx('A WritableStream could not be cloned because it was locked', 'DataCloneError');
+        var mc2 = new global.MessageChannel(), r = setUpCrossRealmTransformReadable(mc2.port1);
+        setHandled(readableStreamPipeTo(r, v, false, false, false));
+        return { xs: 'ws', port: mc2.port2 };
+    }
+    if (isTransformStream(v)) {
+        var rd = slot(v, 'readable'), wr = slot(v, 'writable');
+        if (isReadableStreamLocked(rd) || isWritableStreamLocked(wr)) throw DOMEx('A TransformStream could not be cloned because it was locked', 'DataCloneError');
+        return { xs: 'ts', r: streamTransferOut(rd), w: streamTransferOut(wr) };
+    }
+    return null;
+}
+function streamTransferIn(rec) {
+    if (rec.xs === 'rs') return setUpCrossRealmTransformReadable(rec.port);
+    if (rec.xs === 'ws') return setUpCrossRealmTransformWritable(rec.port);
+    var t = Object.create(TransformStream.prototype);
+    mk(t, 'readable', streamTransferIn(rec.r));
+    mk(t, 'writable', streamTransferIn(rec.w));
+    mk(t, 'backpressure', undefined);
+    mk(t, 'backpressureChangePromise', undefined);
+    mk(t, 'controller', undefined);
+    return t;
+}
+/* ================================================================ Encoding's streams: TextDecoderStream and
+ * TextEncoderStream, a TextDecoder / UTF-8 encoder over a TransformStream (Encoding 7) */
+(function () {
+    if (typeof global.TextDecoder !== 'function' || Object.prototype.hasOwnProperty.call(global, 'TextDecoderStream')) return;
+    var TDS = new WeakMap(), TES = new WeakMap();
+    var bad = function (what) { return new TypeError('Illegal invocation'); };
+    function TextDecoderStream(label, options) {
+        if (!new.target) throw new TypeError("Failed to construct 'TextDecoderStream': Please use the 'new' operator.");
+        var dec = new global.TextDecoder(label === undefined ? 'utf-8' : label, options);
+        var ts = new TransformStream({
+            transform: function (chunk, c) {
+                var isBuf = chunk instanceof ArrayBuffer || ArrayBuffer.isView(chunk) || (typeof SharedArrayBuffer === 'function' && chunk instanceof SharedArrayBuffer);
+                if (!isBuf) throw new TypeError("Failed to execute 'transform' on 'TextDecoderStream': The provided value is not of type '(ArrayBuffer or ArrayBufferView)'.");
+                var u = chunk instanceof ArrayBuffer || (typeof SharedArrayBuffer === 'function' && chunk instanceof SharedArrayBuffer) ? new Uint8Array(chunk) : new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+                if (typeof SharedArrayBuffer === 'function' && u.buffer instanceof SharedArrayBuffer) u = u.slice();
+                var out = dec.decode(u, { stream: true });
+                if (out) c.enqueue(out);
+            },
+            flush: function (c) { var out = dec.decode(); if (out) c.enqueue(out); }
+        });
+        TDS.set(this, { dec: dec, ts: ts });
+    }
+    function TextEncoderStream() {
+        if (!new.target) throw new TypeError("Failed to construct 'TextEncoderStream': Please use the 'new' operator.");
+        var enc = new global.TextEncoder(), pending = null;
+        var ts = new TransformStream({
+            transform: function (chunk, c) {
+                var str = String(chunk);
+                if (pending !== null) { str = pending + str; pending = null; }
+                if (!str) return;
+                var last = str.charCodeAt(str.length - 1);
+                if (last >= 0xd800 && last <= 0xdbff) { pending = str.slice(-1); str = str.slice(0, -1); }
+                if (str) c.enqueue(enc.encode(str));
+            },
+            flush: function (c) { if (pending !== null) { c.enqueue(new Uint8Array([0xef, 0xbf, 0xbd])); pending = null; } }
+        });
+        TES.set(this, { ts: ts });
+    }
+    var acc = function (P, map, name, names) {
+        Object.keys(names).forEach(function (n) {
+            var g = { ['get ' + n]: function () { var st = map.get(this); if (!st) throw bad(); return names[n](st); } }['get ' + n];
+            Object.defineProperty(P, n, { get: g, enumerable: true, configurable: true });
+        });
+        Object.defineProperty(P, Symbol.toStringTag, { value: name, configurable: true });
+    };
+    acc(TextDecoderStream.prototype, TDS, 'TextDecoderStream', {
+        encoding: function (st) { return st.dec.encoding; }, fatal: function (st) { return st.dec.fatal; },
+        ignoreBOM: function (st) { return st.dec.ignoreBOM; }, readable: function (st) { return st.ts.readable; }, writable: function (st) { return st.ts.writable; }
+    });
+    acc(TextEncoderStream.prototype, TES, 'TextEncoderStream', {
+        encoding: function () { return 'utf-8'; }, readable: function (st) { return st.ts.readable; }, writable: function (st) { return st.ts.writable; }
+    });
+    Object.defineProperty(TextDecoderStream, 'length', { value: 0 });
+    Object.defineProperty(global, 'TextDecoderStream', { value: TextDecoderStream, writable: true, configurable: true });
+    Object.defineProperty(global, 'TextEncoderStream', { value: TextEncoderStream, writable: true, configurable: true });
+})();
 /* (for the engine's own users: fetch bodies, compression, encoding streams) */
 Object.defineProperty(global, '__cyberStreams', { value: {
+    transferOut: streamTransferOut, transferIn: streamTransferIn,
     createReadableStream: createReadableStream, createReadableByteStream: createReadableByteStream,
     readableStreamDefaultControllerEnqueue: readableStreamDefaultControllerEnqueue, readableStreamDefaultControllerClose: readableStreamDefaultControllerClose,
     readableStreamDefaultControllerError: readableStreamDefaultControllerError, readableByteStreamControllerEnqueue: readableByteStreamControllerEnqueue,

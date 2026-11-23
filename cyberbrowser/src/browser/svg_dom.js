@@ -44,6 +44,17 @@ function attrSource(el, attr) {
              get: function () { return el.getAttribute(attr); },
              set: function (v) { el.setAttribute(attr, v); } };
 }
+/* (animVal: what SMIL animation gives the attribute now, smil.js __cyberSmilVals (element -> { attribute: value }); else
+ * the attribute) */
+var SMILV = new WeakMap();
+Object.defineProperty(global, '__cyberSmilVals', { value: SMILV, configurable: true });
+function animGet(el, attr) {
+    var m = SMILV.get(el);
+    return m && Object.prototype.hasOwnProperty.call(m, attr) ? m[attr] : el.getAttribute(attr);
+}
+function animSource(el, attr) {
+    return { el: el, attr: attr, get: function () { return animGet(el, attr); }, set: function () { throw noMod(); } };
+}
 
 /* ================================================================ SVGNumber */
 var SVGNumber = iface('SVGNumber', illegal('SVGNumber'));
@@ -58,14 +69,31 @@ getter(SVGNumber.prototype, 'value', function () { return numberOf(st(this)); },
 
 /* ================================================================ SVGLength */
 var LEN_UNITS = ['', '', '%', 'em', 'ex', 'px', 'cm', 'mm', 'in', 'pt', 'pc'];
-var LEN_RE = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)(px|cm|mm|in|pt|pc|em|ex|%)?$/i;
+var LEN_RE = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)(px|cm|mm|in|pt|pc|em|ex|%|vw|vh|vmin|vmax|vi|vb|rem|rex|ch|rch|ic|ric|lh|rlh|cap|rcap|q)?$/i;
+/* (a CSS length unit SVGLength has no type for: SVG_LENGTHTYPE_UNKNOWN, the unit kept as css) */
 function parseLength(str) {
     var m = LEN_RE.exec(String(str).trim());
     if (!m) return null;
     var u = m[2] ? m[2].toLowerCase() : '';
-    return { num: Number(m[1]), unit: u === '' ? 1 : LEN_UNITS.indexOf(u) };
+    var i = u === '' ? 1 : LEN_UNITS.indexOf(u);
+    return i > 0 ? { num: Number(m[1]), unit: i } : { num: Number(m[1]), unit: 0, css: u };
 }
-function serializeLength(num, unit) { return fmt(num) + (unit === 1 ? '' : LEN_UNITS[unit]); }
+function serializeLength(num, unit, css) { return fmt(num) + (unit === 1 ? '' : unit === 0 ? (css || '') : LEN_UNITS[unit]); }
+/* (one of a unit in px for an element: a hidden probe with its font, 100 of the unit wide) */
+function unitProbe(el, u) {
+    var d = el && el.ownerDocument, b = d && (d.body || d.documentElement);
+    if (!b || !el.isConnected) return null;
+    var p = d.createElement('div'), cs = null;
+    try { cs = global.getComputedStyle(el); } catch (e) { }
+    var st_ = p.style;
+    st_.position = 'absolute'; st_.visibility = 'hidden'; st_.height = '0'; st_.padding = '0'; st_.border = '0';
+    if (cs) { st_.fontFamily = cs.fontFamily; st_.fontSize = cs.fontSize; st_.fontStyle = cs.fontStyle; st_.fontWeight = cs.fontWeight; st_.lineHeight = cs.lineHeight; st_.writingMode = cs.writingMode; st_.textOrientation = cs.textOrientation; }
+    st_.width = '100' + u;
+    b.appendChild(p);
+    var w = p.getBoundingClientRect().width;
+    p.remove();
+    return isFinite(w) ? w / 100 : null;
+}
 var SVGLength = iface('SVGLength', illegal('SVGLength'));
 ['SVG_LENGTHTYPE_UNKNOWN', 'SVG_LENGTHTYPE_NUMBER', 'SVG_LENGTHTYPE_PERCENTAGE', 'SVG_LENGTHTYPE_EMS', 'SVG_LENGTHTYPE_EXS', 'SVG_LENGTHTYPE_PX',
  'SVG_LENGTHTYPE_CM', 'SVG_LENGTHTYPE_MM', 'SVG_LENGTHTYPE_IN', 'SVG_LENGTHTYPE_PT', 'SVG_LENGTHTYPE_PC'].forEach(function (k, i) {
@@ -93,6 +121,7 @@ function viewportSize(el, dir) {
     return Math.sqrt((w * w + h * h) / 2);
 }
 function unitFactor(s, unit) {
+    if (unit === 0) { var f0 = unitProbe(s.el, s.css || 'px'); return f0 === null ? 1 : f0; }
     switch (unit) {
     case 1: case 5: return 1;
     case 2: return viewportSize(s.el, s.dir) / 100;
@@ -126,12 +155,12 @@ getter(SVGLength.prototype, 'valueInSpecifiedUnits', function () { var s = st(th
     s.num = v;
     lenWrite(s);
 });
-getter(SVGLength.prototype, 'valueAsString', function () { var s = st(this); lenRead(s); return serializeLength(s.num, s.unit); }, function (v) {
+getter(SVGLength.prototype, 'valueAsString', function () { var s = st(this); lenRead(s); return serializeLength(s.num, s.unit, s.css); }, function (v) {
     var s = st(this);
     if (s.ro) throw noMod();
     var p = parseLength(v);
     if (!p) throw new DE("Failed to set the 'valueAsString' property on 'SVGLength': The value provided ('" + v + "') is invalid.", 'SyntaxError');
-    s.num = p.num; s.unit = p.unit;
+    s.num = p.num; s.unit = p.unit; s.css = p.css;
     lenWrite(s);
 });
 function unitArg(u, max) {
@@ -149,7 +178,7 @@ define(SVGLength.prototype, 'newValueSpecifiedUnits', Object.defineProperty(func
     var v = Number(value);
     if (!isFinite(v)) throw TE("Failed to execute 'newValueSpecifiedUnits' on 'SVGLength': The provided float value is non-finite.");
     var u = unitArg(unitType, 10);
-    s.num = v; s.unit = u;
+    s.num = v; s.unit = u; s.css = undefined;
     lenWrite(s);
 }, 'length', { value: 2 }));
 define(SVGLength.prototype, 'convertToSpecifiedUnits', Object.defineProperty(function convertToSpecifiedUnits(unitType) {
@@ -159,7 +188,7 @@ define(SVGLength.prototype, 'convertToSpecifiedUnits', Object.defineProperty(fun
     var u = unitArg(unitType, 10);
     lenRead(s);
     var px = s.num * unitFactor(s, s.unit), f = unitFactor(s, u);
-    s.num = f ? px / f : 0; s.unit = u;
+    s.num = f ? px / f : 0; s.unit = u; s.css = undefined;
     lenWrite(s);
 }, 'length', { value: 1 }));
 function newLength(el, dir) { return make(SVGLength, { num: 0, unit: 1, el: el, dir: dir || 'other', ro: false }); }
@@ -265,16 +294,28 @@ function listIface(name, itemC, parseItem, serializeItem, newItem, splitter) {
         var v = s.src.get();
         if (v === s.last) return;
         s.last = v;
-        s.items.forEach(function (it) { it.detached = true; });
-        s.items = [];
+        var old = s.items, fresh = [];
         var str = v === null ? '' : String(v).trim();
-        if (str === '') return;
-        var parts = splitter ? splitter(str) : name === 'SVGStringList' ? str.split(/[\x20\x09\x0A\x0C\x0D]+/) : str.split(/[\s,]+/);
-        if (parts === null) return;
+        /* (systemLanguage: a set of comma-separated tokens, each trimmed) */
+        var parts = s.src.comma ? (v === null ? [] : String(v).split(',').map(function (t) { return t.replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, ''); })) : str === '' ? [] : splitter ? splitter(str) : name === 'SVGStringList' ? str.split(/[\x20\x09\x0A\x0C\x0D]+/) : str.split(/[\s,]+/);
+        if (parts === null) parts = [];
         for (var i = 0; i < parts.length; i++) {
             var p = parseItem(parts[i]);
-            if (p === null) { s.items = []; return; }
-            s.items.push(p);
+            if (p === null) { fresh = []; break; }
+            fresh.push(p);
+        }
+        /* (the items script holds stay the list's, their values the new ones: as many as there still are) */
+        s.items = fresh.map(function (p, k) {
+            var it = old[k];
+            if (!it || it.detached || itemC === null) return p;
+            Object.keys(p).forEach(function (key) { it[key] = p[key]; });
+            return it;
+        });
+        /* (the ones past the new end: detached, their values kept, no longer the element's nor read only) */
+        for (var j = fresh.length; j < old.length; j++) {
+            old[j].detached = true;
+            old[j].ro = false;
+            if (itemC === 'point') old[j].list = null;
         }
     };
     var flush = function (s) {
@@ -285,11 +326,12 @@ function listIface(name, itemC, parseItem, serializeItem, newItem, splitter) {
     };
     var wrap = function (s, it) {
         if (itemC === null) return it.str;
-        if (itemC === 'point') return pointObj(s, it, flush);
+        if (itemC === 'point') return pointObj(s, it, flush, sync);
         if (!it.obj) {
             it.list = s;
-            it.read = function () { };
-            it.write = function () { flush(s); };
+            /* (a held item reads what the attribute says now: SVG 2 4.5.10 "synchronize") */
+            it.read = function () { if (!it.detached) sync(s); };
+            it.write = function () { if (!it.detached) flush(s); };
             it.ro = s.ro;
             it.obj = make(itemC, it);
         }
@@ -304,6 +346,14 @@ function listIface(name, itemC, parseItem, serializeItem, newItem, splitter) {
         }
         var o = S.get(item);
         if (!o || !(item instanceof itemC)) throw TE("Failed to execute on '" + name + "': parameter is not of the item type.");
+        /* (one in no list and no attribute's own: that very object, the list's from now on, SVG 2 4.5.10) */
+        if ((!o.list || o.detached) && !o.el && !o.owner && !o.ro && !o.src) {
+            if (o.read) o.read();
+            o.list = s; o.detached = false; o.ro = s.ro; o.obj = item;
+            o.read = function () { if (!o.detached) sync(s); };
+            o.write = function () { if (!o.detached) flush(s); };
+            return o;
+        }
         var copy = newItem();
         Object.keys(o).forEach(function (k) { if (k !== 'obj' && k !== 'list' && k !== 'read' && k !== 'write' && k !== 'ro' && k !== 'detached' && k !== 'mobj') copy[k] = Array.isArray(o[k]) ? o[k].slice() : o[k]; });
         if (o.read) { o.read(); copy.num = o.num; copy.unit = o.unit; }
@@ -401,15 +451,16 @@ function listIface(name, itemC, parseItem, serializeItem, newItem, splitter) {
 }
 var makeNumberList = listIface('SVGNumberList', SVGNumber, function (t) { var n = Number(t); return t !== '' && isFinite(n) ? { num: n } : null; },
     function (it) { return fmt(it.num); }, function () { return { num: 0 }; });
-var makeLengthList = listIface('SVGLengthList', SVGLength, function (t) { var p = parseLength(t); return p ? { num: p.num, unit: p.unit, dir: 'other' } : null; },
-    function (it) { return serializeLength(it.num, it.unit); }, function () { return { num: 0, unit: 1 }; });
+var makeLengthList = listIface('SVGLengthList', SVGLength, function (t) { var p = parseLength(t); return p ? { num: p.num, unit: p.unit, css: p.css, dir: 'other' } : null; },
+    function (it) { return serializeLength(it.num, it.unit, it.css); }, function () { return { num: 0, unit: 1 }; });
 var makeStringList = listIface('SVGStringList', null, function (t) { return { str: t }; }, function (it) { return it.str; }, null);
 /* (an SVGPointList's item: a DOMPoint, live) */
-function pointObj(s, it, flush) {
+function pointObj(s, it, flush, sync) {
     if (it.obj) return it.obj;
     var dp = new global.DOMPoint();
     var px = new Proxy(dp, {
         get: function (t, p) {
+            if (sync && it.list !== null) sync(s);
             if (p === 'x' || p === 'y') return it[p];
             t.x = it.x; t.y = it.y;
             var v = Reflect.get(t, p, t);
@@ -417,6 +468,7 @@ function pointObj(s, it, flush) {
         },
         set: function (t, p, v) {
             if (p === 'x' || p === 'y') {
+                if (sync && it.list !== null) sync(s);
                 if (s.ro && it.list !== null) throw noMod();
                 it[p] = Number(v);
                 if (it.list !== null) flush(s);
@@ -440,7 +492,7 @@ function splitPoints(str) {
     return out;
 }
 var makePointList = listIface('SVGPointList', 'point', function (p) { return p; }, function (it) { return fmt(it.x) + ',' + fmt(it.y); }, null, splitPoints);
-function pointList(el, ro) { return cached(el, ro ? 'PLa' : 'PL', function () { return makePointList(attrSource(el, 'points'), ro); }); }
+function pointList(el, ro) { return cached(el, ro ? 'PLa' : 'PL', function () { return makePointList(ro ? animSource(el, 'points') : attrSource(el, 'points'), ro); }); }
 ['SVGPolylineElement', 'SVGPolygonElement'].forEach(function (n) {
     var C = global[n];
     if (typeof C !== 'function') return;
@@ -603,7 +655,7 @@ var makeTransformList = listIface('SVGTransformList', SVGTransform,
 })();
 var SATL = animated('SVGAnimatedTransformList', { baseVal: [function () { return st(this).base; }], animVal: [function () { return st(this).anim; }] });
 function animatedTransformList(el, attr) {
-    return cached(el, 'TL' + attr, function () { var src = attrSource(el, attr); return make(SATL, { base: makeTransformList(src, false), anim: makeTransformList(src, true) }); });
+    return cached(el, 'TL' + attr, function () { var src = attrSource(el, attr); return make(SATL, { base: makeTransformList(src, false), anim: makeTransformList(animSource(el, attr), true) }); });
 }
 
 /* ================================================================ SVGAnimated* */
@@ -615,13 +667,13 @@ function animated(name, props) {
 var SAL = animated('SVGAnimatedLength', { baseVal: [function () { return st(this).base; }], animVal: [function () { return st(this).anim; }] });
 var SAN = animated('SVGAnimatedNumber', {
     baseVal: [function () { return st(this).read(); }, function (v) { var s = st(this); s.write(finite(v, 'baseVal')); }],
-    animVal: [function () { return st(this).read(); }] });
+    animVal: [function () { return st(this).read(true); }] });
 var SAI = animated('SVGAnimatedInteger', {
     baseVal: [function () { return st(this).read(); }, function (v) { var s = st(this); var n = Number(v); if (!isFinite(n)) n = 0; s.write(Math.trunc(n) | 0); }],
-    animVal: [function () { return st(this).read(); }] });
+    animVal: [function () { return st(this).read(true); }] });
 var SAB = animated('SVGAnimatedBoolean', {
     baseVal: [function () { return st(this).read(); }, function (v) { st(this).write(!!v); }],
-    animVal: [function () { return st(this).read(); }] });
+    animVal: [function () { return st(this).read(true); }] });
 var SAA = animated('SVGAnimatedAngle', { baseVal: [function () { return st(this).base; }], animVal: [function () { return st(this).anim; }] });
 var SAR = animated('SVGAnimatedRect', { baseVal: [function () { return st(this).base(); }], animVal: [function () { return st(this).anim(); }] });
 var SALL = animated('SVGAnimatedLengthList', { baseVal: [function () { return st(this).base; }], animVal: [function () { return st(this).anim; }] });
@@ -637,8 +689,10 @@ function cached(el, key, f) {
 }
 function lengthState(el, attr, dir, dflt, ro) {
     var s = { num: 0, unit: 1, el: el, dir: dir, ro: !!ro };
-    s.read = function () { var p = parseLength(el.getAttribute(attr)); var d = dflt ? parseLength(dflt) : null; if (!p) p = d || { num: 0, unit: 1 }; s.num = p.num; s.unit = p.unit; };
-    s.write = ro ? null : function () { el.setAttribute(attr, serializeLength(s.num, s.unit)); };
+    /* (a negative size or radius: an invalid value, the initial one instead) */
+    var nonNeg = attr === 'width' || attr === 'height' || attr === 'r' || attr === 'rx' || attr === 'ry';
+    s.read = function () { var p = parseLength(ro ? animGet(el, attr) : el.getAttribute(attr)); var d = dflt ? parseLength(dflt) : null; if (p && nonNeg && p.num < 0) p = null; if (!p) p = d || { num: 0, unit: 1 }; s.num = p.num; s.unit = p.unit; s.css = p.css; };
+    s.write = ro ? null : function () { el.setAttribute(attr, serializeLength(s.num, s.unit, s.css)); };
     return s;
 }
 function animatedLength(el, attr, dir, dflt) {
@@ -648,25 +702,25 @@ function animatedLength(el, attr, dir, dflt) {
 }
 function animatedNumber(el, attr, dflt) {
     return cached(el, 'N' + attr, function () {
-        return make(SAN, { read: function () { var v = el.getAttribute(attr), n = v === null ? NaN : Number(String(v).trim()); return v !== null && String(v).trim() !== '' && isFinite(n) ? n : dflt; },
+        return make(SAN, { read: function (an) { var v = an ? animGet(el, attr) : el.getAttribute(attr), t = v === null ? '' : String(v).trim(), n = /^[+-]?(\d+(\.\d+)?|\.\d+)([eE][+-]?\d+)?$/.test(t) ? Number(t) : NaN; return isFinite(n) ? n : dflt; },
                             write: function (n) { el.setAttribute(attr, fmt(n)); } });
     });
 }
 function animatedInteger(el, attr, dflt) {
     return cached(el, 'I' + attr, function () {
-        return make(SAI, { read: function () { var v = el.getAttribute(attr); return v !== null && /^\s*[+-]?\d+\s*$/.test(v) ? parseInt(v, 10) : dflt; },
+        return make(SAI, { read: function (an) { var v = an ? animGet(el, attr) : el.getAttribute(attr); return v !== null && /^\s*[+-]?\d+\s*$/.test(v) ? parseInt(v, 10) : dflt; },
                             write: function (n) { el.setAttribute(attr, String(n)); } });
     });
 }
 function animatedBoolean(el, attr) {
     return cached(el, 'B' + attr, function () {
-        return make(SAB, { read: function () { return el.getAttribute(attr) === 'true'; }, write: function (b) { el.setAttribute(attr, b ? 'true' : 'false'); } });
+        return make(SAB, { read: function (an) { return (an ? animGet(el, attr) : el.getAttribute(attr)) === 'true'; }, write: function (b) { el.setAttribute(attr, b ? 'true' : 'false'); } });
     });
 }
 function animatedAngle(el, attr) {
     var mk = function (ro) {
         var s = { num: 0, unit: 1, ro: ro };
-        s.read = function () { var v = el.getAttribute(attr), p = v === null ? null : parseAngle(v); if (!p) p = { num: 0, unit: 1 }; s.num = p.num; s.unit = p.unit; };
+        s.read = function () { var v = ro ? animGet(el, attr) : el.getAttribute(attr), p = v === null ? null : parseAngle(v); if (!p) p = { num: 0, unit: 1 }; s.num = p.num; s.unit = p.unit; };
         s.write = ro ? null : function () { el.setAttribute(attr, fmt(s.num) + ANG_UNITS[s.unit]); };
         return make(SVGAngle, s);
     };
@@ -674,8 +728,8 @@ function animatedAngle(el, attr) {
 }
 function animatedRect(el, attr) {
     return cached(el, 'R' + attr, function () {
-        var parse = function () {
-            var v = el.getAttribute(attr);
+        var parse = function (an) {
+            var v = an ? animGet(el, attr) : el.getAttribute(attr);
             if (v === null) return null;
             var p = String(v).trim().split(/[\s,]+/).map(Number);
             if (p.length !== 4 || !p.every(isFinite) || p[2] < 0 || p[3] < 0) return null;
@@ -691,7 +745,7 @@ function animatedRect(el, attr) {
                 return baseObj;
             },
             anim: function () {
-                var p = parse();
+                var p = parse(true);
                 if (!p) return null;
                 animObj = new global.DOMRectReadOnly(p[0], p[1], p[2], p[3]);
                 return animObj;
@@ -700,21 +754,21 @@ function animatedRect(el, attr) {
     });
 }
 function animatedLengthList(el, attr) {
-    return cached(el, 'LL' + attr, function () { var src = attrSource(el, attr); return make(SALL, { base: makeLengthList(src, false), anim: makeLengthList(src, true) }); });
+    return cached(el, 'LL' + attr, function () { var src = attrSource(el, attr); return make(SALL, { base: makeLengthList(src, false), anim: makeLengthList(animSource(el, attr), true) }); });
 }
 function animatedNumberList(el, attr) {
-    return cached(el, 'NL' + attr, function () { var src = attrSource(el, attr); return make(SANL, { base: makeNumberList(src, false), anim: makeNumberList(src, true) }); });
+    return cached(el, 'NL' + attr, function () { var src = attrSource(el, attr); return make(SANL, { base: makeNumberList(src, false), anim: makeNumberList(animSource(el, attr), true) }); });
 }
 function animatedPAR(el, attr) {
     var mk = function (ro) {
         var s = { align: 6, meet: 1, ro: ro };
-        s.read = function () { var p = parsePAR(el.getAttribute(attr)); s.align = p.align; s.meet = p.meet; };
+        s.read = function () { var p = parsePAR(ro ? animGet(el, attr) : el.getAttribute(attr)); s.align = p.align; s.meet = p.meet; };
         s.write = ro ? null : function () { el.setAttribute(attr, ALIGNS[s.align] + (s.align === 1 ? '' : ' ' + (s.meet === 2 ? 'slice' : 'meet'))); };
         return make(SVGPreserveAspectRatio, s);
     };
     return cached(el, 'P' + attr, function () { return make(SAP, { base: mk(false), anim: mk(true) }); });
 }
-function stringList(el, attr) { return cached(el, 'SL' + attr, function () { return makeStringList(attrSource(el, attr), false); }); }
+function stringList(el, attr) { return cached(el, 'SL' + attr, function () { var src = attrSource(el, attr); if (attr === 'systemLanguage' && src) src.comma = true; return makeStringList(src, false); }); }
 
 /* ================================================================ the elements' reflected attributes */
 function reflect(ifaceName, list) {
@@ -748,14 +802,14 @@ reflect('SVGRectElement', XYWH.concat([['rx', 'Lx', 'rx'], ['ry', 'Ly', 'ry']]))
 reflect('SVGCircleElement', [['cx', 'Lx'], ['cy', 'Ly'], ['r', 'Lo']]);
 reflect('SVGEllipseElement', [['cx', 'Lx'], ['cy', 'Ly'], ['rx', 'Lx'], ['ry', 'Ly']]);
 reflect('SVGLineElement', [['x1', 'Lx'], ['y1', 'Ly'], ['x2', 'Lx'], ['y2', 'Ly']]);
-reflect('SVGSVGElement', XYWH);
+reflect('SVGSVGElement', [['x', 'Lx'], ['y', 'Ly'], ['width', 'Lx', 'width', '100%'], ['height', 'Ly', 'height', '100%']]);
 reflect('SVGImageElement', XYWH);
 reflect('SVGForeignObjectElement', XYWH);
 reflect('SVGUseElement', XYWH);
 reflect('SVGPatternElement', XYWH);
 reflect('SVGMaskElement', [['x', 'Lx', 'x', '-10%'], ['y', 'Ly', 'y', '-10%'], ['width', 'Lx', 'width', '120%'], ['height', 'Ly', 'height', '120%']]);
 reflect('SVGFilterElement', [['x', 'Lx', 'x', '-10%'], ['y', 'Ly', 'y', '-10%'], ['width', 'Lx', 'width', '120%'], ['height', 'Ly', 'height', '120%']]);
-reflect('SVGLinearGradientElement', [['x1', 'Lx'], ['y1', 'Ly'], ['x2', 'Lx', 'x2', '100%'], ['y2', 'Ly']]);
+reflect('SVGLinearGradientElement', [['x1', 'Lx', 'x1', '0%'], ['y1', 'Ly', 'y1', '0%'], ['x2', 'Lx', 'x2', '100%'], ['y2', 'Ly', 'y2', '0%']]);
 reflect('SVGRadialGradientElement', [['cx', 'Lx', 'cx', '50%'], ['cy', 'Ly', 'cy', '50%'], ['r', 'Lo', 'r', '50%'], ['fx', 'Lx', 'fx', '50%'], ['fy', 'Ly', 'fy', '50%'], ['fr', 'Lo', 'fr', '0%']]);
 reflect('SVGMarkerElement', [['refX', 'Lx', 'refX'], ['refY', 'Ly', 'refY'], ['markerWidth', 'Lx', 'markerWidth', '3'], ['markerHeight', 'Ly', 'markerHeight', '3'], ['orientAngle', 'A', 'orient'], ['viewBox', 'R'], ['preserveAspectRatio', 'P']]);
 reflect('SVGTextPositioningElement', [['x', 'LL'], ['y', 'LL'], ['dx', 'LL'], ['dy', 'LL'], ['rotate', 'NL']]);
@@ -798,23 +852,36 @@ reflect('SVGPatternElement', [['patternTransform', 'TL', 'patternTransform']]);
 ['SVGGraphicsElement', 'SVGAnimationElement'].forEach(function (n) {
     reflect(n, [['requiredExtensions', 'SL'], ['systemLanguage', 'SL']]);
 });
-/* (two-number attributes: the second number, else the first) */
-[['SVGFEGaussianBlurElement', 'stdDeviationY', 'stdDeviation'], ['SVGFETurbulenceElement', 'baseFrequencyY', 'baseFrequency'],
- ['SVGFEMorphologyElement', 'radiusY', 'radius'], ['SVGFEConvolveMatrixElement', 'orderY', 'order'],
- ['SVGFEConvolveMatrixElement', 'kernelUnitLengthY', 'kernelUnitLength'], ['SVGFEDropShadowElement', 'stdDeviationY', 'stdDeviation']].forEach(function (p) {
+/* (two-number attributes, <number-optional-number>: one number or two, separated by white space and/or a comma; anything
+ * else, both the initial value) */
+var pairNum = /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+var pairOf = function (raw, int_) {
+    var t = String(raw === null || raw === undefined ? '' : raw).replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, '');
+    var parts = t === '' ? [] : t.split(/[\t\n\f\r ]*,[\t\n\f\r ]*|[\t\n\f\r ]+/);
+    if (!parts.length || parts.length > 2 || !parts.every(function (x) { return pairNum.test(x) && (!int_ || /^[+-]?\d+$/.test(x)); })) return null;
+    var n = parts.map(Number);
+    return n.length === 1 ? [n[0], n[0], false] : [n[0], n[1], true];
+};
+[['SVGFEGaussianBlurElement', 'stdDeviation', 0], ['SVGFETurbulenceElement', 'baseFrequency', 0], ['SVGFEMorphologyElement', 'radius', 0],
+ ['SVGFEConvolveMatrixElement', 'order', 3], ['SVGFEConvolveMatrixElement', 'kernelUnitLength', 0], ['SVGFEDropShadowElement', 'stdDeviation', 2]].forEach(function (p) {
     var C = global[p[0]];
     if (!C) return;
-    var d = Object.getOwnPropertyDescriptor(C.prototype, p[1]);
-    if (!d) return;
-    getter(C.prototype, p[1], function () {
-        var el = this;
-        return cached(el, 'second' + p[1], function () {
-            var Cn = /order/.test(p[1]) ? SAI : SAN;
-            return make(Cn, { read: function () {
-                var v = String(el.getAttribute(p[2]) || '').trim().split(/[\s,]+/).filter(Boolean).map(Number);
-                var dflt = /order/.test(p[1]) ? 3 : 0;
-                return v.length > 1 ? v[1] : v.length === 1 ? v[0] : dflt;
-            }, write: function () { } });
+    var int_ = p[1] === 'order';
+    [0, 1].forEach(function (which) {
+        var prop = p[1] + (which ? 'Y' : 'X');
+        if (!Object.getOwnPropertyDescriptor(C.prototype, prop)) return;
+        getter(C.prototype, prop, function () {
+            var el = this;
+            return cached(el, 'pair' + prop, function () {
+                return make(int_ ? SAI : SAN, { read: function (an) {
+                    var v = pairOf(an ? animGet(el, p[1]) : el.getAttribute(p[1]), int_);
+                    return v ? v[which] : p[2];
+                }, write: function (x) {
+                    var v = pairOf(el.getAttribute(p[1]), int_) || [p[2], p[2], false];
+                    var nx = which ? v[0] : Number(x), ny = which ? Number(x) : v[1];
+                    el.setAttribute(p[1], nx === ny && !(which && v[2]) ? fmt(nx) : fmt(nx) + ' ' + fmt(ny));
+                } });
+            });
         });
     });
 });
@@ -830,7 +897,7 @@ var SAE = animated('SVGAnimatedEnumeration', {
         if (!(n > 0 && n < s.words.length && s.words[n])) throw TE("Failed to set the 'baseVal' property on 'SVGAnimatedEnumeration': The enumeration value provided (" + n + ') is invalid.');
         s.write(n);
     }],
-    animVal: [function () { return st(this).read(); }] });
+    animVal: [function () { return st(this).read(true); }] });
 function consts(C, names) {
     if (!C) return;
     names.forEach(function (k, i) {
@@ -856,7 +923,9 @@ var ENUMS = [
     ['SVGMarkerElement', 'markerUnits', 'markerUnits', ['', 'userSpaceOnUse', 'strokeWidth'], 2,
         ['SVG_MARKERUNITS_UNKNOWN', 'SVG_MARKERUNITS_USERSPACEONUSE', 'SVG_MARKERUNITS_STROKEWIDTH']],
     ['SVGMarkerElement', 'orientType', 'orient', ['', 'auto', '', 'auto-start-reverse'], 2,
-        ['SVG_MARKER_ORIENT_UNKNOWN', 'SVG_MARKER_ORIENT_AUTO', 'SVG_MARKER_ORIENT_ANGLE']],
+        ['SVG_MARKER_ORIENT_UNKNOWN', 'SVG_MARKER_ORIENT_AUTO', 'SVG_MARKER_ORIENT_ANGLE', 'SVG_MARKER_ORIENT_AUTO_START_REVERSE']],
+    ['SVGTextPathElement', 'side', 'side', ['', 'left', 'right'], 1,
+        ['TEXTPATH_SIDETYPE_UNKNOWN', 'TEXTPATH_SIDETYPE_LEFT', 'TEXTPATH_SIDETYPE_RIGHT']],
     ['SVGTextContentElement', 'lengthAdjust', 'lengthAdjust', ['', 'spacing', 'spacingAndGlyphs'], 1,
         ['LENGTHADJUST_UNKNOWN', 'LENGTHADJUST_SPACING', 'LENGTHADJUST_SPACINGANDGLYPHS']],
     ['SVGTextPathElement', 'method', 'method', ['', 'align', 'stretch'], 1,
@@ -902,8 +971,8 @@ ENUMS.forEach(function (e) {
         var el = this;
         return cached(el, 'E' + prop, function () {
             return make(SAE, { words: words,
-                read: function () {
-                    var v = el.getAttribute(attr);
+                read: function (an) {
+                    var v = an ? animGet(el, attr) : el.getAttribute(attr);
                     if (v === null) return dflt;
                     if (prop === 'orientType') {
                         if (v === 'auto') return 1;
@@ -925,7 +994,7 @@ ENUMS.forEach(function (e) {
 /* (the shapes in an inline <svg>: what is under a point, by their geometry, transforms and pointer-events; for
  * elementFromPoint when its answer is the <svg> or something in it) */
 var SVGNS = 'http://www.w3.org/2000/svg';
-function num(el, a, dflt) { var v = parseLength(el.getAttribute(a)); return v ? v.num * unitFactor({ el: el, dir: 'other' }, v.unit) : dflt; }
+function num(el, a, dflt) { var v = parseLength(el.getAttribute(a)); return v ? v.num * unitFactor({ el: el, dir: 'other', css: v.css }, v.unit) : dflt; }
 function mul(a, b) { return [a[0] * b[0] + a[2] * b[1], a[1] * b[0] + a[3] * b[1], a[0] * b[2] + a[2] * b[3], a[1] * b[2] + a[3] * b[3], a[0] * b[4] + a[2] * b[5] + a[4], a[1] * b[4] + a[3] * b[5] + a[5]]; }
 function inv(m) {
     var d = m[0] * m[3] - m[1] * m[2];
@@ -1050,13 +1119,204 @@ function svgElementFromPoint(e, x, y) {
         var e = nEFP.apply(this, arguments);
         try { return svgElementFromPoint(e, Number(x), Number(y)); } catch (err) { return e; }
     }, 'length', { value: 2 }));
+
+/* ---- SVG path data API (SVG Paths: getPathData / setPathData / getPathSegmentAtLength on SVGPathElement) ---- */
+(function () {
+    var PE = global.SVGPathElement && global.SVGPathElement.prototype;
+    if (!PE || PE.getPathData) return;
+    var COUNTS = { M: 2, L: 2, H: 1, V: 1, C: 6, S: 4, Q: 4, T: 2, A: 7, Z: 0 };
+    /* (the d grammar, valid prefix: the segments up to the first error, implicit repeats made explicit) */
+    var parse = function (d) {
+        var out = [], i = 0, n = d.length;
+        var ws = function () { while (i < n && /[\x20\x09\x0a\x0c\x0d]/.test(d[i])) i++; };
+        var comma = function () { ws(); if (d[i] === ',') { i++; ws(); } };
+        var num = function () {
+            var m = /^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?/.exec(d.slice(i));
+            if (!m) return null;
+            i += m[0].length;
+            return parseFloat(m[0]);
+        };
+        var flag = function () { if (d[i] === '0' || d[i] === '1') return +d[i++]; return null; };
+        var cmd = null, first = true;
+        ws();
+        while (i < n) {
+            var c = d[i];
+            if (/[MmLlHhVvCcSsQqTtAaZz]/.test(c)) { cmd = c; i++; }
+            else if (cmd === null || cmd === 'Z' || cmd === 'z') break;
+            else if (!/[0-9.+-]/.test(c)) break;
+            if (first && cmd !== 'M' && cmd !== 'm') break;
+            first = false;
+            var U = cmd.toUpperCase(), k = COUNTS[U], vals = [];
+            ws();
+            var ok = true;
+            for (var j = 0; j < k; j++) {
+                var v = U === 'A' && (j === 3 || j === 4) ? flag() : num();
+                if (v === null) { ok = false; break; }
+                vals.push(v);
+                if (j < k - 1) comma();
+            }
+            if (!ok) break;
+            out.push({ type: cmd, values: vals });
+            if (U === 'Z') { ws(); continue; }
+            /* (after a moveto, further pairs are linetos) */
+            if (cmd === 'M') cmd = 'L'; else if (cmd === 'm') cmd = 'l';
+            comma();
+            ws();
+        }
+        return out;
+    };
+    var seg = function (t, v) {
+        var o = { type: t, values: v };
+        return o;
+    };
+    /* (absolute M, L, C, Z: what normalize asks for; arcs as cubics) */
+    var arcToCubics = function (x1, y1, rx, ry, phi, fa, fs, x2, y2) {
+        if (x1 === x2 && y1 === y2) return [];
+        rx = Math.abs(rx); ry = Math.abs(ry);
+        if (!rx || !ry) return [[x1, y1, x2, y2, x2, y2]];
+        var r = phi * Math.PI / 180, cs = Math.cos(r), sn = Math.sin(r);
+        var dx = (x1 - x2) / 2, dy = (y1 - y2) / 2;
+        var xp = cs * dx + sn * dy, yp = -sn * dx + cs * dy;
+        var lam = xp * xp / (rx * rx) + yp * yp / (ry * ry);
+        if (lam > 1) { var sl = Math.sqrt(lam); rx *= sl; ry *= sl; }
+        var num = rx * rx * ry * ry - rx * rx * yp * yp - ry * ry * xp * xp, den = rx * rx * yp * yp + ry * ry * xp * xp;
+        var co = Math.sqrt(Math.max(0, num / den)) * (fa === fs ? -1 : 1);
+        var cxp = co * rx * yp / ry, cyp = -co * ry * xp / rx;
+        var cx = cs * cxp - sn * cyp + (x1 + x2) / 2, cy = sn * cxp + cs * cyp + (y1 + y2) / 2;
+        var ang = function (ux, uy, vx, vy) { var a = Math.atan2(ux * vy - uy * vx, ux * vx + uy * vy); return a; };
+        var t1 = ang(1, 0, (xp - cxp) / rx, (yp - cyp) / ry), dt = ang((xp - cxp) / rx, (yp - cyp) / ry, (-xp - cxp) / rx, (-yp - cyp) / ry);
+        if (!fs && dt > 0) dt -= 2 * Math.PI; else if (fs && dt < 0) dt += 2 * Math.PI;
+        var segs = Math.ceil(Math.abs(dt) / (Math.PI / 2)), out = [], da = dt / segs, kk = 4 / 3 * Math.tan(da / 4);
+        var pt = function (t) { return [cx + rx * Math.cos(t) * cs - ry * Math.sin(t) * sn, cy + rx * Math.cos(t) * sn + ry * Math.sin(t) * cs]; };
+        var dv = function (t) { return [-rx * Math.sin(t) * cs - ry * Math.cos(t) * sn, -rx * Math.sin(t) * sn + ry * Math.cos(t) * cs]; };
+        for (var q = 0; q < segs; q++) {
+            var a0 = t1 + q * da, a1 = a0 + da, p0 = pt(a0), p1 = pt(a1), d0 = dv(a0), d1 = dv(a1);
+            out.push([p0[0] + kk * d0[0], p0[1] + kk * d0[1], p1[0] - kk * d1[0], p1[1] - kk * d1[1], q === segs - 1 ? x2 : p1[0], q === segs - 1 ? y2 : p1[1]]);
+        }
+        return out;
+    };
+    /* (each original segment as absolute pieces: [kind, start point, values]) */
+    var absolute = function (list) {
+        var cx = 0, cy = 0, sx = 0, sy = 0, pc = null, pq = null, out = [];
+        list.forEach(function (s, idx) {
+            var t = s.type, U = t.toUpperCase(), rel = t !== U && !(idx === 0 && U === 'M'), v = s.values.slice(), pieces = [];
+            var ax = function (x) { return rel ? cx + x : x; }, ay = function (y) { return rel ? cy + y : y; };
+            var x0 = cx, y0 = cy, nc = null, nq = null;
+            switch (U) {
+            case 'M': cx = ax(v[0]); cy = ay(v[1]); sx = cx; sy = cy; pieces.push(['M', cx, cy]); break;
+            case 'L': cx = ax(v[0]); cy = ay(v[1]); pieces.push(['L', cx, cy]); break;
+            case 'H': cx = rel ? cx + v[0] : v[0]; pieces.push(['L', cx, cy]); break;
+            case 'V': cy = rel ? cy + v[0] : v[0]; pieces.push(['L', cx, cy]); break;
+            case 'C': {
+                var c1x = ax(v[0]), c1y = ay(v[1]), c2x = ax(v[2]), c2y = ay(v[3]); cx = ax(v[4]); cy = ay(v[5]);
+                pieces.push(['C', c1x, c1y, c2x, c2y, cx, cy]); nc = [c2x, c2y]; break;
+            }
+            case 'S': {
+                var r1x = pc ? 2 * x0 - pc[0] : x0, r1y = pc ? 2 * y0 - pc[1] : y0, s2x = ax(v[0]), s2y = ay(v[1]); cx = ax(v[2]); cy = ay(v[3]);
+                pieces.push(['C', r1x, r1y, s2x, s2y, cx, cy]); nc = [s2x, s2y]; break;
+            }
+            case 'Q': {
+                var qx = ax(v[0]), qy = ay(v[1]); cx = ax(v[2]); cy = ay(v[3]);
+                pieces.push(['C', x0 + 2 / 3 * (qx - x0), y0 + 2 / 3 * (qy - y0), cx + 2 / 3 * (qx - cx), cy + 2 / 3 * (qy - cy), cx, cy]); nq = [qx, qy]; break;
+            }
+            case 'T': {
+                var tqx = pq ? 2 * x0 - pq[0] : x0, tqy = pq ? 2 * y0 - pq[1] : y0; cx = ax(v[0]); cy = ay(v[1]);
+                pieces.push(['C', x0 + 2 / 3 * (tqx - x0), y0 + 2 / 3 * (tqy - y0), cx + 2 / 3 * (tqx - cx), cy + 2 / 3 * (tqy - cy), cx, cy]); nq = [tqx, tqy]; break;
+            }
+            case 'A': {
+                var ex = ax(v[5]), ey = ay(v[6]);
+                arcToCubics(x0, y0, v[0], v[1], v[2], v[3], v[4], ex, ey).forEach(function (c) { pieces.push(['C'].concat(c)); });
+                cx = ex; cy = ey; break;
+            }
+            case 'Z': cx = sx; cy = sy; pieces.push(['Z', sx, sy]); break;
+            }
+            pc = nc; pq = nq;
+            out.push({ seg: s, x0: x0, y0: y0, pieces: pieces });
+        });
+        return out;
+    };
+    var lenOf = function (a) {
+        var L = 0, x = a.x0, y = a.y0;
+        a.pieces.forEach(function (p) {
+            if (p[0] === 'M') { x = p[1]; y = p[2]; return; }
+            if (p[0] === 'L' || p[0] === 'Z') { L += Math.hypot(p[1] - x, p[2] - y); x = p[1]; y = p[2]; return; }
+            var px = x, py = y;
+            for (var k = 1; k <= 64; k++) {
+                var t = k / 64, u = 1 - t;
+                var nx = u * u * u * x + 3 * u * u * t * p[1] + 3 * u * t * t * p[3] + t * t * t * p[5];
+                var ny = u * u * u * y + 3 * u * u * t * p[2] + 3 * u * t * t * p[4] + t * t * t * p[6];
+                L += Math.hypot(nx - px, ny - py); px = nx; py = ny;
+            }
+            x = p[5]; y = p[6];
+        });
+        return L;
+    };
+    var dOf = function (el) { var d = el.getAttribute('d'); return d === null ? '' : d; };
+    var check = function (el) { if (!(el instanceof global.SVGPathElement)) throw new TypeError('Illegal invocation'); };
+    Object.defineProperty(PE, 'getPathData', { configurable: true, enumerable: true, writable: true, value: function getPathData(settings) {
+        check(this);
+        var list = parse(dOf(this));
+        if (!(settings && settings.normalize)) return list.map(function (s) { return seg(s.type, s.values); });
+        var out = [];
+        absolute(list).forEach(function (a) {
+            a.pieces.forEach(function (p) {
+                if (p[0] === 'Z') out.push(seg('Z', []));
+                else out.push(seg(p[0], p.slice(1)));
+            });
+        });
+        return out;
+    } });
+    Object.defineProperty(PE, 'setPathData', { configurable: true, enumerable: true, writable: true, value: function setPathData(pathData) {
+        check(this);
+        if (arguments.length < 1) throw new TypeError("Failed to execute 'setPathData' on 'SVGPathElement': 1 argument required, but only 0 present.");
+        if (pathData === null || typeof pathData !== 'object' || typeof pathData[Symbol.iterator] !== 'function')
+            throw new TypeError("Failed to execute 'setPathData' on 'SVGPathElement': The provided value cannot be converted to a sequence.");
+        var parts = [], first = true;
+        var items = Array.from(pathData, function (s) {
+            if (s === null || typeof s !== 'object') throw new TypeError("Failed to execute 'setPathData': The provided value is not of type 'SVGPathSegment'.");
+            var t = s.type, v = s.values;
+            if (t === undefined) throw new TypeError("Failed to read the 'type' property from 'SVGPathSegment': Required member is undefined.");
+            if (v === undefined || v === null || typeof v !== 'object' || typeof v[Symbol.iterator] !== 'function') throw new TypeError("Failed to read the 'values' property from 'SVGPathSegment': The provided value cannot be converted to a sequence.");
+            return { type: String(t), values: Array.from(v, Number) };
+        });
+        for (var i = 0; i < items.length; i++) {
+            var t = items[i].type, v = items[i].values, U = t.length === 1 ? t.toUpperCase() : '';
+            if (!Object.prototype.hasOwnProperty.call(COUNTS, U) || v.length !== COUNTS[U] || v.some(function (x) { return !isFinite(x); })) break;
+            if (first && U !== 'M') break;
+            first = false;
+            if (U === 'A') { v[3] = v[3] ? 1 : 0; v[4] = v[4] ? 1 : 0; }
+            parts.push(U === 'Z' ? 'Z' : t + ' ' + v.map(function (x) { return String(x); }).join(' '));
+        }
+        if (!parts.length) this.removeAttribute('d'); else this.setAttribute('d', parts.join(' '));
+    } });
+    Object.defineProperty(PE, 'getPathSegmentAtLength', { configurable: true, enumerable: true, writable: true, value: function getPathSegmentAtLength(distance) {
+        check(this);
+        if (arguments.length < 1) throw new TypeError("Failed to execute 'getPathSegmentAtLength' on 'SVGPathElement': 1 argument required, but only 0 present.");
+        var dist = Number(distance);
+        if (!isFinite(dist)) throw new TypeError("Failed to execute 'getPathSegmentAtLength' on 'SVGPathElement': The provided float value is non-finite.");
+        var list = parse(dOf(this));
+        if (!list.length) return null;
+        var abs = absolute(list), acc = 0, last = null;
+        for (var i = 0; i < abs.length; i++) {
+            var a = abs[i];
+            if (a.seg.type.toUpperCase() === 'M') { if (dist <= 0 && i === 0) return seg(a.seg.type, a.seg.values.slice()); continue; }
+            var L = lenOf(a);
+            last = a;
+            if (dist <= acc + L) return seg(a.seg.type, a.seg.values.slice());
+            acc += L;
+        }
+        var e = last || abs[abs.length - 1];
+        return seg(e.seg.type, e.seg.values.slice());
+    } });
+})();
+
 })();
 /* ---- SVGSVGElement's factories ---- */
 var SVGP = global.SVGSVGElement && global.SVGSVGElement.prototype;
 if (SVGP) {
-    define(SVGP, 'createSVGNumber', function createSVGNumber() { return make(SVGNumber, { num: 0, ro: false }); });
-    define(SVGP, 'createSVGLength', function createSVGLength() { return newLength(null, 'other'); });
-    define(SVGP, 'createSVGAngle', function createSVGAngle() { return newAngle(); });
+    define(SVGP, 'createSVGNumber', function createSVGNumber() { svgBrand(this, 'createSVGNumber'); return make(SVGNumber, { num: 0, ro: false }); });
+    define(SVGP, 'createSVGLength', function createSVGLength() { svgBrand(this, 'createSVGLength'); return newLength(null, 'other'); });
+    define(SVGP, 'createSVGAngle', function createSVGAngle() { svgBrand(this, 'createSVGAngle'); return newAngle(); });
     var svgBrand = function (o, what) { if (!(o instanceof global.SVGSVGElement)) throw TE("Failed to execute '" + what + "' on 'SVGSVGElement': Illegal invocation"); };
     define(SVGP, 'createSVGTransform', function createSVGTransform() { svgBrand(this, 'createSVGTransform'); return newTransform(1, [1, 0, 0, 1, 0, 0]); });
     define(SVGP, 'createSVGTransformFromMatrix', function createSVGTransformFromMatrix() {
@@ -1064,4 +1324,227 @@ if (SVGP) {
         return newTransform(1, matrixInit(arguments[0]));
     });
 }
+/* (an SVG element inside an svg, no CSS box of its own: getBoundingClientRect its bounding box
+ * mapped to the viewport by its screen CTM, CSSOM View "the bounding box of the element") */
+(function () {
+    var EP = global.Element && global.Element.prototype, SGE = global.SVGGraphicsElement;
+    if (!EP || typeof SGE !== 'function') return;
+    var nBcr = EP.getBoundingClientRect, nRects = EP.getClientRects;
+    if (typeof nBcr !== 'function') return;
+    /* (not rendered: in a never-rendered container, or display none on it or an ancestor: no box, SVG 2 5.1) */
+    var NONREND = { defs: 1, clipPath: 1, mask: 1, marker: 1, linearGradient: 1, radialGradient: 1, filter: 1, pattern: 1, symbol: 1 };
+    var rendered = function (el) {
+        for (var p = el; p && p.nodeType === 1; p = p.parentNode) {
+            if (p !== el && p.namespaceURI === 'http://www.w3.org/2000/svg' && NONREND[p.localName]) return false;
+            var cs = global.getComputedStyle(p);
+            if (cs && cs.display === 'none') return false;
+            if (global.SVGSVGElement && p instanceof global.SVGSVGElement && !p.ownerSVGElement) break;
+        }
+        return true;
+    };
+    /* (its bounding box and the matrix to the viewport: getBoxQuads' geometry, platform_api.js geoBox) */
+    var svgGeom = function (el) {
+        if (!(el instanceof SGE) || (global.SVGSVGElement && el instanceof global.SVGSVGElement) ||
+            (global.SVGForeignObjectElement && el instanceof global.SVGForeignObjectElement) || !el.ownerSVGElement || !el.isConnected) return null;
+        if (!rendered(el)) return null;
+        var bb, m;
+        try { bb = el.getBBox(); m = el.getScreenCTM(); } catch (e) { return null; }
+        if (!bb || !m) return null;
+        return { m: [m.a, m.b, m.c, m.d, m.e, m.f], x: bb.x, y: bb.y, w: bb.width, h: bb.height };
+    };
+    Object.defineProperty(global, '__cyberSvgGeom', { value: svgGeom, configurable: true });
+    var svgRect = function (el) {
+        var g = svgGeom(el);
+        if (!g) return null;
+        var m = { a: g.m[0], b: g.m[1], c: g.m[2], d: g.m[3], e: g.m[4], f: g.m[5] }, bb = { x: g.x, y: g.y, width: g.w, height: g.h };
+        var xs = [], ys = [];
+        [[bb.x, bb.y], [bb.x + bb.width, bb.y], [bb.x, bb.y + bb.height], [bb.x + bb.width, bb.y + bb.height]].forEach(function (p) {
+            xs.push(m.a * p[0] + m.c * p[1] + m.e);
+            ys.push(m.b * p[0] + m.d * p[1] + m.f);
+        });
+        var l = Math.min.apply(null, xs), t = Math.min.apply(null, ys);
+        return new global.DOMRect(l, t, Math.max.apply(null, xs) - l, Math.max.apply(null, ys) - t);
+    };
+    var bcr = { getBoundingClientRect: function () { if (!(this instanceof global.Element)) throw TE("Failed to execute 'getBoundingClientRect' on 'Element': Illegal invocation"); var r = this instanceof SGE ? svgRect(this) : null; return r || nBcr.call(this); } }.getBoundingClientRect;
+    define(EP, 'getBoundingClientRect', bcr);
+})();
+/* ================================================================ the rest of SVG 2's IDL (svg/idlharness) */
+(function () {
+    var G = global;
+    var brand = function (C, self) { if (!(self instanceof C)) throw TE('Illegal invocation'); };
+    /* ([Reflect] DOMString) */
+    var str = function (C, k, attr) {
+        if (typeof C !== 'function' || Object.prototype.hasOwnProperty.call(C.prototype, k)) return;
+        attr = attr || k;
+        getter(C.prototype, k, function () { brand(C, this); var v = this.getAttribute(attr); return v === null ? '' : v; },
+               function (v) { brand(C, this); this.setAttribute(attr, String(v)); });
+    };
+    /* (crossOrigin, a CORS settings attribute; referrerPolicy, an enumerated one) */
+    var cors = function (C) {
+        if (typeof C !== 'function' || Object.prototype.hasOwnProperty.call(C.prototype, 'crossOrigin')) return;
+        getter(C.prototype, 'crossOrigin', function () {
+            brand(C, this);
+            var v = this.getAttribute('crossorigin');
+            return v === null ? null : v.toLowerCase() === 'use-credentials' ? 'use-credentials' : 'anonymous';
+        }, function (v) { brand(C, this); if (v === null) this.removeAttribute('crossorigin'); else this.setAttribute('crossorigin', String(v)); });
+    };
+    var POL = ['no-referrer', 'no-referrer-when-downgrade', 'same-origin', 'origin', 'strict-origin', 'origin-when-cross-origin', 'strict-origin-when-cross-origin', 'unsafe-url'];
+    var refpol = function (C) {
+        if (typeof C !== 'function' || Object.prototype.hasOwnProperty.call(C.prototype, 'referrerPolicy')) return;
+        getter(C.prototype, 'referrerPolicy', function () {
+            brand(C, this);
+            var v = (this.getAttribute('referrerpolicy') || '').toLowerCase();
+            return POL.indexOf(v) >= 0 ? v : '';
+        }, function (v) { brand(C, this); this.setAttribute('referrerpolicy', String(v)); });
+    };
+    var SE = G.SVGStyleElement;
+    str(SE, 'type'); str(SE, 'media'); str(SE, 'title');
+    if (typeof SE === 'function' && !Object.prototype.hasOwnProperty.call(SE.prototype, 'disabled'))
+        getter(SE.prototype, 'disabled', function () { brand(SE, this); var s = this.sheet; return s ? !!s.disabled : false; },
+               function (v) { brand(SE, this); var s = this.sheet; if (s) s.disabled = !!v; });
+    str(G.SVGScriptElement, 'type'); cors(G.SVGScriptElement); refpol(G.SVGScriptElement);
+    cors(G.SVGImageElement); refpol(G.SVGImageElement);
+    str(G.SVGAElement, 'download'); str(G.SVGAElement, 'ping'); str(G.SVGAElement, 'rel');
+    /* (SVGAElement's HyperlinkElementUtils, but href: its URL is its href attribute, else xlink:href; a part set changes
+     * the URL, written back to the attribute it came from) */
+    (function () {
+        var AE = G.SVGAElement, XL = 'http://www.w3.org/1999/xlink';
+        if (typeof AE !== 'function') return;
+        var raw = function (el) {
+            if (el.hasAttribute('href')) return { v: el.getAttribute('href'), ns: null };
+            if (el.hasAttributeNS(XL, 'href')) return { v: el.getAttributeNS(XL, 'href'), ns: XL };
+            return null;
+        };
+        var urlOf = function (el) {
+            var r = raw(el);
+            if (!r) return null;
+            try { return new G.URL(r.v, el.ownerDocument ? el.ownerDocument.baseURI : G.document.baseURI); } catch (e) { return null; }
+        };
+        var put = function (el, u) {
+            var r = raw(el);
+            if (r && r.ns) el.setAttributeNS(XL, 'xlink:href', u.href); else el.setAttribute('href', u.href);
+        };
+        ['origin', 'protocol', 'username', 'password', 'host', 'hostname', 'port', 'pathname', 'search', 'hash'].forEach(function (k) {
+            var gf = { [k]: function () {
+                brand(AE, this);
+                var u = urlOf(this);
+                if (!u) return k === 'origin' ? '' : k === 'protocol' ? ':' : '';
+                return u[k];
+            } }[k];
+            Object.defineProperty(gf, 'name', { value: 'get ' + k });
+            var sf;
+            if (k !== 'origin') {
+                sf = { [k]: function (v) {
+                    brand(AE, this);
+                    var u = urlOf(this);
+                    if (!u) return;
+                    var before = u.href;
+                    try { u[k] = String(v); } catch (e) { return; }
+                    if (u.href !== before || k === 'hash' || k === 'search') put(this, u);
+                } }[k];
+                Object.defineProperty(sf, 'name', { value: 'set ' + k });
+            }
+            Object.defineProperty(AE.prototype, k, { configurable: true, enumerable: true, get: gf, set: sf });
+        });
+    })();
+    if (typeof G.SVGAElement === 'function' && !Object.prototype.hasOwnProperty.call(G.SVGAElement.prototype, Symbol.toStringTag))
+        Object.defineProperty(G.SVGAElement.prototype, Symbol.toStringTag, { value: 'SVGAElement', configurable: true });
+    /* (SVGMarkerElement's orient, as its attribute, and its setters) */
+    var ME = G.SVGMarkerElement;
+    if (typeof ME === 'function') {
+        str(ME, 'orient');
+        if (!ME.prototype.setOrientToAuto) define(ME.prototype, 'setOrientToAuto', function setOrientToAuto() { brand(ME, this); this.setAttribute('orient', 'auto'); });
+        if (!ME.prototype.setOrientToAngle) {
+            define(ME.prototype, 'setOrientToAngle', function setOrientToAngle(angle) {
+                brand(ME, this);
+                if (arguments.length < 1) throw TE("Failed to execute 'setOrientToAngle' on 'SVGMarkerElement': 1 argument required, but only 0 present.");
+                if (!(G.SVGAngle && angle instanceof G.SVGAngle)) throw TE("Failed to execute 'setOrientToAngle' on 'SVGMarkerElement': parameter 1 is not of type 'SVGAngle'.");
+                this.setAttribute('orient', angle.valueAsString);
+            });
+        }
+    }
+    /* (SVGSVGElement's currentScale and currentTranslate, of the outermost svg; deselectAll) */
+    var SV = G.SVGSVGElement;
+    if (typeof SV === 'function') {
+        var CS = Symbol('svgCurrentScale'), CT = Symbol('svgCurrentTranslate');
+        if (!Object.prototype.hasOwnProperty.call(SV.prototype, 'currentScale'))
+            getter(SV.prototype, 'currentScale', function () { brand(SV, this); return this[CS] === undefined ? 1 : this[CS]; },
+                   function (v) { brand(SV, this); var n = Math.fround(Number(v)); if (!isFinite(n)) throw TE("Failed to set the 'currentScale' property on 'SVGSVGElement': The provided float value is non-finite."); Object.defineProperty(this, CS, { value: n, writable: true, configurable: true }); });
+        if (!Object.prototype.hasOwnProperty.call(SV.prototype, 'currentTranslate'))
+            getter(SV.prototype, 'currentTranslate', function () {
+                brand(SV, this);
+                if (!this[CT]) { var P = G.SVGPoint || G.DOMPoint; Object.defineProperty(this, CT, { value: P === G.DOMPoint || !P ? new G.DOMPoint(0, 0) : Reflect.construct(G.DOMPoint, [0, 0], P) }); }
+                return this[CT];
+            });
+        if (!SV.prototype.deselectAll) define(SV.prototype, 'deselectAll', function deselectAll() { brand(SV, this); var s = G.getSelection && G.getSelection(); if (s) s.removeAllRanges(); });
+    }
+    /* (SVGSymbolElement: an SVGGraphicsElement, SVG 2) */
+    var SY = G.SVGSymbolElement, GE = G.SVGGraphicsElement;
+    if (typeof SY === 'function' && typeof GE === 'function' && Object.getPrototypeOf(SY.prototype) !== GE.prototype) {
+        Object.setPrototypeOf(SY.prototype, GE.prototype);
+        Object.setPrototypeOf(SY, GE);
+    }
+    /* (members that check what they are called on: SVGElement's ownerSVGElement and viewportElement, the timing
+     * event handlers of SVGAnimationElement) */
+    var guard = function (C, names) {
+        if (typeof C !== 'function') return;
+        names.forEach(function (k) {
+            var d = Object.getOwnPropertyDescriptor(C.prototype, k);
+            if (!d || !d.configurable || !d.get) return;
+            var og = d.get, os = d.set;
+            getter(C.prototype, k, function () { brand(C, this); return og.call(this); }, os ? function (v) { brand(C, this); return os.call(this, v); } : undefined);
+        });
+    };
+    guard(G.SVGElement, ['ownerSVGElement', 'viewportElement']);
+    guard(G.SVGAnimationElement, ['onbegin', 'onend', 'onrepeat']);
+    /* (Document.rootElement: its document element when that is an svg) */
+    var DP = G.Document && G.Document.prototype;
+    if (DP && !Object.prototype.hasOwnProperty.call(DP, 'rootElement') && typeof SV === 'function')
+        getter(DP, 'rootElement', function () { brand(G.Document, this); var d = this.documentElement; return d instanceof SV ? d : null; });
+})();
+/* ---- getComputedStyle of an SVG shape's width and height (SVG 2 geometry properties): resolved values, auto as 0, a
+ * percentage of its viewport, never negative ---- */
+(function () {
+    var nGCS = global.getComputedStyle;
+    if (typeof nGCS !== 'function') return;
+    var GEO = /^(rect|image|foreignObject)$/;
+    var vpOf = function (el, w) {
+        var v = el.ownerSVGElement;
+        if (!v) return 0;
+        var r = v.getBoundingClientRect();
+        return w ? r.width : r.height;
+    };
+    var resolve = function (el, prop, v) {
+        if (v === 'auto') return '0px';
+        if (!/%|calc\(/.test(v)) { var m0 = /^(-?[\d.]+(?:e[+-]?\d+)?)px$/i.exec(v); return m0 && Number(m0[1]) < 0 ? '0px' : v; }
+        var body = v.replace(/^calc\((.*)\)$/, '$1'), vp = vpOf(el, prop === 'width'), sum = 0, sign = 1, ok = true;
+        body.split(/\s+/).forEach(function (t) {
+            if (!ok || !t) return;
+            if (t === '+') { sign = 1; return; }
+            if (t === '-') { sign = -1; return; }
+            var m = /^(-?[\d.]+(?:e[+-]?\d+)?)(px|%)$/i.exec(t);
+            if (!m) { ok = false; return; }
+            sum += sign * Number(m[1]) * (m[2] === '%' ? vp / 100 : 1);
+            sign = 1;
+        });
+        if (!ok) return v;
+        return Math.max(0, Math.round(sum * 1000) / 1000) + 'px';
+    };
+    var w = { getComputedStyle: function (el, pseudo) {
+        var cs = nGCS.apply(this, arguments);
+        if (!el || el.namespaceURI !== 'http://www.w3.org/2000/svg' || !GEO.test(el.localName) || (pseudo !== undefined && pseudo !== null && pseudo !== '')) return cs;
+        /* (an image with something to show: its auto is its natural size, the engine's) */
+        if (el.localName === 'image' && (el.hasAttribute('href') || el.hasAttributeNS('http://www.w3.org/1999/xlink', 'href'))) return cs;
+        return new Proxy(cs, {
+            get: function (t, k) {
+                if (k === 'width' || k === 'height') return resolve(el, k, t[k]);
+                var v = Reflect.get(t, k, t);
+                if (k === 'getPropertyValue' && typeof v === 'function') return function (p) { p = String(p); var r = v.call(t, p); return p === 'width' || p === 'height' ? resolve(el, p, r) : r; };
+                return typeof v === 'function' ? v.bind(t) : v;
+            }
+        });
+    } }.getComputedStyle;
+    Object.defineProperty(w, 'length', { value: nGCS.length });
+    Object.defineProperty(global, 'getComputedStyle', { value: w, writable: true, enumerable: true, configurable: true });
+})();
 })

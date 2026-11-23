@@ -12,6 +12,7 @@
 'use strict';
 
 var cyberHttp = global.__cyberHttp;
+var dateNow = Date.now;
 try { delete global.__cyberHttp; } catch (e) { }
 var SX = global.__cyberStreams;
 var P = Promise, PThen = Promise.prototype.then;
@@ -333,7 +334,11 @@ function iface(name, C, len) {
 }
 
 /* ================================================================ Headers */
-var HS = new WeakMap();      /* Headers -> { list, guard } */
+/* (the objects' states: shared by the realms of this heap (__cyberShared), so a Request, Response or Headers made in one
+ * is one in another: a frame's fetch() of its parent's Request) */
+var FSH = global.__cyberShared && typeof global.__cyberShared === 'object' ? (global.__cyberShared.fetchMaps || (global.__cyberShared.fetchMaps = {})) : {};
+function sharedMap(k) { return FSH[k] || (FSH[k] = new WeakMap()); }
+var HS = sharedMap('HS');      /* Headers -> { list, guard } */
 function hs(h) { var s = HS.get(h); if (!s) throw TE('Illegal invocation'); return s; }
 function newHeaders(list, guard) {
     var h = Object.create(Headers.prototype);
@@ -517,6 +522,9 @@ function extractBody(object, keepalive) {
         if (SX.isDisturbed(object) || SX.isReadableStreamLocked(object)) throw TE('The ReadableStream is disturbed or locked');
         return { body: { stream: object, source: null, length: null }, type: null };
     }
+    /* (a SharedArrayBuffer, or a view of one: not a BufferSource, WebIDL [AllowShared] is not on these) */
+    if (typeof SharedArrayBuffer === 'function' && object && typeof object === 'object' && (object instanceof SharedArrayBuffer || (ArrayBuffer.isView(object) && object.buffer instanceof SharedArrayBuffer)))
+        throw TE('The provided ArrayBufferView value must not be shared.');
     var by = blobBytes(object);
     if (by !== undefined) {
         bytes = by.slice();
@@ -561,12 +569,16 @@ function errorStream(s, e) {
     } catch (x) { }
 }
 /* (fully read a body: its bytes, a promise) */
-function readAll(body) {
+/* (the bytes in a box with no prototype: a promise resolved with them is never a thenable's, whatever
+ * Object.prototype.then is; Fetch "fully read" hands them over by steps, not a promise) */
+function boxed(b) { var o = Object.create(null); o.b = b; return o; }
+function readAll(body) { return then(readAllBox(body), function (x) { return x.b; }); }
+function readAllBox(body) {
     var p = newPromise();
-    if (!body) { p.resolve(new Uint8Array(0)); return p.promise; }
+    if (!body) { p.resolve(boxed(new Uint8Array(0))); return p.promise; }
     if (!body.stream) {
         body.used = true;
-        if (body.error) p.reject(body.error); else p.resolve(body.bytes);
+        if (body.error) p.reject(body.error); else p.resolve(boxed(body.bytes));
         return p.promise;
     }
     var reader;
@@ -584,7 +596,7 @@ function readAll(body) {
                 chunks.push(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength));
                 then(P.resolve(), step);
             },
-            closeSteps: function () { p.resolve(concat(chunks)); },
+            closeSteps: function () { p.resolve(boxed(concat(chunks))); },
             errorSteps: function (e) { p.reject(e); }
         });
     };
@@ -626,13 +638,22 @@ function parseMultipart(bytes, boundary) {
         pos = end + 2 + delim.length;
     }
 }
-var BODY = new WeakMap();    /* Request/Response -> its state, with .body and .headersObj */
+var BODY = sharedMap('BODY');    /* Request/Response -> its state, with .body and .headersObj */
 function consume(self, kind, state) {
+    /* (a body errored already, an aborted fetch's: its promise rejected at once, "fully read" of an errored stream; asked
+     * again, the same, as browsers do) */
+    if (state.body && state.body.stream && SX.state(state.body.stream) === 'errored') {
+        var se = SX.storedError(state.body.stream);
+        try { SX.acquireReader(state.body.stream); } catch (e) { }
+        return P.reject(se);
+    }
+    if (state.body && !state.body.stream && state.body.error) { state.body.used = true; return P.reject(state.body.error); }
     if (unusable(state.body)) return P.reject(TE("Failed to execute '" + kind + "': body stream already read"));
     var mimeList = state.headerList;
     /* (bytes shared with clones when there is no stream: their own copy) */
     var shared = !!state.body && !state.body.stream;
-    return then(readAll(state.body), function (bytes) {
+    return then(readAllBox(state.body), function (bx) {
+        var bytes = bx.b;
         switch (kind) {
         case 'arrayBuffer': return !shared && bytes.buffer.byteLength === bytes.length ? bytes.buffer : bytes.slice().buffer;
         case 'bytes': return shared ? bytes.slice() : bytes;
@@ -657,7 +678,14 @@ function consume(self, kind, state) {
 }
 function bodyMixin(proto, stateOf) {
     getters(proto, {
-        body: function () { var s = stateOf(this); return s.body ? streamOf(s.body) : null; },
+        body: function () {
+            var s = stateOf(this);
+            if (!s.body) return null;
+            var used = !s.body.stream && s.body.used, st = streamOf(s.body);
+            /* (a body consumed before its stream was asked for: that stream disturbed and locked, as reading it made it) */
+            if (used && st && !SX.isReadableStreamLocked(st)) { try { var rd = SX.acquireReader(st); SX.readerRead(rd, { chunkSteps: function () { }, closeSteps: function () { }, errorSteps: function () { } }); } catch (e) { } }
+            return st;
+        },
         bodyUsed: function () { var s = stateOf(this); return bodyUsed(s.body); }
     });
     ['arrayBuffer', 'blob', 'bytes', 'formData', 'json', 'text'].forEach(function (k) {
@@ -718,7 +746,7 @@ function docURL() {
     return String(global.location && global.location.href);
 }
 function envOrigin() {
-    try { var o = global.origin !== undefined ? global.origin : global.location.origin; return String(o); } catch (e) { return 'null'; }
+    try { return String((global.__cyberOriginGet ? global.__cyberOriginGet() : global.location.origin)); } catch (e) { return 'null'; }
 }
 function urlOrigin(u) {
     if (u.protocol === 'blob:') { var inner = parseURL(u.pathname); return inner && (inner.protocol === 'http:' || inner.protocol === 'https:') ? inner.origin : 'null'; }
@@ -768,6 +796,8 @@ function docPolicyOf(w) {
     if (pol) return pol;
     try { if (typeof w.__cyberReferrerPolicy === 'function') pol = w.__cyberReferrerPolicy(); } catch (e) { }
     if (pol) return pol;
+    /* (a worker: its script response's policy, worker_api.c) */
+    if (typeof w.__cyberWorkerReferrerPolicy === 'string' && w.__cyberWorkerReferrerPolicy) return w.__cyberWorkerReferrerPolicy;
     var u = d ? d.URL : '';
     if ((u === 'about:srcdoc' || u === 'about:blank') && w.parent && w.parent !== w) {
         try { return docPolicyOf(w.parent); } catch (e) { }
@@ -870,7 +900,7 @@ function processDataURL(u) {
 }
 
 /* ================================================================ Request */
-var RQ = new WeakMap();
+var RQ = sharedMap('RQ');
 function rq(r) { var s = RQ.get(r); if (!s) throw TE('Illegal invocation'); return s; }
 function newRequestState(url) {
     return { method: 'GET', urlList: [url], headerList: [], unsafe: false, body: null, client: true, window: 'client', priority: 'auto',
@@ -1055,7 +1085,7 @@ function Request(input, init) {
     }
     r.body = finalBody;
 }
-var SIG = new WeakMap(), HOBJ = new WeakMap();
+var SIG = sharedMap('SIG'), HOBJ = sharedMap('HOBJ');
 function requestURLString(u) { return u.href; }
 getters(Request.prototype, {
     method: function () { return rq(this).method; },
@@ -1098,7 +1128,7 @@ methods(Request.prototype, { clone: [function () {
 iface('Request', Request, 1);
 
 /* ================================================================ Response */
-var RS = new WeakMap();
+var RS = sharedMap('RS');
 function rs(r) { var s = RS.get(r); if (!s) throw TE('Illegal invocation'); return s; }
 /* (an internal response: { type, status, statusText, headerList, urlList, body, ... }; a filtered one shows only part of it) */
 function newResponseState() {
@@ -1290,9 +1320,27 @@ function networkFetch(req, preflight, ctl) {
         if (!listHas(hl, 'pragma')) hl.push(['Pragma', 'no-cache']);
         if (!listHas(hl, 'cache-control')) hl.push(['Cache-Control', 'no-cache']);
     }
+    /* (the cache mode, for the network process's HTTP cache: X-Cyber-Cache, never sent) */
+    /* (and the page's clock: its timers', which a stored response ages by) */
+    hl.push(['X-Cyber-Cache', cache + ' ' + Math.floor(dateNow())]);
     if (listHas(hl, 'range')) hl.push(['Accept-Encoding', 'identity']);
     if (!listHas(hl, 'accept')) hl.push(['Accept', '*/*']);
+    {
+        var edk = sigKeys(req.integrity);
+        if (edk.length && !listHas(hl, 'accept-signature'))
+            hl.push(['Accept-Signature', edk.map(function (k, i) { return 'sig' + i + '=("unencoded-digest";sf);keyid="' + k + '";tag="ed25519-integrity"'; }).join(', ')]);
+    }
     if (!includeCredentials) hl.push(['Cookie', '']);
+    /* (the URL's credentials, XMLHttpRequest.open's or written in it: Basic authentication, Fetch 4.6 step 14 as an entry the request already has) */
+    /* (and once accepted, the origin's authentication entry: its later requests with credentials send it too, Fetch 4.6 step 14) */
+    var authNew = null;
+    var authCache = global.__cyberShared && typeof global.__cyberShared === 'object' ? (global.__cyberShared.httpAuth || (global.__cyberShared.httpAuth = {})) : {};
+    if (includeCredentials && (url.username || url.password) && !listHas(hl, 'authorization')) {
+        var dec = function (x) { try { return decodeURIComponent(x); } catch (e) { return x; } };
+        var up = unescape(encodeURIComponent(dec(url.username) + ':' + dec(url.password)));
+        authNew = 'Basic ' + global.btoa(up);
+        hl.push(['Authorization', authNew]);
+    } else if (includeCredentials && !listHas(hl, 'authorization') && Object.prototype.hasOwnProperty.call(authCache, url.origin)) hl.push(['Authorization', authCache[url.origin]]);
     /* (upgrade-insecure-requests: the request's http URL made https, CSP's "upgrade request to a potentially trustworthy URL") */
     if (url.protocol === 'http:' && global.__cyberCsp && typeof global.__cyberCsp.uir === 'function' && global.__cyberCsp.uir() &&
         !(typeof global.__cyberCsp.exempted === 'function' && global.__cyberCsp.exempted(url.href))) {
@@ -1300,7 +1348,12 @@ function networkFetch(req, preflight, ctl) {
         if (url.port === '80') url.port = '';
     }
     /* (Mixed Content 2: an https document's request of an http URL, this hop: blocked) */
-    if (url.protocol === 'http:' && !trustworthy(url) && req.origin && /^https:/.test(String(req.origin))) return syncRes(true, networkError('mixed content'));
+    /* (an opaque origin's too, a data: or blob: worker's or frame's an https document made: its secure context decides) */
+    var mcSecure = false;
+    if (url.protocol === 'http:' && !trustworthy(url) && !(req.origin && /^https:/.test(String(req.origin)))) {
+        try { mcSecure = global.isSecureContext === true && /^(https|data|blob):$/.test(String(global.location.protocol)); } catch (e) { mcSecure = false; }
+    }
+    if (url.protocol === 'http:' && !trustworthy(url) && ((req.origin && /^https:/.test(String(req.origin))) || mcSecure)) return syncRes(true, networkError('mixed content'));
     var lines = hl.map(function (h) { return h[0] + ': ' + h[1]; });
     var noFrag = new global.URL(url.href);
     noFrag.hash = '';
@@ -1312,19 +1365,23 @@ function networkFetch(req, preflight, ctl) {
         if (bytes === null && (req.method === 'POST' || req.method === 'PUT')) bytes = new Uint8Array(0);
         var sent;
         if (ctl.sync) {
-            try { sent = syncRes(true, cyberHttp(noFrag.href, req.method, lines, bytes, { cors: req.tainting === 'cors', origin: so, sync: true })); }
+            try { sent = syncRes(true, cyberHttp(noFrag.href, req.method, lines, bytes, { cors: req.tainting === 'cors', frame: req.mode === 'navigate', origin: so, sync: true })); }
             catch (e) { sent = syncRes(false, e); }
-        } else sent = cyberHttp(noFrag.href, req.method, lines, bytes, { cors: req.tainting === 'cors', origin: so });
+        } else sent = cyberHttp(noFrag.href, req.method, lines, bytes, { cors: req.tainting === 'cors', frame: req.mode === 'navigate', origin: so });
         return then(sent, function (rec) {
             var head = parseHead(rec.head);
             var resp = newResponseState();
             resp.type = 'basic';
             resp.status = rec.status;
+            if (authNew && rec.status !== 401) authCache[url.origin] = authNew;
             resp.statusText = head.statusText;
             resp.headerList = head.headerList;
             var body = new Uint8Array(rec.body);
             resp.bytes = body;
             resp.body = bodyFromBytes(body);
+            /* (a body http_download.c could not decode: the response, its body an error when read) */
+            var bad = head.headerList.findIndex(function (h) { return String(h[0]).toLowerCase() === 'x-cyber-body-error'; });
+            if (bad >= 0) { head.headerList.splice(bad, 1); resp.body.error = TE('Failed to decode the response body'); }
             return resp;
         }, function (e) { return networkError(e && e.message); });
     }, function (e) { return networkError(e && e.message); });
@@ -1362,6 +1419,31 @@ function corsPreflight(req, ctl) {
         return resp;
     });
 }
+/* (Fetch "cross-origin resource policy check": a no-cors response of another origin its Cross-Origin-Resource-Policy
+ * keeps to its own origin, or its site) */
+function siteOf(origin) {
+    var m = /^([a-z]+:)\/\/(\[[^\]]*\]|[^:\/]+)/.exec(origin);
+    if (!m) return origin;
+    var host = m[2];
+    if (/^\[|^\d+\.\d+\.\d+\.\d+$/.test(host)) return m[1] + host;
+    var parts = host.split('.');
+    return m[1] + parts.slice(-2).join('.');
+}
+function corpBlocks(req, resp) {
+    if (req.mode !== 'no-cors' || !resp || !resp.headerList) return false;
+    var v = listGet(resp.headerList, 'cross-origin-resource-policy');
+    if (v === null) return false;
+    v = String(v).trim();
+    var ro = req.origin, uo = urlOrigin(currentURL(req));
+    if (typeof ro !== 'string' || sameOrigin(ro, uo)) return false;
+    if (v === 'same-origin') return true;
+    if (v === 'same-site') {
+        /* (a secure origin's request: an insecure response not of its site) */
+        if (/^https:/.test(ro) && !/^https:/.test(uo)) return true;
+        return ro === 'null' || siteOf(ro) !== siteOf(uo);
+    }
+    return false;
+}
 function httpFetch(req, makePreflight, ctl) {
     var pre = res(ctl, null);
     if (makePreflight) {
@@ -1374,6 +1456,7 @@ function httpFetch(req, makePreflight, ctl) {
         if (ctl.aborted) return networkError('aborted');
         return then(networkFetch(req, false, ctl), function (resp) {
             if (resp.type === 'error') return resp;
+            if (corpBlocks(req, resp)) return networkError('blocked by Cross-Origin-Resource-Policy');
             if (req.tainting === 'cors' && !corsCheck(req, resp)) { cacheClear(req); return networkError('CORS check failed'); }
             if (redirectStatus(resp.status)) {
                 if (req.redirect === 'error') return networkError('redirect mode is error');
@@ -1394,6 +1477,8 @@ function httpFetch(req, makePreflight, ctl) {
 function redirectFetch(req, resp, ctl) {
     var loc = listGet(resp.headerList, 'location');
     if (loc === null) return resp;
+    /* (the header's bytes past ASCII, percent-encoded as they are: whatwg/fetch#883, what browsers do) */
+    loc = loc.replace(/[\x80-\xff]/g, function (c) { return '%' + c.charCodeAt(0).toString(16).toUpperCase(); });
     var cur = currentURL(req);
     var locURL = parseURL(loc, cur.href);
     if (!locURL) return networkError('bad Location');
@@ -1481,6 +1566,8 @@ var CSP_KIND = { '': 'connect', json: 'connect', image: 'img', style: 'style', f
 function cspBlocks(req, url) {
     var c = global.__cyberCsp;
     if (!c || req.destination === 'report' || c.reporting(url.href)) return false;
+    /* (Connection-Allowlist: any destination) */
+    if (c.calBlocks && c.calBlocks(url.href, req.redirectCount > 0)) return true;
     var kind = CSP_KIND[req.destination];
     if (!kind) return false;
     return !c.allow(kind, url.href, null, req.redirectCount > 0 ? 1 : 0);
@@ -1527,9 +1614,237 @@ function mainFetch(req, recursive, ctl) {
         }
         if (resp.type === 'opaqueredirect') resp.urlList = internal.urlList;
         if (req.method === 'HEAD' || req.method === 'CONNECT' || nullBodyStatus(internal.status)) { internal.body = null; if (resp.type === 'basic' || resp.type === 'cors') resp.body = null; }
-        if (req.integrity !== '') return integrityCheck(req, resp);
-        return resp;
+        var ud = unencodedDigestCheck(resp);
+        var after = function () {
+            var sg = signatureCheck(req, resp);
+            var fin = function (ok) {
+                if (!ok) return networkError('integrity signature');
+                return req.integrity !== '' ? integrityCheck(req, resp) : resp;
+            };
+            return sg ? then(sg, fin, function () { return networkError('integrity signature'); }) : fin(true);
+        };
+        if (ud) return then(ud, function (ok) {
+            if (!ok) return networkError('Unencoded-Digest mismatch');
+            return after();
+        });
+        return after();
     });
+}
+/* ---- Signature-based SRI (WICG): Ed25519 keys in the integrity metadata, RFC 9421 message signatures tagged "sri" ---- */
+function sigB64(v) {
+    try { var b = global.atob(String(v).replace(/-/g, '+').replace(/_/g, '/')); return b; } catch (e) { return null; }
+}
+function sigKeys(integrity) {
+    var out = [];
+    String(integrity || '').trim().split(/\s+/).forEach(function (t) {
+        var m = /^ed25519-([A-Za-z0-9+/_-]+={0,2})(\?.*)?$/.exec(t);
+        if (!m) return;
+        var b = sigB64(m[1]);
+        if (b === null || b.length !== 32) return;
+        var k = global.btoa(b);
+        if (out.indexOf(k) < 0) out.push(k);
+    });
+    return out;
+}
+/* (RFC 8941 structured fields: a dictionary's members, each { value, params, inner } ; null when it does not parse) */
+function sfParseDict(str) {
+    var i = 0, n = str.length, out = [];
+    var ows = function () { while (i < n && (str[i] === ' ' || str[i] === '\t')) i++; };
+    var sp = function () { while (i < n && str[i] === ' ') i++; };
+    var key = function () {
+        var m = /^[a-z*][a-z0-9_\-.*]*/.exec(str.slice(i));
+        if (!m) throw 0;
+        i += m[0].length;
+        return m[0];
+    };
+    var bare = function () {
+        var c = str[i];
+        if (c === '"') {
+            var o = '';
+            i++;
+            for (;;) {
+                if (i >= n) throw 0;
+                var ch = str[i++];
+                if (ch === '\\') { if (i >= n) throw 0; var e = str[i++]; if (e !== '"' && e !== '\\') throw 0; o += e; }
+                else if (ch === '"') return { t: 's', v: o };
+                else { var cc = ch.charCodeAt(0); if (cc < 0x20 || cc > 0x7e) throw 0; o += ch; }
+            }
+        }
+        if (c === ':') {
+            var j = str.indexOf(':', i + 1);
+            if (j < 0) throw 0;
+            var b = str.slice(i + 1, j);
+            if (!/^[A-Za-z0-9+/=]*$/.test(b)) throw 0;
+            i = j + 1;
+            return { t: 'b', v: b };
+        }
+        if (c === '?') { var bv = str[i + 1]; if (bv !== '0' && bv !== '1') throw 0; i += 2; return { t: 'q', v: bv === '1' }; }
+        var mn = /^-?\d+(\.\d+)?/.exec(str.slice(i));
+        if (mn) { i += mn[0].length; return { t: mn[1] ? 'd' : 'i', v: mn[0] }; }
+        var mt = /^[A-Za-z*][!#$%&'*+\-.^_`|~0-9A-Za-z:\/]*/.exec(str.slice(i));
+        if (mt) { i += mt[0].length; return { t: 't', v: mt[0] }; }
+        throw 0;
+    };
+    var params = function () {
+        var ps = [];
+        while (i < n && str[i] === ';') {
+            i++;
+            sp();
+            var k = key(), v = { t: 'q', v: true };
+            if (str[i] === '=') { i++; v = bare(); }
+            ps = ps.filter(function (p) { return p[0] !== k; });
+            ps.push([k, v]);
+        }
+        return ps;
+    };
+    var item = function () { var v = bare(); return { value: v, params: params() }; };
+    try {
+        ows();
+        while (i < n) {
+            var k = key(), mem;
+            if (str[i] === '=') {
+                i++;
+                if (str[i] === '(') {
+                    i++;
+                    var inner = [];
+                    for (;;) {
+                        sp();
+                        if (str[i] === ')') { i++; break; }
+                        inner.push(item());
+                        if (str[i] !== ' ' && str[i] !== ')') throw 0;
+                    }
+                    mem = { inner: inner, params: params() };
+                } else mem = item();
+            } else mem = { value: { t: 'q', v: true }, params: params() };
+            out = out.filter(function (m) { return m.key !== k; });
+            mem.key = k;
+            out.push(mem);
+            ows();
+            if (i >= n) break;
+            if (str[i] !== ',') throw 0;
+            i++;
+            ows();
+            if (i >= n) throw 0;
+        }
+    } catch (e) { return null; }
+    return out;
+}
+function sfBare(v) {
+    if (v.t === 's') return '"' + v.v.replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"';
+    if (v.t === 'b') return ':' + v.v + ':';
+    if (v.t === 'q') return v.v ? '?1' : '?0';
+    return v.v;
+}
+function sfParams(ps) { return ps.map(function (p) { return ';' + p[0] + (p[1].t === 'q' && p[1].v ? '' : '=' + sfBare(p[1])); }).join(''); }
+function sfItem(it) { return sfBare(it.value) + sfParams(it.params); }
+function sfMember(m) {
+    if (m.inner) return '(' + m.inner.map(sfItem).join(' ') + ')' + sfParams(m.params);
+    return sfItem(m);
+}
+function sfParam(ps, k) { for (var j = 0; j < ps.length; j++) if (ps[j][0] === k) return ps[j][1]; return undefined; }
+function signatureCheck(req, resp) {
+    var internal = resp.internal || resp;
+    var hl = internal.headerList || [];
+    var hget = function (name) {
+        var v = hl.filter(function (h) { return String(h[0]).toLowerCase() === name; }).map(function (h) { return String(h[1]).trim(); });
+        return v.length ? v.join(', ') : null;
+    };
+    var keys = sigKeys(req.integrity);
+    var si = hget('signature-input');
+    if (!si) return keys.length ? Promise.resolve(false) : null;
+    var inputs = sfParseDict(si);
+    if (!inputs) return keys.length ? Promise.resolve(false) : null;
+    inputs = inputs.filter(function (m) { var t = sfParam(m.params, 'tag'); return m.inner && t && t.t === 's' && t.v === 'sri'; });
+    if (!inputs.length) return keys.length ? Promise.resolve(false) : null;
+    if (!global.crypto || !global.crypto.subtle) return Promise.resolve(false);
+    var sigs = sfParseDict(hget('signature') || '') || [];
+    var url = currentURL(req);
+    var jobs = inputs.map(function (m) {
+        var kid = sfParam(m.params, 'keyid'), sig = sigs.filter(function (x) { return x.key === m.key; })[0];
+        if (!kid || kid.t !== 's' || !sig || !sig.value || sig.value.t !== 'b') return null;
+        var kb = sigB64(kid.v), sb = sigB64(sig.value.v);
+        if (kb === null || kb.length !== 32 || sb === null || sb.length !== 64) return null;
+        var alg = sfParam(m.params, 'alg');
+        if (alg && !(alg.t === 's' && alg.v === 'ed25519')) return null;
+        var lines = [], seen = {}, hasDigest = false;
+        for (var j = 0; j < m.inner.length; j++) {
+            var c = m.inner[j];
+            if (c.value.t !== 's') return null;
+            var name = c.value.v, id = sfItem(c);
+            if (seen[id]) return null;
+            seen[id] = 1;
+            var isReq = sfParam(c.params, 'req') !== undefined, v;
+            if (name.charAt(0) === '@') {
+                if (name === '@status') { if (isReq) return null; v = String(internal.status); }
+                else {
+                    if (!isReq) return null;
+                    if (name === '@path') v = url.pathname || '/';
+                    else if (name === '@query') v = url.search || '?';
+                    else if (name === '@authority') v = url.host.toLowerCase();
+                    else if (name === '@scheme') v = url.protocol.replace(/:$/, '').toLowerCase();
+                    else if (name === '@method') v = req.method;
+                    else if (name === '@target-uri') v = url.href;
+                    else return null;
+                }
+            } else {
+                if (name !== name.toLowerCase() || isReq) return null;
+                v = hget(name);
+                if (v === null) return null;
+                if (sfParam(c.params, 'sf') !== undefined) {
+                    var d = sfParseDict(v);
+                    if (!d) return null;
+                    v = d.map(function (x) { return x.key + (x.value && x.value.t === 'q' && x.value.v && !x.inner ? sfParams(x.params) : '=' + sfMember(x)); }).join(', ');
+                    if (name === 'unencoded-digest') hasDigest = true;
+                }
+            }
+            lines.push(id + ': ' + v);
+        }
+        if (!hasDigest) return null;
+        lines.push('"@signature-params": ' + sfMember(m));
+        var base = lines.join('\n');
+        var bytes = function (b) { var u = new Uint8Array(b.length); for (var q = 0; q < b.length; q++) u[q] = b.charCodeAt(q); return u; };
+        return then(global.crypto.subtle.importKey('raw', bytes(kb), { name: 'Ed25519' }, false, ['verify']), function (key) {
+            return then(global.crypto.subtle.verify({ name: 'Ed25519' }, key, bytes(sb), new global.TextEncoder().encode(base)), function (ok) {
+                return ok ? global.btoa(kb) : null;
+            });
+        }, function () { return null; });
+    });
+    if (jobs.some(function (j) { return j === null; })) return Promise.resolve(false);
+    return then(Promise.all(jobs), function (rs) {
+        if (rs.some(function (r) { return r === null; })) return false;
+        return !keys.length || rs.some(function (k) { return keys.indexOf(k) >= 0; });
+    }, function () { return false; });
+}
+/* (Unencoded-Digest, a structured dictionary of sha-256 / sha-512 byte sequences: each one the body must match, else a
+ * network error; null without one) */
+function unencodedDigestCheck(resp) {
+    var internal = resp.internal || resp;
+    var vals = (internal.headerList || []).filter(function (h) { return String(h[0]).toLowerCase() === 'unencoded-digest'; })
+        .map(function (h) { return String(h[1]); });
+    if (!vals.length) return null;
+    var want = [];
+    vals.join(',').split(',').forEach(function (m) {
+        var e = /^\s*([a-z*][a-z0-9_.*-]*)\s*=\s*:([A-Za-z0-9+/=]*):\s*(;.*)?$/.exec(m);
+        if (e && (e[1] === 'sha-256' || e[1] === 'sha-512')) want.push({ alg: e[1] === 'sha-256' ? 'SHA-256' : 'SHA-512', value: e[2] });
+    });
+    if (!want.length || !internal.body || !global.crypto || !global.crypto.subtle) return null;
+    return then(readAll(internal.body), function (bytes) {
+        var nb = bodyFromBytes(bytes);
+        internal.body = nb;
+        if (resp !== internal) resp.body = nb;
+        var algs = {};
+        want.forEach(function (w) { algs[w.alg] = 1; });
+        var names = Object.keys(algs);
+        return then(Promise.all(names.map(function (a) { return global.crypto.subtle.digest(a, bytes); })), function (ds) {
+            var got = {};
+            names.forEach(function (a, i) {
+                var b = new Uint8Array(ds[i]), str = '';
+                for (var k = 0; k < b.length; k++) str += String.fromCharCode(b[k]);
+                got[a] = global.btoa(str).replace(/=+$/, '');
+            });
+            return want.every(function (w) { return got[w.alg] === w.value.replace(/=+$/, ''); });
+        });
+    }, function () { return false; });
 }
 function filterBasic(r) {
     var f = Object.assign({}, r);
@@ -1758,6 +2073,11 @@ function finalCharset(s) {
 }
 function isXmlMime(m) { var e = essence(m); return e === 'text/xml' || e === 'application/xml' || /\+xml$/.test(m.subtype); }
 function decodeText(bytes, label) {
+    /* (Encoding 'decode': a BOM decides, and goes) */
+    if (bytes && bytes.length >= 2) {
+        var bl = bytes.length >= 3 && bytes[0] === 0xEF && bytes[1] === 0xBB && bytes[2] === 0xBF ? 'utf-8' : bytes[0] === 0xFE && bytes[1] === 0xFF ? 'utf-16be' : bytes[0] === 0xFF && bytes[1] === 0xFE ? 'utf-16le' : null;
+        if (bl) return new global.TextDecoder(bl).decode(bytes);
+    }
     var d;
     try { d = new global.TextDecoder(label || 'utf-8'); } catch (e) { d = new global.TextDecoder('utf-8'); }
     return d.decode(bytes);
@@ -1892,6 +2212,8 @@ Object.defineProperty(XP, 'responseType', { enumerable: true, configurable: true
         if (isWindow() && s.sync) throw new global.DOMException("Failed to set the 'responseType' property on 'XMLHttpRequest': The response type cannot be changed for synchronous requests made from a document.", 'InvalidAccessError');
         s.responseType = v;
     }, 'name', { value: 'set responseType' }) });
+/* (responseXML: [Exposed=Window] only) */
+if (!isWindow()) { try { delete XP.responseXML; } catch (e) { } }
 function needX(args, n, what) { if (args.length < n) throw TE("Failed to execute '" + what + "' on 'XMLHttpRequest': " + n + ' argument' + (n > 1 ? 's' : '') + ' required, but only ' + args.length + ' present.'); }
 methods(XP, {
     open: [function (method, url, async, username, password) {
@@ -1992,7 +2314,7 @@ methods(XP, {
                 requestError(x, s, 'timeout', new global.DOMException('The request timed out.', 'TimeoutError'));
             }, s.timeout);
             var started = Date.now();
-            then(mainFetch(req, false, ctl), function (resp) {
+            var onResp = function (resp) {
                 rtLog(req.urlList[0] && req.urlList[0].href, started, resp, 'xmlhttprequest');
                 if (ctl.aborted || gen !== s.gen) return;
                 if (!s.uploadComplete) {
@@ -2001,7 +2323,37 @@ methods(XP, {
                     if (gen !== s.gen) return;
                 }
                 processResponse(x, s, resp, gen);
-            }, function () { if (!ctl.aborted && gen === s.gen) requestError(x, s, 'error', null); });
+            };
+            var onErr = function () { if (!ctl.aborted && gen === s.gen) requestError(x, s, 'error', null); };
+            var goNet = function () { then(mainFetch(req, false, ctl), onResp, onErr); };
+            /* (a controlled window's request: its service worker's fetch event first, as fetch()'s, sw.js) */
+            var swp = null;
+            try {
+                var swc = typeof global.__cyberSwFetch === 'function' && global.navigator && global.navigator.serviceWorker ? global.navigator.serviceWorker.controller : null;
+                if (swc) {
+                    var bb = req.body && req.body.bytes ? req.body.bytes : null;
+                    var rqo = new global.Request(String(req.urlList[0].href), { method: req.method, headers: req.headerList, credentials: req.credentials,
+                        body: bb && req.method !== 'GET' && req.method !== 'HEAD' ? bb : undefined });
+                    swp = global.__cyberSwFetch(rqo);
+                }
+            } catch (e) { swp = null; }
+            if (swp) {
+                then(swp, function (r) {
+                    if (ctl.aborted || gen !== s.gen) return;
+                    if (r && r.res) {
+                        var st = Object.assign({}, r.res);
+                        st.urlList = (r.res.urlList || []).map(function (u) { return typeof u === 'string' ? new global.URL(u) : u; });
+                        if (!st.urlList.length) st.urlList = [req.urlList[0]];
+                        st.headerList = (r.res.headerList || []).map(function (h) { return h.slice(); });
+                        st.body = r.res.cachedBytes ? bodyFromBytes(new Uint8Array(r.res.cachedBytes)) : null;
+                        delete st.cachedBytes;
+                        onResp(st);
+                    } else if (r && r.error) onErr();
+                    else goNet();
+                }, function () { goNet(); });
+                return;
+            }
+            goNet();
             void started;
             return;
         }
@@ -2043,6 +2395,111 @@ methods(XP, {
 iface('XMLHttpRequestEventTarget', XMLHttpRequestEventTarget, 0);
 iface('XMLHttpRequestUpload', XMLHttpRequestUpload, 0);
 iface('XMLHttpRequest', XMLHttpRequest, 0);
+})();
+
+/* ---- navigator.sendBeacon (Beacon 3.2) and fetchLater (Fetch 4.12 deferred fetching): keepalive requests through fetch ---- */
+(function () {
+    var nav = global.navigator, NP = nav && Object.getPrototypeOf(nav);
+    var QUOTA = 65536;
+    var inflight = 0;
+    var schemeOk = function (u) { return u.protocol === 'http:' || u.protocol === 'https:'; };
+    if (NP) {
+        var sb = { sendBeacon: function (url, data) {
+            if (arguments.length < 1) throw TE("Failed to execute 'sendBeacon' on 'Navigator': 1 argument required, but only 0 present.");
+            var u = parseURL(String(url), envURL());
+            if (u === null) throw TE("Failed to execute 'sendBeacon' on 'Navigator': Invalid URL '" + url + "'");
+            if (!schemeOk(u)) throw TE("Failed to execute 'sendBeacon' on 'Navigator': Beacons are only supported over HTTP(S).");
+            var init = { method: 'POST', keepalive: true, credentials: 'include', mode: 'no-cors', cache: 'no-store', redirect: 'follow' };
+            var size = 0;
+            if (data !== undefined && data !== null) {
+                var ex = extractBody(data, true);
+                size = ex.body.length || 0;
+                init.body = data;
+                /* (a type that is no CORS-safelisted one: a CORS request) */
+                if (ex.type !== null && !corsSafelisted('content-type', ex.type)) init.mode = 'cors';
+            }
+            if (inflight + size > QUOTA) return false;
+            inflight += size;
+            var done = function () { inflight -= size; };
+            try {
+                var p = global.fetch(u.href, init);
+                p.then(done, done);
+            } catch (e) { done(); return false; }
+            return true;
+        } }.sendBeacon;
+        Object.defineProperty(sb, '__cyberUrlChecked', { value: true });
+        Object.defineProperty(NP, 'sendBeacon', { value: sb, writable: true, enumerable: true, configurable: true });
+        if (Object.getOwnPropertyDescriptor(nav, 'sendBeacon')) { try { delete nav.sendBeacon; } catch (e) { } }
+    }
+    /* fetchLater: the request held until activateAfter passes or the document goes away */
+    if (!global.document || typeof global.fetchLater === 'function') return;
+    var trustworthyURL = function (u) {
+        if (u.protocol === 'https:') return true;
+        if (u.protocol !== 'http:') return false;
+        var h = u.hostname;
+        return h === 'localhost' || /\.localhost$/.test(h) || h === '127.0.0.1' || /^127\./.test(h) || h === '[::1]';
+    };
+    var FLR = new WeakMap();
+    var FetchLaterResult = function () { throw TE("Failed to construct 'FetchLaterResult': Illegal constructor"); };
+    Object.defineProperty(FetchLaterResult, 'name', { value: 'FetchLaterResult' });
+    Object.defineProperty(FetchLaterResult.prototype, Symbol.toStringTag, { value: 'FetchLaterResult', configurable: true });
+    var ga = function () { var d = FLR.get(this); if (!d) throw TE('Illegal invocation'); return d.activated; };
+    Object.defineProperty(ga, 'name', { value: 'get activated' });
+    Object.defineProperty(FetchLaterResult.prototype, 'activated', { get: ga, enumerable: true, configurable: true });
+    Object.defineProperty(global, 'FetchLaterResult', { value: FetchLaterResult, writable: true, configurable: true });
+    var pending = [], used = 0;
+    var send = function (rec) {
+        if (rec.done) return;
+        rec.done = true;
+        used -= rec.size;
+        var i = pending.indexOf(rec);
+        if (i >= 0) pending.splice(i, 1);
+        if (rec.timer) global.clearTimeout(rec.timer);
+        rec.d.activated = true;
+        try { global.fetch(rec.req).then(null, function () { }); } catch (e) { }
+    };
+    var flushAll = function () { pending.slice().forEach(send); };
+    global.addEventListener('pagehide', flushAll, true);
+    global.addEventListener('unload', flushAll, true);
+    var fl = { fetchLater: function (input, init) {
+        if (arguments.length < 1) throw TE("Failed to execute 'fetchLater' on 'Window': 1 argument required, but only 0 present.");
+        var req = new global.Request(input, init);
+        var r = RQ.get(req);
+        var u = r.urlList[0];
+        if (!trustworthyURL(u)) throw TE("Failed to execute 'fetchLater' on 'Window': fetchLater is only supported over potentially trustworthy HTTP(S) URLs.");
+        if (r.body && r.body.stream) throw TE("Failed to execute 'fetchLater' on 'Window': A request with a ReadableStream body cannot be deferred.");
+        var aa = init && typeof init === 'object' ? init.activateAfter : undefined;
+        var after = null;
+        if (aa !== undefined) {
+            after = Number(aa);
+            if (!isFinite(after)) throw TE("Failed to execute 'fetchLater' on 'Window': activateAfter must be finite.");
+            if (after < 0) throw new RangeError("Failed to execute 'fetchLater' on 'Window': activateAfter cannot be negative.");
+        }
+        var sig = SIG.get(req);
+        if (sig && sig.aborted) throw sig.reason !== undefined ? sig.reason : new global.DOMException('The operation was aborted.', 'AbortError');
+        /* (its size against the document's deferred-fetching quota: URL, headers, body) */
+        var size = u.href.length + (r.body ? r.body.length || 0 : 0);
+        r.headerList.forEach(function (h) { size += h[0].length + h[1].length; });
+        if (used + size > QUOTA) throw new global.DOMException("Failed to execute 'fetchLater' on 'Window': The deferred-fetching quota is exceeded.", 'QuotaExceededError');
+        used += size;
+        var res = Object.create(FetchLaterResult.prototype), d = { activated: false };
+        FLR.set(res, d);
+        var rec = { req: new global.Request(req, { keepalive: true }), d: d, size: size, done: false, timer: 0 };
+        pending.push(rec);
+        if (after !== null) rec.timer = global.setTimeout(function () { send(rec); }, after);
+        if (sig) sig.addEventListener('abort', function () {
+            if (rec.done) return;
+            rec.done = true;
+            used -= rec.size;
+            var i = pending.indexOf(rec);
+            if (i >= 0) pending.splice(i, 1);
+            if (rec.timer) global.clearTimeout(rec.timer);
+        });
+        return res;
+    } }.fetchLater;
+    Object.defineProperty(fl, 'length', { value: 1 });
+    Object.defineProperty(global, 'fetchLater', { value: fl, writable: true, enumerable: true, configurable: true });
+    if (global.__cyberSecureOnly) { global.__cyberSecureOnly.push('fetchLater'); global.__cyberSecureOnly.push('FetchLaterResult'); }
 })();
 
 /* ---- URLs that do not parse: what each API throws for them (url/failure.html) ---- */
@@ -2103,6 +2560,12 @@ Object.defineProperty(global, '__cyberFetch', { configurable: true, value: {
     parseMime: function (s) { var m = parseMime(String(s)); return m ? serializeMime(m) : null; },
     parseMimeRecord: parseMime, serializeMime: serializeMime, processDataURL: processDataURL, extractMime: extractMime,
     /* (cache_storage.js: requests and responses as records, and back as objects of this realm) */
+    /* (sw.js: a request as its fetch event has it, main fetch's referrer policy and referrer steps done) */
+    swPrepare: function (rec) {
+        if (rec.referrerPolicy === '') rec.referrerPolicy = docPolicy() || 'strict-origin-when-cross-origin';
+        if (rec.referrer !== 'no-referrer') { try { rec.referrer = determineReferrer(rec); } catch (e) { } }
+        return rec;
+    },
     cacheRequest: function (req) {
         var s = rq(req), c = Object.assign({}, s);
         c.urlList = s.urlList.slice();
@@ -2124,6 +2587,8 @@ Object.defineProperty(global, '__cyberFetch', { configurable: true, value: {
         return o;
     },
     responseState: function (res) { return rs(res); },
+    /* (dom_events.js: a form's POST, a navigation's request: no CORS for it, its redirects followed with their method) */
+    navigation: function (req) { var s = rq(req); s.mode = 'navigate'; s.redirect = 'follow'; return req; },
     /* (the response read whole: its body used, a record of it with its bytes) */
     cacheResponse: function (res) {
         var s = rs(res);

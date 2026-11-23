@@ -113,7 +113,7 @@ function tryConnect(pc) {
         /* (no peer in this heap: with candidates to try, checking, as if packets went nowhere, then failed; without, new.
          * A TCP candidate at a port Fetch blocks is none to try) */
         var usable = pc.remoteCandStrs.filter(function (c) {
-            var p = parseCandidate(c.str);
+            var p = parseCandidate(String(c.str).replace(/^a=/, ''));
             return p.port !== null && !(p.protocol === 'tcp' && BAD_PORTS.indexOf(p.port) >= 0);
         });
         if (!usable.length || pc.iceConnectionState !== 'new' || pc.checking) return;
@@ -525,7 +525,8 @@ impl.RTCPeerConnection = {
             if (!m) throw DE('OperationError', 'The candidate names no media section of the remote description.');
             if (uf !== null && uf !== undefined && String(uf) !== (m.ufrag || parsed.ufrag)) throw DE('OperationError', 'The candidate is for another ICE generation.');
             if (cand === '') return undefined;
-            var p = parseCandidate(cand);
+            /* (an SDP attribute line's form too, a=candidate:...) */
+            var p = parseCandidate(cand.replace(/^a=/, ''));
             if (!p.foundation || p.port === null || !p.type) throw DE('OperationError', 'The candidate does not parse.');
             var ic = cs && cs.candidate !== undefined ? c : new global.RTCIceCandidate({ candidate: cand, sdpMid: m.mid, sdpMLineIndex: media.indexOf(m), usernameFragment: uf });
             s.remoteCandidates.push(ic);
@@ -716,6 +717,39 @@ function statsReport(s, sel) {
             add({ id: 'RO' + i, type: 'remote-outbound-rtp', kind: ts.kind, ssrc: 1 + i, transportId: 'T01', codecId: cid, packetsSent: 1, bytesSent: 100, localId: 'IT' + i, remoteTimestamp: now, reportsSent: 1, roundTripTimeMeasurements: 0, totalRoundTripTime: 0 });
         }
     });
+    /* (the rest of each type's members webrtc-stats lists, at their starting values: nothing decoded, encoded or lost here) */
+    var EXTRA = {
+        'inbound-rtp': { framesDecoded: 0, keyFramesDecoded: 0, framesRendered: 0, framesDropped: 0, frameWidth: 0, frameHeight: 0, framesPerSecond: 0,
+            qpSum: 0, totalDecodeTime: 0, totalInterFrameDelay: 0, totalSquaredInterFrameDelay: 0, pauseCount: 0, totalPausesDuration: 0, freezeCount: 0,
+            totalFreezesDuration: 0, packetsDiscarded: 0, fecPacketsReceived: 0, fecPacketsDiscarded: 0, nackCount: 0, firCount: 0, pliCount: 0,
+            totalProcessingDelay: 0, estimatedPlayoutTimestamp: now, jitterBufferTargetDelay: 0, jitterBufferMinimumDelay: 0, totalSamplesReceived: 0,
+            concealedSamples: 0, silentConcealedSamples: 0, concealmentEvents: 0, insertedSamplesForDeceleration: 0, removedSamplesForAcceleration: 0,
+            audioLevel: 0, totalAudioEnergy: 0, totalSamplesDuration: 0, framesReceived: 0, decoderImplementation: 'unknown', playoutId: 'PO01',
+            powerEfficientDecoder: false, framesAssembledFromMultiplePackets: 0, totalAssemblyTime: 0, retransmittedPacketsReceived: 0,
+            retransmittedBytesReceived: 0, totalCorruptionProbability: 0, totalSquaredCorruptionProbability: 0, corruptionMeasurements: 0,
+            packetsReceivedWithEct1: 0, packetsReceivedWithCe: 0, packetsReportedAsLost: 0, packetsReportedAsLostButRecovered: 0 },
+        'outbound-rtp': { encodingIndex: 0, frameWidth: 0, frameHeight: 0, framesPerSecond: 0, framesSent: 0, hugeFramesSent: 0, framesEncoded: 0,
+            keyFramesEncoded: 0, qpSum: 0, psnrSum: {}, psnrMeasurements: 0, totalEncodeTime: 0, qualityLimitationReason: 'none',
+            qualityLimitationDurations: { none: 0, cpu: 0, bandwidth: 0, other: 0 }, qualityLimitationResolutionChanges: 0, firCount: 0, pliCount: 0,
+            encoderImplementation: 'unknown', powerEfficientEncoder: false, scalabilityMode: 'L1T1', packetsSentWithEct1: 0 },
+        'remote-inbound-rtp': { packetsWithBleachedEct1Marking: 0, packetsReceived: 1, packetsReceivedWithEct1: 0, packetsReceivedWithCe: 0,
+            packetsReportedAsLost: 0, packetsReportedAsLostButRecovered: 0 },
+        'remote-outbound-rtp': { roundTripTime: 0 },
+        'media-source': { audioLevel: 0, totalAudioEnergy: 0, totalSamplesDuration: 0, width: 0, height: 0, frames: 0, framesPerSecond: 0 },
+        'transport': { iceLocalUsernameFragment: s.ufrag || '', tlsVersion: 'FEFD', dtlsCipher: 'TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256',
+            srtpCipher: 'AES_CM_128_HMAC_SHA1_80', selectedCandidatePairChanges: 1, ccfbMessagesSent: 0, ccfbMessagesReceived: 0 },
+        'candidate-pair': { packetsSent: 0, packetsReceived: 0, availableOutgoingBitrate: 0 }
+    };
+    var anyAudioIn = false, rtx = 1000;
+    m.forEach(function (o) {
+        var ex = EXTRA[o.type];
+        if (ex) Object.keys(ex).forEach(function (k) { if (o[k] === undefined) o[k] = ex[k]; });
+        if (o.type === 'inbound-rtp' || o.type === 'outbound-rtp') o.rtxSsrc = rtx++;
+        if (o.type === 'inbound-rtp' && o.kind === 'audio') anyAudioIn = true;
+    });
+    /* (an audio receiver's playout: its media-playout object) */
+    if (anyAudioIn) add({ id: 'PO01', type: 'media-playout', kind: 'audio', synthesizedSamplesDuration: 0, synthesizedSamplesEvents: 0,
+                          totalSamplesDuration: 0, totalPlayoutDelay: 0, totalSamplesCount: 0 });
     m.forEach(function (o) { Object.keys(o).forEach(function (k) { if (o[k] === undefined) delete o[k]; }); });
     return R.create('RTCStatsReport', { map: m });
 }

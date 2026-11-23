@@ -21,6 +21,7 @@ bool css_sheet_type_ok(const char *headers, size_t headers_size);
 
 /* An HTML document's encoding (HTML 13.2.3): a BOM's (*bom its length), the transport's charset label's, a meta's in the
  * first 1024 bytes, a bogo-XML declaration's, the inherited one, else UTF-8. */
+const char *html_detect_encoding(const unsigned char *s, size_t n);
 const char *html_sniff_encoding(const char *bytes, size_t n, const char *header_label, const char *inherit, size_t *bom,
                                 bool final, bool *more);
 /* A URL string with its query's non-ASCII in the single-byte encoding enc (malloc'd); NULL when nothing changes. */

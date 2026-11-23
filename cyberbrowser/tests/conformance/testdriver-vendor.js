@@ -20,8 +20,10 @@
     };
 
     /* (cookies: the ones script can see, each expired for every path and domain it could have been set for) */
+    /* (a context of another origin, the test's root window as setTestContextUsingRootWindow makes it: this window's cookies, which are what it asks about) */
+    const ctxWin = function (context) { try { if (context && context.document) return context; } catch (e) { } return window; };
     internal.delete_all_cookies = async function (context) {
-        const w = context || window;
+        const w = ctxWin(context);
         const d = w.document;
         const host = w.location.hostname, parts = host.split('.');
         const domains = [''];
@@ -38,7 +40,7 @@
             }
     };
     internal.get_all_cookies = async function (context) {
-        const w = context || window, d = w.document;
+        const w = ctxWin(context), d = w.document;
         /* (the engine's list: each cookie's attributes too, as WebDriver's cookie objects have them) */
         if (typeof w.__cyberCookieList === 'function') {
             const t = String(w.__cyberCookieList(w.location.href.replace(/#.*$/, '')) || '');
@@ -103,6 +105,91 @@
         return [action.x, action.y];
     }
 
+    /* (Reporting: a test report queued for the context's ReportingObservers, reporting.js) */
+    internal.generate_test_report = async function (message, context) {
+        const w = context || window;
+        if (typeof w.__cyberQueueReport !== 'function') throw new Error('generate_test_report() is not supported');
+        w.__cyberQueueReport('test', { message: String(message) });
+    };
+    /* (permissions: the state a query reports for the descriptor's name, platform_api.js __cyberPermissionSet) */
+    /* (testdriver.js passes { descriptor, state } and the context; the bidi call, descriptor and state) */
+    internal.set_permission = async function (a, b, c) {
+        let descriptor = a, state = b, context = c;
+        if (a && typeof a === 'object' && 'descriptor' in a) { descriptor = a.descriptor; state = a.state; context = b; }
+        const w = context && typeof context === 'object' && context.window === context ? context : window;
+        if (typeof w.__cyberPermissionSet === 'function') w.__cyberPermissionSet(descriptor && descriptor.name, state);
+    };
+    /* (Device Posture's emulation: idl_apis3_impl.js __cyberPosture, navigator.devicePosture made first) */
+    internal.set_device_posture = async function (posture, context) {
+        const w = context || window;
+        void w.navigator.devicePosture;
+        if (typeof w.__cyberPosture !== 'function') throw new Error('set_device_posture() is not supported');
+        w.__cyberPosture(String(posture));
+    };
+    internal.clear_device_posture = async function (context) {
+        const w = context || window;
+        void w.navigator.devicePosture;
+        if (typeof w.__cyberPosture === 'function') w.__cyberPosture(null);
+    };
+    /* (Digital Credentials' virtual wallet: how it answers, kept on the top-level window, idl_apis2_impl.js dcFlow) */
+    internal.set_virtual_wallet_behavior = async function (action, protocol, response, context) {
+        let w = window;
+        try { w = window.top || window; void w.document; } catch (e) { w = window; }
+        if (action === 'clear' || !action) w.__cyberWallet = null;
+        else w.__cyberWallet = { mode: String(action), protocol: protocol || null, data: response === null ? undefined : response };
+    };
+    /* (the window minimized: the page hidden, platform_api.js __cyberSetPageHidden; its rect set again: visible) */
+    internal.minimize_window = async function (context) {
+        const w = context || window;
+        const rect = { x: w.screenX || 0, y: w.screenY || 0, width: w.outerWidth, height: w.outerHeight };
+        if (typeof w.__cyberSetPageHidden !== 'function') throw new Error('minimize_window() is not supported');
+        w.__cyberSetPageHidden(true);
+        return rect;
+    };
+    internal.set_window_rect = async function (rect, context) {
+        const w = context || window;
+        if (typeof w.__cyberSetPageHidden === 'function') w.__cyberSetPageHidden(false);
+    };
+    internal.get_window_rect = async function (context) {
+        const w = context || window;
+        return { x: w.screenX || 0, y: w.screenY || 0, width: w.outerWidth, height: w.outerHeight };
+    };
+    /* (WebDriver BiDi permissions.setPermission: the classic one's, for the descriptor) */
+    internal.bidi = internal.bidi || {};
+    internal.bidi.permissions = Object.assign(internal.bidi.permissions || {}, {
+        set_permission: async function (params) { return internal.set_permission(params && params.descriptor, params && params.state, null); }
+    });
+    /* (WebDriver BiDi emulation.setGeolocationOverride: the position (or error) Geolocation answers with, idl_apis2_impl.js) */
+    internal.bidi.emulation = Object.assign(internal.bidi.emulation || {}, {
+        set_geolocation_override: async function (params) {
+            let w = window;
+            try { w = window.top || window; void w.document; } catch (e) { w = window; }
+            if (params && params.coordinates) w.__cyberGeo = { coordinates: params.coordinates };
+            else if (params && params.error) w.__cyberGeo = { error: params.error };
+            else w.__cyberGeo = null;
+        }
+    });
+    /* (Generic Sensor's virtual sensors: idl_apis2_impl.js __cyberSensors, its bundle loaded first) */
+    const sensorsOf = function (context) {
+        const w = context || window;
+        void w.Accelerometer;
+        if (!w.__cyberSensors) throw new Error('virtual sensors are not supported');
+        return w.__cyberSensors;
+    };
+    internal.create_virtual_sensor = async function (type, params, context) { sensorsOf(context).create(type, params || {}); };
+    internal.update_virtual_sensor = async function (type, reading, context) { sensorsOf(context).update(type, reading); };
+    internal.remove_virtual_sensor = async function (type, context) { sensorsOf(context).remove(type); };
+    internal.get_virtual_sensor_information = async function (type, context) { return sensorsOf(context).info(type); };
+    /* (Compute Pressure's virtual sources: idl_apis2_impl.js __cyberPressure, its bundle loaded first) */
+    const pressureOf = function (context) {
+        const w = context || window;
+        void w.PressureObserver;
+        if (!w.__cyberPressure) throw new Error('virtual pressure sources are not supported');
+        return w.__cyberPressure;
+    };
+    internal.create_virtual_pressure_source = async function (type, metadata, context) { pressureOf(context).create(type, metadata || {}); };
+    internal.update_virtual_pressure_source = async function (type, sample, est, context) { pressureOf(context).update(type, sample, est); };
+    internal.remove_virtual_pressure_source = async function (type, context) { pressureOf(context).remove(type); };
     internal.action_sequence = async function (actions, context) {
         const w = context || window;
         /* (a touch or pen pointer: a finger) */
@@ -159,4 +246,33 @@
         /* (an action chain's wheel events are a transaction of their own) */
         input.wheelEnd();
     };
+
+    /* (WebDriver BiDi Bluetooth emulation: the engine's simulated adapter and peripherals, idl_apis3_impl.js __cyberBtSim) */
+    {
+        const sim = () => {
+            try { void navigator.bluetooth; } catch (e) { }
+            const s = window.__cyberBtSim;
+            if (!s) throw new Error('Web Bluetooth emulation is not available');
+            return s;
+        };
+        const ev = kind => ({ subscribe: async () => { sim(); }, on: cb => sim().on(kind, cb) });
+        internal.bidi = internal.bidi || {};
+        internal.bidi.bluetooth = Object.assign(internal.bidi.bluetooth || {}, {
+            handle_request_device_prompt: async p => sim().prompt(p),
+            simulate_adapter: async p => sim().adapter(p),
+            disable_simulation: async () => sim().disable(),
+            simulate_preconnected_peripheral: async p => sim().peripheral(p),
+            simulate_gatt_connection_response: async p => sim().gattResponse(p),
+            simulate_gatt_disconnection: async p => sim().gattDisconnect(p),
+            simulate_service: async p => sim().service(p),
+            simulate_characteristic: async p => sim().characteristic(p),
+            simulate_characteristic_response: async p => sim().response('chr', p),
+            simulate_descriptor: async p => sim().descriptor(p),
+            simulate_descriptor_response: async p => sim().response('dsc', p),
+            request_device_prompt_updated: ev('prompt'),
+            gatt_connection_attempted: ev('gatt'),
+            characteristic_event_generated: ev('chr'),
+            descriptor_event_generated: ev('dsc'),
+        });
+    }
 })();

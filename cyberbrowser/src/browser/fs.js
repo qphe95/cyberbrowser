@@ -96,7 +96,7 @@ var ROOT_ = null;
 function rootDir() {
     if (ROOT_) return ROOT_;
     var origin = 'null';
-    try { origin = String(global.origin !== undefined ? global.origin : global.location.origin); } catch (e) { }
+    try { origin = String((global.__cyberOriginGet ? global.__cyberOriginGet() : global.location.origin)); } catch (e) { }
     var shared = global.__cyberShared || {};
     var all = shared.opfs || (shared.opfs = Object.create(null));
     ROOT_ = all[origin] || (all[origin] = newDir('', null));
@@ -130,6 +130,31 @@ function anyLocked(e) {
     if (e.lock) return true;
     if (e.kind === 'directory') { var r = false; e.children.forEach(function (c) { if (anyLocked(c)) r = true; }); return r; }
     return false;
+}
+
+/* ================================================================ changes (FileSystemObserver, tentative) */
+function pathOf(e) { var p = []; for (; e && e.parent; e = e.parent) p.unshift(e.name); return p; }
+function obsAll() { var sh = global.__cyberShared || {}; return sh.fsObservers || (sh.fsObservers = []); }
+/* (a change at path (and from oldPath for a move): each observer whose watch has it in scope gets a record, in a task) */
+function changed(type, path, kind, oldPath) {
+    var origin = 'null';
+    try { origin = String((global.__cyberOriginGet ? global.__cyberOriginGet() : global.location.origin)); } catch (e) { }
+    obsAll().forEach(function (o) {
+        if (o.origin !== origin || o.dead) return;
+        o.watches.forEach(function (w) {
+            var inScope = function (p) {
+                if (!p) return false;
+                if (w.kind === 'file') return p.length === w.path.length && p.every(function (x, i) { return x === w.path[i]; });
+                if (p.length <= w.path.length) return false;
+                for (var i = 0; i < w.path.length; i++) if (p[i] !== w.path[i]) return false;
+                return w.recursive || p.length === w.path.length + 1;
+            };
+            var a = inScope(path), b = oldPath ? inScope(oldPath) : false, t = type;
+            if (type === 'moved') { if (a && !b) t = 'appeared'; else if (!a && b) t = 'disappeared'; else if (!a) return; }
+            else if (!a) return;
+            o.push({ watch: w, type: t, path: t === 'disappeared' && type === 'moved' ? oldPath : path, kind: kind, from: t === 'moved' ? oldPath : null });
+        });
+    });
 }
 
 /* ================================================================ handles */
@@ -198,7 +223,7 @@ methods(FileSystemHandle.prototype, {
             return new Promise(function (resolve) {
                 global.setTimeout(function () {
                     e.lock = null;
-                    if (e.parent && e.parent.children.get(e.name) === e) e.parent.children.delete(e.name);
+                    if (e.parent && e.parent.children.get(e.name) === e) { var rp = pathOf(e); e.parent.children.delete(e.name); changed('disappeared', rp, e.kind, null); }
                     resolve(undefined);
                 }, 0);
             });
@@ -231,11 +256,13 @@ methods(FileSystemHandle.prototype, {
             return new Promise(function (resolve) {
                 global.setTimeout(function () {
                     e.lock = null;
+                    var from = pathOf(e);
                     if (e.parent) e.parent.children.delete(e.name);
                     e.name = nm;
                     e.parent = dEntry;
                     dEntry.children.set(nm, e);
                     s.path = dpath.concat([nm]);
+                    changed('moved', s.path.slice(), e.kind, from);
                     resolve(undefined);
                 }, 0);
             });
@@ -243,6 +270,77 @@ methods(FileSystemHandle.prototype, {
     }
 });
 lengths(FileSystemHandle.prototype, { isSameEntry: 1, getUniqueId: 0, remove: 0, move: 1 });
+
+/* ---- FileSystemObserver / FileSystemChangeRecord (tentative): window and worker realms with storage, not service workers ---- */
+if (global.__cyberRealmKind !== 3 && typeof global.FileSystemObserver !== 'function') (function () {
+    var FileSystemChangeRecord = illegal('FileSystemChangeRecord');
+    iface('FileSystemChangeRecord', FileSystemChangeRecord, null);
+    var RD = new WeakMap();
+    getters(FileSystemChangeRecord.prototype, {
+        root: function () { var d = RD.get(this); if (!d) throw TE('Illegal invocation'); return d.root; },
+        changedHandle: function () { var d = RD.get(this); if (!d) throw TE('Illegal invocation'); return d.changedHandle; },
+        relativePathComponents: function () { var d = RD.get(this); if (!d) throw TE('Illegal invocation'); return d.rel; },
+        type: function () { var d = RD.get(this); if (!d) throw TE('Illegal invocation'); return d.type; },
+        relativePathMovedFrom: function () { var d = RD.get(this); if (!d) throw TE('Illegal invocation'); return d.from; }
+    });
+    var OB = new WeakMap();
+    var FileSystemObserver = function (callback) {
+        if (!new.target) throw TE("Failed to construct 'FileSystemObserver': Please use the 'new' operator");
+        if (typeof callback !== 'function') throw TE("Failed to construct 'FileSystemObserver': The callback provided as parameter 1 is not a function.");
+        var self = Object.create(new.target.prototype);
+        var origin = 'null';
+        try { origin = String((global.__cyberOriginGet ? global.__cyberOriginGet() : global.location.origin)); } catch (e) { }
+        var pending = [], queued = false;
+        var rec = { origin: origin, watches: [], dead: false, push: function (r) {
+            pending.push(r);
+            if (queued) return;
+            queued = true;
+            global.setTimeout(function () {
+                queued = false;
+                var list = pending.splice(0).map(function (r) {
+                    var x = Object.create(FileSystemChangeRecord.prototype);
+                    var rel = Object.freeze(r.path.slice(r.watch.path.length));
+                    RD.set(x, { root: r.watch.handle, changedHandle: r.type === 'disappeared' ? null : makeHandle(r.kind, r.path), rel: rel,
+                                type: r.type, from: r.from ? Object.freeze(r.from.slice(r.watch.path.length)) : null });
+                    return x;
+                });
+                if (list.length && rec.watches.length) { try { callback.call(self, list, self); } catch (e) { if (typeof global.reportError === 'function') global.reportError(e); } }
+            }, 0);
+        } };
+        OB.set(self, rec);
+        return self;
+    };
+    iface('FileSystemObserver', FileSystemObserver, null);
+    var ob = function (o) { var r = OB.get(o); if (!r) throw TE('Illegal invocation'); return r; };
+    methods(FileSystemObserver.prototype, {
+        observe: function (handle, options) {
+            var self = this;
+            return op(function () {
+                var r = ob(self), h = isObj(handle) ? HS.get(handle) : null;
+                if (!h) throw TE("Failed to execute 'observe' on 'FileSystemObserver': parameter 1 is not of type 'FileSystemHandle'.");
+                var e = entryAt(h.path);
+                if (!e || e.kind !== h.kind) throw notFound();
+                var rec = !!(options && options.recursive);
+                r.watches = r.watches.filter(function (w) { return !(w.path.length === h.path.length && w.path.every(function (x, i) { return x === h.path[i]; })); });
+                r.watches.push({ handle: handle, path: h.path.slice(), kind: h.kind, recursive: rec });
+                if (obsAll().indexOf(r) < 0) obsAll().push(r);
+                return undefined;
+            });
+        },
+        unobserve: function (handle) {
+            var r = ob(this), h = isObj(handle) ? HS.get(handle) : null;
+            if (!h) return;
+            r.watches = r.watches.filter(function (w) { return !(w.path.length === h.path.length && w.path.every(function (x, i) { return x === h.path[i]; })); });
+        },
+        disconnect: function () {
+            var r = ob(this);
+            r.watches = [];
+            var all = obsAll(), i = all.indexOf(r);
+            if (i >= 0) all.splice(i, 1);
+        }
+    });
+    lengths(FileSystemObserver.prototype, { observe: 1, unobserve: 1, disconnect: 0 });
+})();
 
 /* ---- files ---- */
 var FILES = new WeakMap();    /* (a File getFile() gave: its entry and version, for a write to check) */
@@ -323,6 +421,7 @@ function getChild(self, name, options, kind, what) {
             if (!create) throw notFound();
             c = kind === 'file' ? newFile(name, d.e) : newDir(name, d.e);
             d.e.children.set(name, c);
+            changed('appeared', d.s.path.concat([name]), kind, null);
         }
         return makeHandle(kind, d.s.path.concat([name]));
     });
@@ -369,6 +468,7 @@ methods(FileSystemDirectoryHandle.prototype, {
             if (anyLocked(c)) throw noMod();
             if (c.kind === 'directory' && c.children.size && !(options && options.recursive)) throw DE('InvalidModificationError', 'The directory is not empty.');
             d.e.children.delete(name);
+            changed('disappeared', d.s.path.concat([name]), c.kind, null);
             return undefined;
         });
     },
@@ -477,6 +577,7 @@ function makeWritable(e, keep, mode) {
             e.mtime = Date.now();
             e.version++;
             release();
+            changed('modified', pathOf(e), 'file', null);
         },
         abort: function () { release(); }
     });
@@ -537,6 +638,7 @@ if (isDedicated) {
             e.mtime = Date.now();
             e.version++;
             s.cursor = at + v.length;
+            changed('modified', pathOf(SAH.get(this).entry), 'file', null);
             return v.length;
         },
         truncate: function (newSize) {
@@ -546,6 +648,7 @@ if (isDedicated) {
             e.mtime = Date.now();
             e.version++;
             if (s.cursor > n) s.cursor = n;
+            changed('modified', pathOf(e), 'file', null);
         },
         getSize: function () { return sah(this, false).entry.data.length; },
         flush: function () { sah(this, true); },
@@ -608,4 +711,75 @@ var storage = Object.create(StorageManager.prototype);
     } catch (e) { }
 })();
 void oldStorage;
+/* ---- File System Access's pickers (window): their options checked (TypeError), then a user activation needed
+ * (SecurityError); with one, the user (there is none here) cancels: AbortError ---- */
+/* (not in a data: URL document, as browsers leave them out) */
+if (win && global.document && typeof global.showOpenFilePicker !== 'function' && !/^data:/i.test(String(global.location && global.location.href))) (function () {
+    var TOKEN = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
+    var WELL_KNOWN = ['desktop', 'documents', 'downloads', 'music', 'pictures', 'videos'];
+    var bad = function (what, m) { return new TypeError("Failed to execute '" + what + "' on 'Window': " + m); };
+    var extOk = function (e) {
+        e = String(e);
+        if (e.length > 16 || e.charAt(0) !== '.' || e.charAt(e.length - 1) === '.') return false;
+        return /^[A-Za-z0-9+.]+$/.test(e);
+    };
+    var mimeOk = function (m) {
+        m = String(m).replace(/^[\t\n\r ]+|[\t\n\r ]+$/g, '');
+        var sl = m.indexOf('/');
+        if (sl <= 0) return false;
+        var t = m.slice(0, sl), st = m.slice(sl + 1);
+        return TOKEN.test(t) && TOKEN.test(st);
+    };
+    var common = function (what, o) {
+        if (o.id !== undefined) {
+            var id = String(o.id);
+            if (id.length > 32 || !/^[A-Za-z0-9_-]*$/.test(id)) throw bad(what, 'Invalid id.');
+        }
+        if ('startIn' in o && o.startIn !== undefined) {
+            var si = o.startIn;
+            var isHandle = typeof global.FileSystemHandle === 'function' && si instanceof global.FileSystemHandle;
+            if (!isHandle && WELL_KNOWN.indexOf(String(si)) < 0 || si === null) throw bad(what, "The provided value is not a valid starting directory.");
+        }
+    };
+    var files = function (what, o) {
+        var types = o.types === undefined ? [] : o.types;
+        if (types === null || typeof types !== 'object' || typeof types[Symbol.iterator] !== 'function') throw bad(what, "The provided value is not of type 'sequence<FilePickerAcceptType>'.");
+        types = Array.from(types);
+        types.forEach(function (ty) {
+            var acc = ty && ty.accept;
+            if (acc === undefined) return;
+            if (acc === null || typeof acc !== 'object') throw bad(what, 'Invalid accept.');
+            Object.keys(acc).forEach(function (mime) {
+                if (!mimeOk(mime)) throw bad(what, "Invalid type '" + mime + "'.");
+                var ex = acc[mime];
+                (typeof ex === 'string' ? [ex] : Array.from(ex || [])).forEach(function (e) {
+                    if (!extOk(e)) throw bad(what, "Extension '" + e + "' is not valid.");
+                });
+            });
+        });
+        if (o.excludeAcceptAllOption && !types.length) throw bad(what, 'Need at least one accepted type.');
+    };
+    var picker = function (name, check) {
+        var f = { [name]: function () {
+            var o = arguments[0];
+            try {
+                if (o !== undefined && o !== null && typeof o !== 'object') throw bad(name, "The provided value is not of type 'Options'.");
+                o = o || {};
+                common(name, o);
+                if (check) check(name, o);
+                if (global.origin === 'null') throw new global.DOMException('Pickers are not allowed in an opaque origin.', 'SecurityError');
+                var act = typeof global.__cyberTransientActivation === 'function' && global.__cyberTransientActivation();
+                if (!act) throw new global.DOMException("Failed to execute '" + name + "' on 'Window': Must be handling a user gesture to show a file picker.", 'SecurityError');
+                if (typeof global.__cyberConsumeActivation === 'function') global.__cyberConsumeActivation();
+                return Promise.reject(new global.DOMException('The user aborted a request.', 'AbortError'));
+            } catch (e) { return Promise.reject(e); }
+        } }[name];
+        Object.defineProperty(f, 'length', { value: 0 });
+        Object.defineProperty(global, name, { value: f, writable: true, enumerable: true, configurable: true });
+        if (global.__cyberSecureOnly) global.__cyberSecureOnly.push(name);
+    };
+    picker('showOpenFilePicker', files);
+    picker('showSaveFilePicker', files);
+    picker('showDirectoryPicker', null);
+})();
 })(typeof globalThis !== 'undefined' ? globalThis : this, typeof window !== 'undefined' ? window : undefined);

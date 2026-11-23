@@ -4582,6 +4582,36 @@ static char *prop_parse_raw_in(const CssPropDef *p, const char *value) {
             if (ne != q + 6 ? !(c >= 2) : !strncmp(q + 6, "calc(NaN", 8)) { free(out); return NULL; }
         }
     }
+    /* (paint-order: the shortest list that gives the same order, the others following in their default order) */
+    if (out && !strcmp(p->name, "paint-order") && strcmp(out, "normal")) {
+        static const char *const nm[3] = { "fill", "stroke", "markers" };
+        int ord[3], n = 0;
+        for (const char *q = value; *q && n < 3; ) {
+            while (isspace((unsigned char)*q)) q++;
+            if (!*q) break;
+            int k = -1;
+            for (int j = 0; j < 3; j++) { size_t l = strlen(nm[j]); if (!strncasecmp(q, nm[j], l) && (!q[l] || isspace((unsigned char)q[l]))) { k = j; q += l; break; } }
+            if (k < 0) { n = -1; break; }
+            ord[n++] = k;
+        }
+        if (n > 0) {
+            int full[3], fn = 0;
+            for (int i = 0; i < n; i++) full[fn++] = ord[i];
+            for (int j = 0; j < 3 && fn < 3; j++) { bool seen = false; for (int i = 0; i < fn; i++) if (full[i] == j) seen = true; if (!seen) full[fn++] = j; }
+            for (int len = 1; len <= 3; len++) {
+                int ex[3], en = 0;
+                for (int i = 0; i < len; i++) ex[en++] = full[i];
+                for (int j = 0; j < 3 && en < 3; j++) { bool seen = false; for (int i = 0; i < en; i++) if (ex[i] == j) seen = true; if (!seen) ex[en++] = j; }
+                if (ex[0] == full[0] && ex[1] == full[1] && ex[2] == full[2]) {
+                    char buf[32] = "";
+                    for (int i = 0; i < len; i++) { if (i) strcat(buf, " "); strcat(buf, nm[full[i]]); }
+                    free(out);
+                    out = strdup(buf);
+                    break;
+                }
+            }
+        }
+    }
     /* (path(): its data checked and in canonical form) */
     if (out && strstr(out, "path(") && (!strcmp(p->name, "clip-path") || !strcmp(p->name, "shape-outside") || !strcmp(p->name, "offset-path"))) {
         char *c = path_fn_canon(out, strcmp(p->name, "offset-path") != 0);

@@ -633,11 +633,8 @@ void document_api_install(JSContextHandle ctx, GCValue global) {
                                     JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
             JS_FreeAtom(ctx, a);
         }
-        /* (Fullscreen: none here) */
-        getter(ctx, dp, "fullscreenEnabled", js_false_getter, 0);
-        getter(ctx, dp, "fullscreen", js_false_getter, 0);
-        getter(ctx, dp, "fullscreenElement", js_null_getter, 0);
-        method(ctx, dp, "exitFullscreen", js_exit_fullscreen, 0);
+        /* (Fullscreen: platform_api.js's, its element in the top layer) */
+        (void)js_exit_fullscreen;
     }
     method(ctx, dp, "importNode", js_document_import_node, 1);
     method(ctx, dp, "adoptNode", js_adopt_node, 1);

@@ -183,7 +183,7 @@
                     while (is('punct', ',')) { p++; args.push(orExpr()); }
                 }
                 take('punct', ')');
-                if (!FUNCTIONS[t.v]) throw syntaxError(src);
+                if (!FUNCTIONS[t.v] || (XSLT_ONLY[t.v] && !g_xsltCompile)) throw syntaxError(src);
                 return { t: 'call', name: t.v, args: args };
             }
             throw syntaxError(src);
@@ -552,7 +552,49 @@
     function need(args, lo, hi) {
         if (args.length < lo || args.length > hi) throw new TypeError('Wrong number of arguments.');
     }
+    /* (XSLT 1.0's own functions, section 12: in stylesheets' expressions only) */
+    var XSLT_ONLY = { 'function-available': 1, 'element-available': 1, 'system-property': 1, 'generate-id': 1, 'format-number': 1,
+                      key: 1, 'unparsed-entity-uri': 1, document: 1 };
+    var XSLT1_FUNCTIONS = ['boolean', 'ceiling', 'concat', 'contains', 'count', 'current', 'document', 'element-available', 'false',
+        'floor', 'format-number', 'function-available', 'generate-id', 'id', 'key', 'lang', 'last', 'local-name', 'name',
+        'namespace-uri', 'normalize-space', 'not', 'number', 'position', 'round', 'starts-with', 'string', 'string-length',
+        'substring', 'substring-after', 'substring-before', 'sum', 'system-property', 'translate', 'true', 'unparsed-entity-uri'];
+    var XSL_INSTRUCTIONS = ['apply-imports', 'apply-templates', 'attribute', 'call-template', 'choose', 'comment', 'copy', 'copy-of',
+        'element', 'fallback', 'for-each', 'if', 'message', 'number', 'processing-instruction', 'text', 'value-of', 'variable'];
+    var g_xsltCompile = false;
+    var genIds = new WeakMap(), genNext = 1;
     var FUNCTIONS = {
+        'function-available': function (ctx, a) { need(a, 1, 1); var n = argStr(ctx, a, 0); return n.indexOf(':') < 0 && XSLT1_FUNCTIONS.indexOf(n) >= 0; },
+        'element-available': function (ctx, a) { need(a, 1, 1); var n = argStr(ctx, a, 0).replace(/^xsl:/, ''); return XSL_INSTRUCTIONS.indexOf(n) >= 0; },
+        'system-property': function (ctx, a) {
+            need(a, 1, 1);
+            var n = argStr(ctx, a, 0);
+            return n === 'xsl:version' ? 1 : n === 'xsl:vendor' ? 'CyberBrowser' : n === 'xsl:vendor-url' ? '' : '';
+        },
+        'generate-id': function (ctx, a) {
+            need(a, 0, 1);
+            var set = a.length ? argSet(ctx, a, 0) : [ctx.node];
+            if (!set.length) return '';
+            var n = sortUnique(set.slice())[0];
+            var id = genIds.get(n);
+            if (!id) { id = 'id' + (genNext++); genIds.set(n, id); }
+            return id;
+        },
+        'format-number': function (ctx, a) {
+            need(a, 2, 3);
+            var v = toNum(arg(ctx, a, 0)), pat = argStr(ctx, a, 1);
+            if (v !== v) return 'NaN';
+            if (!isFinite(v)) return v < 0 ? '-Infinity' : 'Infinity';
+            var m = /\.([0#]*)/.exec(pat), frac = m ? m[1].length : 0, minFrac = m ? (m[1].match(/0/g) || []).length : 0;
+            var str = Math.abs(v).toFixed(frac);
+            if (frac > minFrac) str = str.replace(new RegExp('0{1,' + (frac - minFrac) + '}$'), '').replace(/\.$/, '');
+            if (/,/.test(pat.split('.')[0])) str = str.replace(/^(\d+)/, function (d) { return d.replace(/\B(?=(\d{3})+(?!\d))/g, ','); });
+            return (v < 0 ? '-' : '') + str;
+        },
+        key: function (ctx, a) { need(a, 2, 2); return []; },
+        'unparsed-entity-uri': function (ctx, a) { need(a, 1, 1); return ''; },
+        /* (document(): no other documents are read: an empty node-set) */
+        document: function (ctx, a) { need(a, 1, 2); return []; },
         last: function (ctx, a) { need(a, 0, 0); return ctx.size; },
         position: function (ctx, a) { need(a, 0, 0); return ctx.pos; },
         /* (XSLT's) */
@@ -843,7 +885,9 @@
     }
     /* (for xslt.js: an expression's plain value) */
     function xsltEval(expression, resolver, ctx) {
-        var tree = compile(expression, resolver)[STATE].tree;
+        g_xsltCompile = true;
+        var tree;
+        try { tree = compile(expression, resolver)[STATE].tree; } finally { g_xsltCompile = false; }
         /* (current() is the node the expression starts from) */
         if (ctx.vars) {
             var had = ctx.vars[CURRENT];

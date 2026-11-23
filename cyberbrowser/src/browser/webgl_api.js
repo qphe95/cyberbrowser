@@ -398,7 +398,7 @@
             alpha: attrs.alpha !== false, depth: attrs.depth !== false, stencil: !!attrs.stencil,
             antialias: attrs.antialias !== false, premultipliedAlpha: attrs.premultipliedAlpha !== false,
             preserveDrawingBuffer: !!attrs.preserveDrawingBuffer, powerPreference: attrs.powerPreference || 'default',
-            failIfMajorPerformanceCaveat: !!attrs.failIfMajorPerformanceCaveat, desynchronized: false
+            failIfMajorPerformanceCaveat: !!attrs.failIfMajorPerformanceCaveat, desynchronized: false, xrCompatible: !!attrs.xrCompatible
         };
         var cid = native.newId();
         if (!cid) return null;
@@ -527,6 +527,7 @@
     });
     function deleter(host, name, k, unbind) {
         define(host, name, function (o) {
+            st(this);
             if (o === null || o === undefined) return;
             var i = id(this, k, o);
             if (i === 0x7fffffff) return;
@@ -555,6 +556,7 @@
     deleter(P2, 'deleteTransformFeedback', 'x');
     function is(host, name, k) {
         define(host, name, function (o) {
+            st(this);
             if (!o || !(o instanceof CLASS[k]) || o[S].ctx !== this || o[S].deleted || st(this).lost) return false;
             var r = query(this, 315, [KIND[k], o[S].id]);
             return !!(r && r.u32());
@@ -570,7 +572,7 @@
         if (sh) sh[S].source = String(src);
         special(this, 258, [i], utf8(src));
     });
-    define(B, 'getShaderSource', function (sh) { id(this, 's', sh); return sh ? sh[S].source : null; });
+    define(B, 'getShaderSource', function (sh) { st(this); id(this, 's', sh); return sh ? sh[S].source : null; });
     define(B, 'bindAttribLocation', function (p, index, name) {
         special(this, 259, [id(this, 'p', p), index >>> 0], utf8(name));
     });
@@ -626,6 +628,7 @@
     define(B, 'getActiveUniform', active(312));
     define(P2, 'getTransformFeedbackVarying', active(336));
     define(B, 'getAttachedShaders', function (p) {
+        st(this);
         id(this, 'p', p);
         var out = [];
         if (!p) return null;
@@ -681,6 +684,7 @@
         special(this, 261, [target >>> 0, { v: offset }], b);
     });
     define(P2, 'getBufferSubData', function (target, srcByteOffset, dst, dstOffset, length) {
+        st(this);
         var d = sub(dst, dstOffset, length);
         if (!d || st(this).lost) return;
         var r = query(this, 328, [target >>> 0, { v: srcByteOffset }, d.length]);
@@ -705,6 +709,12 @@
         } else if (global.HTMLCanvasElement && src instanceof global.HTMLCanvasElement) {
             var cv = canvasPixels(src);
             w = cv.w; h = cv.h; data = cv.data;
+        } else if (global.VideoFrame && src instanceof global.VideoFrame && typeof global.__cyberVideoFrameCanvas === 'function') {
+            /* (a VideoFrame: its pixels at its display size, sRGB, webcodecs.js) */
+            var fc = global.__cyberVideoFrameCanvas(src);
+            if (!fc) throw new global.DOMException('The VideoFrame is closed.', 'InvalidStateError');
+            var fid = fc.getContext('2d').getImageData(0, 0, fc.width, fc.height);
+            w = fc.width; h = fc.height; data = new Uint8Array(fid.data.buffer, fid.data.byteOffset, w * h * 4);
         } else {
             var img = src ? native.imageSource(src) : null;
             if (img) { w = img.width; h = img.height; data = new Uint8Array(img.data); }
@@ -965,7 +975,14 @@
         Object.defineProperty(B, p[0], { get: g, set: v, configurable: true });
     });
     Object.defineProperty(B, 'drawingBufferFormat', { get: function () { st(this); return 0x8058; }, configurable: true });
-    define(B, 'makeXRCompatible', function () { return Promise.reject(new Error('WebXR is not supported')); });
+    /* (an XR-compatible context: its attributes say so; there is one adapter here, so any context can be) */
+    define(B, 'makeXRCompatible', function () {
+        var s;
+        try { s = st(this); } catch (e) { return Promise.reject(e); }
+        if (s.lost) return Promise.reject(new global.DOMException('The context is lost.', 'InvalidStateError'));
+        s.attrs.xrCompatible = true;
+        return Promise.resolve(undefined);
+    });
 
     /* ---- parameters ---- */
     var BOOL = [0x0BE2, 0x0B44, 0x0B71, 0x0BD0, 0x8037, 0x809E, 0x80A0, 0x0C11, 0x0B90, 0x0B72, 0x80AB, 0x8C89, 0x8E24, 0x8E23];

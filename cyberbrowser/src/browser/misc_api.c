@@ -785,14 +785,15 @@ GCValue js_dom_exception_constructor(JSContextHandle ctx, GCValue new_target, in
     SAFE_SET_STR(de, DOMExceptionDataHandle, name, "Error");
     SAFE_SET(de, DOMExceptionDataHandle, code, 0);
     
-    if (argc > 0) {
+    /* (undefined: the defaults, "" and "Error", Web IDL optional arguments) */
+    if (argc > 0 && !JS_IsUndefined(argv[0])) {
         const char *msg = JS_ToCString(ctx, argv[0]);
         if (msg) {
             SAFE_SET_STR(de, DOMExceptionDataHandle, message, msg);
         }
     }
     
-    if (argc > 1) {
+    if (argc > 1 && !JS_IsUndefined(argv[1])) {
         const char *name = JS_ToCString(ctx, argv[1]);
         if (name) {
             SAFE_SET_STR(de, DOMExceptionDataHandle, name, name);
@@ -822,7 +823,9 @@ GCValue js_dom_exception_constructor(JSContextHandle ctx, GCValue new_target, in
         }
     }
     
-    GCValue obj = JS_NewObjectClass(ctx, js_dom_exception_class_id);
+    /* (a subclass's new.target: its prototype, WebSocketError and the like) */
+    GCValue nproto = JS_IsObject(new_target) ? JS_GetPropertyStr(ctx, new_target, "prototype") : JS_UNDEFINED;
+    GCValue obj = JS_IsObject(nproto) ? JS_NewObjectProtoClass(ctx, nproto, js_dom_exception_class_id) : JS_NewObjectClass(ctx, js_dom_exception_class_id);
     if (JS_IsException(obj)) {
         return obj;
     }
@@ -1787,10 +1790,20 @@ GCValue js_cyber_upgrade_element(JSContextHandle ctx, GCValue this_val, int argc
         return JS_UNDEFINED;
     }
 
+    GCValue ctor = JS_UNDEFINED;
+    /* (scoped registries, once a page has made one: the element's registry's definition, platform_api.js
+     * __cyberScopedCE; null, none (no upgrade); undefined, the window's registry as before) */
+    GCValue scoped_ = JS_GetPropertyStr(ctx, global, "__cyberScopedCE");
+    if (JS_IsFunction(ctx, scoped_)) {
+        GCValue sc_ = JS_Call(ctx, scoped_, global, 1, &el);
+        if (JS_IsException(sc_)) { JS_GetException(ctx); sc_ = JS_UNDEFINED; }
+        if (JS_IsNull(sc_)) { JS_FreeCString(ctx, tag); return JS_UNDEFINED; }
+        if (JS_IsFunction(ctx, sc_)) ctor = sc_;
+    }
+
     // Use the original C get() to retrieve the actual registered class (g),
     // not the ES5 shim's user-constructor wrapper (b).
-    GCValue ctor = JS_UNDEFINED;
-    GCValue get_fn = JS_GetPropertyStr(ctx, custom_elements, "__origGet");
+    GCValue get_fn = JS_IsFunction(ctx, ctor) ? JS_UNDEFINED : JS_GetPropertyStr(ctx, custom_elements, "__origGet");
     if (!JS_IsUndefined(get_fn) && !JS_IsNull(get_fn) && JS_IsFunction(ctx, get_fn)) {
         GCValue args[1] = { JS_NewString(ctx, name_lc) };
         ctor = JS_Call(ctx, get_fn, custom_elements, 1, args);
@@ -1892,13 +1905,28 @@ GCValue js_cyber_upgrade_element(JSContextHandle ctx, GCValue this_val, int argc
                     stack_buf[sizeof(stack_buf) - 1] = '\0';
                 }
             }
-            fprintf(stderr, "[CE-UPGRADE] %s user ctor threw: %s | stack: %s\n", name_lc, msg_buf, stack_buf);
+            if (ce_log_enabled()) fprintf(stderr, "[CE-UPGRADE] %s user ctor threw: %s | stack: %s\n", name_lc, msg_buf, stack_buf);
             JS_SetPropertyStr(ctx, el, "__CE_failed", JS_TRUE);
+            /* (HTML "upgrade an element": its exception reported) */
+            GCValue rep_ = JS_GetPropertyStr(ctx, global, "reportError");
+            if (JS_IsFunction(ctx, rep_)) { GCValue rr_ = JS_Call(ctx, rep_, global, 1, &exc); if (JS_IsException(rr_)) JS_GetException(ctx); }
         }
         cyber_upgrade_stack_pop(ctx);
         cyber_upgrade_stack_clear(ctx);
+    } else if (JS_IsObject(ctor_ret) && !JS_StrictEq(ctx, ctor_ret, el)) {
+        /* (the constructor's result not the element: a TypeError, reported; the element failed) */
+        JS_SetPropertyStr(ctx, el, "__CE_failed", JS_TRUE);
+        cyber_upgrade_stack_pop(ctx);
+        cyber_upgrade_stack_clear(ctx);
+        JS_ThrowTypeError(ctx, "Failed to construct a custom element: the constructor did not return the element.");
+        GCValue exc = JS_GetException(ctx);
+        GCValue rep_ = JS_GetPropertyStr(ctx, global, "reportError");
+        if (JS_IsFunction(ctx, rep_)) { GCValue rr_ = JS_Call(ctx, rep_, global, 1, &exc); if (JS_IsException(rr_)) JS_GetException(ctx); }
     } else {
         ctor_ok = true;
+        /* (a form-associated one upgraded disabled: its formDisabledCallback) */
+        extern void dom_face_scan(JSContextHandle ctx, NodeId root);
+        dom_face_scan(ctx, dom_node_of(el));
     }
 
     /* Trace the prototype chain for the CE-construction blocker
@@ -3606,10 +3634,48 @@ static void io_root_margin(const char *m, double rw, double rh, double out[4]) {
 /* Entry for `target` against `observer`'s root, and the threshold state it
  * is in (-1: not intersecting; else 1 + the number of thresholds at or below
  * the ratio).  Targets without a layout box never intersect. */
+/* (el.getBoundingClientRect(), as a box) */
+static bool io_bcr_box(JSContextHandle ctx, GCValue el, LayoutQueryBox *out) {
+    GCValue f = JS_GetPropertyStr(ctx, el, "getBoundingClientRect");
+    if (!JS_IsFunction(ctx, f)) return false;
+    GCValue r = JS_Call(ctx, f, el, 0, NULL);
+    if (JS_IsException(r)) { JS_GetException(ctx); return false; }
+    memset(out, 0, sizeof *out);
+    JS_ToFloat64(ctx, &out->x, JS_GetPropertyStr(ctx, r, "left"));
+    JS_ToFloat64(ctx, &out->y, JS_GetPropertyStr(ctx, r, "top"));
+    JS_ToFloat64(ctx, &out->width, JS_GetPropertyStr(ctx, r, "width"));
+    JS_ToFloat64(ctx, &out->height, JS_GetPropertyStr(ctx, r, "height"));
+    return true;
+}
+/* (el's overflow other than visible: a content clip) */
+static bool io_clips(JSContextHandle ctx, GCValue el) {
+    GCValue g = JS_GetGlobalObject(ctx);
+    GCValue gcs = JS_GetPropertyStr(ctx, g, "getComputedStyle");
+    if (!JS_IsFunction(ctx, gcs)) return false;
+    GCValue cs = JS_Call(ctx, gcs, g, 1, &el);
+    if (JS_IsException(cs)) { JS_GetException(ctx); return false; }
+    bool clip = false;
+    /* (a table: overflow not its, CSS Tables 3.1 global style overrides) */
+    {
+        const char *dv = JS_ToCString(ctx, JS_GetPropertyStr(ctx, cs, "display"));
+        bool tbl = dv && strstr(dv, "table");
+        if (dv) JS_FreeCString(ctx, dv);
+        if (tbl) return false;
+    }
+    static const char *const k[] = { "overflowX", "overflowY" };
+    for (int i = 0; i < 2 && !clip; i++) {
+        const char *v = JS_ToCString(ctx, JS_GetPropertyStr(ctx, cs, k[i]));
+        if (v) { clip = strcmp(v, "visible") != 0; JS_FreeCString(ctx, v); }
+    }
+    return clip;
+}
 static GCValue io_compute(JSContextHandle ctx, GCValue observer, GCValue target, int *state) {
     IntersectionObserverDataHandle io = JS_GetOpaqueHandle2(ctx, observer, js_intersection_observer_class_id);
     LayoutQueryBox tb;
     bool has_box = layout_query_element_box(ctx, target, &tb);
+    /* (an SVG element with no box of its own in the layout (its shapes, groups): its bounding client rect) */
+    if (dom_node_of(target) && dom_ns(dom_node_of(target)) == DOM_NS_SVG && dom_is_connected(dom_node_of(target)))
+        has_box = io_bcr_box(ctx, target, &tb);
 
     double rx = 0, ry = 0, rw = 0, rh = 0;
     GCValue root = SAFE_IS_NULL(io) ? JS_NULL : SAFE_GET_OR(io, IntersectionObserverDataHandle, root, JS_NULL);
@@ -3618,6 +3684,13 @@ static GCValue io_compute(JSContextHandle ctx, GCValue observer, GCValue target,
         LayoutQueryBox rb;
         root_ok = layout_query_element_box(ctx, root, &rb);
         rx = rb.x; ry = rb.y; rw = rb.width; rh = rb.height;
+        /* (a root that clips its content: its padding area, IntersectionObserver "root intersection rectangle") */
+        if (root_ok && io_clips(ctx, root)) {
+            rx += rb.border_left; ry += rb.border_top;
+            rw -= rb.border_left + rb.border_right; rh -= rb.border_top + rb.border_bottom;
+            if (rw < 0) rw = 0;
+            if (rh < 0) rh = 0;
+        }
     } else {
         GCValue global = JS_GetGlobalObject(ctx);
         JS_ToFloat64(ctx, &rw, JS_GetPropertyStr(ctx, global, "innerWidth"));
@@ -3741,10 +3814,16 @@ static GCValue io_registry(JSContextHandle ctx) {
 int intersection_observers_tick(JSContextHandle ctx) {
     CP_ACC("IntersectionObserver tick");
     static unsigned long long last;
+    static uint64_t last_dv, last_sv;
+    extern uint64_t g_dom_scroll_version;
     unsigned long long now = (unsigned long long)page_clock_now_ms();
-    if (!g_io_pending && now - last < 100) return 0;
+    /* (a frame after the tree or a scroll offset changed, else every 100 ms) */
+    bool moved = g_dom.dirty_version != last_dv || g_dom_scroll_version != last_sv;
+    if (!g_io_pending && !(moved && now - last >= 16) && now - last < 100) return 0;
     g_io_pending = false;
     last = now;
+    last_dv = g_dom.dirty_version;
+    last_sv = g_dom_scroll_version;
     GCValue global = JS_GetGlobalObject(ctx);
     GCValue reg = JS_GetPropertyStr(ctx, global, "__cyber_io_observers");
     if (!JS_IsArray(ctx, reg)) return 0;

@@ -562,7 +562,7 @@ void font_registry_init(void)
 
 /* ---- Matching ---- */
 
-/* CSS Fonts §5.2 weight distance: lower is better. */
+/* CSS Fonts ÃÂ§5.2 weight distance: lower is better. */
 static int weight_distance(int want, int wmin, int wmax)
 {
     if (want >= wmin && want <= wmax) return 0;
@@ -695,7 +695,8 @@ static int match_web_locked(const char *family, int weight, bool italic)
          * covering basic Latin wins; other subsets come from fallback. */
         double score = (range_has(w, 'a') ? 0.0 : 1e15) + stretch_score(g_ask.stretch, w->smin, w->smax) * 1e10 +
                        style_score(w, italic) * 1e5 + weight_distance(weight, w->wmin, w->wmax);
-        if (score < best_score) { best_score = score; best = i; }
+        /* (a tie: the later rule's, CSS Fonts 4 "the last one wins"; of one file, the face that has it already) */
+        if (score < best_score || (score == best_score && best >= 0 && strcmp(w->url, g_web[best].url) != 0)) { best_score = score; best = i; }
     }
     if (best < 0) return -1;
     WebFace *w = &g_web[best];

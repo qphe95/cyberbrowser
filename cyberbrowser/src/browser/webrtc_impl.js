@@ -87,7 +87,7 @@ impl.MediaStreamTrack = {
         var bad = overconstrained(s.kind, c);
         if (bad) return Promise.reject(new global.OverconstrainedError(bad, 'Cannot satisfy constraints'));
         s.constraints = JSON.parse(JSON.stringify(c));
-        applySettings(s, c);
+        if (s.display) displayScale(s, c); else applySettings(s, c);
         return Promise.resolve(undefined);
     }
 };
@@ -198,6 +198,10 @@ impl.MediaDevices = {
         var want = function (v) { return v !== undefined && v !== false; };
         if (!want(c.audio) && !want(c.video)) return Promise.reject(TE("Failed to execute 'getUserMedia' on 'MediaDevices': At least one of audio and video must be requested"));
         if (global.isSecureContext === false) return Promise.reject(DE('NotAllowedError', 'getUserMedia needs a secure context.'));
+        /* (the camera and microphone permissions policy features: a document they are disabled in is refused) */
+        var ppa = global.__cyberPermissionsPolicyAllows;
+        if (typeof ppa === 'function' && ((want(c.video) && !ppa('camera')) || (want(c.audio) && !ppa('microphone'))))
+            return Promise.reject(DE('NotAllowedError', 'Permission denied by permissions policy.'));
         var tracks = [];
         try {
             ['audio', 'video'].forEach(function (k) {
@@ -213,7 +217,84 @@ impl.MediaDevices = {
         s.granted = true;
         return new Promise(function (resolve) { task(function () { resolve(makeStream(tracks)); }); });
     },
-    getDisplayMedia: function () { return Promise.reject(DE('NotAllowedError', 'Screen capture is not available.')); }
+    /* (Screen Capture 5.1: with transient activation, a monitor-sized fake surface; max constraints scale it down, exact
+     * sizes too, keeping its shape; min, exact and advanced are TypeErrors) */
+    getDisplayMedia: function (self, a, s) {
+        var o = a[0] === undefined || a[0] === null ? {} : a[0];
+        if (!isObj(o)) return Promise.reject(TE("Failed to execute 'getDisplayMedia': The provided value is not of type 'DisplayMediaStreamOptions'."));
+        var v = o.video === undefined ? true : o.video, au = o.audio === undefined ? false : o.audio, ctl = o.controller;
+        if (ctl !== undefined && !(R.has(ctl) && global.CaptureController && ctl instanceof global.CaptureController))
+            return Promise.reject(TE("Failed to execute 'getDisplayMedia': Failed to read the 'controller' property: The provided value is not of type 'CaptureController'."));
+        if (!(typeof global.__cyberTransientActivation === 'function' ? global.__cyberTransientActivation() : false))
+            return Promise.reject(DE('InvalidStateError', 'getDisplayMedia requires transient activation.'));
+        if (typeof global.__cyberConsumeActivation === 'function') global.__cyberConsumeActivation();
+        if (v === false) return Promise.reject(TE("Failed to execute 'getDisplayMedia': video must be requested."));
+        var vc = isObj(v) ? v : {};
+        var bad = function (c) {
+            if (!isObj(c)) return null;
+            if (c.advanced !== undefined) return TE("Failed to execute 'getDisplayMedia': advanced constraints are not allowed.");
+            var ks = Object.keys(c);
+            for (var i = 0; i < ks.length; i++) {
+                var x = c[ks[i]];
+                if (isObj(x) && !Array.isArray(x) && (x.min !== undefined || x.exact !== undefined)) return TE("Failed to execute 'getDisplayMedia': min and exact constraints are not allowed.");
+            }
+            return null;
+        };
+        var e = bad(vc) || bad(au);
+        if (e) return Promise.reject(e);
+        if (ctl !== undefined) {
+            var cs = slots(ctl);
+            if (cs.bound) return Promise.reject(DE('InvalidStateError', 'The CaptureController is already bound to a capture.'));
+            cs.bound = true;
+        }
+        var over = null;
+        ['width', 'height', 'frameRate'].forEach(function (k) { var x = vc[k]; if (isObj(x) && x.max !== undefined && !(Number(x.max) > 0)) over = k; });
+        if (over) return Promise.reject(new global.OverconstrainedError(over, 'Cannot satisfy constraints'));
+        var t = newTrack('video', { label: 'screen:0', constraints: JSON.parse(JSON.stringify(vc)) });
+        var ts = slots(t);
+        ts.display = true;
+        ts.settings = { width: 1920, height: 1080, aspectRatio: 1920 / 1080, frameRate: 30, resizeMode: 'crop-and-scale', deviceId: 'screen:0', groupId: '',
+                        displaySurface: vc.displaySurface !== undefined && typeof vc.displaySurface === 'string' ? String(vc.displaySurface) : 'monitor',
+                        logicalSurface: true, cursor: 'always' };
+        displayScale(ts, vc);
+        if (ctl !== undefined) { slots(ctl).track = t; slots(ctl).started = true; }
+        var tracks = [t];
+        if (au !== false) tracks.push(newTrack('audio', { label: 'System Audio' }));
+        return new Promise(function (resolve) { task(function () { resolve(makeStream(tracks)); }); });
+    }
+};
+/* (a display track's size: the surface scaled down to fit max width/height, or to an exact width or height, its shape kept) */
+function displayScale(ts, c) {
+    var W = 1920, H = 1080, w = W, h = H;
+    var num = function (x) { if (x === undefined) return undefined; if (isObj(x)) return x.max !== undefined ? Number(x.max) : x.ideal !== undefined ? Number(x.ideal) : undefined; return Number(x); };
+    var mw = c.width, mh = c.height;
+    var exactW = mw !== undefined && !isObj(mw), exactH = mh !== undefined && !isObj(mh);
+    if (exactW) { w = Math.max(1, Math.round(num(mw))); h = Math.max(1, Math.round(w * H / W)); }
+    else if (exactH) { h = Math.max(1, Math.round(num(mh))); w = Math.max(1, Math.round(h * W / H)); }
+    else {
+        var s = 1, xw = num(mw), xh = num(mh);
+        if (xw !== undefined && xw < W) s = Math.min(s, xw / W);
+        if (xh !== undefined && xh < H) s = Math.min(s, xh / H);
+        w = Math.max(1, Math.floor(W * s)); h = Math.max(1, Math.floor(H * s));
+    }
+    ts.settings.width = w; ts.settings.height = h; ts.settings.aspectRatio = w / h;
+    var fr = num(c.frameRate);
+    ts.settings.frameRate = fr !== undefined ? Math.max(1, Math.min(30, fr)) : 30;
+}
+impl.CaptureController = {
+    construct: function (self, a, s) { s.bound = false; s.started = false; s.track = null; },
+    setFocusBehavior: function (self, a, s) {
+        var b = a[0];
+        if (['focus-capturing-application', 'focus-captured-surface', 'no-focus-change'].indexOf(b) < 0)
+            throw TE("Failed to execute 'setFocusBehavior' on 'CaptureController': The provided value is not a valid enum value of type CaptureStartFocusBehavior.");
+        if (s.track && slots(s.track).readyState === 'ended') throw DE('InvalidStateError', 'The capture has ended.');
+        if (s.decided) throw DE('InvalidStateError', 'The focus decision was already made.');
+        if (s.started) {
+            var ds = slots(s.track).settings.displaySurface;
+            if (ds === 'monitor') throw DE('InvalidStateError', 'A monitor capture has no focus behavior.');
+            s.decided = true;
+        }
+    }
 };
 impl.MediaDeviceInfo = { toJSON: function (self, a, s) { return { deviceId: s.deviceId, kind: s.kind, label: s.label, groupId: s.groupId }; } };
 impl.InputDeviceInfo = {
@@ -242,23 +323,36 @@ impl.RTCSessionDescription = {
 function parseCandidate(c) {
     var none = { foundation: null, component: null, priority: null, address: null, protocol: null, port: null, type: null, tcpType: null,
                  relatedAddress: null, relatedPort: null, usernameFragment: null, relayProtocol: null, url: null };
-    var m = /^(?:a=)?candidate:(\S+) (\S+) (\S+) (\S+) (\S+) (\S+) typ (\S+)(.*)$/i.exec(c);
+    var m = /^candidate:(\S+) (\S+) (\S+) (\S+) (\S+) (\S+) typ (\S+)(.*)$/i.exec(c);
     if (!m) return none;
     var digits = function (x) { return /^\d+$/.test(x); };
     if (!digits(m[2]) || !digits(m[4]) || !digits(m[6])) return none;
+    /* (RFC 8839 5.1: foundation 1*32 ice-char, priority 1*10 DIGIT in 1..2^31-1) */
+    if (!/^[A-Za-z0-9+\/]{1,32}$/.test(m[1]) || m[4].length > 10) return none;
     var comp = Number(m[2]), port = Number(m[6]), proto = m[3].toLowerCase(), type = m[7].toLowerCase();
-    if (comp < 1 || comp > 256 || port > 65535 || Number(m[4]) > 4294967295) return none;
+    if (comp < 1 || comp > 256 || port > 65535 || Number(m[4]) < 1 || Number(m[4]) > 2147483647) return none;
     if (proto !== 'udp' && proto !== 'tcp') return none;
     if (['host', 'srflx', 'prflx', 'relay'].indexOf(type) < 0) return none;
     var out = Object.assign({}, none);
     out.foundation = m[1]; out.component = comp === 1 ? 'rtp' : comp === 2 ? 'rtcp' : null;
     out.protocol = proto; out.priority = Number(m[4]); out.address = m[5]; out.port = port; out.type = type;
     var rest = m[8].trim() ? m[8].trim().split(/\s+/) : [];
-    for (var i = 0; i + 1 < rest.length; i += 2) {
+    var i = 0;
+    /* (raddr and rport first, then a TCP candidate's tcptype, then extensions) */
+    if (rest[i] && rest[i].toLowerCase() === 'raddr') { if (i + 1 >= rest.length) return none; out.relatedAddress = rest[i + 1]; i += 2; }
+    if (rest[i] && rest[i].toLowerCase() === 'rport') { var rv = rest[i + 1]; if (rv === undefined || !digits(rv) || Number(rv) > 65535) return none; out.relatedPort = Number(rv); i += 2; }
+    if (proto === 'tcp') {
+        if (rest[i] && rest[i].toLowerCase() === 'tcptype') {
+            var tv = rest[i + 1];
+            if (tv === undefined || ['active', 'passive', 'so'].indexOf(tv.toLowerCase()) < 0) return none;
+            out.tcpType = tv.toLowerCase();
+            i += 2;
+        } else if (type !== 'relay') return none;
+    }
+    for (; i + 1 < rest.length; i += 2) {
         var k = rest[i].toLowerCase(), v = rest[i + 1];
-        if (k === 'raddr') out.relatedAddress = v;
-        else if (k === 'rport') { if (!digits(v) || Number(v) > 65535) return none; out.relatedPort = Number(v); }
-        else if (k === 'tcptype') out.tcpType = ['active', 'passive', 'so'].indexOf(v.toLowerCase()) >= 0 ? v.toLowerCase() : null;
+        if (k === 'raddr' || k === 'rport') return none;
+        if (k === 'tcptype') return none;
     }
     if ((out.relatedAddress === null) !== (out.relatedPort === null)) return none;
     if (type !== 'host' && out.relatedAddress === null) return none;

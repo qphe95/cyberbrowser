@@ -3804,7 +3804,8 @@ static char *layout_quirk_unitless(const char *prop, const char *v)
             if (digits) {
                 bool end = j >= n || v[j] == ' ' || v[j] == '\t' || v[j] == '\n' || v[j] == ',' || v[j] == ')' || v[j] == '!';
                 memcpy(out + o, v + i, j - i); o += j - i;
-                if (end) { memcpy(out + o, "px", 2); o += 2; changed = true; }
+                /* (a zero needs no unit in any mode) */
+                if (end && strtod(v + i, NULL) != 0.0) { memcpy(out + o, "px", 2); o += 2; changed = true; }
                 i = j;
                 continue;
             }
@@ -3816,6 +3817,103 @@ static char *layout_quirk_unitless(const char *prop, const char *v)
     return out;
 }
 static bool layout_quirks(LayoutContext *ctx);
+
+/* The hashless hex color quirk (Quirks Mode 3.2): in a quirks-mode document, a color property's value that is one
+ * token, an ident of 3 or 6 hex digits, or a non-negative integer (with a unit) of up to 6 once its digits and unit
+ * are put together, is that hex color (the number's zero-padded to 6); "#..." in its place, NULL when it is not one.
+ * border-color's each token. */
+static bool hexq_token(const char *t, size_t n, char out[8])
+{
+    /* (its characters with escapes undone: hex escapes, a digit escaped makes the token an ident or unit) */
+    char u[32];
+    size_t k = 0;
+    bool ident = false, sign = false;
+    size_t i = 0;
+    if (n && t[0] == '+') { sign = true; i = 1; }
+    if (i < n && (t[i] == '\\' || isalpha((unsigned char)t[i]))) ident = true;
+    else if (!(i < n && isdigit((unsigned char)t[i]))) return false;
+    if (ident && sign) return false;
+    size_t digits_end = 0;
+    bool in_digits = !ident;
+    while (i < n) {
+        char c = t[i];
+        if (c == '\\') {
+            i++;
+            unsigned v = 0;
+            int h = 0;
+            while (i < n && h < 6 && isxdigit((unsigned char)t[i])) { v = v * 16 + (unsigned)(isdigit((unsigned char)t[i]) ? t[i] - '0' : (tolower((unsigned char)t[i]) - 'a' + 10)); i++; h++; }
+            if (h == 0) { if (i >= n) return false; v = (unsigned char)t[i++]; }
+            else if (i < n && (t[i] == ' ' || t[i] == '\t' || t[i] == '\n')) i++;
+            if (v > 127 || k >= sizeof u - 1) return false;
+            if (in_digits) { in_digits = false; digits_end = k; }
+            u[k++] = (char)v;
+            continue;
+        }
+        if (in_digits && !isdigit((unsigned char)c)) {
+            /* (a fraction or an exponent: not an integer) */
+            if (c == '.') return false;
+            if ((c == 'e' || c == 'E') && i + 1 < n && (isdigit((unsigned char)t[i + 1]) || ((t[i + 1] == '+' || t[i + 1] == '-') && i + 2 < n && isdigit((unsigned char)t[i + 2])))) return false;
+            in_digits = false; digits_end = k;
+        }
+        if (!isalnum((unsigned char)c) && c != '-' && c != '_') return false;
+        if (k >= sizeof u - 1) return false;
+        u[k++] = c;
+        i++;
+    }
+    (void)digits_end;
+    u[k] = 0;
+    for (size_t j = 0; j < k; j++) if (!isxdigit((unsigned char)u[j])) return false;
+    if (ident) { if (k != 3 && k != 6) return false; }
+    else if (k == 0 || k > 6) return false;
+    out[0] = '#';
+    size_t pad = ident ? 0 : 6 - k;
+    for (size_t j = 0; j < pad; j++) out[1 + j] = '0';
+    for (size_t j = 0; j < k; j++) out[1 + pad + j] = (char)tolower((unsigned char)u[j]);
+    out[1 + pad + k] = 0;
+    return true;
+}
+char *layout_quirk_hashless(const char *prop, const char *v)
+{
+    static const char *const props[] = { "background-color", "border-color", "border-top-color", "border-right-color",
+        "border-bottom-color", "border-left-color", "color", NULL };
+    if (!prop || !v) return NULL;
+    int p = 0;
+    while (props[p] && strcasecmp(props[p], prop)) p++;
+    if (!props[p]) return NULL;
+    bool multi = p == 1;
+    size_t n = strlen(v);
+    char *out = malloc(n * 2 + 32);
+    if (!out) return NULL;
+    size_t o = 0, i = 0;
+    bool changed = false;
+    int tokens = 0;
+    while (i < n) {
+        while (i < n && (v[i] == ' ' || v[i] == '\t' || v[i] == '\n')) { out[o++] = v[i++]; }
+        if (i >= n) break;
+        size_t st = i;
+        while (i < n && v[i] != ' ' && v[i] != '\t' && v[i] != '\n') {
+            if (v[i] == '\\' && i + 1 < n) {
+                i++;
+                int h = 0;
+                while (i < n && h < 6 && isxdigit((unsigned char)v[i])) { i++; h++; }
+                if (h && i < n && (v[i] == ' ' || v[i] == '\t' || v[i] == '\n')) i++;
+                else if (!h) i++;
+                continue;
+            }
+            i++;
+        }
+        /* (an escape's trailing white space is its own) */
+        tokens++;
+        char hx[8];
+        if ((multi || tokens == 1) && hexq_token(v + st, i - st, hx)) { memcpy(out + o, hx, strlen(hx)); o += strlen(hx); changed = true; }
+        else { memcpy(out + o, v + st, i - st); o += i - st; }
+    }
+    out[o] = 0;
+    if (!changed || (!multi && tokens != 1)) { free(out); return NULL; }
+    return out;
+}
+
+
 
 /* Whether decl's value is one layout ignores (css_value_invalid), known
  * once per declaration: the rule's declarations are shared and read-only
@@ -4814,7 +4912,9 @@ static void layout_apply_declaration_in(LayoutBox *box, const CssDeclaration *de
             if (v > value && (isalnum((unsigned char)v[-1]) || v[-1] == '-')) continue;
             if (css_parse_url_value(v, cu, sizeof cu) && cu[0]) {
                 char *abs = layout_resolve_url(base_url, cu);
-                if (abs) { image_cache_request(cic, abs, 0, 0); free(abs); }
+                extern void http_note_style_subresource(const char *url, const char *pol);
+                extern const char *css_doc_meta_refpol(void);
+                if (abs) { http_note_style_subresource(abs, css_doc_meta_refpol()); image_cache_request(cic, abs, 0, 0); free(abs); }
             }
         }
     }
@@ -12213,10 +12313,20 @@ static char* layout_resolve_url(const char *base_url, const char *href) {
 typedef struct UrlSheet { char *url; char *text; size_t len; uint64_t hash; uint64_t id; const char *enc;     uint32_t face_gen;  /* font_registry_face_generation it was last scanned in */
     bool has_property;  /* (has @property rules) */
     bool bad;           /* (an error status or not CSS: its link's error event) */
+    char *raw;          /* (the text as fetched, when its url()s were made absolute; NULL: the same) */
 } UrlSheet;
 static uint64_t sheet_hash(const char *s, size_t n);
 #define URL_SHEET_MAX 64
 static UrlSheet g_url_sheets[URL_SHEET_MAX];
+/* (sheets this document failed to fetch: a link waiting on one gets its error, layout having taken the download) */
+#define SHEET_FAILED_MAX 32
+static char *g_sheet_failed[SHEET_FAILED_MAX];
+static int g_sheet_failed_next;
+bool css_layout_stylesheet_failed(const char *url) {
+    for (int i = 0; url && i < SHEET_FAILED_MAX; i++)
+        if (g_sheet_failed[i] && !strcmp(g_sheet_failed[i], url)) return true;
+    return false;
+}
 static int g_url_sheet_n, g_url_sheet_next;
 
 /* The cached sheet for `url`, fetching it on first use (NULL on failure):
@@ -12251,6 +12361,39 @@ static bool css_url_unescape(const char *p, size_t n, char *out, size_t cap)
     return true;
 }
 
+/* (the document's <meta name=referrer> policy, its last valid one; "" none: the response's, http_download) */
+const char *css_doc_meta_refpol(void)
+{
+    extern uint64_t dom_change_stamp(void);
+    static __thread uint64_t stamp = ~0ull;
+    static __thread char pol[40];
+    uint64_t now = dom_change_stamp();
+    if (now == stamp) return pol;
+    stamp = now;
+    pol[0] = 0;
+    static const char *const pols[] = { "no-referrer", "no-referrer-when-downgrade", "same-origin", "origin", "strict-origin",
+                                        "origin-when-cross-origin", "strict-origin-when-cross-origin", "unsafe-url" };
+    for (uint32_t s = 1; s < g_dom.count; s++) {
+        NodeId id = dom_id_of(s);
+        if (!dom_valid(id) || dom_kind(id) != DOM_K_ELEMENT || dom_ns(id) != DOM_NS_HTML || !dom_tag_name(id) || strcasecmp(dom_tag_name(id), "meta") || !dom_is_connected(id)) continue;
+        const char *nm = dom_get_attr_str(id, "name"), *c = dom_get_attr_str(id, "content");
+        if (!nm || strcasecmp(nm, "referrer") || !c) continue;
+        while (*c == ' ' || *c == '\t' || *c == '\n') c++;
+        char v[40];
+        size_t n = 0;
+        while (c[n] && n < sizeof v - 1) { v[n] = (char)tolower((unsigned char)c[n]); n++; }
+        while (n && (v[n - 1] == ' ' || v[n - 1] == '\t' || v[n - 1] == '\n')) n--;
+        v[n] = 0;
+        const char *m = !strcmp(v, "never") ? "no-referrer" : !strcmp(v, "default") ? "strict-origin-when-cross-origin" :
+                        !strcmp(v, "always") ? "unsafe-url" : !strcmp(v, "origin-when-crossorigin") ? "origin-when-cross-origin" : v;
+        for (int q = 0; q < 8; q++) if (!strcmp(m, pols[q])) snprintf(pol, sizeof pol, "%s", pols[q]);
+    }
+    return pol;
+}
+/* (an external sheet's Referrer-Policy, while its url()s are made absolute: what they are fetched with, the sheet their
+ * referrer, Referrer Policy 5 "CSS integration") */
+static __thread char t_sheet_refpol[40];
+static __thread bool t_sheet_note;
 /* (text with each relative url(...) made absolute against base; NULL when there is none to change) */
 static char *css_sheet_absolute_urls(const char *t, size_t n, const char *base)
 {
@@ -12294,6 +12437,11 @@ static char *css_sheet_absolute_urls(const char *t, size_t n, const char *base)
                 if (u[0] == '/' && u[1] == '/') rel = true;
             }
             char *abs = rel ? layout_resolve_url(base, u) : NULL;
+            if (abs && t_sheet_note && !strncmp(abs, "http", 4)) {
+                char note_[2400];
+                snprintf(note_, sizeof note_, "|%s|%s", t_sheet_refpol[0] ? t_sheet_refpol : "strict-origin-when-cross-origin", base);
+                http_note_url_destination(abs, note_);
+            }
             if (abs) {
                 size_t al = strlen(abs);
                 if (o + 3 * al + (s - i) + 16 > cap) { cap = (o + 3 * al + (s - i)) * 2 + 256; char *g = (char *)realloc(out, cap); if (!g) { free(abs); free(out); return NULL; } out = g; }
@@ -12362,11 +12510,13 @@ static const UrlSheet *url_sheet_get_ex(const char *url, const char *fallback_la
     if (ok && buffer.data && (buffer.size > 0 || status_ < 400)) {
         LOG_INFO("Fetched stylesheet (%zu bytes)", buffer.size);
         UrlSheet *u = &g_url_sheets[g_url_sheet_next];
-        if (g_url_sheet_n == URL_SHEET_MAX) { free(u->url); free(u->text); }
+        if (g_url_sheet_n == URL_SHEET_MAX) { free(u->url); free(u->text); free(u->raw); }
         else g_url_sheet_n++;
         g_url_sheet_next = (g_url_sheet_next + 1) % URL_SHEET_MAX;
+        u->raw = NULL;
         u->url = strdup(url);
         /* (a response that is not CSS applies nothing) */
+        t_sheet_refpol[0] = 0;
         bool type_ok_ = css_sheet_type_ok(buffer.headers, buffer.headers_size);
         /* (no type at all, with nosniff: not CSS either) */
         if (type_ok_ && buffer.headers && strncasecmp(url, "data:", 5)) {
@@ -12380,6 +12530,23 @@ static const UrlSheet *url_sheet_get_ex(const char *url, const char *fallback_la
                     while (v < e && (*v == ' ' || *v == '\t')) v++;
                     /* (a MIME type: one with a "/") */
                     if (v < e && *v != '\r') { const char *sl = v; while (sl < e && *sl != '/' && *sl != ';' && *sl != '\r') sl++; if (sl < e && *sl == '/') has_ct = true; }
+                }
+                if (e - ln > 16 && !strncasecmp(ln, "referrer-policy:", 16)) {
+                    /* (the last policy it names that is one) */
+                    const char *v = ln + 16, *ve = e;
+                    while (ve > v && (ve[-1] == '\r' || ve[-1] == ' ' || ve[-1] == '\t')) ve--;
+                    while (v < ve) {
+                        while (v < ve && (*v == ' ' || *v == '\t' || *v == ',')) v++;
+                        const char *te = v;
+                        while (te < ve && *te != ',') te++;
+                        const char *tt = te;
+                        while (tt > v && (tt[-1] == ' ' || tt[-1] == '\t')) tt--;
+                        static const char *const pols_[] = { "no-referrer", "no-referrer-when-downgrade", "same-origin", "origin", "strict-origin",
+                                                             "origin-when-cross-origin", "strict-origin-when-cross-origin", "unsafe-url" };
+                        for (int q = 0; q < 8; q++)
+                            if ((size_t)(tt - v) == strlen(pols_[q]) && !strncasecmp(v, pols_[q], (size_t)(tt - v))) snprintf(t_sheet_refpol, sizeof t_sheet_refpol, "%s", pols_[q]);
+                        v = te;
+                    }
                 }
                 if (e - ln > 23 && !strncasecmp(ln, "x-content-type-options:", 23)) {
                     const char *v = ln + 23;
@@ -12398,8 +12565,12 @@ static const UrlSheet *url_sheet_get_ex(const char *url, const char *fallback_la
         if (!u->text) { u->text = strdup(""); u->len = 0; }
         /* (its relative url()s: of the sheet, not of the document it is used in) */
         if (u->len && strncasecmp(url, "data:", 5)) {
+            t_sheet_note = !strncmp(url, "http", 4);
             char *ab = css_sheet_absolute_urls(u->text, u->len, url);
-            if (ab) { free(u->text); u->text = ab; u->len = strlen(ab); }
+            t_sheet_note = false;
+            t_sheet_refpol[0] = 0;
+            if (ab && strcmp(ab, u->text)) { u->raw = u->text; u->text = ab; u->len = strlen(ab); }
+            else free(ab);
         }
         u->hash = sheet_hash(u->text, u->len);
         u->has_property = strstr(u->text, "@property") != NULL;
@@ -12411,6 +12582,11 @@ static const UrlSheet *url_sheet_get_ex(const char *url, const char *fallback_la
         out = u;
     } else {
         LOG_WARN("Failed to fetch stylesheet %.80s: %s", url, err[0] ? err : "unknown");
+        if (!css_layout_stylesheet_failed(url)) {
+            free(g_sheet_failed[g_sheet_failed_next]);
+            g_sheet_failed[g_sheet_failed_next] = strdup(url);
+            g_sheet_failed_next = (g_sheet_failed_next + 1) % SHEET_FAILED_MAX;
+        }
     }
     http_free_buffer(&buffer);
     return out;
@@ -12423,6 +12599,15 @@ static const UrlSheet *url_sheet_get(const char *url) {
 bool css_layout_fetch_stylesheet_url(const char *url) {
     const UrlSheet *u = url && url[0] ? url_sheet_get(url) : NULL;
     return u && !u->bad;
+}
+
+/* A fetched sheet's text as it came (for the CSSOM: no second download); NULL when
+ * not fetched or not a sheet. */
+const char *css_layout_cached_sheet_source(const char *url) {
+    for (int i = 0; url && i < g_url_sheet_n; i++)
+        if (strcmp(g_url_sheets[i].url, url) == 0)
+            return g_url_sheets[i].bad ? NULL : g_url_sheets[i].raw ? g_url_sheets[i].raw : g_url_sheets[i].text;
+    return NULL;
 }
 
 bool css_layout_stylesheet_cached(const char *url) {
@@ -13188,6 +13373,8 @@ static const char *g_ua_stylesheet_css =
     "m|mfrac > * { math-depth: auto-add; math-style: compact; }\n"
     "m|mfrac > :nth-child(2) { math-shift: compact; }\n"
     "m|mroot, m|msqrt { math-shift: compact; }\n"
+    /* (a radical approximated: the sign's room before the base, its bar over it) */
+    "m|msqrt, m|mroot { padding-inline-start: 0.833em; padding-top: 0.1em; border-top: 0.066em solid; }\n"
     "m|mroot > :not(:first-child) { math-depth: add(2); math-style: compact; }\n"
     "m|mtable { display: inline-table; math-style: compact; }\n"
     "m|mtr { display: table-row; }\n"
@@ -13923,6 +14110,7 @@ static inline int sc_row_of(const StyleCacheEntry *e) { return e ? (int)(e - g_s
  * element is reused. */
 void css_layout_forget_document(void)
 {
+    for (int i = 0; i < SHEET_FAILED_MAX; i++) { free(g_sheet_failed[i]); g_sheet_failed[i] = NULL; }
     g_sc.global = 0;
     /* (what the last document used: the next one pays only for what it does) */
     g_layout_zoom_any = 0;
@@ -14990,6 +15178,8 @@ static bool layout_reads_attr(const char *name)
         "bgcolor", "align", "valign", "nowrap", "cellpadding", "cellspacing", "border", "color", "face", "text",
         "marginwidth", "marginheight", "topmargin", "bottommargin", "leftmargin", "rightmargin", "noshade", "bordercolor", "background",
         "-cb-fm",   /* (a frame's body: its frame element's margins) */
+        /* (MathML Core's, mathml_presentation_each) */
+        "mathcolor", "mathbackground", "mathsize", "displaystyle", "scriptlevel", "mathvariant", "lspace", "rspace", "depth",
     };
     for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
         if (strcasecmp(name, names[i]) == 0) return true;
@@ -17657,12 +17847,67 @@ static void svg_presentation_each(HtmlNode *node, SvgHintFn fn, void *ud, bool a
             char pb[8192];
             snprintf(pb, sizeof pb, "path(\"%s\")", v);
             fn(ud, "d", pb);
-        } else fn(ud, geo[g][0], v);
+        } else {
+            /* (a number alone, SVG's: a length in px) */
+            const char *q = v;
+            while (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r' || *q == '\f') q++;
+            char *e = NULL;
+            (void)strtod(q, &e);
+            const char *r = e;
+            while (r && (*r == ' ' || *r == '\t' || *r == '\n' || *r == '\r' || *r == '\f')) r++;
+            if (e && e != q && r && !*r && (*q == '-' || *q == '+' || *q == '.' || (*q >= '0' && *q <= '9'))) {
+                char nb[96];
+                snprintf(nb, sizeof nb, "%.*spx", (int)(e - q), q);
+                fn(ud, geo[g][0], nb);
+            } else fn(ud, geo[g][0], v);
+        }
     }
 }
 
 /* MathML Core's attributes mapped to CSS (mathml-core #legacy-mathml-style-attributes, #attributes-common-to-html-and-mathml-elements,
  * mspace's sizes) */
+/* MathML Core's operator dictionary (tools/gen_mathml_opdict.js): an operator's characters and form to its default
+ * lspace and rspace, in eighteenths of an em (0..7). */
+typedef struct { const char *op; unsigned char form, lspace, rspace; } MathOpEntry;
+static const MathOpEntry k_math_ops[] = {
+#include "mathml_opdict.inc"
+};
+/* (form: 0 prefix, 1 infix, 2 postfix; not there in that form, the others, infix, postfix then prefix, MathML Core
+ * 3.2.4.2 "dictionary-based attributes"; nowhere, thickmathspace either side) */
+static void mathml_op_spacing(const char *op, size_t n, int form, int *l, int *r)
+{
+    static const int order[3] = { 1, 2, 0 };
+    for (int pass = 0; pass < 4; pass++) {
+        int f = pass == 0 ? form : order[pass - 1];
+        if (pass > 0 && f == form) continue;
+        for (size_t i = 0; i < sizeof k_math_ops / sizeof k_math_ops[0]; i++) {
+            const MathOpEntry *e = &k_math_ops[i];
+            if (e->form == f && strlen(e->op) == n && !memcmp(e->op, op, n)) { *l = e->lspace; *r = e->rspace; return; }
+        }
+    }
+    *l = *r = 5;
+}
+/* (an <mo>'s text, white space trimmed; false when it is too long to be an operator of the dictionary) */
+static bool mathml_op_text(NodeId mo, char *buf, size_t cap, size_t *len)
+{
+    size_t k = 0;
+    for (NodeId c = dom_first_child(mo); c; c = dom_next_sibling(c)) {
+        if (dom_kind(c) != DOM_K_TEXT) { if (dom_kind(c) == DOM_K_ELEMENT) return false; continue; }
+        uint32_t tl = 0;
+        const char *t = dom_text(c, &tl);
+        if (!t) continue;
+        if (k + tl >= cap) return false;
+        memcpy(buf + k, t, tl);
+        k += tl;
+    }
+    size_t a = 0;
+    while (a < k && (buf[a] == ' ' || buf[a] == '\t' || buf[a] == '\n' || buf[a] == '\r')) a++;
+    while (k > a && (buf[k - 1] == ' ' || buf[k - 1] == '\t' || buf[k - 1] == '\n' || buf[k - 1] == '\r')) k--;
+    memmove(buf, buf + a, k - a);
+    *len = k - a;
+    buf[*len] = 0;
+    return true;
+}
 static void mathml_presentation_each(HtmlNode *node, SvgHintFn fn, void *ud)
 {
     NodeId id = node->store_id;
@@ -17672,6 +17917,20 @@ static void mathml_presentation_each(HtmlNode *node, SvgHintFn fn, void *ud)
     if ((v = dom_get_attr_str(id, "mathcolor")) && v[0]) fn(ud, "color", v);
     if ((v = dom_get_attr_str(id, "mathbackground")) && v[0]) fn(ud, "background-color", v);
     if ((v = dom_get_attr_str(id, "mathsize")) && v[0]) fn(ud, "font-size", v);
+    /* (scriptlevel: +U and -U add to the depth, U sets it; anything else maps to nothing) */
+    if ((v = dom_get_attr_str(id, "scriptlevel"))) {
+        const char *q = v;
+        int sign = 0;
+        if (*q == '+') { sign = 1; q++; } else if (*q == '-') { sign = -1; q++; }
+        bool ok = *q >= '0' && *q <= '9';
+        for (const char *r = q; ok && *r; r++) if (*r < '0' || *r > '9') ok = false;
+        if (ok && strlen(q) < 9) {
+            char b[32];
+            if (sign) snprintf(b, sizeof b, "add(%s%s)", sign < 0 ? "-" : "", q);
+            else snprintf(b, sizeof b, "%s", q);
+            fn(ud, "math-depth", b);
+        }
+    }
     if ((v = dom_get_attr_str(id, "displaystyle"))) {
         if (!strcasecmp(v, "true")) fn(ud, "math-style", "normal");
         else if (!strcasecmp(v, "false")) fn(ud, "math-style", "compact");
@@ -17685,6 +17944,47 @@ static void mathml_presentation_each(HtmlNode *node, SvgHintFn fn, void *ud)
     /* (an operator's lspace and rspace: the space around it, as inline margins) */
     if (t && !strcmp(t, "mo")) {
         const char *ls = dom_get_attr_str(id, "lspace"), *rs = dom_get_attr_str(id, "rspace");
+        /* (not given: the operator dictionary's, by its form: the form attribute's, else its place among its parent's
+         * children, the first of several a prefix, the last a postfix, MathML Core 3.2.4.2) */
+        if (!(ls && ls[0]) || !(rs && rs[0])) {
+            char ob[64];
+            size_t on = 0;
+            if (mathml_op_text(id, ob, sizeof ob, &on)) {
+                const char *fa = dom_get_attr_str(id, "form");
+                int form = -1;
+                if (fa && !strcasecmp(fa, "prefix")) form = 0;
+                else if (fa && !strcasecmp(fa, "infix")) form = 1;
+                else if (fa && !strcasecmp(fa, "postfix")) form = 2;
+                if (form < 0) {
+                    NodeId par = dom_parent(id);
+                    int kids = 0, at = -1;
+                    for (NodeId c = par ? dom_first_child(par) : DOM_NULL; c; c = dom_next_sibling(c))
+                        if (dom_kind(c) == DOM_K_ELEMENT) { if (c == id) at = kids; kids++; }
+                    form = kids > 1 && at == 0 ? 0 : kids > 1 && at == kids - 1 ? 2 : 1;
+                }
+                int l = 5, r = 5;
+                /* (a character with U+0338 or U+20D2 over it, or one precomposed so: the character's spacing, MathML
+                 * Core 3.2.4.2 step 3) */
+                if (on > 2 && ((unsigned char)ob[on - 2] == 0xCC && (unsigned char)ob[on - 1] == 0xB8)) on -= 2;
+                else if (on > 3 && (unsigned char)ob[on - 3] == 0xE2 && (unsigned char)ob[on - 2] == 0x83 && (unsigned char)ob[on - 1] == 0x92) on -= 3;
+                else if (on == 3 && (unsigned char)ob[0] == 0xE2) {
+                    static const struct { unsigned short neg; const char *base; } pre[] = {
+                        { 0x2260, "=" }, { 0x226E, "<" }, { 0x226F, ">" }, { 0x2204, "\xE2\x88\x83" }, { 0x2209, "\xE2\x88\x88" },
+                        { 0x220C, "\xE2\x88\x8B" }, { 0x2262, "\xE2\x89\xA1" }, { 0x2270, "\xE2\x89\xA4" }, { 0x2271, "\xE2\x89\xA5" },
+                        { 0x2241, "\xE2\x88\xBC" }, { 0x2244, "\xE2\x89\x83" }, { 0x2247, "\xE2\x89\x85" }, { 0x2249, "\xE2\x89\x88" },
+                        { 0x2280, "\xE2\x89\xBA" }, { 0x2281, "\xE2\x89\xBB" }, { 0x2284, "\xE2\x8A\x82" }, { 0x2285, "\xE2\x8A\x83" },
+                        { 0x2288, "\xE2\x8A\x86" }, { 0x2289, "\xE2\x8A\x87" }, { 0x2226, "\xE2\x88\xA5" }, { 0x2224, "\xE2\x88\xA3" } };
+                    unsigned cp = ((unsigned)((unsigned char)ob[0] & 0x0F) << 12) | ((unsigned)((unsigned char)ob[1] & 0x3F) << 6) | ((unsigned char)ob[2] & 0x3F);
+                    for (size_t q = 0; q < sizeof pre / sizeof pre[0]; q++)
+                        if (pre[q].neg == cp) { on = strlen(pre[q].base); memcpy(ob, pre[q].base, on + 1); break; }
+                }
+                mathml_op_spacing(ob, on, form, &l, &r);
+                static const char *const em[8] = { "0", "0.05555555555555555em", "0.1111111111111111em", "0.16666666666666666em",
+                    "0.2222222222222222em", "0.2777777777777778em", "0.3333333333333333em", "0.3888888888888889em" };
+                if (!(ls && ls[0]) && l >= 0 && l < 8) fn(ud, "margin-inline-start", em[l]);
+                if (!(rs && rs[0]) && r >= 0 && r < 8) fn(ud, "margin-inline-end", em[r]);
+            }
+        }
         if (ls && ls[0]) fn(ud, "margin-inline-start", ls);
         if (rs && rs[0]) fn(ud, "margin-inline-end", rs);
     }
@@ -17996,6 +18296,27 @@ static void ta_ph_decl(void *ud, const char *prop, const char *value, bool impor
     double *c = (double *)ud, r, g, b, a;
     if (prop && value && !strcasecmp(prop, "color") && css_parse_color(value, &r, &g, &b, &a)) { c[0] = r; c[1] = g; c[2] = b; c[3] = a; }
 }
+/* (a white-space-only text node in a MathML element that is not a token element; its style, one for all, never freed) */
+static bool mathml_ws_text(const LayoutContext *ctx, const HtmlNode *node)
+{
+    if (!node || node->type != HTML_NODE_TEXT || !node->store_id) return false;
+    NodeId pd = dom_parent(node->store_id);
+    if (!pd || dom_ns(pd) != DOM_NS_MATHML) return false;
+    const char *pt = dom_tag_name(pd);
+    if (pt && (!strcmp(pt, "mi") || !strcmp(pt, "mn") || !strcmp(pt, "mo") || !strcmp(pt, "ms") || !strcmp(pt, "mtext") ||
+               !strcmp(pt, "annotation")))
+        return false;
+    return layout_text_is_whitespace(css_layout_node_text(ctx, node));
+}
+static LayoutStyle *mathml_ws_style(void)
+{
+    static LayoutStyle ws_none;
+    /* (a placeholder, as what is under a display:none element: no font, nothing read of it; the same values from any thread) */
+    if (ws_none.display != CSS_DISPLAY_NONE) ws_none.display = CSS_DISPLAY_NONE;
+    if (!ws_none.skipped) ws_none.skipped = 1;
+    return &ws_none;
+}
+
 static void style_node(StylePass *P, StyleThread *T, int pos, int idx)
 {
     LayoutContext *ctx = P->ctx;
@@ -18111,6 +18432,15 @@ static void style_node(StylePass *P, StyleThread *T, int pos, int idx)
             }
             T->share_misses++;
         }
+    }
+    /* (white space in a MathML element that is not a token element: no box, MathML Core 3.1 "white space in
+     * MathML elements is not rendered") */
+    if (parent && mathml_ws_text(ctx, node)) {
+        layout_box_init(ctx, idx);
+        box->s = mathml_ws_style();
+        css_style_bloom_push(T->scratch, P->sd, dom);
+        if (P->inc) P->out_changed[idx] = 1;
+        return;
     }
     /* A text node: the style of its parent's text children, computed once
      * per parent (it is a function of the parent's final style alone). */
@@ -18450,9 +18780,15 @@ static void style_node(StylePass *P, StyleThread *T, int pos, int idx)
             char *resolved = css_var_resolve(applied[d].decl->value, props);
             if (resolved && t_attr_hit && attr_taint_blocks(prop, resolved)) t_var_failed = true;
             if (prop && (prop[0] | 0x20) >= 'b' && (prop[0] | 0x20) <= 'w') {
-                if (quirks_doc < 0) quirks_doc = layout_quirks(ctx);
-                char *qv = quirks_doc ? layout_quirk_unitless(prop, resolved ? resolved : applied[d].decl->value) : NULL;
-                if (qv) { free(resolved); resolved = qv; }
+                /* (a bare number where a length goes: pixels in quirks mode, an invalid declaration otherwise) */
+                char *qv = layout_quirk_unitless(prop, resolved ? resolved : applied[d].decl->value);
+                if (!qv) qv = layout_quirk_hashless(prop, resolved ? resolved : applied[d].decl->value);
+                if (qv) {
+                    if (quirks_doc < 0) quirks_doc = layout_quirks(ctx);
+                    if (!quirks_doc && applied[d].specificity < 0) { free(qv); qv = NULL; }
+                    else if (!quirks_doc) { free(qv); free(resolved); continue; }
+                    else { free(resolved); resolved = qv; qv = NULL; }
+                }
             }
             CssDeclaration decl = *applied[d].decl;
             decl.value = resolved ? resolved : applied[d].decl->value;
@@ -19420,7 +19756,8 @@ static void style_copy_subtree(StylePass *P, StyleThread *T, int pos)
             if (!(P->retain && p >= 0 && P->kept[p] && ctx->style_ok && ctx->style_ok[idx])) {
                 box->s = ctx->slot[idx];
                 layout_box_init(ctx, idx);
-                style_finish_box(P, box, p >= 0 ? layout_box(ctx, p) : NULL, false);
+                if (p >= 0 && mathml_ws_text(ctx, layout_node_dom(ctx, ctx->tree.nodes[idx].dom_node_idx))) box->s = mathml_ws_style();
+                else style_finish_box(P, box, p >= 0 ? layout_box(ctx, p) : NULL, false);
             } else {
                 P->kept[idx] = 1;
             }
@@ -20788,6 +21125,14 @@ char *css_layout_pseudo_resolve(const LayoutContext *ctx, int idx, const char *p
     t_subst_node = held_node;
     t_subst_prop = held_prop;
     return r;
+}
+
+/* (a pseudo-element's content declaration, the cascade's winner, kept apart from its other declarations; NULL: none) */
+const char *css_layout_pseudo_content(const LayoutContext *ctx, int idx, int ps)
+{
+    const PseudoRec *r = ctx->pseudo_rec && idx >= 0 && idx < ctx->base_count ? (const PseudoRec *)ctx->pseudo_rec[idx] : NULL;
+    if (!r || ps < 1 || ps > PSEUDO_SIDES) return NULL;
+    return r->side[ps - 1].content;
 }
 
 int css_layout_pseudo_pair_count(const LayoutContext *ctx) { return ctx->pseudo_pairs ? ctx->pseudo_nodes_n / 2 : 0; }
@@ -28245,21 +28590,29 @@ static bool layout_quirks(LayoutContext *ctx)
 static double layout_pct_base_height(LayoutContext *ctx, int idx)
 {
     int quirks = -1;
+    double body_edges = 0.0;
     for (int i = idx, hops = 0; i >= 0 && hops < 32; i = ctx->tree.nodes[i].parent_idx, hops++) {
         LayoutBox *b = layout_box(ctx, i);
         /* (quirks mode: an auto-height block looked through, to the nearest
          * box with a height, a table cell or a positioned box stopping it) */
-        if (layout_height_auto(b) && !b->s->block_in_inline && b->s->position == CSS_POSITION_STATIC &&
+        if (layout_height_auto(b) && !b->s->block_in_inline && b->s->position != CSS_POSITION_ABSOLUTE && b->s->position != CSS_POSITION_FIXED &&
             (b->s->display == CSS_DISPLAY_BLOCK || b->s->display == CSS_DISPLAY_LIST_ITEM || b->s->display == CSS_DISPLAY_INLINE_BLOCK) && !b->s->table_role &&
             ctx->tree.nodes[i].parent_idx >= 0) {
             if (quirks < 0) quirks = layout_quirks(ctx);
-            if (quirks) continue;
+            if (quirks) {
+                /* (the root's child looked through, the body: the viewport's height less its edges too, as the body
+                 * filling the viewport) */
+                int pi = ctx->tree.nodes[i].parent_idx;
+                if (pi >= 0 && ctx->tree.nodes[pi].parent_idx < 0)
+                    body_edges += b->margin_top + b->margin_bottom + layout_vertical_border_padding(b);
+                continue;
+            }
         }
         /* (looked through to a table cell: no percentage base, the quirk stopping there) */
         if (quirks > 0 && i != idx && b->s->table_role == 4) return 0.0;
         /* (looked through to the root, its height auto: the viewport's, less its edges) */
         if (quirks > 0 && i != idx && ctx->tree.nodes[i].parent_idx < 0 && layout_height_auto(b) && ctx->viewport_height > 0.0) {
-            double vh = ctx->viewport_height - b->margin_top - b->margin_bottom - layout_vertical_border_padding(b);
+            double vh = ctx->viewport_height - b->margin_top - b->margin_bottom - layout_vertical_border_padding(b) - body_edges;
             return vh > 0.0 ? vh : 0.0;
         }
         if (b->pct_indef) return 0.0;
@@ -51676,6 +52029,7 @@ static void cascade_svg_hint(void *ud, const char *prop, const char *value) {
 }
 static bool cascade_at(LayoutContext *ctx, int dom, const CssCustomProps *props, CssCascadeFn fn, void *ud)
 {
+    int cq_ = -1;
     const CssStyleSet *set = styleset_cached(ctx->style_gen, ctx->viewport_width, ctx->viewport_height);
     if (!set) return false;
     HtmlNode *node = layout_node_dom(ctx, dom);
@@ -51733,6 +52087,16 @@ static bool cascade_at(LayoutContext *ctx, int dom, const CssCustomProps *props,
             t_subst_failed = false;
             t_attr_hit = false; char *r = strchr(dl->value, '(') ? css_var_resolve(dl->value, props) : NULL;
             /* (what it comes to isn't one of its values, or nothing: as unset) */
+            {
+                /* (the unitless length quirk, as the box's cascade has it) */
+                char *qv_ = layout_quirk_unitless(dl->property, r ? r : dl->value);
+                if (qv_) {
+                    if (cq_ < 0) cq_ = layout_quirks(ctx);
+                    if (!cq_ && applied[d].specificity < 0) { free(qv_); qv_ = NULL; }
+                    else if (!cq_) { free(qv_); free(r); continue; }
+                    if (qv_) { free(r); r = qv_; }
+                }
+            }
             fn(ud, dl->property, t_subst_failed || (r && css_value_invalid(dl->property, r)) || (r && t_attr_hit && attr_taint_blocks(dl->property, r)) ? "unset" : r ? r : dl->value, imp);
             t_var_failed = false;
             free(r);
@@ -51744,7 +52108,16 @@ static bool cascade_at(LayoutContext *ctx, int dom, const CssCustomProps *props,
                 t_subst_failed = false;
                 t_attr_hit = false; char *r = strchr(dl->value, '(') ? css_var_resolve(dl->value, props) : NULL;
                 /* (what it comes to isn't one of its values, or nothing: as unset) */
-                fn(ud, dl->property, t_subst_failed || (r && css_value_invalid(dl->property, r)) || (r && t_attr_hit && attr_taint_blocks(dl->property, r)) ? "unset" : r ? r : dl->value, imp);
+                {
+                /* (the unitless length quirk, as the box's cascade has it) */
+                char *qv_ = layout_quirk_unitless(dl->property, r ? r : dl->value);
+                if (qv_) {
+                    if (cq_ < 0) cq_ = layout_quirks(ctx);
+                    if (!cq_) { free(qv_); free(r); continue; }
+                    free(r); r = qv_;
+                }
+            }
+            fn(ud, dl->property, t_subst_failed || (r && css_value_invalid(dl->property, r)) || (r && t_attr_hit && attr_taint_blocks(dl->property, r)) ? "unset" : r ? r : dl->value, imp);
                 t_var_failed = false;
                 free(r);
             }

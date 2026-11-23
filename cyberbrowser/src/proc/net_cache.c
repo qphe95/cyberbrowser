@@ -10,7 +10,7 @@
 
 int mbedtls_sha256(const unsigned char *input, size_t ilen, unsigned char *output, int is224);
 
-static const char k_magic[8] = "CBHTTP2";
+static const char k_magic[8] = "CBHTTP3";
 static const NetCacheIo *g_io;
 
 void net_cache_init(const NetCacheIo *io) {
@@ -22,8 +22,71 @@ void net_cached_free(NetCached *c) {
     memset(c, 0, sizeof(*c));
 }
 
-/* Now, ms since 1970. */
+/* (the request being served, this thread's: its page's clock (0: this one's) and whether it goes without credentials,
+ * net_cache_context) */
+static __thread int64_t t_now;
+static __thread bool t_anon;
+static __thread char t_site[256];
+/* (an origin's cache generation in a site's cache, cache/http/g<origin's hash>: Clear-Site-Data's "cache" makes a new
+ * one, so that origin's entries there are keyed anew) */
+static struct { char key[600]; uint32_t gen; } g_gens[256];
+static int g_ngens;
+static SRWLOCK g_gen_lock = SRWLOCK_INIT;
+static void origin_of(const char *url, char *o, size_t cap) {
+    const char *s = strstr(url, "://");
+    const char *e = s ? s + 3 + strcspn(s + 3, "/?#") : url + strlen(url);
+    snprintf(o, cap, "%.*s", (int)(e - url), url);
+}
+static void gen_path(const char *origin, char path[40]) {
+    uint8_t sha[32];
+    mbedtls_sha256((const unsigned char *)origin, strlen(origin), sha, 0);
+    static const char hex[] = "0123456789abcdef";
+    memcpy(path, "cache/http/g", 12);
+    for (int i = 0; i < 8; i++) { path[12 + 2 * i] = hex[sha[i] >> 4]; path[13 + 2 * i] = hex[sha[i] & 15]; }
+    path[28] = 0;
+}
+static uint32_t origin_gen(const char *site, const char *origin) {
+    char key[600];
+    snprintf(key, sizeof key, "%s\n%s", site, origin);
+    AcquireSRWLockShared(&g_gen_lock);
+    for (int i = 0; i < g_ngens; i++)
+        if (!strcmp(g_gens[i].key, key)) { uint32_t g = g_gens[i].gen; ReleaseSRWLockShared(&g_gen_lock); return g; }
+    ReleaseSRWLockShared(&g_gen_lock);
+    uint32_t g = 0;
+    uint8_t *d = NULL;
+    uint32_t n = 0;
+    char path[40];
+    gen_path(origin, path);
+    if (g_io && g_io->read(site, path, &d, &n) && n == 4) memcpy(&g, d, 4);
+    free(d);
+    AcquireSRWLockExclusive(&g_gen_lock);
+    int slot = g_ngens < 256 ? g_ngens++ : (int)(GetTickCount64() % 256);
+    snprintf(g_gens[slot].key, sizeof g_gens[0].key, "%s", key);
+    g_gens[slot].gen = g;
+    ReleaseSRWLockExclusive(&g_gen_lock);
+    return g;
+}
+void net_cache_clear_origin(const char *site, const char *url) {
+    if (!g_io || !site[0]) return;
+    char origin[300], key[600], path[40];
+    origin_of(url, origin, sizeof origin);
+    uint32_t g = origin_gen(site, origin) + 1;
+    snprintf(key, sizeof key, "%s\n%s", site, origin);
+    AcquireSRWLockExclusive(&g_gen_lock);
+    for (int i = 0; i < g_ngens; i++) if (!strcmp(g_gens[i].key, key)) g_gens[i].gen = g;
+    ReleaseSRWLockExclusive(&g_gen_lock);
+    gen_path(origin, path);
+    g_io->write(site, path, &g, 4);
+}
+void net_cache_context(const char *site, int64_t page_now_ms, bool anonymous) {
+    t_now = page_now_ms;
+    t_anon = anonymous;
+    snprintf(t_site, sizeof t_site, "%s", site ? site : "");
+}
+
+/* Now, ms since 1970: the page's clock when it said (a page's timers run on its own, which a response's age is by). */
 static int64_t now_ms(void) {
+    if (t_now > 0) return t_now;
     FILETIME ft;
     GetSystemTimeAsFileTime(&ft);
     uint64_t t = ((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
@@ -50,6 +113,24 @@ static bool header(const char *h, size_t len, const char *name, char *out, size_
     return false;
 }
 
+/* (a header's values, each of its lines, joined with ", ") */
+static void header_all(const char *h, size_t len, const char *name, char *out, size_t cap) {
+    size_t nl = strlen(name), n = 0;
+    out[0] = 0;
+    for (size_t i = 0; i + nl + 1 < len;) {
+        size_t e = i;
+        while (e < len && h[e] != '\n') e++;
+        if (e - i > nl && !_strnicmp(h + i, name, nl) && h[i + nl] == ':') {
+            size_t v = i + nl + 1;
+            while (v < e && (h[v] == ' ' || h[v] == '\t')) v++;
+            size_t ve = e;
+            while (ve > v && (h[ve - 1] == '\r' || h[ve - 1] == ' ' || h[ve - 1] == '\t')) ve--;
+            int w = snprintf(out + n, cap - n, "%s%.*s", n ? ", " : "", (int)(ve - v), h + v);
+            if (w > 0 && (size_t)w < cap - n) n += (size_t)w;
+        }
+        i = e + 1;
+    }
+}
 /* A Cache-Control directive's presence, and its number (or -1). */
 static bool directive(const char *cc, const char *name, long long *value) {
     size_t nl = strlen(name);
@@ -105,9 +186,108 @@ bool net_cache_request_ok(const char *method, const char *const *headers, uint32
     return true;
 }
 
-static void path_of(const char *url, char path[64]) {
+/* (an entry's file: by its URL, whether its request went without credentials (those are kept apart), and for one of a
+ * response's Vary variants, the request's side of it) */
+/* A request that would use the cache but for its Range (a GET with one, no Authorization, no Cache-Control: no-store /
+ * no-cache): its Range value in range. */
+bool net_cache_range_request(const char *method, const char *const *headers, uint32_t nheaders, char *range, size_t cap) {
+    range[0] = 0;
+    if (!g_io || strcmp(method, "GET")) return false;
+    for (uint32_t i = 0; i < nheaders; i++) {
+        const char *h = headers[i];
+        if (!_strnicmp(h, "Range:", 6)) { const char *v = h + 6; while (*v == ' ' || *v == '\t') v++; snprintf(range, cap, "%s", v); }
+        else if (!_strnicmp(h, "Authorization:", 14)) return false;
+        else if (!_strnicmp(h, "Cache-Control:", 14) && (directive(h + 14, "no-store", NULL) || directive(h + 14, "no-cache", NULL))) return false;
+        else if (!_strnicmp(h, "Pragma:", 7) && strstr(h, "no-cache")) return false;
+    }
+    return range[0] != 0;
+}
+
+/* A stored response's bytes as a 206 for a request's Range (one range: first-last, first-, -suffix), when it has them all:
+ * a whole response's, or a partial one's (its Content-Range: first-last/complete) */
+bool net_cache_range(const NetCached *c, const char *range, HttpBuffer *out, int *status) {
+    memset(out, 0, sizeof *out);
+    if (!c->found || !c->b.headers || _strnicmp(range, "bytes=", 6) || strchr(range, ',')) return false;
+    long long have0 = 0, complete = (long long)c->b.size;
+    if (c->status == 206) {
+        char cr[128];
+        long long a, b2, t;
+        if (!header(c->b.headers, c->b.headers_size, "Content-Range", cr, sizeof cr) || sscanf(cr, "bytes %lld-%lld/%lld", &a, &b2, &t) != 3)
+            return false;
+        have0 = a;
+        complete = t;
+    } else if (c->status != 200) return false;
+    long long have1 = have0 + (long long)c->b.size - 1;   /* (the last byte there is) */
+    const char *r = range + 6;
+    while (*r == ' ') r++;
+    long long first, last;
+    if (*r == '-') {
+        long long n = strtoll(r + 1, NULL, 10);
+        if (n <= 0) return false;
+        /* (a suffix: of the bytes there are) */
+        last = have1;
+        first = last - n + 1;
+        if (first < have0) first = have0;
+    } else {
+        char *e;
+        first = strtoll(r, &e, 10);
+        if (e == r || *e != '-') return false;
+        last = e[1] ? strtoll(e + 1, NULL, 10) : have1;
+        if (last > have1) last = have1;
+    }
+    if (first < have0 || first > last || last > have1) return false;
+    size_t off = (size_t)(first - have0), n = (size_t)(last - first + 1);
+    /* (its headers, Content-Range and Content-Length anew) */
+    const char *h = c->b.headers;
+    size_t hl = c->b.headers_size;
+    char *m = (char *)malloc(hl + 200);
+    if (!m) return false;
+    size_t mn = (size_t)snprintf(m, 200, "HTTP/1.1 206 Partial Content\r\n");
+    size_t i = 0;
+    while (i < hl && h[i] != '\n') i++;
+    i++;
+    while (i < hl) {
+        size_t e = i;
+        while (e < hl && h[e] != '\n') e++;
+        size_t ln = e - i;
+        if (ln == 0 || (ln == 1 && h[i] == '\r')) break;
+        if (_strnicmp(h + i, "Content-Range:", 14) && _strnicmp(h + i, "Content-Length:", 15)) {
+            memcpy(m + mn, h + i, ln);
+            mn += ln;
+            if (m[mn - 1] != '\r') m[mn++] = '\r';
+            m[mn++] = '\n';
+        }
+        i = e + 1;
+    }
+    mn += (size_t)snprintf(m + mn, 160, "Content-Range: bytes %lld-%lld/%lld\r\nContent-Length: %zu\r\n\r\n", first, last, complete, n);
+    out->headers = m;
+    out->headers_size = mn;
+    out->data = (char *)malloc(n + 1);
+    if (!out->data) { free(m); out->headers = NULL; return false; }
+    memcpy(out->data, c->b.data + off, n);
+    out->data[n] = 0;
+    out->size = n;
+    *status = 206;
+    return true;
+}
+
+static void path_for(const char *url, const char *vary, char path[64]) {
     uint8_t sha[32];
-    mbedtls_sha256((const unsigned char *)url, strlen(url), sha, 0);
+    size_t ul = strlen(url), vl = vary ? strlen(vary) : 0;
+    char *k = (char *)malloc(ul + vl + 24);
+    if (!k) { memset(path, 0, 64); return; }
+    size_t kn = 0;
+    if (t_anon) { memcpy(k, "anon\n", 5); kn = 5; }
+    if (t_site[0] && g_io) {
+        char origin[300];
+        origin_of(url, origin, sizeof origin);
+        uint32_t g = origin_gen(t_site, origin);
+        if (g) kn += (size_t)snprintf(k + kn, 12, "g%u\n", g);
+    }
+    memcpy(k + kn, url, ul); kn += ul;
+    if (vl) { k[kn++] = '\n'; memcpy(k + kn, vary, vl); kn += vl; }
+    mbedtls_sha256((const unsigned char *)k, kn, sha, 0);
+    free(k);
     static const char hex[] = "0123456789abcdef";
     memcpy(path, "cache/http/", 11);
     for (int i = 0; i < 16; i++) {
@@ -163,17 +343,22 @@ static bool vary_key(const char *h, size_t hl, const char *const *req, uint32_t 
  * must be revalidated); false if it may not be kept at all. */
 static bool freshness(const char *h, size_t hl, int64_t now, int64_t *until) {
     char cc[512], v[256];
-    header(h, hl, "Cache-Control", cc, sizeof(cc));
+    header_all(h, hl, "Cache-Control", cc, sizeof(cc));
     if (directive(cc, "no-store", NULL) || header(h, hl, "Set-Cookie", v, sizeof(v))) return false;
     char etag[8], lm[64];
     bool validators = header(h, hl, "ETag", etag, sizeof(etag)) | header(h, hl, "Last-Modified", lm, sizeof(lm));
     long long n;
     *until = 0;
-    if (directive(cc, "no-cache", NULL) || directive(cc, "must-revalidate", NULL)) {
-        /* (must-revalidate: kept, but asked again once stale; here at once) */
+    bool explicit_stale = false;
+    char pragma[128];
+    if (directive(cc, "no-cache", NULL) || directive(cc, "must-revalidate", NULL) ||
+        (header(h, hl, "Pragma", pragma, sizeof pragma) && strstr(pragma, "no-cache") && !directive(cc, "immutable", NULL))) {
+        /* (must-revalidate: kept, but asked again once stale; here at once; Pragma: no-cache as no-cache unless immutable, as browsers do) */
     } else if (directive(cc, "max-age", &n) && n >= 0) {
         long long age = header(h, hl, "Age", v, sizeof(v)) ? strtoll(v, NULL, 10) : 0;
-        if (n > age) *until = now + (n - age) * 1000LL;
+        /* (stale already: kept stale, for a request's max-stale) */
+        *until = now + (n - age) * 1000LL;
+        if (*until <= now) { explicit_stale = true; if (*until <= 0) *until = 1; }
     } else if (header(h, hl, "Expires", v, sizeof(v))) {
         int64_t exp = http_date(v), date = header(h, hl, "Date", v, sizeof(v)) ? http_date(v) : -1;
         if (exp > 0) *until = now + (exp - (date > 0 ? date : now));
@@ -186,45 +371,75 @@ static bool freshness(const char *h, size_t hl, int64_t now, int64_t *until) {
             *until = now + heuristic;
         }
     }
-    return *until > now || validators;
+    return *until > now || validators || explicit_stale;
 }
 
 /* An entry: magic, fresh until (i64), status (u32), url, headers, the
  * request's side of Vary (vary_key), body (each a u32 length and its bytes). */
 static void put_entry(const char *site, const char *url, int64_t until, int status, const char *h, size_t hl,
                       const char *vary, const char *body, size_t bl) {
-    size_t ul = strlen(url), vl = strlen(vary), n = 8 + 8 + 4 + 4 + ul + 4 + hl + 4 + vl + 4 + bl;
+    size_t ul = strlen(url), vl = strlen(vary), n = 8 + 8 + 8 + 8 + 4 + 4 + ul + 4 + hl + 4 + vl + 4 + bl;
     if (n > NET_CACHE_ENTRY_MAX) return;
     uint8_t *e = (uint8_t *)malloc(n), *p = e;
     if (!e) return;
     uint32_t u32;
+    /* (when it was stored and its Age then: its current age, for a request's max-age / min-fresh / max-stale) */
+    int64_t stored = now_ms(), age0 = 0;
+    {
+        char av[64];
+        if (header(h, hl, "Age", av, sizeof(av))) age0 = strtoll(av, NULL, 10);
+    }
     memcpy(p, k_magic, 8); p += 8;
     memcpy(p, &until, 8); p += 8;
+    memcpy(p, &stored, 8); p += 8;
+    memcpy(p, &age0, 8); p += 8;
     u32 = (uint32_t)status; memcpy(p, &u32, 4); p += 4;
     u32 = (uint32_t)ul; memcpy(p, &u32, 4); p += 4; memcpy(p, url, ul); p += ul;
     u32 = (uint32_t)hl; memcpy(p, &u32, 4); p += 4; memcpy(p, h, hl); p += hl;
     u32 = (uint32_t)vl; memcpy(p, &u32, 4); p += 4; memcpy(p, vary, vl); p += vl;
     u32 = (uint32_t)bl; memcpy(p, &u32, 4); p += 4; if (bl) memcpy(p, body, bl);
     char path[64];
-    path_of(url, path);
+    path_for(url, NULL, path);
     g_io->write(site, path, e, (uint32_t)n);
+    /* (and as its Vary variant: another request's variant stored later leaves this one) */
+    if (vl) {
+        path_for(url, vary, path);
+        g_io->write(site, path, e, (uint32_t)n);
+    }
     free(e);
 }
 
+/* (an entry's file read: 1 if it is url's for this request; -1 if it is url's for another request of its Vary (want:
+ * this one's side of it); 0 if none) */
+static int read_entry(const char *site, const char *path, const char *url, const char *const *req, uint32_t nreq,
+                      NetCached *out, char *want_out);
 bool net_cache_lookup(const char *site, const char *url, const char *const *req, uint32_t nreq, NetCached *out) {
     memset(out, 0, sizeof(*out));
     if (!g_io || !site[0]) return false;
-    char path[64];
-    path_of(url, path);
+    char path[64], want[sizeof(out->vary)] = "";
+    path_for(url, NULL, path);
+    int r = read_entry(site, path, url, req, nreq, out, want);
+    /* (the latest response's Vary has this request's another variant: that one, if kept) */
+    if (r < 0 && want[0]) {
+        path_for(url, want, path);
+        r = read_entry(site, path, url, req, nreq, out, want);
+    }
+    return r > 0;
+}
+static int read_entry(const char *site, const char *path, const char *url, const char *const *req, uint32_t nreq,
+                      NetCached *out, char *want_out) {
+    memset(out, 0, sizeof(*out));
     uint8_t *d = NULL;
     uint32_t n = 0;
-    if (!g_io->read(site, path, &d, &n)) return false;
+    bool vary_miss = false;
+    if (!g_io->read(site, path, &d, &n)) return 0;
     /* Each length is checked against what is left before it is used. */
     const uint8_t *p = d, *end = d + n;
-    int64_t until;
+    int64_t until, stored = 0, age0 = 0;
     uint32_t status, ul, hl, vl = 0, bl;
-    bool ok = n >= 24 && !memcmp(p, k_magic, 8);
-    if (ok) { p += 8; memcpy(&until, p, 8); p += 8; memcpy(&status, p, 4); p += 4; memcpy(&ul, p, 4); p += 4; }
+    bool ok = n >= 40 && !memcmp(p, k_magic, 8);
+    if (ok) { p += 8; memcpy(&until, p, 8); p += 8; memcpy(&stored, p, 8); p += 8; memcpy(&age0, p, 8); p += 8;
+              memcpy(&status, p, 4); p += 4; memcpy(&ul, p, 4); p += 4; }
     ok = ok && (size_t)(end - p) >= (size_t)ul + 4 && ul == strlen(url) && !memcmp(p, url, ul);
     if (ok) { p += ul; memcpy(&hl, p, 4); p += 4; }
     ok = ok && (size_t)(end - p) >= (size_t)hl + 4;
@@ -237,9 +452,10 @@ bool net_cache_lookup(const char *site, const char *url, const char *const *req,
     /* (stored for a request whose Vary headers had other values: not this one's) */
     if (ok) {
         char want[sizeof(out->vary)];
-        ok = vary_key((const char *)h, hl, req, nreq, want, sizeof(want)) && strlen(want) == vl &&
-             !memcmp(want, vary, vl);
+        bool keyed = vary_key((const char *)h, hl, req, nreq, want, sizeof(want));
+        ok = keyed && strlen(want) == vl && !memcmp(want, vary, vl);
         if (ok) memcpy(out->vary, want, (size_t)vl + 1);
+        else if (keyed) { vary_miss = true; snprintf(want_out, sizeof(out->vary), "%s", want); }
     }
     if (ok) {
         out->b.headers = (char *)malloc((size_t)hl + 1);
@@ -255,19 +471,62 @@ bool net_cache_lookup(const char *site, const char *url, const char *const *req,
         out->b.size = bl;
         out->status = (int)status;
         out->found = true;
-        out->fresh = until > now_ms();
+        out->until = until;
+        out->stored = stored;
+        out->age0 = age0;
+        int64_t now = now_ms();
+        out->fresh = until > now;
+        {
+            char cc[512];
+            header_all(out->b.headers, hl, "Cache-Control", cc, sizeof(cc));
+            out->must_revalidate = directive(cc, "must-revalidate", NULL) || directive(cc, "no-cache", NULL);
+        }
+        /* (the request's Cache-Control: max-age, min-fresh, max-stale, RFC 9111 5.2.1) */
+        char rcc[512] = "";
+        size_t rn = 0;
+        for (uint32_t i = 0; i < nreq; i++)
+            if (!_strnicmp(req[i], "Cache-Control:", 14)) {
+                int w = snprintf(rcc + rn, sizeof rcc - rn, "%s%s", rn ? ", " : "", req[i] + 14);
+                if (w > 0 && (size_t)w < sizeof rcc - rn) rn += (size_t)w;
+            }
+        if (rcc[0]) {
+            long long v;
+            long long cur_age = age0 + (now - stored) / 1000;
+            /* (max-age=0: asked again, whatever its age, as browsers do) */
+            if (directive(rcc, "max-age", &v) && v >= 0 && (v == 0 || cur_age > v)) out->fresh = false;
+            if (directive(rcc, "min-fresh", &v) && v >= 0 && (until - now) / 1000 < v) out->fresh = false;
+            if (!out->fresh && !out->must_revalidate && directive(rcc, "max-stale", &v) && (v < 0 || (until > 0 && (now - until) / 1000 <= v)))
+                out->fresh = true;
+        }
         header(out->b.headers, hl, "ETag", out->etag, sizeof(out->etag));
         header(out->b.headers, hl, "Last-Modified", out->last_modified, sizeof(out->last_modified));
     } else {
         net_cached_free(out);
     }
     free(d);
-    return out->found;
+    return out->found ? 1 : vary_miss ? -1 : 0;
 }
 
+/* (a status a cache may keep without explicit freshness, RFC 9110 15.1 "heuristically cacheable") */
+static bool heuristic_status(int s) {
+    return s == 200 || s == 203 || s == 204 || s == 206 || s == 300 || s == 301 || s == 308 || s == 404 || s == 405 ||
+           s == 410 || s == 414 || s == 501;
+}
 void net_cache_store(const char *site, const char *url, const char *const *req, uint32_t nreq, int status,
                      const HttpBuffer *b) {
-    if (!g_io || !site[0] || status != 200 || !b->headers) return;
+    if (!g_io || !site[0] || !b->headers || status < 200 || status >= 600) return;
+    /* (a partial response: kept with its Content-Range) */
+    if (status == 206) {
+        char cr[128];
+        long long a, e, t;
+        if (!header(b->headers, b->headers_size, "Content-Range", cr, sizeof cr) || sscanf(cr, "bytes %lld-%lld/%lld", &a, &e, &t) != 3) return;
+    }
+    /* (another status: kept only with explicit freshness or public) */
+    if (!heuristic_status(status)) {
+        char cc[512], v[64];
+        header_all(b->headers, b->headers_size, "Cache-Control", cc, sizeof(cc));
+        if (!directive(cc, "max-age", NULL) && !directive(cc, "public", NULL) && !header(b->headers, b->headers_size, "Expires", v, sizeof v)) return;
+    }
     int64_t until;
     char vary[sizeof(((NetCached *)0)->vary)];
     if (!freshness(b->headers, b->headers_size, now_ms(), &until) ||
@@ -279,14 +538,124 @@ void net_cache_store(const char *site, const char *url, const char *const *req, 
 
 bool net_cache_revalidated(const char *site, const char *url, const HttpBuffer *b304, NetCached *old) {
     if (!g_io || !old->found || !b304->headers) return false;
-    /* The 304's caching headers, over the stored ones' (RFC 9111 4.3.4):
-     * here, its freshness decides, the stored headers are kept. */
+    /* The 304's headers over the stored ones' (RFC 9111 3.2, 4.3.4): each it has replaces the stored one of that name
+     * (Content-Length and the hop-by-hop ones aside); the merged headers' freshness decides. */
+    const char *oh = old->b.headers, *nh = b304->headers;
+    size_t ol = old->b.headers_size, nl = b304->headers_size;
+    char *m = (char *)malloc(ol + nl + 4);
+    if (!m) return false;
+    size_t mn = 0;
+    static const char *const keep[] = { "content-length", "transfer-encoding", "connection", "keep-alive", "te", "trailer", "upgrade" };
+    #define HNAME_IS(line, len, nm) ((len) > strlen(nm) && !_strnicmp((line), (nm), strlen(nm)) && (line)[strlen(nm)] == ':')
+    /* (the new ones' names: a stored line of one of them dropped) */
+    for (size_t i = 0; i < ol;) {
+        size_t e = i;
+        while (e < ol && oh[e] != '\n') e++;
+        size_t ln = e - i;
+        bool drop = false;
+        const char *colon = memchr(oh + i, ':', ln);
+        if (colon && i > 0) {
+            size_t hn = (size_t)(colon - (oh + i));
+            bool kept = false;
+            for (size_t k = 0; k < sizeof keep / sizeof keep[0]; k++) if (strlen(keep[k]) == hn && !_strnicmp(oh + i, keep[k], hn)) kept = true;
+            if (!kept)
+                for (size_t j = 0; j < nl && !drop;) {
+                    size_t f = j;
+                    while (f < nl && nh[f] != '\n') f++;
+                    if (j > 0 && f - j > hn && !_strnicmp(nh + j, oh + i, hn) && nh[j + hn] == ':') drop = true;
+                    j = f + 1;
+                }
+        }
+        /* (the blank line ending them: the new ones go before it) */
+        bool blank = ln == 0 || (ln == 1 && oh[i] == '\r');
+        if (blank) break;
+        if (!drop) { memcpy(m + mn, oh + i, ln + (e < ol ? 1 : 0)); mn += ln + (e < ol ? 1 : 0); }
+        i = e + 1;
+    }
+    for (size_t j = 0; j < nl;) {
+        size_t f = j;
+        while (f < nl && nh[f] != '\n') f++;
+        size_t ln = f - j;
+        bool blank = ln == 0 || (ln == 1 && nh[j] == '\r');
+        if (j > 0 && !blank) {
+            bool skip = false;
+            for (size_t k = 0; k < sizeof keep / sizeof keep[0]; k++) if (HNAME_IS(nh + j, ln, keep[k])) skip = true;
+            if (!skip) { memcpy(m + mn, nh + j, ln); mn += ln; m[mn++] = '\n'; }
+        }
+        j = f + 1;
+    }
+    #undef HNAME_IS
+    memcpy(m + mn, "\r\n", 2); mn += 2;
+    m[mn] = 0;
     int64_t until;
-    char cc[512];
-    header(b304->headers, b304->headers_size, "Cache-Control", cc, sizeof(cc));
-    const HttpBuffer *by = cc[0] || strstr(b304->headers, "xpires") ? b304 : &old->b;
-    if (!freshness(by->headers, by->headers_size, now_ms(), &until)) return false;
-    put_entry(site, url, until, old->status, old->b.headers, old->b.headers_size, old->vary, old->b.data, old->b.size);
+    if (!freshness(m, mn, now_ms(), &until)) { free(m); return false; }
+    put_entry(site, url, until, old->status, m, mn, old->vary, old->b.data, old->b.size);
+    free(old->b.headers);
+    old->b.headers = m;
+    old->b.headers_size = mn;
     old->fresh = true;
     return true;
+}
+
+bool net_cache_only_if_cached(const char *const *headers, uint32_t nheaders) {
+    for (uint32_t i = 0; i < nheaders; i++)
+        if (!_strnicmp(headers[i], "Cache-Control:", 14) && directive(headers[i] + 14, "only-if-cached", NULL)) return true;
+    return false;
+}
+
+/* (a Location or Content-Location value, of url's origin, as an absolute URL; false if another origin's) */
+static bool same_origin_ref(const char *url, const char *v, char *abs, size_t cap) {
+    const char *se = strstr(url, "://");
+    if (!se) return false;
+    const char *pe = se + 3 + strcspn(se + 3, "/?#");
+    if (!strncmp(v, "http://", 7) || !strncmp(v, "https://", 8)) {
+        if (strncmp(v, url, (size_t)(pe - url)) || (v[pe - url] && v[pe - url] != '/' && v[pe - url] != '?')) return false;
+        snprintf(abs, cap, "%s", v);
+    } else if (!v[0]) snprintf(abs, cap, "%.*s", (int)strcspn(url, "#"), url);
+    else if (v[0] == '/') snprintf(abs, cap, "%.*s%s", (int)(pe - url), url, v);
+    else {
+        const char *q = url + strcspn(url, "?#"), *sl = q;
+        while (sl > pe && sl[-1] != '/') sl--;
+        snprintf(abs, cap, "%.*s%s", (int)(sl - url), url, v);
+    }
+    return true;
+}
+
+/* (an entry dropped: with credentials or without) */
+static void drop_entry(const char *site, const char *url) {
+    char path[64];
+    bool anon = t_anon;
+    t_anon = false;
+    path_for(url, NULL, path);
+    g_io->write(site, path, "", 0);
+    t_anon = true;
+    path_for(url, NULL, path);
+    g_io->write(site, path, "", 0);
+    t_anon = anon;
+}
+
+void net_cache_store_unsafe(const char *site, const char *url, const char *const *req, uint32_t nreq, int status,
+                            const HttpBuffer *b) {
+    if (!g_io || !site[0] || !b->headers || status != 200) return;
+    char v[2048], abs[4096], cc[512];
+    if (!header(b->headers, b->headers_size, "Content-Location", v, sizeof v) || !same_origin_ref(url, v, abs, sizeof abs) ||
+        strcmp(abs, url))
+        return;
+    header_all(b->headers, b->headers_size, "Cache-Control", cc, sizeof(cc));
+    if (!directive(cc, "max-age", NULL) && !header(b->headers, b->headers_size, "Expires", v, sizeof v)) return;
+    net_cache_store(site, url, req, nreq, status, b);
+}
+
+void net_cache_invalidate(const char *site, const char *url, const HttpBuffer *b) {
+    if (!g_io || !site[0]) return;
+    drop_entry(site, url);
+    /* (and the URLs its Location and Content-Location name, of the same origin) */
+    static const char *const names[] = { "Location", "Content-Location" };
+    for (int k = 0; k < 2 && b && b->headers; k++) {
+        char v[2048];
+        if (!header(b->headers, b->headers_size, names[k], v, sizeof v) || !v[0]) continue;
+        char abs[4096];
+        if (!same_origin_ref(url, v, abs, sizeof abs)) continue;
+        drop_entry(site, abs);
+    }
 }

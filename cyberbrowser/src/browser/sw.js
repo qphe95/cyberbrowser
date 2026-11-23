@@ -14,7 +14,7 @@
 'use strict';
 if (typeof global.ServiceWorkerContainer === 'function' || typeof global.__cyberShared !== 'object') return;
 var KIND = global.__cyberRealmKind | 0;          /* (0 window, 1 dedicated, 2 shared, 3 service worker) */
-if (KIND === 1 || KIND === 2) return;
+/* (dedicated and shared workers: the interfaces and navigator.serviceWorker, no client of their own here) */
 var SH = global.__cyberShared, F = global.__cyberFetch;
 if (!F || !F.cacheRequest) return;
 var ET = global.EventTarget;
@@ -44,9 +44,10 @@ function method(proto, k, len, f) {
 }
 function handlerAttr(proto, type) {
     var key = Symbol('on' + type);
-    Object.defineProperty(proto, 'on' + type, { enumerable: true, configurable: true,
-        get: function () { return this[key] || null; },
+    var d = { enumerable: true, configurable: true,
+        get: function () { if (!proto.isPrototypeOf(this)) throw TE('Illegal invocation'); return this[key] || null; },
         set: function (f) {
+            if (!proto.isPrototypeOf(this)) throw TE('Illegal invocation');
             var old = this[key];
             if (old && old.__l) this.removeEventListener(type, old.__l);
             if (typeof f === 'function') {
@@ -55,7 +56,11 @@ function handlerAttr(proto, type) {
                 this[key] = f;
                 this.addEventListener(type, l);
             } else this[key] = null;
-        } });
+        } };
+    /* (Web IDL: the accessors' names) */
+    Object.defineProperty(d.get, 'name', { value: 'get on' + type });
+    Object.defineProperty(d.set, 'name', { value: 'set on' + type });
+    Object.defineProperty(proto, 'on' + type, d);
 }
 function later(f) { global.setTimeout(f, 0); }
 function fire(target, ev) {
@@ -80,9 +85,11 @@ function hub() {
     bound = s;
     return s;
 }
-function myOrigin() { try { return String(global.origin); } catch (e) { return 'null'; } }
+function myOrigin() { try { return String((global.__cyberOriginGet ? global.__cyberOriginGet() : global.location.origin)); } catch (e) { return 'null'; } }
 function uid() { return SH.swNext = (SH.swNext || 0) + 1; }
-function regsOf(o) { var h = hub(), out = []; Object.keys(h.regs).forEach(function (k) { var r = h.regs[k]; if (r && !r.gone && r.origin === o) out.push(r); }); return out; }
+/* (the registration map's: an unregistered registration is out of it at once, though its workers may still serve the clients
+ * they control) */
+function regsOf(o) { var h = hub(), out = []; Object.keys(h.regs).forEach(function (k) { var r = h.regs[k]; if (r && !r.gone && !r.uninstalling && r.origin === o) out.push(r); }); return out; }
 /* (the registration whose scope is the longest prefix of url) */
 function matchReg(url) {
     var best = null, o;
@@ -93,7 +100,24 @@ function matchReg(url) {
 function workerRec(id) { return id ? hub().workers[id] || null : null; }
 function liveClients() {
     var h = hub();
+    var n0 = h.clients.length;
     h.clients = h.clients.filter(function (c) { try { return c.alive(); } catch (e) { return false; } });
+    /* (clients gone: an unregistered registration none use now cleared, a waiting worker activated; "Try Clear Registration",
+     * "Try Activate") */
+    if (h.clients.length < n0 && !h.sweeping) {
+        h.sweeping = true;
+        later(function () {
+            h.sweeping = false;
+            Object.keys(h.regs).forEach(function (k) {
+                var r = h.regs[k];
+                if (!r || r.gone) return;
+                var act = workerRec(r.active);
+                var used = act && controlledBy(act.id).length;
+                if (r.uninstalling && !used) clearRegistration(r);
+                else if (!r.uninstalling && r.waiting && !used) tryActivate(r);
+            });
+        });
+    }
     return h.clients;
 }
 /* (every realm's: its objects of these records told of a change, in a task) */
@@ -166,7 +190,6 @@ function register(scriptURL, scopeURL, opts) {
     return job(function () {
         var h = hub(), r = null;
         regsOf(myOrigin()).forEach(function (x) { if (x.scope === scopeURL) r = x; });
-        if (r && r.uninstalling) r.uninstalling = false;
         var newest = r ? newestOf(r) : null;
         if (r && sameScript(newest, scriptURL, opts.type)) {
             if (r.updateViaCache !== opts.updateViaCache) { r.updateViaCache = opts.updateViaCache; broadcast('reg', r.id); }
@@ -307,7 +330,7 @@ getters(ServiceWorkerRegistration.prototype, {
     active: function () { return REG_ID.get(this).active; },
     scope: function () { return REG_ID.get(this).scope; },
     updateViaCache: function () { var r = hub().regs[REG_ID.get(this).id]; return r ? r.updateViaCache : REG_ID.get(this).uvc; },
-    navigationPreload: function () { var d = REG_ID.get(this); return d.np || (d.np = navPreload()); }
+    navigationPreload: function () { var d = REG_ID.get(this); return d.np || (d.np = navPreload(d.id)); }
 }, isReg);
 handlerAttr(ServiceWorkerRegistration.prototype, 'updatefound');
 method(ServiceWorkerRegistration.prototype, 'update', 0, function () {
@@ -325,13 +348,46 @@ method(ServiceWorkerRegistration.prototype, 'unregister', 0, function () {
     if (!r) return P.resolve(false);
     return unregister(r);
 });
-function navPreload() {
-    var st = { enabled: false, headerValue: 'true' };
-    var o = {};
-    o.enable = function () { st.enabled = true; return P.resolve(); };
-    o.disable = function () { st.enabled = false; return P.resolve(); };
-    o.setHeaderValue = function (v) { st.headerValue = String(v); return P.resolve(); };
-    o.getState = function () { return P.resolve({ enabled: st.enabled, headerValue: st.headerValue }); };
+/* NavigationPreloadManager (Service Workers 3.6) */
+var NPM = new WeakMap();
+function NavigationPreloadManager() { throw TE('Illegal constructor'); }
+iface('NavigationPreloadManager', NavigationPreloadManager, null);
+(function () {
+    var NP = NavigationPreloadManager.prototype;
+    var stOf = function (o) {
+        var d = NPM.get(o);
+        if (!d) throw TE('Illegal invocation');
+        var r = hub().regs[d.id];
+        return { r: r, st: r ? (r.np || (r.np = { enabled: false, headerValue: 'true' })) : d.local };
+    };
+    var act = function (o, f) {
+        try {
+            var x = stOf(o);
+            if (!x.r || !x.r.active) return P.reject(DE('InvalidStateError', 'The registration has no active worker.'));
+            f(x.st);
+            return P.resolve(undefined);
+        } catch (e) { return P.reject(e); }
+    };
+    method(NP, 'enable', 0, function enable() { return act(this, function (st) { st.enabled = true; }); });
+    method(NP, 'disable', 0, function disable() { return act(this, function (st) { st.enabled = false; }); });
+    method(NP, 'setHeaderValue', 1, function setHeaderValue(v) {
+        var self = this;
+        if (arguments.length < 1) return P.reject(TE("Failed to execute 'setHeaderValue': 1 argument required."));
+        v = String(v);
+        /* (a ByteString that is a header value) */
+        for (var i = 0; i < v.length; i++) if (v.charCodeAt(i) > 255) return P.reject(TE("Failed to execute 'setHeaderValue': The value is not a ByteString."));
+        if (/[\0\r\n]/.test(v) || /^[ \t]|[ \t]$/.test(v)) return P.reject(TE("Failed to execute 'setHeaderValue': The value is not a valid header value."));
+        try { stOf(self); } catch (e) { return P.reject(e); }
+        return act(self, function (st) { st.headerValue = v; });
+    });
+    method(NP, 'getState', 0, function getState() {
+        try { var st = stOf(this).st; return P.resolve({ enabled: !!st.enabled, headerValue: st.headerValue }); } catch (e) { return P.reject(e); }
+    });
+})();
+function navPreload(id) {
+    /* (the registration's record holds the state: its worker's navigation fetch events see it, __cyberSwNavigate) */
+    var o = Object.create(NavigationPreloadManager.prototype);
+    NPM.set(o, { id: id, local: { enabled: false, headerValue: 'true' } });
     return o;
 }
 /* (a registration object's slots as its record has them now: what a job's promise resolves with) */
@@ -424,7 +480,7 @@ function clientHere() {
 var cont = null;
 function ServiceWorkerContainer() { throw TE("Failed to construct 'ServiceWorkerContainer': Illegal constructor"); }
 iface('ServiceWorkerContainer', ServiceWorkerContainer, ET);
-var isCont = function (o) { return o === cont; };
+var isCont = function (o) { return o != null && o === cont; };
 function setControllerHere(wid) {
     var c = container();
     var was = c.__controller;
@@ -438,6 +494,7 @@ function container() {
     cont.__controller = a ? a.controller : null;
     return cont;
 }
+/* (ready: a promise attribute, what it is called on not a container a rejected promise, Web IDL) */
 getters(ServiceWorkerContainer.prototype, {
     controller: function () { var a = clientHere(); var w = a && a.controller ? workerRec(a.controller) : null; return w && w.state !== 'redundant' ? swObject(w.id) : null; },
     ready: function () {
@@ -454,14 +511,22 @@ getters(ServiceWorkerContainer.prototype, {
         return this.__ready;
     }
 }, isCont);
+(function () {
+    var d = Object.getOwnPropertyDescriptor(ServiceWorkerContainer.prototype, 'ready'), og = d.get;
+    var g = { ready: function () { if (!isCont(this)) return P.reject(TE('Illegal invocation')); return og.call(this); } }.ready;
+    Object.defineProperty(g, 'name', { value: 'get ready' });
+    d.get = g;
+    Object.defineProperty(ServiceWorkerContainer.prototype, 'ready', d);
+})();
 handlerAttr(ServiceWorkerContainer.prototype, 'controllerchange');
 handlerAttr(ServiceWorkerContainer.prototype, 'messageerror');
 /* (onmessage: setting it starts the client message queue, as startMessages()) */
 (function () {
     var key = Symbol('onmessage');
     Object.defineProperty(ServiceWorkerContainer.prototype, 'onmessage', { enumerable: true, configurable: true,
-        get: function () { return this[key] || null; },
+        get: function () { if (!ServiceWorkerContainer.prototype.isPrototypeOf(this)) throw TE('Illegal invocation'); return this[key] || null; },
         set: function (f) {
+            if (!ServiceWorkerContainer.prototype.isPrototypeOf(this)) throw TE('Illegal invocation');
             var old = this[key];
             if (old && old.__l) this.removeEventListener('message', old.__l);
             if (typeof f === 'function') {
@@ -472,8 +537,12 @@ handlerAttr(ServiceWorkerContainer.prototype, 'messageerror');
                 this.startMessages();
             } else this[key] = null;
         } });
+    var d = Object.getOwnPropertyDescriptor(ServiceWorkerContainer.prototype, 'onmessage');
+    Object.defineProperty(d.get, 'name', { value: 'get onmessage' });
+    Object.defineProperty(d.set, 'name', { value: 'set onmessage' });
 })();
 method(ServiceWorkerContainer.prototype, 'startMessages', 0, function () {
+    if (!ServiceWorkerContainer.prototype.isPrototypeOf(this)) throw TE('Illegal invocation');
     var self = this;
     if (self.__started) return;
     self.__started = true;
@@ -531,12 +600,22 @@ method(ServiceWorkerContainer.prototype, 'getRegistrations', 0, function () {
     return jobChain.then(function () { return regsOf(myOrigin()).map(function (r) { return regObject(r.id); }); });
 });
 
+if (KIND === 1 || KIND === 2) {
+    /* (worker_api.c's WorkerNavigator: its serviceWorker attribute this container) */
+    Object.defineProperty(global, '__cyberSwContainer', { value: container, configurable: true });
+    var WNP = global.WorkerNavigator && global.WorkerNavigator.prototype;
+    if (WNP && !Object.getOwnPropertyDescriptor(WNP, "serviceWorker")) {
+        var wsw = function () { if (!(this instanceof global.WorkerNavigator)) throw TE('Illegal invocation'); return container(); };
+        Object.defineProperty(wsw, "name", { value: "get serviceWorker" });
+        Object.defineProperty(WNP, "serviceWorker", { get: wsw, enumerable: true, configurable: true });
+    }
+}
 if (KIND === 0) {
     var NavP = global.Navigator && global.Navigator.prototype;
     if (NavP) {
-        var gsw = function () { return container(); };
+        var gsw = function () { if (!(this instanceof global.Navigator)) throw TE('Illegal invocation'); return container(); };
         Object.defineProperty(gsw, 'name', { value: 'get serviceWorker' });
-        Object.defineProperty(NavP, 'serviceWorker', { get: gsw, enumerable: true, configurable: true });
+        Object.defineProperty(NavP, 'serviceWorker', { get: gsw, set: undefined, enumerable: true, configurable: true });
         if (global.__cyberSecureOnly) global.__cyberSecureOnly.push([NavP, 'serviceWorker']);
     }
     /* (fetch.js: a request of a controlled window, the controller's fetch event first; null: none, the network) */
@@ -548,11 +627,12 @@ if (KIND === 0) {
         if (!w || !w.agent || !w.agent.hasFetch() || w.state === 'redundant') return null;
         var rec = F.cacheRequest(req);
         if (rec.referrer === 'client') { try { rec.referrer = new global.URL(a.url()); } catch (e) { } }
+        if (typeof F.swPrepare === 'function') F.swPrepare(rec);
         return P.resolve().then(function () { return w.agent.fetch(rec, a.id, ''); });
     } });
     /* (frame_api.c: a frame's navigation to url, a service worker's to answer when one is active for it: true, and
      * __cyberSwNavDone(frameId, ...) once it has) */
-    Object.defineProperty(global, '__cyberSwNavigate', { configurable: true, value: function (url, fid) {
+    Object.defineProperty(global, '__cyberSwNavigate', { configurable: true, value: function (url, fid, ref, pol, method, body, ctype, origin) {
         if (!SH.sw || !Object.keys(SH.sw.regs).length) return false;
         var r = matchReg(String(url));
         if (!r || !r.active || r.uninstalling) return false;
@@ -561,10 +641,19 @@ if (KIND === 0) {
         var done = global.__cyberSwNavDone;
         if (typeof done !== 'function') return false;
         var rec;
-        try { rec = F.cacheRequest(new global.Request(String(url))); } catch (e) { return false; }
+        try {
+            rec = F.cacheRequest(method === 'POST' ? new global.Request(String(url), { method: 'POST', body: body, headers: ctype ? { 'Content-Type': ctype } : {} })
+                                                   : new global.Request(String(url)));
+        } catch (e) { return false; }
         rec.mode = 'navigate'; rec.destination = 'iframe'; rec.credentials = 'include'; rec.redirect = 'manual';
-        if (rec.referrer === 'client') { try { rec.referrer = new global.URL(String(global.document.URL)); } catch (e) { } }
-        P.resolve().then(function () { return w.agent.fetch(rec, '', 'c' + uid()); }).then(function (res) {
+        if (method === 'POST' && origin) rec.origin = origin;
+        if (typeof ref === 'string') {
+            try { rec.referrer = ref ? new global.URL(ref) : 'no-referrer'; } catch (e) { rec.referrer = 'no-referrer'; }
+            rec.referrerPolicy = pol || 'strict-origin-when-cross-origin';
+        } else if (rec.referrer === 'client') { try { rec.referrer = new global.URL(String(global.document.URL)); } catch (e) { } }
+        if (typeof F.swPrepare === 'function') F.swPrepare(rec);
+        var npv = r.np && r.np.enabled ? r.np.headerValue : null;
+        P.resolve().then(function () { return w.agent.fetch(rec, '', 'c' + uid(), npv); }).then(function (res) {
             if (!res) { done(fid, 0); return; }
             if (res.error || !res.res) { done(fid, -1); return; }
             var x = res.res;
@@ -583,6 +672,61 @@ if (KIND === 0) {
     };
 }
 
+/* (ServiceWorkerRegistration.showNotification and getNotifications: the notifications a registration shows, kept by
+ * its scope; the permission needed, the options checked as Notification's constructor checks them) */
+(function () {
+    var RP = global.ServiceWorkerRegistration && global.ServiceWorkerRegistration.prototype;
+    if (!RP || Object.getOwnPropertyDescriptor(RP, 'showNotification')) return;
+    var SHN = SH.notifications || (SH.notifications = {});
+    var op = function (n, len, f) {
+        Object.defineProperty(f, 'name', { value: n });
+        Object.defineProperty(f, 'length', { value: len });
+        Object.defineProperty(RP, n, { value: f, writable: true, enumerable: true, configurable: true });
+    };
+    op('showNotification', 1, function (title, options) {
+        if (!(this instanceof global.ServiceWorkerRegistration)) return Promise.reject(new TypeError('Illegal invocation'));
+        if (arguments.length < 1) return Promise.reject(new TypeError("Failed to execute 'showNotification' on 'ServiceWorkerRegistration': 1 argument required, but only 0 present."));
+        var N = global.Notification;
+        if (typeof N !== 'function') return Promise.reject(new TypeError('Notifications are not supported.'));
+        if (N.permission !== 'granted') return Promise.reject(new TypeError("Failed to execute 'showNotification' on 'ServiceWorkerRegistration': No notification permission has been granted for this origin."));
+        if (!this.active) return Promise.reject(new TypeError("Failed to execute 'showNotification' on 'ServiceWorkerRegistration': No active registration available on the ServiceWorkerRegistration."));
+        var o = options === undefined || options === null ? {} : options;
+        global.__cyberNotifInternal = true;
+        try { var probe = new N(String(title), o); probe.close(); } catch (e) { return Promise.reject(e); } finally { global.__cyberNotifInternal = false; }
+        var list = SHN[this.scope] || (SHN[this.scope] = []);
+        var tag = o.tag === undefined ? '' : String(o.tag);
+        if (tag) for (var i = list.length - 1; i >= 0; i--) if (list[i].tag === tag) list.splice(i, 1);
+        list.push({ title: String(title), options: o, tag: tag });
+        return Promise.resolve(undefined);
+    });
+    op('getNotifications', 0, function (filter) {
+        if (!(this instanceof global.ServiceWorkerRegistration)) return Promise.reject(new TypeError('Illegal invocation'));
+        var tag = filter && filter.tag !== undefined ? String(filter.tag) : '';
+        var N = global.Notification, list = SHN[this.scope] || [], scope = this.scope;
+        var out = list.filter(function (x) { return !tag || x.tag === tag; }).map(function (x) {
+            global.__cyberNotifInternal = true;
+            var n;
+            try { n = new N(x.title, x.options); } finally { global.__cyberNotifInternal = false; }
+            /* (closed: gone from the registration's list) */
+            var c = n.close;
+            Object.defineProperty(n, 'close', { configurable: true, value: function () { var l = SHN[scope] || []; var at = l.indexOf(x); if (at >= 0) l.splice(at, 1); return c.call(n); } });
+            return n;
+        });
+        return Promise.resolve(out);
+    });
+})();
+/* (ServiceWorkerRegistration.index: Content Index, the IDL bundle's, idl_apis3_impl.js) */
+(function () {
+    var RP = global.ServiceWorkerRegistration && global.ServiceWorkerRegistration.prototype;
+    if (!RP || Object.getOwnPropertyDescriptor(RP, 'index')) return;
+    var g = function () {
+        if (!(this instanceof global.ServiceWorkerRegistration)) throw new TypeError('Illegal invocation');
+        void global.ContentIndex;
+        return typeof global.__cyberContentIndex === 'function' ? global.__cyberContentIndex(this) : undefined;
+    };
+    Object.defineProperty(g, 'name', { value: 'get index' });
+    Object.defineProperty(RP, 'index', { get: g, enumerable: true, configurable: true });
+})();
 /* ================================================================ events */
 var EXT = new WeakMap();
 function ExtendableEvent(type, init) {
@@ -656,6 +800,8 @@ function FetchEvent(type, init) {
     return self;
 }
 iface('FetchEvent', FetchEvent, ExtendableEvent);
+/* (the service worker's events: [Exposed=ServiceWorker], none on a window's or other worker's global) */
+if (KIND !== 3) ['ExtendableEvent', 'ExtendableMessageEvent', 'FetchEvent'].forEach(function (n) { try { delete global[n]; } catch (e) { } });
 getters(FetchEvent.prototype, {
     request: function () { return FE.get(this).request; }, clientId: function () { return FE.get(this).clientId; },
     resultingClientId: function () { return FE.get(this).resultingClientId; }, replacesClientId: function () { return FE.get(this).replacesClientId; },
@@ -753,11 +899,18 @@ if (KIND === 3) (function () {
     Object.defineProperty(global, '__cyberSwSetup', { configurable: true, value: function () {
         var GS = global.ServiceWorkerGlobalScope;
         var GSP = GS ? GS.prototype : Object.getPrototypeOf(global);
-        var regGet = function () { var w = workerRec(selfWorkerId); return w ? regObject(w.regId) : null; };
+        /* (while its script first runs, the worker being started: its registration is self.registration already) */
+        var selfId = function () {
+            if (selfWorkerId) return selfWorkerId;
+            var h = hub(), here = String(global.location.href);
+            for (var i = 0; i < h.starting.length; i++) { var c = workerRec(h.starting[i]); if (c && c.scriptURL === here) return c.id; }
+            return 0;
+        };
+        var regGet = function () { var w = workerRec(selfId()); return w ? regObject(w.regId) : null; };
         getters(GSP, {
             clients: function () { return clientsObj; },
             registration: function () { return regGet(); },
-            serviceWorker: function () { return swObject(selfWorkerId); },
+            serviceWorker: function () { return swObject(selfId()); },
             cookieStore: function () { return global.__cyberCookieStore || undefined; }
         });
         ['install', 'activate', 'fetch', 'message', 'messageerror'].forEach(function (t) { handlerAttr(GSP, t); });
@@ -801,9 +954,19 @@ if (KIND === 3) (function () {
                 dispatchExtendable(global, ev);
             },
             /* (a fetch event for a client's request: { res: a response record } its answer, { error } a network error, null the network's) */
-            fetch: function (rec, clientId, resultingId) {
+            fetch: function (rec, clientId, resultingId, preloadHeader) {
                 var req = F.makeRequest(rec);
-                var ev = new FetchEvent('fetch', { request: req, clientId: clientId, resultingClientId: resultingId, cancelable: true });
+                /* (navigation preload: the navigation's request to the network meanwhile, with its header) */
+                var pre;
+                if (typeof preloadHeader === 'string' && rec.mode === 'navigate') {
+                    var u0 = rec.urlList[rec.urlList.length - 1], rf = rec.referrer;
+                    var rfs = rf && typeof rf === 'object' && rf.href ? rf.href : '';
+                    try { if (rfs && new global.URL(rfs).origin !== global.location.origin) rfs = ''; } catch (e) { rfs = ''; }
+                    pre = global.fetch(String(u0 && u0.href || u0), { headers: { 'Service-Worker-Navigation-Preload': preloadHeader, 'Upgrade-Insecure-Requests': '1' }, credentials: 'include',
+                                                         redirect: 'manual', referrer: rfs, referrerPolicy: 'unsafe-url' });
+                    pre.catch(function () { });
+                }
+                var ev = new FetchEvent('fetch', { request: req, clientId: clientId, resultingClientId: resultingId, cancelable: true, preloadResponse: pre });
                 var d = FE.get(ev);
                 d.dispatching = true;
                 dispatchExtendable(global, ev);

@@ -296,6 +296,9 @@ const size_t js_shadow_root_proto_funcs_count = sizeof(js_shadow_root_proto_func
 static GCValue js_shadow_root_get_flag(JSContextHandle ctx, GCValue this_val, int magic) {
     ShadowRootDataHandle sr = JS_GetOpaqueHandle2(ctx, this_val, js_shadow_root_class_id);
     if (SAFE_IS_NULL(sr)) return JS_ThrowTypeError(ctx, "Invalid ShadowRoot");
+    /* (the fragment's: attachShadow's init, a declarative one's attributes, a clone's) */
+    NodeId fr = dom_node_of(this_val);
+    if (dom_valid(fr)) return JS_NewBool(ctx, (dom_flags(fr) & (magic ? DOMF_SHADOW_SERIALIZABLE : DOMF_SHADOW_CLONABLE)) != 0);
     return JS_NewBool(ctx, JS_ToBool(ctx, JS_GetPropertyStr(ctx, this_val, magic ? "__cyber_serializable" : "__cyber_clonable")));
 }
 
@@ -449,8 +452,10 @@ GCValue js_element_attach_shadow(JSContextHandle ctx, GCValue this_val, int argc
     for (int i = 0; i < 2; i++) {
         char key[32];
         snprintf(key, sizeof key, "__cyber_%s", flags[i]);
-        JS_DefinePropertyValueStr(ctx, shadow_root, key, JS_NewBool(ctx, JS_ToBool(ctx, JS_GetPropertyStr(ctx, argv[0], flags[i]))),
-                                  JS_PROP_CONFIGURABLE);
+        bool on = JS_ToBool(ctx, JS_GetPropertyStr(ctx, argv[0], flags[i]));
+        JS_DefinePropertyValueStr(ctx, shadow_root, key, JS_NewBool(ctx, on), JS_PROP_CONFIGURABLE);
+        NodeId fr = dom_node_of(shadow_root);
+        if (on && dom_valid(fr)) g_dom.flags[dom_slot(fr)] |= i ? DOMF_SHADOW_SERIALIZABLE : DOMF_SHADOW_CLONABLE;
     }
 
     // Polymer's _attachDom passes a pre-built fragment as `shadyUpgradeFragment`.

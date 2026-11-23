@@ -856,6 +856,19 @@ void dom_set_inner_html(JSContextHandle ctx, NodeId target, const char *html, si
     NodeId frag = dom_parse_html_fragment(html, len, owner);
     dom_parse_set_context(DOM_NULL);
     dom_adopt_template_contents(frag);
+    /* (its <img>s with a source: their image data updated, a load event even for an image in the cache, HTML
+     * "update the image data" as the parser creates them) */
+    {
+        extern void image_api_relevant(uint32_t img);
+        for (NodeId c = frag ? dom_first_child(frag) : DOM_NULL; c; ) {
+            if (dom_kind(c) == DOM_K_ELEMENT && dom_ns(c) == DOM_NS_HTML && dom_tag_name(c) && !strcmp(dom_tag_name(c), "img") &&
+                (dom_get_attr_str(c, "src") || dom_get_attr_str(c, "srcset")))
+                image_api_relevant(c);
+            if (dom_first_child(c)) { c = dom_first_child(c); continue; }
+            while (c && c != frag && !dom_next_sibling(c)) c = dom_parent(c);
+            c = c && c != frag ? dom_next_sibling(c) : DOM_NULL;
+        }
+    }
     NodeId start = dom_parse_fragment_source(frag);
     /* (the html element: a head and a body, as its context parses them) */
     if (dom_kind(target) == DOM_K_ELEMENT && dom_tag_name(target) && !strcmp(dom_tag_name(target), "html")) {

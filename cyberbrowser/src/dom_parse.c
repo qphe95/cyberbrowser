@@ -1458,6 +1458,8 @@ static void declarative_shadow(Builder *b, uint32_t t) {
     g_dom.flags[f] &= (uint16_t)~DOMF_TEMPLATE_CONTENT;
     dom_attach_shadow(dom_id_of(host), frag);
     if (closed) g_dom.flags[f] |= DOMF_SHADOW_CLOSED;
+    if (dom_get_attr_str(dom_id_of(t), "shadowrootclonable")) g_dom.flags[f] |= DOMF_SHADOW_CLONABLE;
+    if (dom_get_attr_str(dom_id_of(t), "shadowrootserializable")) g_dom.flags[f] |= DOMF_SHADOW_SERIALIZABLE;
     dom_detach(dom_id_of(t), false);
 }
 
@@ -2341,8 +2343,9 @@ static bool build_tokens(Builder *b, TokChunk *c, size_t *pi, size_t *detour) {
                     if (r->text.len) build_text(b, r, s, true);
                 }
             }
-            /* A streamed script runs before the parser goes on. */
-            if (b->streaming && t->tag == g_raw_atoms[0]) {
+            /* A streamed script runs before the parser goes on (an HTML one here, its text already in; a foreign
+             * one, an svg <script>, at its end tag, HTML 13.2.6.5 "any other end tag" in foreign content). */
+            if (b->streaming && t->tag == g_raw_atoms[0] && (g_dom.ns[s] == DOM_NS_HTML || (f & DOMF_SELF_CLOSED))) {
                 b->stopped_script = s;
                 *pi = i + 1;
                 return true;
@@ -2369,7 +2372,11 @@ static bool build_tokens(Builder *b, TokChunk *c, size_t *pi, size_t *detour) {
         case TK_END:
             /* (foreign content: an end tag naming the current node, an svg <style> or <script> say, closes it) */
             if (top && b->html_rules && g_dom.ns[top] != DOM_NS_HTML && (g_dom.flags[top] & DOMF_RAW_TEXT) &&
-                css_atom_str(g_dom.tag[top]) && end_tag_is(b, t, css_atom_str(g_dom.tag[top]))) { pop_to(b, b->sp - 1); break; }
+                css_atom_str(g_dom.tag[top]) && end_tag_is(b, t, css_atom_str(g_dom.tag[top]))) {
+                pop_to(b, b->sp - 1);
+                if (b->streaming && g_dom.tag[top] == g_raw_atoms[0]) { b->stopped_script = top; *pi = i + 1; return true; }
+                break;
+            }
             /* (</p> or </br> in foreign content: out of it first) */
             if (top && b->html_rules && foreign_current(top) && (end_tag_is(b, t, "p") || end_tag_is(b, t, "br"))) {
                 while (b->sp && foreign_current(b->stack[b->sp - 1])) pop_to(b, b->sp - 1);
@@ -2575,6 +2582,11 @@ const char *dom_stream_source(DomStream *st, size_t *len) {
     return st ? st->buf : NULL;
 }
 
+/* (a text run's source with nothing that could be cut short: no markup, no character reference) */
+static bool text_plain(const char *p, size_t n) {
+    for (size_t i = 0; i < n; i++) if (p[i] == '<' || p[i] == '&' || p[i] == 13) return false;
+    return true;
+}
 NodeId dom_stream_pump(DomStream *st, bool final) {
     if (!st) return DOM_NULL;
     Builder *b = &st->b;
@@ -2621,8 +2633,9 @@ NodeId dom_stream_pump(DomStream *st, bool final) {
              * whole; at the end of what has arrived it may be cut short. */
             keep = 0;
             while (keep < c->n && (c->toks[keep].end < end ||
-                                   (end < st->len && c->toks[keep].kind != TK_TEXT &&
-                                    c->toks[keep].end == end && st->buf[end - 1] == '>')))
+                                   (end < st->len && c->toks[keep].end == end &&
+                                    /* (written text: its characters inserted now, HTML 8.4.3; what follows the insertion point a run of its own) */
+                                    (c->toks[keep].kind == TK_TEXT ? text_plain(st->buf + c->toks[keep].src, c->toks[keep].end - c->toks[keep].src) : st->buf[end - 1] == '>'))))
                 keep++;
         }
         size_t next = last ? c->end : keep ? c->toks[keep - 1].end : st->pos;

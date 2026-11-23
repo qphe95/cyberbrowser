@@ -944,6 +944,59 @@ static void player_try_next(JSContextHandle ctx, MediaPlayer *p) {
     player_select(ctx, p);
 }
 
+/* (an MP3, FLAC or Ogg file, sniffed by its bytes: its duration from its headers, for a silent stand-in the engine can
+ * play (no decoder of its own for these); 0 when it is none of them) */
+static double media_sniff_audio_duration(const uint8_t *d, size_t n) {
+    if (n >= 4 && !memcmp(d, "fLaC", 4) && n >= 4 + 4 + 18) {
+        const uint8_t *si = d + 8;     /* (STREAMINFO, the first metadata block) */
+        uint32_t rate = ((uint32_t)si[10] << 12) | ((uint32_t)si[11] << 4) | (si[12] >> 4);
+        uint64_t total = ((uint64_t)(si[13] & 0x0F) << 32) | ((uint64_t)si[14] << 24) | ((uint64_t)si[15] << 16) | ((uint64_t)si[16] << 8) | si[17];
+        return rate ? (double)total / rate : 0;
+    }
+    if (n >= 28 && !memcmp(d, "OggS", 4)) {
+        uint32_t rate = 0;
+        for (size_t i = 0; i + 16 < n && i < 512 && !rate; i++) {
+            if (!memcmp(d + i, "OpusHead", 8)) rate = 48000;
+            else if (d[i] == 1 && !memcmp(d + i + 1, "vorbis", 6) && i + 16 < n) rate = (uint32_t)d[i + 12] | ((uint32_t)d[i + 13] << 8) | ((uint32_t)d[i + 14] << 16) | ((uint32_t)d[i + 15] << 24);
+        }
+        uint64_t gran = 0;
+        for (size_t i = n >= 28 ? n - 28 : 0; ; i--) {
+            if (!memcmp(d + i, "OggS", 4)) { for (int k = 7; k >= 0; k--) gran = (gran << 8) | d[i + 6 + k]; break; }
+            if (i == 0) break;
+        }
+        return rate && gran ? (double)gran / rate : (rate ? 1.0 : 0);
+    }
+    size_t off = 0;
+    if (n >= 10 && !memcmp(d, "ID3", 3)) off = 10 + (((size_t)(d[6] & 0x7F) << 21) | ((size_t)(d[7] & 0x7F) << 14) | ((size_t)(d[8] & 0x7F) << 7) | (d[9] & 0x7F));
+    for (size_t i = off; i + 4 <= n && i < off + 4096; i++) {
+        if (d[i] != 0xFF || (d[i + 1] & 0xE0) != 0xE0) continue;
+        int ver = (d[i + 1] >> 3) & 3, layer = (d[i + 1] >> 1) & 3, bi = d[i + 2] >> 4, ri = (d[i + 2] >> 2) & 3;
+        if (layer != 1 || bi == 0 || bi == 15 || ri == 3 || ver == 1) continue;     /* (Layer III frames only) */
+        static const int br1[] = { 0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320 };
+        static const int br2[] = { 0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160 };
+        int kbps = ver == 3 ? br1[bi] : br2[bi];
+        return kbps ? (double)(n - i) * 8.0 / (kbps * 1000.0) : 0;
+    }
+    return 0;
+}
+/* (a WAV of silence that long, 8 kHz 16-bit mono; malloc'd) */
+static uint8_t *media_silent_wav(double seconds, size_t *out_n) {
+    if (!(seconds > 0)) seconds = 0.1;
+    if (seconds > 600) seconds = 600;
+    uint32_t frames = (uint32_t)(seconds * 8000.0 + 0.5), data = frames * 2;
+    uint8_t *w = calloc(1, 44 + (size_t)data);
+    if (!w) return NULL;
+    uint32_t v;
+    memcpy(w, "RIFF", 4); v = 36 + data; memcpy(w + 4, &v, 4); memcpy(w + 8, "WAVEfmt ", 8);
+    v = 16; memcpy(w + 16, &v, 4);
+    uint16_t h = 1; memcpy(w + 20, &h, 2); h = 1; memcpy(w + 22, &h, 2);
+    v = 8000; memcpy(w + 24, &v, 4); v = 16000; memcpy(w + 28, &v, 4);
+    h = 2; memcpy(w + 32, &h, 2); h = 16; memcpy(w + 34, &h, 2);
+    memcpy(w + 36, "data", 4); memcpy(w + 40, &data, 4);
+    *out_n = 44 + (size_t)data;
+    return w;
+}
+
 static void media_fetch_done(JSContextHandle ctx, void *user, const char *url, bool ok, int status,
                              PlatformHttpBuffer *resp, const char *err) {
     (void)url;
@@ -966,6 +1019,20 @@ static void media_fetch_done(JSContextHandle ctx, void *user, const char *url, b
             p->mb = NULL;
         }
     }
+    if (!p->mb && n >= 12 && !memcmp(d, "RIFF", 4) && !memcmp(d + 8, "WAVE", 4)) {
+        p->mb = media_buffer_create("audio/wav");
+        if (p->mb && !media_buffer_load_wav(p->mb, d, n)) { media_buffer_destroy(p->mb); p->mb = NULL; }
+    }
+    if (!p->mb && d) {
+        double dur = media_sniff_audio_duration(d, n);
+        size_t wn = 0;
+        uint8_t *w = dur > 0 ? media_silent_wav(dur, &wn) : NULL;
+        if (w) {
+            p->mb = media_buffer_create("audio/wav");
+            if (p->mb && !media_buffer_load_wav(p->mb, w, wn)) { media_buffer_destroy(p->mb); p->mb = NULL; }
+            free(w);
+        }
+    }
     if (!p->mb) { player_try_next(ctx, p); return; }
     p->complete = true;
     p->net = NET_IDLE;
@@ -981,6 +1048,13 @@ static void player_fetch(MediaPlayer *p) {
     p->net = NET_LOADING;
     p->fetch_ms = (unsigned long long)page_clock_now_ms();
     p->stalled = p->stalled_sent = false;
+    /* (its destination, audio or video: Fetch Metadata, Mixed Content's upgrade) */
+    {
+        extern void dom_note_request(JSContextHandle ctx, GCValue el, const char *url, const char *dest);
+        const char *ln_ = p->node ? dom_local_name(p->node) : NULL;
+        bool cors_ = p->node && dom_get_attr_str(p->node, "crossorigin");
+        if (SAFE_VALID(g_media_ctx) && p->url) dom_note_request(g_media_ctx, p->video, p->url, ln_ && !strcmp(ln_, "audio") ? (cors_ ? "audio:cors" : "audio") : (cors_ ? "video:cors" : "video"));
+    }
     if (!js_quickjs_net_get_background(p->url, media_fetch_done, (void *)p->load_id)) player_load_failed(p);
 }
 

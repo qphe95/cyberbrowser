@@ -36,6 +36,9 @@ bool media_type_supported(const char *mime)
     while (isspace((unsigned char)*mime)) mime++;
     bool webm = strncasecmp(mime, "video/webm", 10) == 0 || strncasecmp(mime, "audio/webm", 10) == 0;
     bool mp4 = strncasecmp(mime, "video/mp4", 9) == 0 || strncasecmp(mime, "audio/mp4", 9) == 0;
+    /* (WAVE: its header read, media_buffer_load_wav; PCM is all a type says) */
+    if (!strncasecmp(mime, "audio/wav", 9) || !strncasecmp(mime, "audio/x-wav", 11) || !strncasecmp(mime, "audio/wave", 10) ||
+        !strncasecmp(mime, "audio/vnd.wave", 14)) return true;
     if (!webm && !mp4) return false;
     const char *codecs = strstr(mime, "codecs=");
     if (!codecs) return true;
@@ -57,6 +60,7 @@ void media_buffer_destroy(MediaBuffer *mb) { free(mb); }
 bool media_buffer_append(MediaBuffer *mb, const uint8_t *d, size_t n, double o)
 { (void)mb; (void)d; (void)n; (void)o; return true; }
 bool media_buffer_load_whole(MediaBuffer *mb, const uint8_t *d, size_t n) { (void)mb; (void)d; (void)n; return false; }
+bool media_buffer_load_wav(MediaBuffer *mb, const uint8_t *d, size_t n) { (void)mb; (void)d; (void)n; return false; }
 void media_buffer_remove(MediaBuffer *mb, double s, double e) { (void)mb; (void)s; (void)e; }
 void media_buffer_reset_parser(MediaBuffer *mb) { (void)mb; }
 int media_buffer_ranges(MediaBuffer *mb, MediaRange *o, int m) { (void)mb; (void)o; (void)m; return 0; }
@@ -67,6 +71,13 @@ void media_buffer_video_size(const MediaBuffer *mb, int *w, int *h) { (void)mb; 
 bool media_buffer_frame_at(MediaBuffer *mb, double t, const uint8_t **p, int *w, int *h, uint64_t *id)
 { (void)mb; (void)t; (void)p; (void)w; (void)h; (void)id; return false; }
 void media_buffer_prefetch(MediaBuffer *mb, double t) { (void)mb; (void)t; }
+bool media_codec_supported(int video, const char *codec) { (void)video; (void)codec; return false; }
+MediaCodec *media_codec_open(int video, const char *codec, const uint8_t *extra, size_t extra_n, int rate, int channels)
+{ (void)video; (void)codec; (void)extra; (void)extra_n; (void)rate; (void)channels; return NULL; }
+int media_codec_decode(MediaCodec *c, const uint8_t *d, size_t n, int64_t pts, int64_t dur, MediaCodecFrame *out, int max)
+{ (void)c; (void)d; (void)n; (void)pts; (void)dur; (void)out; (void)max; return -1; }
+void media_codec_frame_free(MediaCodecFrame *f) { (void)f; }
+void media_codec_close(MediaCodec *c) { (void)c; }
 
 #else
 
@@ -666,6 +677,55 @@ int media_buffer_ranges(MediaBuffer *mb, MediaRange *out, int max)
 }
 
 bool media_buffer_has_init(const MediaBuffer *mb) { return mb && mb->init && mb->par; }
+
+/* (a RIFF WAVE file: its format and data chunks' sizes give the duration; the samples themselves are not played, there
+ * being no audio output, but the element's timeline runs over them as one sample) */
+static uint32_t le32(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
+bool media_buffer_load_wav(MediaBuffer *mb, const uint8_t *d, size_t n)
+{
+    if (!mb || !d || n < 12 || memcmp(d, "RIFF", 4) || memcmp(d + 8, "WAVE", 4)) return false;
+    uint32_t byte_rate = 0, data_len = 0, rate = 0;
+    int channels = 0;
+    bool have_data = false;
+    for (size_t p = 12; p + 8 <= n; ) {
+        uint32_t len = le32(d + p + 4);
+        if (!memcmp(d + p, "fmt ", 4) && p + 8 + 16 <= n) {
+            channels = d[p + 10] | d[p + 11] << 8;
+            rate = le32(d + p + 12);
+            byte_rate = le32(d + p + 16);
+        } else if (!memcmp(d + p, "data", 4)) {
+            data_len = len;
+            if (data_len > n - p - 8) data_len = (uint32_t)(n - p - 8);
+            have_data = true;
+            break;
+        }
+        p += 8 + (size_t)len + (len & 1);
+    }
+    if (!have_data || !byte_rate || !channels || !rate) return false;
+    free(mb->init);
+    mb->init = malloc(1);
+    mb->init_len = 0;
+    if (!mb->par) mb->par = avcodec_parameters_alloc();
+    if (!mb->par) return false;
+    mb->par->codec_type = AVMEDIA_TYPE_AUDIO;
+    mb->par->sample_rate = (int)rate;
+    mb->kind = MEDIA_KIND_AUDIO;
+    mb->duration = (double)data_len / (double)byte_rate;
+    if (mb->n == mb->cap) {
+        int cap = mb->cap ? mb->cap * 2 : 4;
+        Sample *ns = realloc(mb->s, (size_t)cap * sizeof(Sample));
+        if (!ns) return false;
+        mb->s = ns;
+        mb->cap = cap;
+    }
+    Sample *s = &mb->s[mb->n++];
+    memset(s, 0, sizeof *s);
+    s->pts = s->dts = 0.0;
+    s->dur = mb->duration;
+    s->key = true;
+    mb->ranges_dirty = true;
+    return true;
+}
 MediaKind media_buffer_kind(const MediaBuffer *mb) { return mb ? mb->kind : MEDIA_KIND_UNKNOWN; }
 double media_buffer_duration(const MediaBuffer *mb) { return mb ? mb->duration : 0.0; }
 void media_buffer_video_size(const MediaBuffer *mb, int *w, int *h)
@@ -981,6 +1041,171 @@ bool media_buffer_frame_at(MediaBuffer *mb, double t, const uint8_t **rgba, int 
     }
     pthread_mutex_unlock(&mb->mu);
     return k >= 0;
+}
+
+
+/* ---- WebCodecs' decoders (browser/webcodecs.js through platform_api.c's __cyberCodec*): one ffmpeg decoder each,
+ * chunks in, frames out (video I420, audio f32-planar), pts and durations passed through ---- */
+struct MediaCodec {
+    AVCodecContext *ctx;
+    AVPacket *pkt;
+    AVFrame *frm;
+    struct SwsContext *sws;
+    int video;
+};
+
+static enum AVCodecID codec_id_of(int video, const char *c) {
+    if (!c) return AV_CODEC_ID_NONE;
+    if (video) {
+        if (!strncmp(c, "avc1.", 5) || !strncmp(c, "avc3.", 5)) return AV_CODEC_ID_H264;
+        if (!strncmp(c, "vp09.", 5) || !strcmp(c, "vp9")) return AV_CODEC_ID_VP9;
+        return AV_CODEC_ID_NONE;
+    }
+    if (!strcmp(c, "mp4a.40.2") || !strcmp(c, "mp4a.40.02") || !strcmp(c, "mp4a.40.5") || !strcmp(c, "mp4a.40.05") ||
+        !strcmp(c, "mp4a.40.29") || !strcmp(c, "mp4a.67")) return AV_CODEC_ID_AAC;
+    if (!strcmp(c, "opus")) return AV_CODEC_ID_OPUS;
+    return AV_CODEC_ID_NONE;
+}
+
+bool media_codec_supported(int video, const char *codec) {
+    enum AVCodecID id = codec_id_of(video, codec);
+    return id != AV_CODEC_ID_NONE && avcodec_find_decoder(id) != NULL;
+}
+
+MediaCodec *media_codec_open(int video, const char *codec, const uint8_t *extra, size_t extra_n, int rate, int channels) {
+    enum AVCodecID id = codec_id_of(video, codec);
+    const AVCodec *dec = id != AV_CODEC_ID_NONE ? avcodec_find_decoder(id) : NULL;
+    if (!dec) return NULL;
+    MediaCodec *c = (MediaCodec *)calloc(1, sizeof *c);
+    if (!c) return NULL;
+    c->video = video;
+    c->ctx = avcodec_alloc_context3(dec);
+    c->pkt = av_packet_alloc();
+    c->frm = av_frame_alloc();
+    if (!c->ctx || !c->pkt || !c->frm) { media_codec_close(c); return NULL; }
+    if (extra && extra_n) {
+        c->ctx->extradata = (uint8_t *)av_mallocz(extra_n + AV_INPUT_BUFFER_PADDING_SIZE);
+        if (c->ctx->extradata) { memcpy(c->ctx->extradata, extra, extra_n); c->ctx->extradata_size = (int)extra_n; }
+    }
+    if (!video) {
+        c->ctx->sample_rate = rate > 0 ? rate : 48000;
+        av_channel_layout_default(&c->ctx->ch_layout, channels > 0 ? channels : 2);
+    }
+    /* (one frame in, one out: no reordering delay, no threads, errors reported, not concealed) */
+    c->ctx->thread_count = 1;
+    c->ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
+    c->ctx->err_recognition |= AV_EF_EXPLODE;
+    c->ctx->pkt_timebase = (AVRational){ 1, 1000000 };
+    if (avcodec_open2(c->ctx, dec, NULL) < 0) { media_codec_close(c); return NULL; }
+    return c;
+}
+
+void media_codec_close(MediaCodec *c) {
+    if (!c) return;
+    if (c->sws) sws_freeContext(c->sws);
+    av_frame_free(&c->frm);
+    av_packet_free(&c->pkt);
+    avcodec_free_context(&c->ctx);
+    free(c);
+}
+
+void media_codec_frame_free(MediaCodecFrame *f) {
+    if (!f) return;
+    free(f->data);
+    f->data = NULL;
+    f->size = 0;
+}
+
+static float codec_sample(const AVFrame *f, int ch, int i) {
+    int nc = f->ch_layout.nb_channels;
+    switch (f->format) {
+    case AV_SAMPLE_FMT_FLTP: return ((const float *)f->extended_data[ch])[i];
+    case AV_SAMPLE_FMT_FLT: return ((const float *)f->extended_data[0])[i * nc + ch];
+    case AV_SAMPLE_FMT_S16P: return ((const int16_t *)f->extended_data[ch])[i] / 32768.0f;
+    case AV_SAMPLE_FMT_S16: return ((const int16_t *)f->extended_data[0])[i * nc + ch] / 32768.0f;
+    case AV_SAMPLE_FMT_S32P: return (float)(((const int32_t *)f->extended_data[ch])[i] / 2147483648.0);
+    case AV_SAMPLE_FMT_S32: return (float)(((const int32_t *)f->extended_data[0])[i * nc + ch] / 2147483648.0);
+    case AV_SAMPLE_FMT_DBLP: return (float)((const double *)f->extended_data[ch])[i];
+    case AV_SAMPLE_FMT_DBL: return (float)((const double *)f->extended_data[0])[i * nc + ch];
+    case AV_SAMPLE_FMT_U8P: return (((const uint8_t *)f->extended_data[ch])[i] - 128) / 128.0f;
+    case AV_SAMPLE_FMT_U8: return (((const uint8_t *)f->extended_data[0])[i * nc + ch] - 128) / 128.0f;
+    default: return 0.0f;
+    }
+}
+
+/* (the decoder's frame as an output: false when it can't be made) */
+static bool codec_take(MediaCodec *c, MediaCodecFrame *o) {
+    AVFrame *f = c->frm;
+    memset(o, 0, sizeof *o);
+    o->video = c->video;
+    o->pts = f->pts;
+    o->duration = f->duration;
+    if (!c->video) {
+        int nc = f->ch_layout.nb_channels, n = f->nb_samples;
+        if (nc <= 0 || n <= 0) return false;
+        o->rate = f->sample_rate;
+        o->channels = nc;
+        o->frames = n;
+        o->size = (size_t)nc * (size_t)n * sizeof(float);
+        float *d = (float *)malloc(o->size);
+        if (!d) return false;
+        for (int ch = 0; ch < nc; ch++)
+            for (int i = 0; i < n; i++) d[(size_t)ch * n + i] = codec_sample(f, ch, i);
+        o->data = (uint8_t *)d;
+        return true;
+    }
+    int w = f->width, h = f->height;
+    if (w <= 0 || h <= 0) return false;
+    int cw = (w + 1) / 2, ch = (h + 1) / 2;
+    o->width = w;
+    o->height = h;
+    o->size = (size_t)w * h + 2 * (size_t)cw * ch;
+    uint8_t *d = (uint8_t *)malloc(o->size);
+    if (!d) return false;
+    uint8_t *planes[3] = { d, d + (size_t)w * h, d + (size_t)w * h + (size_t)cw * ch };
+    int strides[3] = { w, cw, cw };
+    if (f->format == AV_PIX_FMT_YUV420P || f->format == AV_PIX_FMT_YUVJ420P) {
+        for (int p = 0; p < 3; p++) {
+            int pw = p ? cw : w, ph = p ? ch : h;
+            for (int y = 0; y < ph; y++) memcpy(planes[p] + (size_t)y * pw, f->data[p] + (size_t)y * f->linesize[p], (size_t)pw);
+        }
+    } else {
+        c->sws = sws_getCachedContext(c->sws, w, h, (enum AVPixelFormat)f->format, w, h, AV_PIX_FMT_YUV420P, SWS_BILINEAR, NULL, NULL, NULL);
+        if (!c->sws) { free(d); return false; }
+        sws_scale(c->sws, (const uint8_t *const *)f->data, f->linesize, 0, h, planes, strides);
+    }
+    o->data = d;
+    return true;
+}
+
+int media_codec_decode(MediaCodec *c, const uint8_t *d, size_t n, int64_t pts, int64_t dur, MediaCodecFrame *out, int max) {
+    if (!c) return -1;
+    int r;
+    if (d) {
+        av_packet_unref(c->pkt);
+        if (av_new_packet(c->pkt, (int)n) < 0) return -1;
+        memcpy(c->pkt->data, d, n);
+        c->pkt->pts = pts;
+        c->pkt->dts = AV_NOPTS_VALUE;
+        c->pkt->duration = dur;
+        r = avcodec_send_packet(c->ctx, c->pkt);
+        av_packet_unref(c->pkt);
+    } else {
+        r = avcodec_send_packet(c->ctx, NULL);   /* (flush: drain what it holds) */
+    }
+    if (r < 0 && r != AVERROR(EAGAIN) && r != AVERROR_EOF) return -1;
+    int k = 0;
+    for (;;) {
+        r = avcodec_receive_frame(c->ctx, c->frm);
+        if (r == AVERROR(EAGAIN) || r == AVERROR_EOF) break;
+        if (r < 0) { for (int i = 0; i < k; i++) media_codec_frame_free(&out[i]); return -1; }
+        bool bad = (c->frm->decode_error_flags != 0) || (c->frm->flags & AV_FRAME_FLAG_CORRUPT);
+        if (!bad && k < max && codec_take(c, &out[k])) k++;
+        av_frame_unref(c->frm);
+        if (bad) { for (int i = 0; i < k; i++) media_codec_frame_free(&out[i]); return -1; }
+    }
+    if (!d) avcodec_flush_buffers(c->ctx);      /* (drained: ready for a key frame again) */
+    return k;
 }
 
 #endif /* CYBER_HAVE_FFMPEG */

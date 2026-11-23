@@ -668,7 +668,127 @@ methods(AudioData.prototype, {
 tag(AudioData, 'AudioData');
 expose('AudioData', AudioData);
 
-/* ================================================================ codecs: none supported */
+/* ================================================================ codecs: PCM audio decoders (pcm-u8/s16/s24/s32/f32,
+ * ulaw, alaw, WebCodecs PCM registration); the rest not supported */
+function ulawToS16(u) {
+    u = ~u & 0xff;
+    var sign = u & 0x80, exp = (u >> 4) & 7, man = u & 0x0f;
+    var v = ((man << 3) + 0x84) << exp;
+    v -= 0x84;
+    return sign ? -v : v;
+}
+function alawToS16(a) {
+    a ^= 0x55;
+    var sign = a & 0x80, exp = (a >> 4) & 7, man = a & 0x0f, v;
+    if (exp === 0) v = (man << 4) + 8;
+    else v = ((man << 4) + 0x108) << (exp - 1);
+    return sign ? v : -v;
+}
+var PCM_DEC = {
+    'pcm-u8': { bps: 1, out: 'u8', read: function (dv, i) { return dv.getUint8(i); }, write: function (dv, i, v) { dv.setUint8(i, v); }, ob: 1 },
+    'pcm-s16': { bps: 2, out: 's16', read: function (dv, i) { return dv.getInt16(i, true); }, write: function (dv, i, v) { dv.setInt16(i, v, true); }, ob: 2 },
+    'pcm-s24': { bps: 3, out: 's32', read: function (dv, i) { var v = dv.getUint8(i) | (dv.getUint8(i + 1) << 8) | (dv.getUint8(i + 2) << 16); return (v << 8); }, write: function (dv, i, v) { dv.setInt32(i, v, true); }, ob: 4 },
+    'pcm-s32': { bps: 4, out: 's32', read: function (dv, i) { return dv.getInt32(i, true); }, write: function (dv, i, v) { dv.setInt32(i, v, true); }, ob: 4 },
+    'pcm-f32': { bps: 4, out: 'f32', read: function (dv, i) { return dv.getFloat32(i, true); }, write: function (dv, i, v) { dv.setFloat32(i, v, true); }, ob: 4 },
+    'ulaw': { bps: 1, out: 's16', read: function (dv, i) { return ulawToS16(dv.getUint8(i)); }, write: function (dv, i, v) { dv.setInt16(i, v, true); }, ob: 2 },
+    'alaw': { bps: 1, out: 's16', read: function (dv, i) { return alawToS16(dv.getUint8(i)); }, write: function (dv, i, v) { dv.setInt16(i, v, true); }, ob: 2 }
+};
+/* (the engine's decoders, platform_api.c over ffmpeg: H.264 and VP9 video, AAC and Opus audio) */
+/* (a video codec string as WebCodecs' registrations define it: avc1/avc3.PPCCLL of a known profile and level;
+ * vp09.PP.LL.DD[.CC...] with the profile's bit depths and chroma subsampling) */
+var AVC_PROFILES = [0x42, 0x4d, 0x58, 0x64, 0x6e, 0x7a, 0xf4];
+var AVC_LEVELS = [10, 11, 12, 13, 20, 21, 22, 30, 31, 32, 40, 41, 42, 50, 51, 52, 60, 61, 62];
+var VP9_LEVELS = [10, 11, 20, 21, 30, 31, 40, 41, 50, 51, 52, 60, 61, 62];
+function videoCodecValid(c) {
+    var m = /^avc[13]\.([0-9A-Fa-f]{2})([0-9A-Fa-f]{2})([0-9A-Fa-f]{2})$/.exec(c);
+    if (m) return AVC_PROFILES.indexOf(parseInt(m[1], 16)) >= 0 && AVC_LEVELS.indexOf(parseInt(m[3], 16)) >= 0;
+    m = /^vp09\.(\d\d)\.(\d\d)\.(\d\d)(?:\.(\d\d)(?:\.(\d\d)){0,4})?$/.exec(c);
+    if (!m) return false;
+    var prof = +m[1], lvl = +m[2], depth = +m[3], cs = m[4] === undefined ? 1 : +m[4];
+    if (prof > 3 || VP9_LEVELS.indexOf(lvl) < 0 || [8, 10, 12].indexOf(depth) < 0 || cs > 3) return false;
+    if (prof <= 1 && depth !== 8) return false;
+    if (prof >= 2 && depth === 8) return false;
+    var c420 = cs <= 1;
+    if ((prof === 0 || prof === 2) && !c420) return false;
+    if ((prof === 1 || prof === 3) && c420) return false;
+    return true;
+}
+function nativeSupported(name, config) {
+    if (!config || typeof global.__cyberCodecSupported !== 'function') return false;
+    if (name === 'VideoDecoder') return videoCodecValid(String(config.codec)) && global.__cyberCodecSupported(1, String(config.codec));
+    if (name === 'AudioDecoder') return !PCM_DEC[config.codec] && global.__cyberCodecSupported(0, String(config.codec));
+    return false;
+}
+function nativeCodec(name, config) {
+    var video = name === 'VideoDecoder' ? 1 : 0, desc = null;
+    if (config.description !== undefined) { var dv = viewOf(config.description, 'description'); desc = dv.slice().buffer; }
+    var id = global.__cyberCodecOpen(video, String(config.codec), desc, video ? 0 : config.sampleRate, video ? 0 : config.numberOfChannels);
+    if (id < 0) return null;
+    /* (each chunk's timestamp and duration, in decode order: an output's duration the one its chunk had) */
+    var pending = [];
+    var aw = config.displayAspectWidth, ah = config.displayAspectHeight;
+    var make = function (o) {
+        var dur = null;
+        for (var i = 0; i < pending.length; i++) if (pending[i].ts === o.pts) { dur = pending[i].dur; pending.splice(0, i + 1); break; }
+        if (video) {
+            var init = { format: 'I420', codedWidth: o.width, codedHeight: o.height, timestamp: o.pts };
+            if (dur !== null) init.duration = dur;
+            if (aw && ah) { init.displayHeight = o.height; init.displayWidth = Math.max(1, Math.round(o.height * aw / ah)); }
+            if (config.colorSpace && typeof config.colorSpace === 'object') init.colorSpace = config.colorSpace;
+            return new global.VideoFrame(o.data, init);
+        }
+        return new global.AudioData({ format: 'f32-planar', sampleRate: o.rate, numberOfFrames: o.frames, numberOfChannels: o.channels, timestamp: o.pts, data: o.data });
+    };
+    return {
+        decode: function (chunk) {
+            var n = chunk.byteLength;
+            if (!n) throw DE('EncodingError', 'The chunk is empty.');
+            var src = new Uint8Array(n);
+            chunk.copyTo(src);
+            pending.push({ ts: chunk.timestamp, dur: chunk.duration });
+            if (pending.length > 256) pending.shift();
+            var outs = global.__cyberCodecDecode(id, src.buffer, chunk.timestamp, chunk.duration === null ? 0 : chunk.duration);
+            if (!outs) throw DE('EncodingError', 'Decoding failed.');
+            return outs.map(make);
+        },
+        flush: function () {
+            var outs = global.__cyberCodecDecode(id, null, 0, 0);
+            if (!outs) throw DE('EncodingError', 'Decoding failed.');
+            var r = outs.map(make);
+            pending = [];
+            return r;
+        },
+        close: function () { if (id >= 0) { global.__cyberCodecClose(id); id = -1; } }
+    };
+}
+/* (a codec the configuration names, made: null when there is none for it) */
+function makeCodec(name, config) {
+    if (!config) return null;
+    if (nativeSupported(name, config)) return nativeCodec(name, config);
+    if (name !== 'AudioDecoder') return null;
+    var P = PCM_DEC[config.codec];
+    if (!P) return null;
+    var chans = config.numberOfChannels, rate = config.sampleRate;
+    return {
+        decode: function (chunk) {
+            var n = chunk.byteLength, src = new Uint8Array(n);
+            chunk.copyTo(src);
+            var frames = Math.floor(n / P.bps / chans);
+            if (!frames) return [];
+            var out = new Uint8Array(frames * chans * P.ob), sv = new DataView(src.buffer), dv = new DataView(out.buffer);
+            for (var k = 0; k < frames * chans; k++) P.write(dv, k * P.ob, P.read(sv, k * P.bps));
+            return [new global.AudioData({ format: P.out, sampleRate: rate, numberOfFrames: frames, numberOfChannels: chans, timestamp: chunk.timestamp, data: out })];
+        }
+    };
+}
+/* (a configuration as isConfigSupported reports it: only the members of its dictionary) */
+var CONFIG_KEYS = { AudioDecoder: ["codec", "sampleRate", "numberOfChannels", "description"],
+                    VideoDecoder: ["codec", "description", "codedWidth", "codedHeight", "displayAspectWidth", "displayAspectHeight", "colorSpace",
+                                   "hardwareAcceleration", "optimizeForLatency", "rotation", "flip"] };
+function codecSupported(name, config) {
+    if (nativeSupported(name, config)) return true;
+    return !!(name === 'AudioDecoder' && config && PCM_DEC[config.codec] && config.numberOfChannels > 0 && config.sampleRate > 0);
+}
 function codecClass(name, kind) {
     var ST = new WeakMap();
     var initName = kind === 'decoder' ? (name === 'VideoDecoder' ? 'VideoDecoderInit' : 'AudioDecoderInit') : (name === 'VideoEncoder' ? 'VideoEncoderInit' : 'AudioEncoderInit');
@@ -687,17 +807,19 @@ function codecClass(name, kind) {
     Object.defineProperty(C, 'name', { value: name });
     var queueName = kind === 'decoder' ? 'decodeQueueSize' : 'encodeQueueSize';
     var g = { state: function () { return st(this).state; } };
-    g[queueName] = function () { st(this); return 0; };
+    g[queueName] = function () { return st(this).size || 0; };
     getters(C.prototype, g);
     var ogd = { get: function () { return st(this).ondequeue; }, set: function (f) { st(this).ondequeue = typeof f === 'function' ? f : null; } };
     Object.defineProperty(ogd.get, 'name', { value: 'get ondequeue' });
     Object.defineProperty(ogd.set, 'name', { value: 'set ondequeue' });
     Object.defineProperty(C.prototype, 'ondequeue', { configurable: true, enumerable: true, get: ogd.get, set: ogd.set });
     /* (WebCodecs "close ... with exception": the error callback, then the pending flushes rejected with it) */
+    function dropCodec(s) { if (s.codec && typeof s.codec.close === 'function') { try { s.codec.close(); } catch (e) { } } s.codec = null; }
     function closeWith(o, err) {
         var s = st(o);
         if (s.state === 'closed') return;
         s.state = 'closed';
+        dropCodec(s);
         var pend = s.flushes || [];
         s.flushes = [];
         if (err && err.name !== 'AbortError') { try { s.error.call(null, err); } catch (e) { if (global.reportError) global.reportError(e); } }
@@ -711,37 +833,104 @@ function codecClass(name, kind) {
             validConfig(name, config, "Failed to execute 'configure' on '" + name + "'");
             s.state = 'configured';
             var self = this;
+            dropCodec(s);
+            s.codec = makeCodec(name, config);
+            s.keyNeeded = true;
+            s.queue = s.queue || [];
+            s.size = s.size || 0;
             /* (no codec here: the configuration's control message closes it, as a task's work) */
-            Promise.resolve().then(function () { closeWith(self, DE('NotSupportedError', 'Unsupported configuration.')); });
+            if (!s.codec) Promise.resolve().then(function () { closeWith(self, DE('NotSupportedError', 'Unsupported configuration.')); });
         },
         reset: function () {
             var s = st(this);
             if (s.state === 'closed') throw DE('InvalidStateError', "Failed to execute 'reset' on '" + name + "': Cannot call 'reset' on a closed codec.");
             s.state = 'unconfigured';
+            dropCodec(s);
+            if (s.size) { s.size = 0; }
+            s.queue = [];
+            s.gen = (s.gen || 0) + 1;
             rejectFlushes(s, DE('AbortError', 'The codec was reset.'));
         },
         close: function () {
             var s = st(this);
             if (s.state === 'closed') throw DE('InvalidStateError', "Failed to execute 'close' on '" + name + "': Cannot call 'close' on a closed codec.");
             s.state = 'closed';
+            dropCodec(s); s.queue = []; s.size = 0; s.gen = (s.gen || 0) + 1;
             rejectFlushes(s, DE('AbortError', 'The codec was closed.'));
         },
         flush: function () {
             var s;
             try { s = st(this); } catch (e) { return Promise.reject(e); }
             if (s.state !== 'configured') return Promise.reject(DE('InvalidStateError', "Failed to execute 'flush' on '" + name + "': Cannot call 'flush' on " + (s.state === 'closed' ? 'a closed' : 'an unconfigured') + ' codec.'));
+            if (s.codec) {
+                /* (after the work queued: every decode done, then the promise; the next must be a key chunk) */
+                s.keyNeeded = true;
+                var gen0 = s.gen || 0, self_ = this;
+                return new Promise(function (res, rej) {
+                    (s.flushes = s.flushes || []).push(rej);
+                    var step = function () {
+                        if ((s.gen || 0) !== gen0 || s.state !== 'configured') return;
+                        if (s.size > 0 || s.busy || s.dqPending) { global.setTimeout(step, 0); return; }
+                        if (s.codec && typeof s.codec.flush === 'function') {
+                            var fo;
+                            try { fo = s.codec.flush(); } catch (e) { closeWith(self_, DE('EncodingError', 'Decoding failed.')); return; }
+                            for (var q = 0; q < fo.length; q++) {
+                                if (s.state !== 'configured' || (s.gen || 0) !== gen0) return;
+                                try { s.output.call(null, fo[q]); } catch (e) { if (global.reportError) global.reportError(e); }
+                            }
+                            if (s.state !== 'configured' || (s.gen || 0) !== gen0) return;
+                        }
+                        var i = s.flushes.indexOf(rej);
+                        if (i >= 0) s.flushes.splice(i, 1);
+                        res(undefined);
+                    };
+                    global.setTimeout(step, 0);
+                });
+            }
             return new Promise(function (res, rej) { (s.flushes = s.flushes || []).push(rej); });
         }
     };
     m[kind === 'decoder' ? 'decode' : 'encode'] = function (x) {
         var s = st(this);
         if (s.state !== 'configured') throw DE('InvalidStateError', "Failed to execute '" + (kind === 'decoder' ? 'decode' : 'encode') + "' on '" + name + "': Cannot call it on " + (s.state === 'closed' ? 'a closed' : 'an unconfigured') + ' codec.');
+        if (!s.codec) return;
+        if (kind === 'decoder') {
+            if (s.keyNeeded && x && x.type !== 'key') throw DE('DataError', "Failed to execute 'decode' on '" + name + "': A key frame is required after configure() or flush().");
+            s.keyNeeded = false;
+        }
+        /* (a control message: run in a task, the queue size down then a dequeue event, the outputs) */
+        var self = this, gen = s.gen || 0;
+        s.size++;
+        global.setTimeout(function () {
+            if ((s.gen || 0) !== gen || s.state !== 'configured' || !s.codec) return;
+            s.size--;
+            if (!s.dqPending) {
+                s.dqPending = true;
+                global.setTimeout(function () {
+                    s.dqPending = false;
+                    if ((s.gen || 0) !== gen) return;
+                    var ev = new global.Event('dequeue');
+                    try { self.dispatchEvent(ev); } catch (e) { }
+                    if (typeof s.ondequeue === 'function') { try { s.ondequeue.call(self, ev); } catch (e) { if (global.reportError) global.reportError(e); } }
+                }, 0);
+            }
+            var outs;
+            s.busy = true;
+            try { outs = s.codec.decode(x); }
+            catch (e) { s.busy = false; closeWith(self, DE('EncodingError', 'Decoding failed.')); return; }
+            s.busy = false;
+            outs.forEach(function (o) { if (s.state === 'configured' && (s.gen || 0) === gen) { try { s.output.call(null, o); } catch (e) { if (global.reportError) global.reportError(e); } } });
+        }, 0);
     };
     methods(C.prototype, m);
     var isc = function isConfigSupported(config) {
         try { validConfig(name, config, "Failed to execute 'isConfigSupported' on '" + name + "'"); }
         catch (e) { return Promise.reject(e); }
-        return Promise.resolve({ supported: false, config: cloneConfig(config) });
+        var cc = cloneConfig(config);
+        if (CONFIG_KEYS[name]) Object.keys(cc).forEach(function (k) { if (CONFIG_KEYS[name].indexOf(k) < 0) delete cc[k]; });
+        /* (a VideoColorSpaceInit as parsed: its four members, null the ones not given) */
+        if (cc.colorSpace && typeof cc.colorSpace === 'object') { var cs0 = cc.colorSpace; cc.colorSpace = { primaries: cs0.primaries === undefined ? null : cs0.primaries, transfer: cs0.transfer === undefined ? null : cs0.transfer, matrix: cs0.matrix === undefined ? null : cs0.matrix, fullRange: cs0.fullRange === undefined ? null : cs0.fullRange }; }
+        return Promise.resolve({ supported: codecSupported(name, config), config: cc });
     };
     Object.defineProperty(C, 'isConfigSupported', { value: isc, writable: true, enumerable: true, configurable: true });
     tag(C, name);
