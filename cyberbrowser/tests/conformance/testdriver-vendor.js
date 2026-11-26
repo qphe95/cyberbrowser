@@ -10,6 +10,39 @@
     const pause = ms => new Promise(r => setTimeout(r, ms));
 
     /* (the accessibility tree's role and name, from the engine) */
+    /* FedCM dialogs (idl_apis3_impl.js keeps the open one in __cyberShared.fedcm.dialog) */
+    const fedcmOf = function (context) {
+        const w = context || window;
+        try { void w.IdentityCredential; } catch (e) { }
+        const sh = (w && w.__cyberShared) || window.__cyberShared;
+        return sh && sh.fedcm;
+    };
+    const fedcmDialog = function (context) {
+        const s = fedcmOf(context);
+        if (!s || !s.dialog) throw new Error('no such alert');
+        return s.dialog;
+    };
+    internal.get_fedcm_dialog_type = async function (context) { return fedcmDialog(context).type; };
+    internal.get_fedcm_dialog_title = async function (context) { const d = fedcmDialog(context); return { title: d.title || '', subtitle: d.subtitle }; };
+    internal.get_fedcm_account_list = async function (context) {
+        const d = fedcmDialog(context);
+        if (!d.accounts) throw new Error('no such alert');
+        return d.accounts.map(function (a) { return Object.assign({}, a); });
+    };
+    internal.select_fedcm_account = async function (index, context) {
+        const d = fedcmDialog(context);
+        if (d.type !== 'AccountChooser' || !d.accounts || !(index >= 0 && index < d.accounts.length)) throw new Error('invalid argument');
+        d.settle(true, index);
+    };
+    internal.cancel_fedcm_dialog = async function (context) { const d = fedcmDialog(context); d.settle(false, new DOMException('The user cancelled the request.', 'NetworkError')); };
+    internal.click_fedcm_dialog_button = async function (button, context) {
+        const d = fedcmDialog(context);
+        if (d.type === 'Error' && (button === 'ErrorGotIt' || button === 'ErrorMoreDetails')) { d.settle(true, button); return; }
+        if (d.type === 'ConfirmIdpLogin' && button === 'ConfirmIdpLoginContinue') { d.settle(true, button); return; }
+        throw new Error('invalid argument');
+    };
+    internal.set_fedcm_delay_enabled = async function (enabled, context) { const s = fedcmOf(context); if (s) s.delay = !!enabled; };
+    internal.reset_fedcm_cooldown = async function (context) { const s = fedcmOf(context); if (s) s.cooldown = 0; };
     internal.get_computed_role = async function (element) {
         const w = element.ownerDocument.defaultView || window;
         return w.__cyberAccessibility.role(element);
@@ -111,13 +144,34 @@
         if (typeof w.__cyberQueueReport !== 'function') throw new Error('generate_test_report() is not supported');
         w.__cyberQueueReport('test', { message: String(message) });
     };
+    /* (WebAuthn's virtual authenticators, idl_apis3_impl.js __cyberVirtualAuth: PublicKeyCredential touched first, its
+     * bundle lazy) */
+    const vaOf = function (context) {
+        const w = context || window;
+        void w.PublicKeyCredential;
+        if (!w.__cyberVirtualAuth) throw new Error('add_virtual_authenticator() is not implemented by testdriver-vendor.js');
+        return w.__cyberVirtualAuth;
+    };
+    internal.add_virtual_authenticator = async function (config, context) { return vaOf(context).add(config); };
+    internal.remove_virtual_authenticator = async function (id, context) { vaOf(context).remove(id); };
+    internal.add_credential = async function (id, credential, context) { await vaOf(context).addCredential(id, credential); };
+    internal.get_credentials = async function (id, context) { return vaOf(context).credentials(id); };
+    internal.remove_credential = async function (id, credentialId, context) { vaOf(context).removeCredential(id, credentialId); };
+    internal.remove_all_credentials = async function (id, context) { vaOf(context).removeAll(id); };
+    internal.set_user_verified = async function (id, uv, context) { vaOf(context).setUV(id, uv && typeof uv === 'object' ? uv.isUserVerified : uv); };
     /* (permissions: the state a query reports for the descriptor's name, platform_api.js __cyberPermissionSet) */
     /* (testdriver.js passes { descriptor, state } and the context; the bidi call, descriptor and state) */
     internal.set_permission = async function (a, b, c) {
         let descriptor = a, state = b, context = c;
         if (a && typeof a === 'object' && 'descriptor' in a) { descriptor = a.descriptor; state = a.state; context = b; }
         const w = context && typeof context === 'object' && context.window === context ? context : window;
-        if (typeof w.__cyberPermissionSet === 'function') w.__cyberPermissionSet(descriptor && descriptor.name, state);
+        /* (the camera's pan-tilt-zoom permission its own one, "camera-ptz": granting it grants the camera too) */
+        if (typeof w.__cyberPermissionSet === 'function') {
+            if (descriptor && descriptor.name === 'camera' && descriptor.panTiltZoom) {
+                w.__cyberPermissionSet('camera-ptz', state);
+                if (state === 'granted') w.__cyberPermissionSet('camera', state);
+            } else w.__cyberPermissionSet(descriptor && descriptor.name, state);
+        }
     };
     /* (Device Posture's emulation: idl_apis3_impl.js __cyberPosture, navigator.devicePosture made first) */
     internal.set_device_posture = async function (posture, context) {

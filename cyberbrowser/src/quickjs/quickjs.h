@@ -1611,6 +1611,9 @@ JSAtom JS_GetModuleName(JSContextHandle ctx, JSModuleDefHandle m);
 GCValue JS_GetModuleNamespace(JSContextHandle ctx, JSModuleDefHandle m);
 
 /* JS Job support */
+/* the continuation-preserved value: carried by the promise jobs made while it is set (JS_EnqueueJob) */
+void JS_SetContinuationValue(JSContextHandle ctx, GCValue v);
+GCValue JS_GetContinuationValue(JSContextHandle ctx);
 int JS_EnqueueJob(JSContextHandle ctx, JSJobFunc *job_func, int argc, GCValue *argv);
 
 JS_BOOL JS_IsJobPending(JSRuntimeHandle rt);
@@ -1654,6 +1657,7 @@ int JS_ResolveModule(JSContextHandle ctx, GCValue obj);
 
 /* only exported for os.Worker() */
 JSAtom JS_GetScriptOrModuleName(JSContextHandle ctx, int n_stack_levels);
+JSAtom JS_GetOutermostScriptName(JSContextHandle ctx);
 /* only exported for os.Worker() */
 GCValue JS_LoadModule(JSContextHandle ctx, const char *basename,
                       const char *filename);

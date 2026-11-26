@@ -986,6 +986,8 @@ static bool anim_progress_x(int r, double now, double *out, bool eased)
     } else {
         it = floor(t / dur);
         x = (t - it * dur) / dur;
+        /* (a hair before an iteration's end, a scroll timeline's inclusive end: its end) */
+        if (x > 1 - 1e-7) x = 1;
     }
     bool rev = A.dir[r] == D_REVERSE || (A.dir[r] == D_ALTERNATE && fmod(it, 2) == 1) ||
                (A.dir[r] == D_ALT_REVERSE && fmod(it, 2) == 0);

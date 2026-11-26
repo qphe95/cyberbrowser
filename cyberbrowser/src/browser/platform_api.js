@@ -72,7 +72,8 @@ if (win && !Object.getOwnPropertyDescriptor(global, '__cyberSpeculationRules')) 
      * Sec-Speculation-Tags their structured list, deduplicated and sorted, null first) */
     var specQueue = null;
     var tagOk = function (t) { return typeof t === 'string' && /^[\x20-\x7e]*$/.test(t); };
-    var sfString = function (t) { return '"' + t.replace(/[\\"]/g, function (c) { return '\\' + c; }) + '"'; };
+    /* (each tag between quotes as it is, its quotes and backslashes not escaped, as the WPT expectations have it) */
+    var sfString = function (t) { return '"' + t + '"'; };
     var flush = function () {
         var q = specQueue;
         specQueue = null;
@@ -88,6 +89,123 @@ if (win && !Object.getOwnPropertyDescriptor(global, '__cyberSpeculationRules')) 
             try { if (typeof global.__cyberPrefetch === 'function') global.__cyberPrefetch(u, ref && ref !== '-' ? '|' + pol + '|' + ref : '', hv); } catch (e) { }
         });
     };
+    /* (a URL prefetched once for the rules that only ask when the user is about to follow a link: document rules,
+     * and list rules of conservative or moderate eagerness) */
+    var specDone = Object.create(null), specLater = [], docRules = [], docTimer = 0;
+    var queueURL = function (url, pol, tag) {
+        if (!specQueue) { specQueue = {}; global.setTimeout(flush, 0); }
+        var e = specQueue[url] || (specQueue[url] = { pol: pol, tags: {} });
+        e.tags[tag === null ? '\u0000' : tag] = 1;
+    };
+    var queueOnce = function (url, pol, tag) { if (specDone[url]) return; specDone[url] = true; queueURL(url, pol, tag); };
+    var linkURL = function (l) {
+        var h = l.href;
+        if (typeof h !== 'string' || !h) return null;
+        var u;
+        try { u = new global.URL(h); } catch (e) { return null; }
+        if (u.protocol !== 'https:') return null;
+        var doc = l.ownerDocument || global.document, bare = u.href.replace(/#.*$/, '');
+        /* (a link to this document's own fragment: not a navigation to prefetch) */
+        if (u.hash && bare === String(doc.URL).replace(/#.*$/, '')) return null;
+        return bare;
+    };
+    /* (rendered: no ancestor in the flat tree with display none or content-visibility hidden, a shadow host's child slotted) */
+    var rendered = function (l) {
+        for (var n = l; n; ) {
+            if (n.nodeType === 1) {
+                var cs = null;
+                try { cs = global.getComputedStyle(n); } catch (e) { cs = null; }
+                if (cs && (cs.display === 'none' || (n !== l && cs.contentVisibility === 'hidden'))) return false;
+                var p = n.parentNode;
+                if (p && p.nodeType === 1 && p.shadowRoot && !n.assignedSlot) return false;
+                n = n.assignedSlot || p;
+            } else if (n.nodeType === 11) n = n.host || null;
+            else break;
+        }
+        return true;
+    };
+    var allLinks = function (root, out) {
+        var list = root.querySelectorAll('a[href], area[href]');
+        for (var i = 0; i < list.length; i++) out.push(list[i]);
+        var all = root.querySelectorAll('*');
+        for (var j = 0; j < all.length; j++) if (all[j].shadowRoot) allLinks(all[j].shadowRoot, out);
+        return out;
+    };
+    /* (a document rule's predicate: and/or/not, href_matches (URL patterns against the rule set's or the document's base
+     * URL), selector_matches; anything else makes the rule invalid) */
+    var compilePred = function (p, base, doc) {
+        if (p === undefined) return function () { return true; };
+        if (!p || typeof p !== 'object' || Array.isArray(p)) throw new TypeError('bad predicate');
+        var keys = Object.keys(p);
+        var only = function (allowed) { keys.forEach(function (k) { if (allowed.indexOf(k) < 0) throw new TypeError('bad predicate'); }); };
+        if ('and' in p || 'or' in p) {
+            var k = 'and' in p ? 'and' : 'or';
+            only([k]);
+            if (!Array.isArray(p[k])) throw new TypeError('bad predicate');
+            var fs = p[k].map(function (x) { return compilePred(x, base, doc); });
+            return k === 'and' ? function (l, u) { return fs.every(function (f) { return f(l, u); }); } : function (l, u) { return fs.some(function (f) { return f(l, u); }); };
+        }
+        if ('not' in p) { only(['not']); var nf = compilePred(p.not, base, doc); return function (l, u) { return !nf(l, u); }; }
+        if ('href_matches' in p) {
+            only(['href_matches', 'relative_to']);
+            var rel = p.relative_to === undefined ? 'ruleset' : p.relative_to;
+            if (rel !== 'ruleset' && rel !== 'document') throw new TypeError('bad predicate');
+            var srcs = Array.isArray(p.href_matches) ? p.href_matches : [p.href_matches];
+            if (typeof global.URLPattern !== 'function') throw new TypeError('no URLPattern');
+            var make = function (b) {
+                return srcs.map(function (s) {
+                    if (typeof s === 'string') return new global.URLPattern(s, b);
+                    if (s && typeof s === 'object') { var o = Object.assign({}, s); if (o.baseURL === undefined) o.baseURL = b; return new global.URLPattern(o); }
+                    throw new TypeError('bad pattern');
+                });
+            };
+            var fixed = make(base), cacheB = null, cacheP = null;
+            return function (l, u) {
+                var pats = fixed;
+                if (rel === 'document') { var b = doc.baseURI; if (b !== cacheB) { cacheB = b; cacheP = make(b); } pats = cacheP; }
+                return pats.some(function (pt) { try { return pt.test(u); } catch (e) { return false; } });
+            };
+        }
+        if ('selector_matches' in p) {
+            only(['selector_matches']);
+            var sels = Array.isArray(p.selector_matches) ? p.selector_matches : [p.selector_matches];
+            sels.forEach(function (s) { if (typeof s !== 'string') throw new TypeError('bad selector'); doc.createDocumentFragment().querySelector(s); });
+            return function (l) { return sels.some(function (s) { try { return l.matches(s); } catch (e) { return false; } }); };
+        }
+        throw new TypeError('bad predicate');
+    };
+    var immediateOf = function (e) { return e === 'immediate' || e === 'eager'; };
+    var scanDoc = function () {
+        docRules = docRules.filter(function (r) { return r.script.isConnected; });
+        if (!docRules.length) { if (docTimer) { global.clearInterval(docTimer); docTimer = 0; } return; }
+        var links = allLinks(global.document, []);
+        links.forEach(function (l) {
+            var u = linkURL(l);
+            if (!u || specDone[u] || !rendered(l)) return;
+            docRules.forEach(function (r) { if (r.eager && r.test(l, u)) queueOnce(u, r.pol, r.tag); });
+        });
+    };
+    /* (the user about to follow a link: pointerdown, or a moderate rule's hover of 200 ms) */
+    var interact = function (ev, moderateOnly) {
+        var tg = ev.composedPath ? ev.composedPath()[0] : ev.target;
+        var l = tg && tg.nodeType === 1 && tg.closest ? tg.closest('a[href], area[href]') : null;
+        if (!l) return;
+        var u = linkURL(l);
+        if (!u || specDone[u]) return;
+        /* (one prefetch with the tags of every rule asking for it now) */
+        var hit = false;
+        specLater.forEach(function (x) { if (x.urls.indexOf(u) >= 0 && (!moderateOnly || x.moderate)) { queueURL(u, x.pol, x.tag); hit = true; } });
+        var vis = rendered(l);
+        docRules.forEach(function (r) { if (vis && !r.eager && (!moderateOnly || r.moderate) && r.script.isConnected && r.test(l, u)) { queueURL(u, r.pol, r.tag); hit = true; } });
+        if (hit) specDone[u] = true;
+    };
+    var hoverT = 0;
+    global.addEventListener('pointerdown', function (ev) { interact(ev, false); }, true);
+    global.addEventListener('pointerover', function (ev) {
+        if (!specLater.length && !docRules.length) return;
+        if (hoverT) global.clearTimeout(hoverT);
+        hoverT = global.setTimeout(function () { hoverT = 0; interact(ev, true); }, 200);
+    }, true);
     Object.defineProperty(global, '__cyberSpeculationRules', { configurable: true, value: function (script) {
         var rules;
         var fail = function () {
@@ -105,7 +223,30 @@ if (win && !Object.getOwnPropertyDescriptor(global, '__cyberSpeculationRules')) 
         list.forEach(function (r) {
             if (!r || typeof r !== 'object') return;
             var src = r.source !== undefined ? r.source : r.urls !== undefined ? 'list' : r.where !== undefined ? 'document' : '';
+            var eg = r.eagerness;
+            if (eg !== undefined && ['immediate', 'eager', 'moderate', 'conservative'].indexOf(eg) < 0) return;
+            if (src === 'document') {
+                if ('urls' in r || ('tag' in r && !tagOk(r.tag))) return;
+                var dp = '';
+                if (r.referrer_policy !== undefined) { if (POL.indexOf(String(r.referrer_policy)) < 0) return; dp = String(r.referrer_policy); }
+                var test;
+                try { test = compilePred(r.where, doc.baseURI, doc); } catch (e) { return; }
+                var e2 = eg === undefined ? 'conservative' : eg;
+                docRules.push({ script: script, test: test, pol: dp, tag: 'tag' in r ? r.tag : setTag, eager: immediateOf(e2), moderate: e2 === 'moderate' });
+                if (!docTimer) docTimer = global.setInterval(scanDoc, 100);
+                global.setTimeout(scanDoc, 0);
+                return;
+            }
             if (src !== 'list' || !Array.isArray(r.urls)) return;
+            if (eg !== undefined && !immediateOf(eg)) {
+                if ('tag' in r && !tagOk(r.tag)) return;
+                var lu = [];
+                r.urls.forEach(function (u) { try { var ab = new global.URL(String(u), doc.baseURI); if (ab.protocol === 'https:') lu.push(ab.href.replace(/#.*$/, '')); } catch (e) { } });
+                var lp = '';
+                if (r.referrer_policy !== undefined) { if (POL.indexOf(String(r.referrer_policy)) < 0) return; lp = String(r.referrer_policy); }
+                specLater.push({ urls: lu, pol: lp, tag: 'tag' in r ? r.tag : setTag, moderate: eg === 'moderate' });
+                return;
+            }
             if ('tag' in r && !tagOk(r.tag)) return;
             var tag = 'tag' in r ? r.tag : setTag;
             var pol = '';
@@ -142,6 +283,209 @@ if (win && global.HTMLMediaElement && !Object.getOwnPropertyDescriptor(global.HT
         Object.defineProperty(ds, 'name', { value: 'set disableRemotePlayback' });
         Object.defineProperty(MP, 'disableRemotePlayback', { get: dg, set: ds, enumerable: true, configurable: true });
     }
+})();
+/* Uint8Array base64 and hex (ECMAScript 2026: fromBase64, fromHex, toBase64, toHex, setFromBase64, setFromHex) */
+(function () {
+    var U8 = global.Uint8Array;
+    if (typeof U8 !== 'function' || typeof U8.fromHex === 'function') return;
+    var TA = Object.getPrototypeOf(U8.prototype);
+    var lenGet = Object.getOwnPropertyDescriptor(TA, 'length').get;
+    var tagGet = Object.getOwnPropertyDescriptor(TA, Symbol.toStringTag).get;
+    var isU8 = function (o) { try { return tagGet.call(o) === 'Uint8Array'; } catch (e) { return false; } };
+    var u8 = function (o, what) {
+        if (!isU8(o)) throw new TypeError('Uint8Array.prototype.' + what + ' called on an object that is not a Uint8Array');
+        var n = lenGet.call(o);
+        if (o.buffer && o.buffer.detached) throw new TypeError('Uint8Array.prototype.' + what + ': the buffer is detached');
+        return n;
+    };
+    var def = function (o, n, len, f) {
+        Object.defineProperty(f, 'name', { value: n });
+        Object.defineProperty(f, 'length', { value: len });
+        Object.defineProperty(o, n, { value: f, writable: true, enumerable: false, configurable: true });
+    };
+    var HEX = '0123456789abcdef';
+    var A_STD = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+    var A_URL = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+    var getOpts = function (o) {
+        if (o === undefined) return {};
+        if (o === null || (typeof o !== 'object' && typeof o !== 'function')) throw new TypeError('The options must be an object');
+        return o;
+    };
+    var alphabetOf = function (o) {
+        var a = o.alphabet;
+        if (a === undefined) return 'base64';
+        if (a !== 'base64' && a !== 'base64url') throw new TypeError('The alphabet must be "base64" or "base64url"');
+        return a;
+    };
+    var lchOf = function (o) {
+        var l = o.lastChunkHandling;
+        if (l === undefined) return 'loose';
+        if (l !== 'loose' && l !== 'strict' && l !== 'stop-before-partial') throw new TypeError('Invalid lastChunkHandling');
+        return l;
+    };
+    var hexVal = function (c) {
+        if (c >= 48 && c <= 57) return c - 48;
+        if (c >= 65 && c <= 70) return c - 55;
+        if (c >= 97 && c <= 102) return c - 87;
+        return -1;
+    };
+    /* (the spec's FromHex: bytes read and characters consumed, or a SyntaxError) */
+    var fromHex = function (s, max) {
+        var n = s.length, out = [], read = 0;
+        if (n % 2) throw new SyntaxError('The hex string has an odd length');
+        while (read < n && out.length < max) {
+            var h = hexVal(s.charCodeAt(read)), l = hexVal(s.charCodeAt(read + 1));
+            if (h < 0 || l < 0) throw new SyntaxError('The string is not hex');
+            out.push(h * 16 + l);
+            read += 2;
+        }
+        return { bytes: out, read: read };
+    };
+    var isWS = function (c) { return c === 0x09 || c === 0x0a || c === 0x0c || c === 0x0d || c === 0x20; };
+    /* (the spec's FromBase64) */
+    var fromBase64 = function (s, alphabet, lch, max) {
+        var A = alphabet === 'base64url' ? A_URL : A_STD, out = [], read = 0, chunk = [], chunkStart = 0, i = 0, n = s.length;
+        if (max === 0) return { bytes: out, read: 0 };
+        var decodeChunk = function (ch, strict) {
+            var v = 0;
+            for (var k = 0; k < 4; k++) v = v * 64 + (k < ch.length ? ch[k] : 0);
+            var b = [(v >> 16) & 255, (v >> 8) & 255, v & 255];
+            if (ch.length === 2) { if (strict && b[1]) throw new SyntaxError('Extra bits in the last chunk'); return [b[0]]; }
+            if (ch.length === 3) { if (strict && b[2]) throw new SyntaxError('Extra bits in the last chunk'); return [b[0], b[1]]; }
+            return b;
+        };
+        while (true) {
+            while (i < n && isWS(s.charCodeAt(i))) i++;
+            if (i === n) {
+                if (chunk.length) {
+                    if (lch === 'stop-before-partial') return { bytes: out, read: read };
+                    if (lch === 'strict') throw new SyntaxError('Incomplete last chunk');
+                    if (chunk.length === 1) throw new SyntaxError('Incomplete last chunk');
+                    out = out.concat(decodeChunk(chunk, false));
+                }
+                return { bytes: out, read: n };
+            }
+            var c = s.charAt(i);
+            i++;
+            if (c === '=') {
+                if (chunk.length < 2) throw new SyntaxError('Unexpected padding');
+                while (i < n && isWS(s.charCodeAt(i))) i++;
+                if (chunk.length === 2) {
+                    if (i === n) {
+                        if (lch === 'stop-before-partial') return { bytes: out, read: read };
+                        throw new SyntaxError('Incomplete padding');
+                    }
+                    if (s.charAt(i) !== '=') throw new SyntaxError('Incomplete padding');
+                    i++;
+                    while (i < n && isWS(s.charCodeAt(i))) i++;
+                }
+                if (i < n) throw new SyntaxError('Characters after padding');
+                out = out.concat(decodeChunk(chunk, lch === 'strict'));
+                return { bytes: out, read: n };
+            }
+            var v = A.indexOf(c);
+            if (v < 0 || c === '') throw new SyntaxError('The string is not base64');
+            var remaining = max - out.length;
+            if ((remaining === 1 && chunk.length === 2) || (remaining === 2 && chunk.length === 3)) return { bytes: out, read: read };
+            chunk.push(v);
+            if (chunk.length === 4) {
+                out = out.concat(decodeChunk(chunk, false));
+                chunk = [];
+                read = i;
+                if (out.length === max) return { bytes: out, read: read };
+            }
+        }
+    };
+    def(U8, 'fromHex', 1, function (string) {
+        if (typeof string !== 'string') throw new TypeError('Uint8Array.fromHex requires a string');
+        var r = fromHex(string, Infinity);
+        return new U8(r.bytes);
+    });
+    def(U8, 'fromBase64', 1, function (string, options) {
+        if (typeof string !== 'string') throw new TypeError('Uint8Array.fromBase64 requires a string');
+        var o = getOpts(options), a = alphabetOf(o), l = lchOf(o);
+        return new U8(fromBase64(string, a, l, Infinity).bytes);
+    });
+    def(U8.prototype, 'toHex', 0, function () {
+        var n = u8(this, 'toHex'), s = '';
+        for (var i = 0; i < n; i++) { var b = this[i]; s += HEX[b >> 4] + HEX[b & 15]; }
+        return s;
+    });
+    def(U8.prototype, 'toBase64', 0, function (options) {
+        var o = getOpts(options), a = alphabetOf(o), omit = !!o.omitPadding;
+        var n = u8(this, 'toBase64'), A = a === 'base64url' ? A_URL : A_STD, s = '';
+        if (this.buffer && this.buffer.detached) throw new TypeError('Uint8Array.prototype.toBase64: the buffer is detached');
+        for (var i = 0; i < n; i += 3) {
+            var b0 = this[i], b1 = i + 1 < n ? this[i + 1] : 0, b2 = i + 2 < n ? this[i + 2] : 0, v = (b0 << 16) | (b1 << 8) | b2;
+            s += A[(v >> 18) & 63] + A[(v >> 12) & 63];
+            s += i + 1 < n ? A[(v >> 6) & 63] : (omit ? '' : '=');
+            s += i + 2 < n ? A[v & 63] : (omit ? '' : '=');
+        }
+        return s;
+    });
+    def(U8.prototype, 'setFromHex', 1, function (string) {
+        var n = u8(this, 'setFromHex');
+        if (typeof string !== 'string') throw new TypeError('Uint8Array.prototype.setFromHex requires a string');
+        var r;
+        try { r = fromHex(string, n); }
+        catch (e) {
+            /* (the bytes before the bad character still written) */
+            var ok = 0;
+            while (ok + 1 < string.length && hexVal(string.charCodeAt(ok)) >= 0 && hexVal(string.charCodeAt(ok + 1)) >= 0 && ok / 2 < n) ok += 2;
+            for (var j = 0; j < ok / 2; j++) this[j] = hexVal(string.charCodeAt(2 * j)) * 16 + hexVal(string.charCodeAt(2 * j + 1));
+            throw e;
+        }
+        for (var i = 0; i < r.bytes.length; i++) this[i] = r.bytes[i];
+        return { read: r.read, written: r.bytes.length };
+    });
+    def(U8.prototype, 'setFromBase64', 1, function (string, options) {
+        var n = u8(this, 'setFromBase64');
+        if (typeof string !== 'string') throw new TypeError('Uint8Array.prototype.setFromBase64 requires a string');
+        var o = getOpts(options), a = alphabetOf(o), l = lchOf(o);
+        if (this.buffer && this.buffer.detached) throw new TypeError('Uint8Array.prototype.setFromBase64: the buffer is detached');
+        var r = fromBase64(string, a, l, n);
+        for (var i = 0; i < r.bytes.length; i++) this[i] = r.bytes[i];
+        return { read: r.read, written: r.bytes.length };
+    });
+})();
+/* FinalizationRegistry.prototype.cleanupSome (the weakrefs cleanupSome proposal): the registry's cells whose targets
+ * are gone may be cleaned up now; the engine finalizes them in its own jobs, so none are here to clean */
+(function () {
+    var FR = global.FinalizationRegistry;
+    if (typeof FR !== 'function' || !FR.prototype || typeof FR.prototype.cleanupSome === 'function') return;
+    var unreg = FR.prototype.unregister;
+    var cleanupSome = { cleanupSome: function (callback) {
+        /* (its brand: unregister throws for what is no registry, and finds nothing for a fresh token) */
+        try { unreg.call(this, {}); } catch (e) { throw new TypeError('FinalizationRegistry.prototype.cleanupSome: this is not a FinalizationRegistry'); }
+        if (callback !== undefined && typeof callback !== 'function') throw new TypeError('FinalizationRegistry.prototype.cleanupSome: the callback is not callable');
+        return undefined;
+    } }.cleanupSome;
+    Object.defineProperty(FR.prototype, 'cleanupSome', { value: cleanupSome, writable: true, enumerable: false, configurable: true });
+})();
+/* Error.prototype.stack as an accessor (the error-stack-accessor proposal, Web IDL's DOMException): the engine's errors
+ * keep their own stack; a DOMException's is taken the first time it is read; the setter makes an own data property,
+ * not on Error.prototype itself */
+(function () {
+    var EP = Error.prototype;
+    if (Object.getOwnPropertyDescriptor(EP, 'stack')) return;
+    var STK = new WeakMap();
+    var g = { 'get stack': function () {
+        if (this === null || (typeof this !== 'object' && typeof this !== 'function')) return undefined;
+        if (STK.has(this)) return STK.get(this);
+        var DE = global.DOMException;
+        if (typeof DE === 'function' && this instanceof DE) {
+            var s = String(new Error().stack || '');
+            STK.set(this, s);
+            return s;
+        }
+        return undefined;
+    } }['get stack'];
+    var s = { 'set stack': function (v) {
+        if (this === null || (typeof this !== 'object' && typeof this !== 'function')) throw new TypeError('Error.prototype.stack setter called on a non-object');
+        if (this === EP) return;
+        Object.defineProperty(this, 'stack', { value: v, writable: true, enumerable: true, configurable: true });
+    } }['set stack'];
+    Object.defineProperty(EP, 'stack', { get: g, set: s, enumerable: false, configurable: true });
 })();
 /* crossOriginIsolated (HTML 8.4.1; a worker's is its own) */
 if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
@@ -777,7 +1121,7 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
     /* (DOM parsing: as innerHTML and DOMParser here) */
     if (global.Document && !global.Document.parseHTMLUnsafe)
         Object.defineProperty(global.Document, 'parseHTMLUnsafe', { configurable: true, enumerable: true, writable: true,
-            value: function parseHTMLUnsafe(html) { return new global.DOMParser().parseFromString(String(html), 'text/html'); } });
+            value: function parseHTMLUnsafe(html) { return (global.__cyberParseDoc || function (s_, t_) { return new global.DOMParser().parseFromString(s_, t_); })(String(html), 'text/html'); } });
     /* (runScripts: the scripts put in run, in tree order, shadow trees too, each as if just inserted; one a script took out does not) */
     var runInsertedScripts = function (root) {
         var list = [];
@@ -817,7 +1161,7 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             var ct = (x.getResponseHeader('content-type') || 'application/xml').split(';')[0].trim();
             if (ct !== 'text/html' && ct !== 'application/xml' && ct !== 'text/xml' && ct !== 'application/xhtml+xml' && !/\+xml$/.test(ct))
                 ct = 'application/xml';
-            return new global.DOMParser().parseFromString(x.responseText, ct);
+            return (global.__cyberParseDoc || function (s_, t_) { return new global.DOMParser().parseFromString(s_, t_); })(x.responseText, ct);
         };
         Object.defineProperty(XHRP, 'response', { configurable: true, enumerable: true, get: function () {
             if (this.readyState !== 4) return this.responseType === '' || this.responseType === 'text' ? '' : null;
@@ -978,7 +1322,11 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
         var by = bytesOfBlob(this), n = by.length;
         var rel = function (v, dflt) {
             if (v === undefined) return dflt;
-            v = Math.trunc(Number(v)) || 0;
+            /* ([Clamp] long long: rounded to the nearest integer, ties to even) */
+            v = Number(v);
+            if (v !== v) v = 0;
+            else if (isFinite(v)) { var fl = Math.floor(v), fr = v - fl; v = fr > 0.5 || (fr === 0.5 && fl % 2 !== 0) ? fl + 1 : fl; }
+            v = v || 0;
             return v < 0 ? Math.max(n + v, 0) : Math.min(v, n);
         };
         var from = rel(start, 0), to = rel(end, n);
@@ -1032,9 +1380,96 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
                  'Float32Array', 'Float64Array', 'BigInt64Array', 'BigUint64Array', 'DataView'];
     /* (the MessagePorts a transfer moves: passed through as they are) */
     var curPorts = null;
+    /* (a worker message's transferred ports: the port itself, the realms of a worker sharing this thread, by id in __cyberShared) */
+    var curWPorts = null;
+    var wportReg = function () { var sh = global.__cyberShared || (global.__cyberWPortLocal || (global.__cyberWPortLocal = {})); return sh.wports || (sh.wports = { next: 1, map: {} }); };
     var curStreams = null, STREAM_TAG = /^\[object (ReadableStream|WritableStream|TransformStream)\]$/;
+    /* (MediaStreamTracks a worker message's transfer list moves, mediacapture-extensions: what they are, the source
+     * ended at once without an ended event) */
+    var curTracks = null, MST_TAG = '[object MediaStreamTrack]';
+    function trackSnap(t) {
+        var g = function (f) { try { return f(); } catch (e) { return undefined; } };
+        return { kind: t.kind, id: t.id, label: t.label, enabled: t.enabled, muted: t.muted, readyState: t.readyState,
+                 contentHint: g(function () { return t.contentHint; }) || '',
+                 settings: g(function () { return t.getSettings(); }) || {}, constraints: g(function () { return t.getConstraints(); }) || {},
+                 caps: g(function () { return t.getCapabilities(); }) || {} };
+    }
+    var DETACHED = typeof WeakSet === 'function' ? new WeakSet() : null;
+    function trackDetached(t) { return !!(DETACHED && DETACHED.has(t)); }
+    function detachTrack(t) {
+        if (DETACHED) DETACHED.add(t);
+        if (typeof global.__cyberMstDetach === 'function' && global.__cyberMstDetach(t) !== false) return;
+        var k = Object.getOwnPropertySymbols(t).filter(function (y) { return String(y) === 'Symbol(cyber.mst)'; })[0];
+        if (k) t[k].readyState = 'ended';
+    }
+    function workerTrackClass() {
+        if (typeof global.MediaStreamTrack === 'function') return global.MediaStreamTrack;
+        var K = Symbol('cyber.mst');
+        var ET = global.EventTarget;
+        var MST = function MediaStreamTrack() { throw new TypeError('Illegal constructor'); };
+        MST.prototype = Object.create(ET.prototype, { constructor: { value: MST, writable: true, configurable: true } });
+        Object.defineProperty(MST.prototype, Symbol.toStringTag, { value: 'MediaStreamTrack', configurable: true });
+        var st = function (o) { var s = o && o[K]; if (!s) throw new TypeError('Illegal invocation'); return s; };
+        var copy = function (x) { return JSON.parse(JSON.stringify(x)); };
+        var ro = function (k) { Object.defineProperty(MST.prototype, k, { configurable: true, enumerable: true, get: { [k]: function () { return st(this)[k]; } }[k] }); };
+        ['kind', 'id', 'label', 'muted', 'readyState'].forEach(ro);
+        Object.defineProperty(MST.prototype, 'enabled', { configurable: true, enumerable: true,
+            get: function () { return st(this).enabled; }, set: function (v) { st(this).enabled = !!v; } });
+        Object.defineProperty(MST.prototype, 'contentHint', { configurable: true, enumerable: true,
+            get: function () { return st(this).contentHint; },
+            set: function (v) { var s = st(this), h = String(v), ok = s.kind === 'audio' ? ['', 'speech', 'speech-recognition', 'music'] : ['', 'motion', 'detail', 'text']; if (ok.indexOf(h) >= 0) s.contentHint = h; } });
+        ['onended', 'onmute', 'onunmute'].forEach(function (h) {
+            Object.defineProperty(MST.prototype, h, { configurable: true, enumerable: true,
+                get: function () { return st(this)[h] || null; },
+                set: function (f) {
+                    var s = st(this), self = this;
+                    if (s[h + 'L']) self.removeEventListener(h.slice(2), s[h + 'L']);
+                    s[h] = typeof f === 'function' ? f : null;
+                    if (s[h]) { s[h + 'L'] = function (e) { return s[h].call(self, e); }; self.addEventListener(h.slice(2), s[h + 'L']); }
+                } });
+        });
+        var meth = function (k, f) { Object.defineProperty(MST.prototype, k, { configurable: true, enumerable: true, writable: true, value: f }); };
+        meth('getSettings', function () { return copy(st(this).settings); });
+        meth('getConstraints', function () { return copy(st(this).constraints); });
+        meth('getCapabilities', function () { return copy(st(this).caps); });
+        meth('stop', function () { st(this).readyState = 'ended'; });
+        meth('applyConstraints', function (c) { var s = st(this); s.constraints = c === undefined ? {} : copy(c); return Promise.resolve(); });
+        meth('clone', function () {
+            var s = copy(st(this));
+            s.id = (global.crypto && global.crypto.randomUUID) ? global.crypto.randomUUID() : String(Math.random()).slice(2);
+            return MST.__make(s);
+        });
+        Object.defineProperty(MST, '__make', { value: function (s) {
+            var t = new ET();
+            Object.setPrototypeOf(t, MST.prototype);
+            Object.defineProperty(t, K, { value: s });
+            return t;
+        } });
+        Object.defineProperty(global, 'MediaStreamTrack', { value: MST, writable: true, configurable: true });
+        return MST;
+    }
+    function trackIn(snap) {
+        if (typeof global.__cyberMstIn === 'function') { var t0 = global.__cyberMstIn(snap); if (t0) return t0; }
+        var C = workerTrackClass();
+        var s = { kind: snap.kind, id: snap.id, label: snap.label, enabled: snap.enabled, muted: snap.muted, readyState: snap.readyState,
+                  contentHint: snap.contentHint, settings: snap.settings, constraints: snap.constraints, caps: snap.caps };
+        return C.__make ? C.__make(s) : s;
+    }
     function wire(v, seen) {
         if (curPorts && v && typeof v === 'object') { var pi = curPorts.indexOf(v); if (pi >= 0) return { tp: pi }; }
+        if (curWPorts && v && typeof v === 'object' && curWPorts.indexOf(v) >= 0) {
+            var wr = wportReg(), wid = wr.next++;
+            wr.map[wid] = v;
+            /* (an RTCDataChannel on its way: its open event held for the receiving side) */
+            if (Object.prototype.toString.call(v) === '[object RTCDataChannel]') { try { v[Symbol.for('cyber.dcHold')] = true; } catch (e) { } }
+            return { wp: wid };
+        }
+        if (curTracks && v && typeof v === 'object' && curTracks.indexOf(v) >= 0 && Object.prototype.toString.call(v) === MST_TAG) {
+            if (seen.has(v)) return { r: seen.get(v) };
+            var tid = seen.size;
+            seen.set(v, tid);
+            return { mst: trackSnap(v), i: tid };
+        }
         /* (a stream in the transfer list: its transfer steps, a port for the other end; one not in it can't be cloned) */
         if (v && typeof v === 'object' && STREAM_TAG.test(Object.prototype.toString.call(v)) && global.__cyberStreams && global.__cyberStreams.transferOut) {
             if (seen.has(v)) return { r: seen.get(v) };
@@ -1143,6 +1578,14 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             if (!fw) throw cloneError(kind);
             return { i: id, fsh: fw };
         }
+        case 'RTCEncodedVideoFrame': case 'RTCEncodedAudioFrame': {
+            /* (an encoded frame: its state, its data cloned as any buffer is, shared ones once, idl_apis3_impl.js) */
+            var efw = typeof global.__cyberEncWire === 'function' ? global.__cyberEncWire(v) : null;
+            if (!efw) throw cloneError(kind);
+            var efd = efw.data;
+            delete efw.data;
+            return { i: id, encf: efw, encd: wire(efd, seen) };
+        }
         case 'File': case 'Blob': {
             var w = { i: id, bl: Array.from(bytesOfBlob(v)), t: v.type };
             if (kind === 'File') { w.nm = v.name; w.lm = v.lastModified; }
@@ -1163,7 +1606,28 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
     function unwire(w, made) {
         if (w === null || typeof w !== 'object') return w;
         if (w.tp !== undefined && curPorts) return curPorts[w.tp];
+        if (w.wp !== undefined) {
+            var wr2 = wportReg(), wpo = wr2.map[w.wp];
+            delete wr2.map[w.wp];
+            /* (a transferred RTCDataChannel here: the open event held for it, in a task) */
+            if (wpo && wpo[Symbol.for('cyber.dcHold')]) {
+                delete wpo[Symbol.for('cyber.dcHold')];
+                try { wpo[Symbol.for('cyber.dcRealm')] = global; } catch (e) { }
+                if (wpo[Symbol.for('cyber.dcOpenPending')]) {
+                    delete wpo[Symbol.for('cyber.dcOpenPending')];
+                    global.setTimeout(function () { if (wpo.readyState === 'open') wpo.dispatchEvent(new global.Event('open')); }, 0);
+                }
+            }
+            return wpo || null;
+        }
         if (w.xsr !== undefined) { var st = global.__cyberStreams.transferIn(w.xsr); made[w.i] = st; return st; }
+        if (w.mst !== undefined) { var tk = trackIn(w.mst); made[w.i] = tk; return tk; }
+        if (w.encf !== undefined) {
+            if (typeof global.__cyberEncUnwire !== 'function') throw new global.DOMException('An encoded frame could not be cloned here.', 'DataCloneError');
+            var efv = global.__cyberEncUnwire(w.encf, unwire(w.encd, made));
+            made[w.i] = efv;
+            return efv;
+        }
         if (w.u) return undefined;
         if (w.n !== undefined) return w.n === 'NaN' ? NaN : w.n === '-0' ? -0 : w.n === 'Infinity' ? Infinity : -Infinity;
         if (w.b !== undefined) return BigInt(w.b);
@@ -1231,6 +1695,43 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
         return v;
     }
     Object.defineProperty(global, '__cyberWire', { configurable: true, value: function (v) { return wire(v, new Map()); } });
+    /* (a worker message's transfer list, StructuredSerializeWithTransfer's checks: transferable objects, none twice, no
+     * detached buffer; after the message is made, the buffers detached) */
+    var TRANSFERABLE = /^\[object (ArrayBuffer|MessagePort|ImageBitmap|OffscreenCanvas|ReadableStream|WritableStream|TransformStream|VideoFrame|AudioData|RTCDataChannel|MediaSourceHandle|MediaStreamTrack)\]$/;
+    Object.defineProperty(global, '__cyberTransferList', { configurable: true, value: function (tl) {
+        var DCE = function (m) { return new global.DOMException("Failed to execute 'postMessage': " + m, 'DataCloneError'); };
+        var list;
+        if (tl === undefined || tl === null) list = [];
+        else if (typeof tl !== 'object') throw new TypeError("Failed to execute 'postMessage': The provided value cannot be converted to a sequence.");
+        else if (typeof tl[Symbol.iterator] === 'function') list = Array.from(tl);
+        else list = tl.transfer === undefined ? [] : Array.from(tl.transfer);
+        var seen = new Set();
+        list.forEach(function (t) {
+            if (t === null || (typeof t !== 'object' && typeof t !== 'function')) throw new TypeError("Failed to execute 'postMessage': Value at index of transfer is not an object.");
+            if (seen.has(t)) throw DCE('An object is listed more than once in the transfer list.');
+            seen.add(t);
+            var tag = Object.prototype.toString.call(t);
+            /* (an RTCDataChannel is transferable only in the task that gave it out: its [[IsTransferable]]) */
+            if (tag === '[object RTCDataChannel]' && t[Symbol.for('cyber.dcNoTransfer')]) throw DCE('An RTCDataChannel is not transferable any more.');
+            if (!TRANSFERABLE.test(tag)) throw DCE(tag.slice(8, -1) + ' is not transferable.');
+            if (t instanceof ArrayBuffer && (t.detached === true)) throw DCE('An ArrayBuffer is detached and could not be transferred.');
+            if (tag === MST_TAG && trackDetached(t)) throw DCE('A MediaStreamTrack is detached and could not be transferred.');
+        });
+        /* (its tracks: the message made next (__cyberWire) carries them, __cyberTransferDone ends them) */
+        var tks = list.filter(function (t) { return Object.prototype.toString.call(t) === MST_TAG; });
+        curTracks = tks.length ? tks : null;
+        var wps = list.filter(function (t) { var tg = Object.prototype.toString.call(t); return tg === '[object MessagePort]' || tg === '[object RTCDataChannel]'; });
+        curWPorts = wps.length ? wps : null;
+        return list;
+    } });
+    Object.defineProperty(global, '__cyberTransferDone', { configurable: true, value: function (list) {
+        curTracks = null;
+        curWPorts = null;
+        (list || []).forEach(function (t) {
+            if (t instanceof ArrayBuffer && !t.detached) { try { if (typeof t.transfer === 'function') t.transfer(); } catch (e) { } }
+            if (Object.prototype.toString.call(t) === MST_TAG) detachTrack(t);
+        });
+    } });
     Object.defineProperty(global, '__cyberUnwire', { configurable: true, value: function (w) { return unwire(w, []); } });
     Object.defineProperty(global, 'structuredClone', { configurable: true, enumerable: true, writable: true, value: function structuredClone(value) {
         if (arguments.length < 1) throw new TypeError("Failed to execute 'structuredClone': 1 argument required, but only 0 present.");
@@ -1249,17 +1750,24 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             seenT.add(t);
             var tag = Object.prototype.toString.call(t), isAB = tag === '[object ArrayBuffer]', isPort = tag === '[object MessagePort]';
             if (STREAM_TAG.test(tag)) return;
+            if (tag === MST_TAG) {
+                if (trackDetached(t)) throw new global.DOMException("Failed to execute 'structuredClone': A MediaStreamTrack is detached and could not be transferred.", 'DataCloneError');
+                return;
+            }
             if (!isAB && !isPort) throw new global.DOMException("Failed to execute 'structuredClone': Value at index is not a transferable type.", 'DataCloneError');
             if (isAB && t.detached === true) throw new global.DOMException("Failed to execute 'structuredClone': An ArrayBuffer is detached and could not be cloned.", 'DataCloneError');
             if (isPort && t.__cyberDetached) throw new global.DOMException("Failed to execute 'structuredClone': A MessagePort is detached and could not be transferred.", 'DataCloneError');
         });
         var ports = list.filter(function (t) { return Object.prototype.toString.call(t) === '[object MessagePort]'; });
-        var wasPorts = curPorts, wasStreams = curStreams;
+        var wasPorts = curPorts, wasStreams = curStreams, wasTracks = curTracks;
         curPorts = ports;
         curStreams = list.filter(function (t) { return STREAM_TAG.test(Object.prototype.toString.call(t)); });
+        var tks0 = list.filter(function (t) { return Object.prototype.toString.call(t) === MST_TAG; });
+        curTracks = tks0.length ? tks0 : null;
         var out;
-        try { out = unwire(wire(value, new Map()), []); } finally { curPorts = wasPorts; curStreams = wasStreams; }
+        try { out = unwire(wire(value, new Map()), []); } finally { curPorts = wasPorts; curStreams = wasStreams; curTracks = wasTracks; }
         list.forEach(function (t) { try { if (typeof t.transfer === 'function') t.transfer(); } catch (e) { } });
+        tks0.forEach(detachTrack);
         return out;
     } });
     /* (a blob: URL's script, for a Worker) */
@@ -2441,16 +2949,39 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
                 return b ? new global.DOMRect(b[0], b[1], b[2] - b[0], b[3] - b[1]) : new global.DOMRect(0, 0, 0, 0);
             });
             def('getCTM', function getCTM() { var m = ctmOf(this); return new global.DOMMatrix(m); });
-            def('getScreenCTM', function getScreenCTM() {
-                var m = ctmOf(this), svg = this.localName === 'svg' ? this : nearestSvg(this);
-                if (svg && svg.getBoundingClientRect) {
-                    var r = svg.getBoundingClientRect(), vb = String(svg.getAttribute('viewBox') || '').trim().split(/[\s,]+/).map(Number), base = [1, 0, 0, 1, r.left, r.top];
-                    if (vb.length === 4 && vb[2] > 0 && vb[3] > 0 && r.width && r.height) {
-                        var s = Math.min(r.width / vb[2], r.height / vb[3]);
-                        base = mul(base, [s, 0, 0, s, (r.width - vb[2] * s) / 2 - vb[0] * s, (r.height - vb[3] * s) / 2 - vb[1] * s]);
+            /* (an <svg>'s viewport to its user space: viewBox in a w by h viewport, xMidYMid meet) */
+            var vbMatrix = function (svg, w, h) {
+                var vb = String(svg.getAttribute('viewBox') || '').trim().split(/[\s,]+/).map(Number);
+                if (vb.length !== 4 || !(vb[2] > 0) || !(vb[3] > 0) || !w || !h) return [1, 0, 0, 1, 0, 0];
+                var s = Math.min(w / vb[2], h / vb[3]);
+                return [s, 0, 0, s, (w - vb[2] * s) / 2 - vb[0] * s, (h - vb[3] * s) / 2 - vb[1] * s];
+            };
+            /* (an <svg>'s user space to the viewport: the outermost one's content box through the CSS transforms of it and
+             * its ancestors (__cyberBoxMap), an inner one's x/y and size in its parent <svg>'s user space) */
+            var svgBase = function (svg) {
+                var outer = !(svg.parentNode && svg.parentNode.namespaceURI === 'http://www.w3.org/2000/svg');
+                if (outer) {
+                    var bm = svg.isConnected && typeof global.__cyberBoxMap === 'function' ? global.__cyberBoxMap(svg) : null;
+                    if (!bm) {
+                        var r = svg.getBoundingClientRect ? svg.getBoundingClientRect() : { left: 0, top: 0, width: 0, height: 0 };
+                        return mul([1, 0, 0, 1, r.left, r.top], vbMatrix(svg, r.width, r.height));
                     }
-                    m = mul(base, m);
+                    var cs = global.getComputedStyle(svg), px = function (k) { return parseFloat(cs[k]) || 0; };
+                    var cx = bm[6] + px('borderLeftWidth') + px('paddingLeft'), cy = bm[7] + px('borderTopWidth') + px('paddingTop');
+                    var cw = bm[8] - px('borderLeftWidth') - px('paddingLeft') - px('borderRightWidth') - px('paddingRight');
+                    var ch = bm[9] - px('borderTopWidth') - px('paddingTop') - px('borderBottomWidth') - px('paddingBottom');
+                    return mul(mul(bm.slice(0, 6), [1, 0, 0, 1, cx, cy]), vbMatrix(svg, cw, ch));
                 }
+                var up = nearestSvg(svg), len = function (k) { try { return svg[k].baseVal.value; } catch (e) { return 0; } };
+                var w = len('width'), h = len('height');
+                return mul(mul(up ? svgBase(up) : [1, 0, 0, 1, 0, 0], mul(ctmOf(svg), [1, 0, 0, 1, len('x'), len('y')])), vbMatrix(svg, w, h));
+            };
+            def('getScreenCTM', function getScreenCTM() {
+                var isSvg = this.localName === 'svg' && this.namespaceURI === 'http://www.w3.org/2000/svg';
+                var svg = isSvg ? this : nearestSvg(this), m = isSvg ? [1, 0, 0, 1, 0, 0] : ctmOf(this);
+                if (svg) m = mul(svgBase(svg), m);
+                /* (float dust of rotations that cancel: what browsers' single-precision gives as whole numbers) */
+                m = m.map(function (v) { var r = Math.round(v * 1e9) / 1e9; return r === 0 ? 0 : r; });
                 return new global.DOMMatrix(m);
             });
             Object.defineProperty(SvgP, 'ownerSVGElement', { enumerable: true, configurable: true, get: function () { return nearestSvg(this); } });
@@ -2493,7 +3024,18 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
                 return new global.DOMRect(x0, o[1] - f.fs * 0.8, textWidth(this, s.charAt(i)), f.fs);
             });
             /* (<svg>'s own) */
-            def('createSVGRect', function createSVGRect() { return new global.DOMRect(); });
+            /* (an SVGRect: a non-finite value a TypeError, its members floats in SVG's IDL, as browsers keep it) */
+            def('createSVGRect', function createSVGRect() {
+                var r = new global.DOMRect();
+                ['x', 'y', 'width', 'height'].forEach(function (k) {
+                    var d = Object.getOwnPropertyDescriptor(global.DOMRect.prototype, k) || Object.getOwnPropertyDescriptor(global.DOMRectReadOnly.prototype, k);
+                    if (!d || !d.set) return;
+                    Object.defineProperty(r, k, { configurable: true, enumerable: true,
+                        get: function () { return d.get.call(r); },
+                        set: function (v) { v = Number(v); if (!isFinite(v)) throw new TypeError('The provided float value is non-finite.'); d.set.call(r, v); } });
+                });
+                return r;
+            });
             def('createSVGPoint', function createSVGPoint() { return new global.DOMPoint(); });
             def('createSVGMatrix', function createSVGMatrix() { return new global.DOMMatrix(); });
             var meets = function (b, r, enclose) {
@@ -5212,6 +5754,65 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
                 });
             });
         })();
+        /* Pointer Lock: requestPointerLock (with transient activation, unless the document already holds a lock) locks the
+         * pointer to an element: pointerlockchange at its document in a task, the promise then; exitPointerLock, the
+         * element's removal or a second request elsewhere change it; pointerLockElement, retargeted for shadow roots */
+        (function () {
+            var EP = global.Element && global.Element.prototype, DocP = global.Document && global.Document.prototype;
+            if (!EP || !DocP || typeof EP.requestPointerLock === 'function') return;
+            var locked = null, mo = null;
+            var fire = function (doc, type) {
+                var ev = new global.Event(type, { bubbles: false, cancelable: false });
+                try { if (typeof global.__cyberDispatchTrusted === 'function') global.__cyberDispatchTrusted(doc, ev); else doc.dispatchEvent(ev); } catch (e) { }
+            };
+            var isDoc = function (t) { if (!(t instanceof global.Document)) throw new TypeError('Illegal invocation'); };
+            var watch = function () {
+                if (mo || typeof global.MutationObserver !== 'function' || !global.document) return;
+                mo = new global.MutationObserver(function () { if (locked && !locked.isConnected) unlock(); });
+                mo.observe(global.document, { childList: true, subtree: true });
+            };
+            var unlock = function () {
+                var was = locked;
+                if (!was) return;
+                locked = null;
+                if (mo) { mo.disconnect(); mo = null; }
+                global.setTimeout(function () { fire(was.ownerDocument || global.document, 'pointerlockchange'); }, 0);
+            };
+            var rq = function requestPointerLock(options) {
+                var el = this;
+                if (!(el instanceof global.Element)) return Promise.reject(new TypeError('Illegal invocation'));
+                return new Promise(function (res, rej) {
+                    if (options !== undefined && options !== null && typeof options !== 'object') { rej(new TypeError("Failed to execute 'requestPointerLock' on 'Element': The provided value is not of type 'PointerLockOptions'.")); return; }
+                    var d = el.ownerDocument;
+                    var activated = typeof global.__cyberTransientActivation === 'function' && global.__cyberTransientActivation();
+                    var err = function (name, msg) { global.setTimeout(function () { fire(d, 'pointerlockerror'); rej(new global.DOMException(msg, name)); }, 0); };
+                    if (!el.isConnected || !d || d !== global.document) { err('WrongDocumentError', 'The element is not in this document.'); return; }
+                    if (!activated && !locked) { err('NotAllowedError', 'requestPointerLock needs a user gesture.'); return; }
+                    var same = locked === el;
+                    locked = el;
+                    watch();
+                    global.setTimeout(function () { if (!same) fire(d, 'pointerlockchange'); res(undefined); }, 0);
+                });
+            };
+            Object.defineProperty(rq, 'length', { value: 0 });
+            Object.defineProperty(EP, 'requestPointerLock', { value: rq, writable: true, enumerable: true, configurable: true });
+            var xp = function exitPointerLock() { isDoc(this); if (locked && locked.ownerDocument === this) unlock(); };
+            Object.defineProperty(DocP, 'exitPointerLock', { value: xp, writable: true, enumerable: true, configurable: true });
+            var pleDoc = function () { isDoc(this); return locked && locked.ownerDocument === this && locked.getRootNode() === this ? locked : (function (d) { if (!locked || locked.ownerDocument !== d) return null; var n = locked; while (n && n.getRootNode() !== d) { var r = n.getRootNode(); n = r && r.host; } return n || null; })(this); };
+            Object.defineProperty(DocP, 'pointerLockElement', { get: Object.defineProperty(pleDoc, 'name', { value: 'get pointerLockElement' }), enumerable: true, configurable: true });
+            var SRP = global.ShadowRoot && global.ShadowRoot.prototype;
+            if (SRP) Object.defineProperty(SRP, 'pointerLockElement', { enumerable: true, configurable: true, get: Object.defineProperty(function () {
+                if (!(this instanceof global.ShadowRoot)) throw new TypeError('Illegal invocation');
+                for (var n = locked; n; ) { var r = n.getRootNode(); if (r === this) return n; if (!r || !r.host) return null; n = r.host; }
+                return null;
+            }, 'name', { value: 'get pointerLockElement' }) });
+            ['pointerlockchange', 'pointerlockerror'].forEach(function (t) {
+                var key = Symbol('on' + t);
+                var g = Object.defineProperty(function () { isDoc(this); return this[key] || null; }, 'name', { value: 'get on' + t });
+                var s = Object.defineProperty(function (f) { isDoc(this); this[key] = typeof f === 'function' || (f && typeof f === 'object') ? f : null; }, 'name', { value: 'set on' + t });
+                Object.defineProperty(DocP, 'on' + t, { get: g, set: s, enumerable: true, configurable: true });
+            });
+        })();
         function toggleEvent(el, type, oldState, newState, cancelable, source) {
             var C = global.ToggleEvent || global.Event;
             /* (a dialog's: the command button that opened or closed it, its source) */
@@ -6089,7 +6690,20 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
         }
         return pos & 4 ? -1 : 1;
     }
-    function selRange(s) { var r = s.__range; return r || null; }
+    /* (a range moved out of the selection's document (into a fragment, another document, a detached subtree): no
+     * longer the selection's, Selection API "the range's root is not the document associated with the selection") */
+    function selRange(s) {
+        var r = s.__range;
+        if (!r) return null;
+        try {
+            var sc = r.startContainer, d = global.document;
+            if (sc && d && sc !== d) {
+                var root = sc.ownerDocument === d ? sc.getRootNode({ composed: true }) : null;
+                if (root !== d) { s.__range = null; return null; }
+            }
+        } catch (e) { }
+        return r;
+    }
     /* (Selection's members: on its interface's prototype, built once; each selection object of the engine's is
      * given it, its own data properties and methods gone, the engine's toString kept for the text) */
     var NATIVE_TS = Symbol('selection.toString');
@@ -6117,7 +6731,7 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
         getter('isCollapsed', function () { var r = selRange(this); return !r || r.collapsed; });
         getter('rangeCount', function () { return selRange(this) ? 1 : 0; });
         getter('type', function () { var r = selRange(this); return !r ? 'None' : r.collapsed ? 'Caret' : 'Range'; });
-        getter('direction', function () { var r = selRange(this); return !r || r.collapsed ? 'none' : this[SEL_DIR] === 'backwards' ? 'backwards' : this[SEL_DIR] === 'forwards' ? 'forwards' : 'none'; });
+        getter('direction', function () { var r = selRange(this); return !r || r.collapsed ? 'none' : this[SEL_DIR] === 'backwards' ? 'backward' : this[SEL_DIR] === 'forwards' ? 'forward' : 'none'; });
         define(s, 'getRangeAt', function getRangeAt(index) {
             if (arguments.length < 1) throw new TypeError("Failed to execute 'getRangeAt' on 'Selection': 1 argument required, but only 0 present.");
             var i = Number(index) >>> 0, r = selRange(this);
@@ -6227,8 +6841,29 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
         });
         /* (math-auto shows one letter in its italic form, and that's what's selected) */
         var plainText = function () { var f = this[NATIVE_TS]; if (typeof f !== 'function') throw new TypeError('Illegal invocation'); return f.call(this); };
+        /* (text that is inert, under an HTML element with the inert attribute, is not part of what is selected) */
+        var XH_ = 'http://www.w3.org/1999/xhtml';
+        var inertText = function (n) {
+            for (var e = n.parentNode; e; e = e.parentNode || (e.nodeType === 11 ? e.host : null))
+                if (e.nodeType === 1 && e.namespaceURI === XH_ && e.hasAttribute('inert')) return true;
+            return false;
+        };
+        var withoutInert = function (r, t) {
+            var d = r.startContainer.ownerDocument || r.startContainer;
+            if (!d || typeof d.querySelector !== 'function' || !d.querySelector('[inert]')) return t;
+            var root = r.commonAncestorContainer, w = d.createTreeWalker(root, 4), out = '', any = false, nd;
+            if (root.nodeType === 3) { if (inertText(root)) return ''; return t; }
+            while ((nd = w.nextNode())) {
+                if (!r.intersectsNode(nd)) continue;
+                if (inertText(nd)) { any = true; continue; }
+                var a = nd === r.startContainer ? r.startOffset : 0, b = nd === r.endContainer ? r.endOffset : nd.data.length;
+                out += nd.data.slice(a, b);
+            }
+            return any ? out : t;
+        };
         define(s, 'toString', function toString() {
             var t = plainText.call(this), r = this.rangeCount ? this.getRangeAt(0) : null;
+            if (r && t) t = withoutInert(r, t);
             var n = r && r.startContainer, el = n && (n.nodeType === 1 ? n : n.parentElement);
             if (!el || !t || Array.from(t).length !== 1) return t;
             var c = t.codePointAt(0), tt = global.getComputedStyle(el).textTransform, o = null;
@@ -6302,8 +6937,35 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             var flat = all.join(''), len = flat.length, np = gpos;
             var isSp = function (c) { return /\s/.test(c); }, isWord = function (c) { return /[\p{L}\p{N}_]/u.test(c); };
             if (granularity === 'character') {
-                if (fwd) { np = Math.min(len, gpos + 1); if (np < len && /[\uDC00-\uDFFF]/.test(flat[np])) np++; }
-                else { np = Math.max(0, gpos - 1); if (np > 0 && /[\uDC00-\uDFFF]/.test(flat[np])) np--; }
+                /* (collapsed white space is no character to move over: white space its text's style collapses after other
+                 * white space, at its block's start, or with only such white space after it to its block's end) */
+                var owner = [], blk0 = [], keep = [];
+                for (var k5 = 0, at5 = 0; k5 < texts.length; k5++) {
+                    var ws5 = 'normal', b5 = blockOf(texts[k5]);
+                    try { ws5 = String(global.getComputedStyle(texts[k5].parentElement || root).whiteSpace || 'normal'); } catch (e) { }
+                    var keeps5 = /^(pre|pre-wrap|break-spaces)$/.test(ws5);
+                    for (var c5 = 0; c5 < all[k5].length; c5++, at5++) { owner[at5] = k5; blk0[at5] = b5; keep[at5] = keeps5; }
+                }
+                var isWs = function (c) { return c === ' ' || c === '\t' || c === '\n' || c === '\r' || c === '\f'; };
+                var visibleAt = function (i) {
+                    var c = flat[i];
+                    if (!isWs(c) || keep[i]) return true;
+                    if (i === 0 || blk0[i - 1] !== blk0[i]) return false;
+                    if (isWs(flat[i - 1]) && !keep[i - 1]) return false;
+                    for (var j = i + 1; j < len && blk0[j] === blk0[i]; j++) if (!isWs(flat[j]) || keep[j]) return true;
+                    return false;
+                };
+                if (fwd) {
+                    var i5 = gpos;
+                    while (i5 < len && !visibleAt(i5)) i5++;
+                    np = Math.min(len, i5 + 1);
+                    if (np < len && /[\uDC00-\uDFFF]/.test(flat[np])) np++;
+                } else {
+                    var j5 = gpos - 1;
+                    while (j5 >= 0 && !visibleAt(j5)) j5--;
+                    np = Math.max(0, j5);
+                    if (np > 0 && /[\uDC00-\uDFFF]/.test(flat[np])) np--;
+                }
             } else if (granularity === 'word') {
                 if (fwd) { while (np < len && !isWord(flat[np])) np++; while (np < len && isWord(flat[np])) np++; }
                 else { while (np > 0 && !isWord(flat[np - 1])) np--; while (np > 0 && isWord(flat[np - 1])) np--; }
@@ -6325,6 +6987,27 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
                 var L = all[k4].length;
                 if (np < acc2 + L || (np === acc2 + L && (fwd || k4 === texts.length - 1 || np === acc2 + L && !fwd && false))) { nn = texts[k4]; no = np - acc2; break; }
                 acc2 += L;
+            }
+            /* (a character move over a non-editable element in the editing host: it is one character, the caret just
+             * past it, not inside or beyond it) */
+            if (granularity === 'character' && host) {
+                try {
+                    var span_ = d.createRange();
+                    if (fwd) { span_.setStart(fn, fo); span_.setEnd(nn, no); } else { span_.setStart(nn, no); span_.setEnd(fn, fo); }
+                    var isles = [].filter.call(host.querySelectorAll('[contenteditable]'), function (e) {
+                        return !e.isContentEditable && e.parentElement && e.parentElement.isContentEditable;
+                    });
+                    var hit = null;
+                    for (var ii = 0; ii < isles.length; ii++) {
+                        var e_ = isles[ii];
+                        var st_ = span_.comparePoint(e_, 0), en_ = span_.comparePoint(e_, e_.childNodes.length);
+                        if (st_ === 0 || en_ === 0 || (st_ < 0 && en_ > 0)) { if (fwd) { if (!hit) hit = e_; } else hit = e_; }
+                    }
+                    if (hit) {
+                        var hi_ = [].indexOf.call(hit.parentNode.childNodes, hit);
+                        nn = hit.parentNode; no = fwd ? hi_ + 1 : hi_;
+                    }
+                } catch (e) { }
             }
             if (alter === 'move') this.collapse(nn, no);
             else this.setBaseAndExtent(an, ao, nn, no);
@@ -6673,6 +7356,19 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
                       video: 'video', track: 'track', embed: 'embed', object: 'object', fetch: 'fetch', xmlhttprequest: 'xmlhttprequest',
                       beacon: 'beacon', manifest: 'link', worker: 'other', sharedworker: 'other', report: 'other' };
     rtGet('initiatorType', function (d) { return d.dest ? INITIATOR[d.dest] || 'other' : 'other'; });
+    /* (initiatorUrl: the script whose task asked for it, else the document (an inline script's too) or worker) */
+    var INITS = new Map();
+    Object.defineProperty(global, '__cyberNoteInitiator', { configurable: true, value: function (url) {
+        /* (a worker's: its own script, what it imported counted as it) */
+        var f = global.__cyberOutermostScript, n = typeof f === 'function' && global.document ? f() : null;
+        if (INITS.size > 4000) INITS.clear();
+        INITS.set(String(url), n && n.indexOf('<') !== 0 ? n : null);
+    } });
+    rtGet('initiatorUrl', function (d) {
+        var v = INITS.get(String(d.name));
+        if (v) return v;
+        try { return String(global.location.href).split('#')[0]; } catch (e) { return ''; }
+    });
     rtGet('nextHopProtocol', function (d) { return d.tao === false ? '' : 'http/1.1'; });
     rtGet('deliveryType', function (d) { return d && d.entryType === 'navigation' && global.__cyberNavPrefetched ? 'navigational-prefetch' : ''; });
     rtGet('renderBlockingStatus', function () { return 'non-blocking'; });
@@ -6690,13 +7386,69 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
         return SUPPORTED_MIME.test(e) ? e : '';
     };
     rtGet('contentType', function (d) { return d.tao === false ? '' : minimizeMime(d.mime); });
-    rtGet('contentEncoding', function () { return ''; });
+    /* (contentEncoding: the response's Content-Encoding, one known coding, "multiple", "@unknown", or none; fetch.js notes it) */
+    var ENCS = new Map(), KNOWN_ENC = ['br', 'gzip', 'deflate', 'zstd', 'dcb', 'dcz'];
+    Object.defineProperty(global, '__cyberNoteEncoding', { configurable: true, value: function (url, v) {
+        if (ENCS.size > 4000) ENCS.clear();
+        ENCS.set(String(url), v);
+    } });
+    rtGet('contentEncoding', function (d) {
+        if (d.tao === false) return '';
+        var v = ENCS.get(String(d.name));
+        if (v === undefined || v === null) return '';
+        var parts = String(v).split(',');
+        if (parts.length > 1) return 'multiple';
+        var t = parts[0].trim().toLowerCase();
+        if (!t) return '';
+        return KNOWN_ENC.indexOf(t) >= 0 ? t : '@unknown';
+    });
     rtGet('responseStatus', function (d) { return d.status === undefined ? 0 : d.status; });
     rtGet('encodedBodySize', function (d) { return d.tao === false || !d.size ? 0 : d.size; });
     rtGet('decodedBodySize', function (d) { return d.tao === false || !d.size ? 0 : d.size; });
     rtGet('transferSize', function (d) { return d.tao === false ? 0 : (d.size || 0) + 300; });
     var NO_TIMING = Object.freeze([]);
-    rtGet('serverTiming', function () { return NO_TIMING; });
+    /* (Server Timing: the navigation's, from its document's Server-Timing header (frame_api.c __cyberSTHeader); a
+     * resource's: none, its headers don't reach the log) */
+    var parseServerTiming = function (h) {
+        var out = [], s = String(h || ''), i = 0, n = s.length;
+        var ws = function () { while (i < n && (s[i] === ' ' || s[i] === '	')) i++; };
+        var token = function () { var a = i; while (i < n && /[!#$%&'*+\-.^_`|~0-9A-Za-z]/.test(s[i])) i++; return s.slice(a, i); };
+        var value = function () {
+            if (s[i] === '"') {
+                var v = ''; i++;
+                while (i < n && s[i] !== '"') { if (s[i] === '\\' && i + 1 < n) i++; v += s[i++]; }
+                if (s[i] === '"') i++;
+                return v;
+            }
+            return token();
+        };
+        while (i < n) {
+            ws();
+            var name = token();
+            if (!name) { while (i < n && s[i] !== ',') i++; i++; continue; }
+            var st = { name: name, duration: 0, description: '' }, seenDur = false, seenDesc = false;
+            ws();
+            while (i < n && s[i] === ';') {
+                i++; ws();
+                var pn = token().toLowerCase(), pv = '';
+                ws();
+                if (s[i] === '=') { i++; ws(); pv = value(); ws(); }
+                if (pn === 'dur' && !seenDur) { seenDur = true; var d = parseFloat(pv); st.duration = isNaN(d) ? 0 : d; }
+                else if (pn === 'desc' && !seenDesc) { seenDesc = true; st.description = pv; }
+            }
+            while (i < n && s[i] !== ',') i++;
+            i++;
+            var o = Object.create(PerformanceServerTiming.prototype);
+            Object.defineProperty(o, '_st', { value: st });
+            out.push(o);
+        }
+        return out;
+    };
+    rtGet('serverTiming', function (d) {
+        if (d.entryType !== 'navigation' || typeof global.__cyberSTHeader !== 'function') return NO_TIMING;
+        if (!d.st) { var h = ''; try { h = global.__cyberSTHeader(); } catch (e) { } d.st = Object.freeze(parseServerTiming(h)); }
+        return d.st;
+    });
     /* (Service Worker static routing's timings: no router here) */
     ['workerRouterEvaluationStart', 'workerCacheLookupStart'].forEach(function (k) { rtGet(k, function () { return 0; }); });
     ['workerMatchedRouterSource', 'workerFinalRouterSource'].forEach(function (k) { rtGet(k, function () { return ''; }); });
@@ -6947,6 +7699,47 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
     });
     Object.defineProperty(PerformanceObserver, 'supportedEntryTypes', { configurable: true, enumerable: true,
         get: function () { return Object.freeze(SUPPORTED_TYPES.slice()); } });
+    /* (the interfaces' idl details: argument counts and lengths, brand checks, class strings; an entry's id and
+     * navigationId, Performance Timeline's tentative ones) */
+    (function () {
+        var len = function (f, n) { try { Object.defineProperty(f, 'length', { value: n }); } catch (e) { } };
+        var wrapM = function (P, k, n, C, what) {
+            var f = P[k];
+            if (typeof f !== 'function') return;
+            var w = { [k]: function () {
+                if (!(this instanceof C)) throw new TypeError('Illegal invocation');
+                if (arguments.length < n) throw new TypeError("Failed to execute '" + k + "' on '" + what + "': " + n + ' argument required, but only ' + arguments.length + ' present.');
+                return f.apply(this, arguments);
+            } }[k];
+            len(w, n);
+            Object.defineProperty(P, k, { value: w, writable: true, enumerable: true, configurable: true });
+        };
+        if (PerformanceObserver.prototype.observe) len(PerformanceObserver.prototype.observe, 0);
+        Object.defineProperty(PerformanceObserver.prototype, Symbol.toStringTag, { value: 'PerformanceObserver', configurable: true });
+        var LP = PerformanceObserverEntryList.prototype;
+        Object.defineProperty(LP, Symbol.toStringTag, { value: 'PerformanceObserverEntryList', configurable: true });
+        wrapM(LP, 'getEntries', 0, PerformanceObserverEntryList, 'PerformanceObserverEntryList');
+        wrapM(LP, 'getEntriesByType', 1, PerformanceObserverEntryList, 'PerformanceObserverEntryList');
+        wrapM(LP, 'getEntriesByName', 1, PerformanceObserverEntryList, 'PerformanceObserverEntryList');
+        var PC = global.Performance;
+        if (typeof PC === 'function') {
+            wrapM(PerfProto, 'getEntries', 0, PC, 'Performance');
+            wrapM(PerfProto, 'getEntriesByType', 1, PC, 'Performance');
+            wrapM(PerfProto, 'getEntriesByName', 1, PC, 'Performance');
+        }
+        var EP = PerformanceEntry.prototype, seq = 0;
+        ['id', 'navigationId'].forEach(function (k) {
+            if (Object.getOwnPropertyDescriptor(EP, k)) return;
+            var g = { [k]: function () {
+                if (!this || !this._d) throw new TypeError('Illegal invocation');
+                if (k === 'navigationId') return '1';
+                if (this._d.__id === undefined) Object.defineProperty(this._d, '__id', { value: String(++seq) });
+                return this._d.__id;
+            } }[k];
+            Object.defineProperty(g, 'name', { value: 'get ' + k });
+            Object.defineProperty(EP, k, { get: g, enumerable: true, configurable: true });
+        });
+    })();
 
     /* ---- Event Timing (W3C): PerformanceEventTiming entries for input events, first-input, performance.eventCounts ---- */
     if (win && !(global.__cyberRealmKind >= 1)) (function () {
@@ -7230,6 +8023,86 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             Object.defineProperty(st, 'name', { value: 'set ' + k });
             Object.defineProperty(global, k, { get: g, set: st, enumerable: true, configurable: true });
         });
+    })();
+
+    /* ---- Long Tasks and Long Animation Frames: a task of 50 ms or more (timer_api.c measures each, from the last
+     * event-loop wait or task end to its microtask checkpoint, and calls __cyberLongTask): a longtask entry, attributed
+     * to the window, and a long-animation-frame entry for the frame it held up (its rendering not measured: it starts
+     * as the task ends; no script attribution) ---- */
+    if (win && global.document) (function () {
+        ['longtask', 'long-animation-frame'].forEach(function (t) { if (SUPPORTED_TYPES.indexOf(t) < 0) SUPPORTED_TYPES.push(t); });
+        SUPPORTED_TYPES.sort();
+        var ltBuf = [], lfBuf = [];
+        extraBuf.longtask = function () { return ltBuf; };
+        extraBuf['long-animation-frame'] = function () { return lfBuf; };
+        var mk = function (name) {
+            var C = { [name]: function () { illegal(); } }[name];
+            C.prototype = Object.create(PerformanceEntry.prototype, { constructor: { value: C, writable: true, configurable: true } });
+            Object.defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
+            return C;
+        };
+        var getters = function (C, keys) {
+            keys.forEach(function (k) {
+                var fn = function () { if (!(this instanceof C) || !this._d) throw new TypeError('Illegal invocation'); return this._d[k]; };
+                Object.defineProperty(fn, 'name', { value: 'get ' + k });
+                Object.defineProperty(C.prototype, k, { get: fn, enumerable: true, configurable: true });
+            });
+            define(C.prototype, 'toJSON', function toJSON() {
+                if (!(this instanceof C) || !this._d) throw new TypeError('Illegal invocation');
+                var o = { name: this.name, entryType: this.entryType, startTime: this.startTime, duration: this.duration };
+                var self = this;
+                keys.forEach(function (k) {
+                    var v = self[k];
+                    o[k] = Array.isArray(v) ? v.map(function (x) { return x && typeof x.toJSON === 'function' ? x.toJSON() : x; }) : v;
+                });
+                return o;
+            });
+        };
+        var TAT = mk('TaskAttributionTiming');
+        getters(TAT, ['containerType', 'containerSrc', 'containerId', 'containerName']);
+        var LTT = mk('PerformanceLongTaskTiming');
+        getters(LTT, ['attribution']);
+        var PST = mk('PerformanceScriptTiming');
+        getters(PST, ['invoker', 'invokerType', 'windowAttribution', 'executionStart', 'forcedStyleAndLayoutDuration', 'pauseDuration',
+                      'sourceURL', 'sourceFunctionName', 'sourceCharPosition', 'sourceLine', 'sourceColumn', 'window']);
+        var LAF = mk('PerformanceLongAnimationFrameTiming');
+        getters(LAF, ['renderStart', 'styleAndLayoutStart', 'blockingDuration', 'firstUIEventTimestamp', 'scripts', 'paintTime', 'presentationTime']);
+        [['TaskAttributionTiming', TAT], ['PerformanceLongTaskTiming', LTT], ['PerformanceScriptTiming', PST],
+         ['PerformanceLongAnimationFrameTiming', LAF]].forEach(function (p) { expose(p[0], p[1]); });
+        Object.defineProperty(global, '__cyberLongTask', { configurable: true, value: function (start, end, scripts) {
+            start = Math.round(start); end = Math.round(end);
+            var dur = end - start;
+            if (!(dur >= 50)) return;
+            var ta = entry(TAT.prototype, 'unknown', 'taskattribution', 0, 0);
+            ta._d.containerType = 'window'; ta._d.containerSrc = ''; ta._d.containerId = ''; ta._d.containerName = '';
+            var lt = entry(LTT.prototype, 'self', 'longtask', start, dur);
+            lt._d.attribution = Object.freeze([ta]);
+            if (ltBuf.length < 200) ltBuf.push(lt);
+            deliver(lt);
+            var lf = entry(LAF.prototype, 'long-animation-frame', 'long-animation-frame', start, dur);
+            lf._d.renderStart = end; lf._d.styleAndLayoutStart = end; lf._d.blockingDuration = dur - 50;
+            lf._d.firstUIEventTimestamp = 0; lf._d.paintTime = end; lf._d.presentationTime = end;
+            /* (its scripts: the callbacks timer_api.c saw run 5 ms or more, PerformanceScriptTiming) */
+            var sl = [];
+            (Array.isArray(scripts) ? scripts : []).forEach(function (x) {
+                if (!x) return;
+                var st = Math.max(start, Math.round(x.start)), en = Math.min(end, Math.round(x.end));
+                var pe = entry(PST.prototype, 'script', 'script', st, Math.max(0, en - st));
+                var d = pe._d;
+                d.invoker = String(x.invoker); d.invokerType = String(x.invokerType); d.windowAttribution = 'self'; d.window = global;
+                d.executionStart = st; d.forcedStyleAndLayoutDuration = 0; d.pauseDuration = 0;
+                d.sourceURL = String(x.sourceURL || '');
+                /* (an inline script's functions: the document's URL) */
+                if (d.sourceURL.charAt(0) === '<') d.sourceURL = String(global.location && global.location.href || ''); d.sourceFunctionName = String(x.sourceFunctionName || '');
+                d.sourceLine = x.sourceLine >= 0 ? x.sourceLine : -1; d.sourceColumn = x.sourceColumn >= 0 ? x.sourceColumn : -1;
+                /* (the character position: not kept, its line and column standing for it) */
+                d.sourceCharPosition = typeof x.sourceCharPosition === 'number' ? x.sourceCharPosition : d.sourceLine > 0 ? Math.max(1, d.sourceColumn) : -1;
+                sl.push(pe);
+            });
+            lf._d.scripts = Object.freeze(sl);
+            if (lfBuf.length < 200) lfBuf.push(lf);
+            deliver(lf);
+        } });
     })();
 
     /* ---- the page's visibility, as a window minimized and restored would change it (testdriver's minimize_window and
@@ -7650,7 +8523,7 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
         'combobox complementary contentinfo definition deletion dialog directory document emphasis feed figure form generic grid ' +
         'gridcell group heading img insertion link list listbox listitem log main mark marquee math menu menubar menuitem ' +
         'menuitemcheckbox menuitemradio meter navigation none note option paragraph presentation progressbar radio radiogroup ' +
-        'region row rowgroup rowheader scrollbar search searchbox sectionfooter sectionheader separator slider spinbutton status strong subscript ' +
+        'region row rowgroup rowheader scrollbar search searchbox sectionfooter sectionheader separator slider spinbutton status strong subscript suggestion ' +
         'superscript switch tab table tablist tabpanel term textbox time timer toolbar tooltip tree treegrid treeitem image ' +
         /* (DPUB-AAM's and Graphics-AAM's roles) */
         'doc-abstract doc-acknowledgments doc-afterword doc-appendix doc-backlink doc-biblioentry doc-bibliography doc-biblioref ' +
@@ -7735,7 +8608,13 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
     function axRole0(el) {
         var explicit = (el.getAttribute('role') || '').trim().toLowerCase().split(/\s+/);
         /* (img: ARIA 1.3's image, its synonym) */
-        for (var i = 0; i < explicit.length; i++) if (ARIA_ROLES.indexOf(explicit[i]) >= 0) return explicit[i] === 'img' ? 'image' : explicit[i];
+        /* (directory: list's deprecated synonym; a region without a name is no region, the next role or the element's own) */
+        for (var i = 0; i < explicit.length; i++) {
+            var er = explicit[i];
+            if (!er || ARIA_ROLES.indexOf(er) < 0) continue;
+            if (er === 'region' && !axAriaNamed(el) && !/\S/.test(el.getAttribute('title') || '')) continue;
+            return er === 'img' ? 'image' : er === 'directory' ? 'list' : er;
+        }
         /* (a custom element's default role: its ElementInternals') */
         var ir = global.__cyberInternalsAria ? global.__cyberInternalsAria(el, 'role') : null;
         if (ir) {
@@ -7902,6 +8781,11 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
                 var sub = axEmbeddedValue(c);
                 if (sub === null) sub = c.getAttribute('aria-label');
                 if (!sub && (c.localName === 'img' || (c.localName === 'input' && c.type === 'image'))) sub = c.getAttribute('alt') || '';
+                /* (an SVG element: its own <title> child, SVG-AAM's text alternative) */
+                if (!sub && c.namespaceURI === 'http://www.w3.org/2000/svg') {
+                    for (var tc0 = c.firstElementChild; tc0; tc0 = tc0.nextElementSibling)
+                        if (tc0.localName === 'title' && tc0.namespaceURI === 'http://www.w3.org/2000/svg') { sub = tc0.textContent; break; }
+                }
                 if (!sub) sub = axText(c, referenced);
                 var cs = global.getComputedStyle ? global.getComputedStyle(c) : null;
                 var block = cs && /^(block|flex|grid|list-item|table|inline-block|inline-flex|inline-grid|inline-table)/.test(cs.display);
@@ -8723,6 +9607,22 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             if (!l) { l = { text: newList(TextTrackList), audio: newList(AudioTrackList), video: newList(VideoTrackList), added: [] }; lists.set(el, l); }
             return l;
         }
+        /* (Media Source's: a track's sourceBuffer, none of these tracks from one; a SourceBuffer's own empty track lists) */
+        [AudioTrack, VideoTrack, TextTrack].forEach(function (C) { getter(C.prototype, 'sourceBuffer', TB, function () { return null; }); });
+        if (global.document && typeof global.importScripts !== 'function' && global.SourceBuffer && global.SourceBuffer.prototype) (function () {
+            var SBP = global.SourceBuffer.prototype, sbLists = new WeakMap();
+            [['audioTracks', AudioTrackList], ['videoTracks', VideoTrackList], ['textTracks', TextTrackList]].forEach(function (d) {
+                if (Object.getOwnPropertyDescriptor(SBP, d[0])) return;
+                var g = function () {
+                    if (!(this instanceof global.SourceBuffer)) throw new TypeError('Illegal invocation');
+                    var m = sbLists.get(this);
+                    if (!m) { m = {}; sbLists.set(this, m); }
+                    return m[d[0]] || (m[d[0]] = newList(d[1]));
+                };
+                Object.defineProperty(g, 'name', { value: 'get ' + d[0] });
+                Object.defineProperty(SBP, d[0], { get: g, enumerable: true, configurable: true });
+            });
+        })();
         var TRP = global.HTMLTrackElement && global.HTMLTrackElement.prototype;
         var trackOf = new WeakMap();
         function elementTrack(t) {
@@ -9646,8 +10546,6 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             if (st.done) return;
             var evs;
             try { evs = global.__cyberWsPoll(st.id); } catch (e) { if (global.reportError) global.reportError(e); evs = []; }
-            /* (what send() buffered is with the network process now) */
-            st.buffered = 0;
             for (var i = 0; i + 3 < evs.length && !st.done; i += 4) {
                 var kind = evs[i], code = evs[i + 1], clean = evs[i + 2], p = evs[i + 3];
                 if (kind === 1) {
@@ -9662,6 +10560,8 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
                     try { origin = new global.URL(st.url).origin; } catch (e) { }
                     wsFire(st, new global.MessageEvent('message', { data: data, origin: origin }));
                 } else if (kind === 4) wsClose(st, clean, code, p);
+                /* (a message the network process wrote: bufferedAmount less its bytes) */
+                else if (kind === 6) st.buffered = Math.max(0, st.buffered - code);
                 else wsFail(st);
             }
             wsSchedule(st);
@@ -10353,6 +11253,71 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             tbool('shadowRootClonable', 'shadowrootclonable');
             tdef('shadowRootCustomElementRegistry', function () { tchk(this); var v = this.getAttribute('shadowrootcustomelementregistry'); return v === null ? '' : v; },
                  function (v) { tchk(this); this.setAttribute('shadowrootcustomelementregistry', String(v)); });
+            tdef('shadowRootAdoptedStyleSheets', function () { tchk(this); var v = this.getAttribute('shadowrootadoptedstylesheets'); return v === null ? '' : v; },
+                 function (v) { tchk(this); this.setAttribute('shadowrootadoptedstylesheets', String(v)); });
+        }
+        /* (shadowrootadoptedstylesheets, whatwg/html#12339: a declarative shadow root's adoptedStyleSheets from CSS module
+         * specifiers, import-map resolved; a module not in the map yet: an empty placeholder sheet now, the module's sheet
+         * in its place once import() has it.  The authored value is kept for serialization.) */
+        if (!global.__cyberAdoptDeclared) {
+            var SRAS = Symbol.for('cyber.declAdopted');
+            var cssMods = new Map(), cssPending = new Map();
+            var dataCss = function (url) {
+                var m = /^data:([^,]*),([\s\S]*)$/i.exec(url);
+                if (!m) return null;
+                var meta = m[1], b64 = /;\s*base64\s*$/i.test(meta);
+                var mime = meta.replace(/;\s*base64\s*$/i, '').split(';')[0].trim().toLowerCase();
+                if (mime !== 'text/css') return null;
+                var body = m[2];
+                try { body = decodeURIComponent(body); } catch (e) { }
+                if (b64) { try { body = global.atob(body.replace(/[ \t\n\f\r]/g, '')); } catch (e) { return null; } }
+                return body;
+            };
+            var replaceIn = function (sr, from, to) {
+                var a = Array.prototype.slice.call(sr.adoptedStyleSheets), hit = false;
+                for (var i = 0; i < a.length; i++) if (a[i] === from) { a[i] = to; hit = true; }
+                if (hit) { try { sr.adoptedStyleSheets = a; } catch (e) { } }
+            };
+            Object.defineProperty(global, '__cyberAdoptDeclared', { configurable: true, value: function (sr, value) {
+                if (!sr || value === null || value === undefined) return;
+                try { Object.defineProperty(sr, SRAS, { value: String(value), configurable: true, writable: true }); } catch (e) { }
+                var toks = String(value).split(/[ \t\n\f\r]+/), seen = [], sheets = [];
+                var doc = sr.host && sr.host.ownerDocument || global.document;
+                /* (a shadow root of another document, the sanitizer's inert one: the value only, adopted once its host is
+                 * in this window's document, sanitizer.js parseFragment) */
+                if (doc !== global.document) return;
+                toks.forEach(function (tk) {
+                    if (!tk || seen.indexOf(tk) >= 0) return;
+                    seen.push(tk);
+                    var url;
+                    try { url = String(global.__cyberResolveModule(tk, doc.baseURI)); } catch (e) { return; }
+                    var s = cssMods.get(url);
+                    if (s) { sheets.push(s); return; }
+                    if (/^data:/i.test(url)) {
+                        var text = dataCss(url);
+                        if (text === null) return;
+                        s = new global.CSSStyleSheet();
+                        try { s.replaceSync(text); } catch (e) { }
+                        cssMods.set(url, s);
+                        sheets.push(s);
+                        return;
+                    }
+                    var ph = new global.CSSStyleSheet();
+                    sheets.push(ph);
+                    var p = cssPending.get(url);
+                    if (!p) {
+                        p = import(url, { with: { type: 'css' } }).then(function (ns) {
+                            var sh = ns && ns.default;
+                            if (sh instanceof global.CSSStyleSheet) cssMods.set(url, sh);
+                            cssPending.delete(url);
+                            return sh;
+                        }, function () { cssPending.delete(url); return null; });
+                        cssPending.set(url, p);
+                    }
+                    p.then(function (sh) { if (sh instanceof global.CSSStyleSheet) replaceIn(sr, ph, sh); });
+                });
+                if (sheets.length) { try { sr.adoptedStyleSheets = sheets; } catch (e) { } }
+            } });
         }
         /* (appendHTMLUnsafe and the like: markup parsed in the element's context, or its parent's, put in place) */
         var EP0 = global.Element && global.Element.prototype;
@@ -10962,8 +11927,98 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             }
             return c;
         } });
+        /* (a MediaStream as srcObject: a live stream plays, HTML "media provider object" + Media Capture's "MediaStream as a media
+         * element source": the element's readyState, paused, times and play()/pause() its own here, own properties of that
+         * element only, the native player (media_source_api.c) left to the others) */
+        var MS_TAG = '[object MediaStream]';
+        var nowMs = function () { return global.performance ? global.performance.now() : Date.now(); };
+        var STREAM_KEYS = ['readyState', 'paused', 'currentTime', 'duration', 'videoWidth', 'videoHeight', 'ended', 'seeking', 'networkState',
+                           'play', 'pause', 'load', 'error'];
+        var streamExit = function (el) {
+            var st = el.__cyberStream;
+            if (!st) return;
+            st.gone = true;
+            STREAM_KEYS.forEach(function (k) { try { delete el[k]; } catch (e) { } });
+            try { delete el.__cyberStream; } catch (e) { }
+            st.waiters.forEach(function (w) { w[1](new global.DOMException('The play() request was interrupted by a new load request.', 'AbortError')); });
+        };
+        var streamEnter = function (el, ms) {
+            streamExit(el);
+            var st = { ms: ms, ready: 0, paused: true, base: 0, since: null, waiters: [], gone: false, gen: 0 };
+            Object.defineProperty(el, '__cyberStream', { value: st, configurable: true });
+            var fire = function (type) { if (!st.gone) el.dispatchEvent(new global.Event(type)); };
+            var later = function (f) { global.setTimeout(function () { if (!st.gone) f(); }, 0); };
+            var dims = function () {
+                var vt = typeof ms.getVideoTracks === 'function' ? ms.getVideoTracks() : [];
+                var s = vt.length && typeof vt[0].getSettings === 'function' ? vt[0].getSettings() : null;
+                return vt.length ? [s && s.width || 640, s && s.height || 480] : [0, 0];
+            };
+            var cur = function () { return st.since === null ? st.base : st.base + (nowMs() - st.since) / 1000; };
+            var startPlaying = function () {
+                if (st.since === null) st.since = nowMs();
+                fire('playing');
+                /* (while it plays: timeupdate every 250 ms, as a media element's current playback position moves) */
+                if (!st.tu) st.tu = global.setInterval(function () {
+                    if (st.gone || st.paused) { global.clearInterval(st.tu); st.tu = 0; return; }
+                    fire('timeupdate');
+                }, 250);
+                var ws = st.waiters.splice(0);
+                ws.forEach(function (w) { w[0](undefined); });
+            };
+            var ro = function (k, g) { Object.defineProperty(el, k, { configurable: true, enumerable: false, get: g, set: function () { } }); };
+            ro('readyState', function () { return st.ready; });
+            ro('paused', function () { return st.paused; });
+            Object.defineProperty(el, 'currentTime', { configurable: true, enumerable: false, get: cur, set: function () { } });
+            ro('duration', function () { return st.ready ? Infinity : NaN; });
+            ro('videoWidth', function () { return st.ready ? dims()[0] : 0; });
+            ro('videoHeight', function () { return st.ready ? dims()[1] : 0; });
+            ro('ended', function () { return false; });
+            ro('seeking', function () { return false; });
+            ro('networkState', function () { return 2; });
+            ro('error', function () { return null; });
+            Object.defineProperty(el, 'play', { configurable: true, writable: true, value: function play() {
+                var p = new Promise(function (res, rej) { st.waiters.push([res, rej]); });
+                if (st.paused) {
+                    st.paused = false;
+                    later(function () { fire('play'); if (st.ready >= 3 && !st.paused) startPlaying(); });
+                } else if (st.ready >= 3) later(startPlaying);
+                return p;
+            } });
+            Object.defineProperty(el, 'pause', { configurable: true, writable: true, value: function pause() {
+                if (st.paused) return;
+                st.paused = true;
+                if (st.since !== null) { st.base = cur(); st.since = null; }
+                later(function () { fire('timeupdate'); fire('pause'); });
+                st.waiters.splice(0).forEach(function (w) { w[1](new global.DOMException('The play() request was interrupted by a call to pause().', 'AbortError')); });
+            } });
+            Object.defineProperty(el, 'load', { configurable: true, writable: true, value: function load() { } });
+            /* (the load: its metadata, its data, then playing if it autoplays or play() was called) */
+            later(function () {
+                fire('loadstart');
+                later(function () {
+                    st.ready = 1;
+                    if (dims()[0]) fire('resize');
+                    fire('durationchange');
+                    fire('loadedmetadata');
+                    st.ready = 2;
+                    fire('loadeddata');
+                    st.ready = 4;
+                    fire('canplay');
+                    fire('canplaythrough');
+                    if (st.paused && el.autoplay) { st.paused = false; fire('play'); }
+                    if (!st.paused) startPlaying();
+                });
+            });
+        };
         def('HTMLMediaElement', 'srcObject', { get: function () { return this.__cyberSrcObject || null; },
-            set: function (v) { Object.defineProperty(this, '__cyberSrcObject', { value: v === undefined ? null : v, writable: true, configurable: true }); } });
+            set: function (v) {
+                var was = this.__cyberSrcObject || null;
+                Object.defineProperty(this, '__cyberSrcObject', { value: v === undefined ? null : v, writable: true, configurable: true });
+                var isMS = false;
+                try { isMS = !!v && Object.prototype.toString.call(v) === MS_TAG; } catch (e) { }
+                if (isMS) streamEnter(this, v);
+                else if (this.__cyberStream) { streamExit(this); if (was) { var el = this; global.setTimeout(function () { el.dispatchEvent(new global.Event('emptied')); }, 0); } }
+            } });
         var MP = global.HTMLMediaElement && global.HTMLMediaElement.prototype;
         if (MP && typeof MP.fastSeek !== 'function') Object.defineProperty(MP, 'fastSeek', { configurable: true, enumerable: true, writable: true, value: function fastSeek(time) {
             if (arguments.length < 1) throw new TypeError("Failed to execute 'fastSeek' on 'HTMLMediaElement': 1 argument required, but only 0 present.");
@@ -11556,7 +12611,7 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
         if (DC && typeof DC.parseHTMLUnsafe !== 'function' && typeof global.DOMParser === 'function')
             Object.defineProperty(DC, 'parseHTMLUnsafe', { configurable: true, enumerable: true, writable: true, value: Object.defineProperty(function parseHTMLUnsafe(html) {
                 if (arguments.length < 1) throw new TypeError("Failed to execute 'parseHTMLUnsafe' on 'Document': 1 argument required, but only 0 present.");
-                return new global.DOMParser().parseFromString(String(html), 'text/html');
+                return (global.__cyberParseDoc || function (s_, t_) { return new global.DOMParser().parseFromString(s_, t_); })(String(html), 'text/html');
             }, 'length', { value: 1 }) });
         var FC = global.HTMLFormElement, HE = global.HTMLElement;
         if (!FC || !HE || Object.getPrototypeOf(FC.prototype) !== HE.prototype) return;
@@ -11679,6 +12734,11 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             if (sr.delegatesFocus) a += ' shadowrootdelegatesfocus=""';
             if (sr.serializable) a += ' shadowrootserializable=""';
             if (sr.clonable) a += ' shadowrootclonable=""';
+            /* (a registry other than its document's global one: null where the document has one, or scoped) */
+            var cr = sr.customElementRegistry, hd = sr.host && sr.host.ownerDocument, dr = hd ? hd.customElementRegistry : null;
+            if ((cr === null && dr) || (cr && cr[Symbol.for('cyber.scopedCER')] === true)) a += ' shadowrootcustomelementregistry=""';
+            var asv = sr[Symbol.for('cyber.declAdopted')];
+            if (typeof asv === 'string') a += ' shadowrootadoptedstylesheets="' + asv.replace(/&/g, '&amp;').replace(/ /g, '&nbsp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;') + '"';
             return '<template' + a + '>' + children(sr, opts) + '</template>';
         };
         var outer = function (n, opts) {
@@ -11888,7 +12948,7 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             var ga = function (k, f) { Object.defineProperty(eip, k, { enumerable: true, configurable: true, get: Object.defineProperty({ get: function () { return f.call(this, me(this)); } }.get, 'name', { value: 'get ' + k }) }); };
             var op = function (k, n, f) { var fn = { f: function () { var el = me(this); return f.apply(this, [el].concat(Array.prototype.slice.call(arguments))); } }.f; Object.defineProperty(fn, 'name', { value: k }); Object.defineProperty(fn, 'length', { value: n }); Object.defineProperty(eip, k, { value: fn, writable: true, enumerable: true, configurable: true }); };
             var notFACE = function () { throw new global.DOMException("The target element is not a form-associated custom element.", 'NotSupportedError'); };
-            ga('shadowRoot', function (el) { var sr = el.shadowRoot; return sr || (this.__closedRoot || null); });
+            ga('shadowRoot', function (el) { var sr = el.shadowRoot; return sr || el.__shadowRoot || null; });
             ga('form', function (el) { if (!isFACE(el)) notFACE(); return el.closest ? el.closest('form') : null; });
             ga('willValidate', function (el) { if (!isFACE(el)) notFACE(); return !el.hasAttribute('readonly') && !el.matches(':disabled') && !(el.closest && el.closest('datalist')); });
             ga('validity', function (el) { if (!isFACE(el)) notFACE(); return this.__validity || (this.__validity = { valid: true }); });
@@ -11923,7 +12983,7 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
                     a.ariaActiveDescendantElement = v;
                 }, 'name', { value: 'set ariaActiveDescendantElement' }) });
             ['ariaControlsElements', 'ariaDescribedByElements', 'ariaDetailsElements', 'ariaErrorMessageElements', 'ariaFlowToElements',
-             'ariaLabelledByElements', 'ariaOwnsElements'].forEach(function (k) {
+             'ariaLabelledByElements', 'ariaOwnsElements', 'ariaActionsElements'].forEach(function (k) {
                 Object.defineProperty(eip, k, { enumerable: true, configurable: true,
                     get: Object.defineProperty(function () { var a = axOf(this); return a[k] || null; }, 'name', { value: 'get ' + k }),
                     set: Object.defineProperty(function (v) {
@@ -11941,6 +13001,87 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             } });
             Object.defineProperty(eip, Symbol.toStringTag, { value: 'ElementInternals', configurable: true });
             Object.defineProperty(global, 'ElementInternals', { value: EI, writable: true, configurable: true, enumerable: false });
+            /* (HTMLSubmitButtonBehavior (platform-provided behaviors, tentative): a submit button's state, for a custom
+             * element to take on; not to be subclassed) */
+            var BEHAVIOR_KIND = new WeakMap(), BEHAVIOR_OWNER = new WeakMap(), INTERNALS_BEHAVIORS = new WeakMap(), EMPTY_BEHAVIORS = Object.freeze([]);
+            var BST = new WeakMap();
+            var SBB = function HTMLSubmitButtonBehavior() {
+                if (!new.target) throw new TypeError("Failed to construct 'HTMLSubmitButtonBehavior': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
+                if (new.target !== SBB) throw new TypeError("Failed to construct 'HTMLSubmitButtonBehavior': it cannot be subclassed.");
+                var o = Object.create(SBB.prototype);
+                BEHAVIOR_KIND.set(o, 'HTMLSubmitButtonBehavior');
+                BST.set(o, { name: '', value: '', disabled: false, formAction: '', formEnctype: '', formMethod: '', formNoValidate: false, formTarget: '' });
+                return o;
+            };
+            SBB.prototype = Object.create(Object.prototype, { constructor: { value: SBB, writable: true, configurable: true } });
+            Object.defineProperty(SBB.prototype, Symbol.toStringTag, { value: 'HTMLSubmitButtonBehavior', configurable: true });
+            ['name', 'value', 'disabled', 'formAction', 'formEnctype', 'formMethod', 'formNoValidate', 'formTarget'].forEach(function (k) {
+                var isBool = k === 'disabled' || k === 'formNoValidate';
+                var g = { [k]: function () { var s = BST.get(this); if (!s) throw new TypeError('Illegal invocation'); return s[k]; } }[k];
+                var st = { [k]: function (v) { var s = BST.get(this); if (!s) throw new TypeError('Illegal invocation'); s[k] = isBool ? !!v : String(v); } }[k];
+                Object.defineProperty(g, 'name', { value: 'get ' + k });
+                Object.defineProperty(st, 'name', { value: 'set ' + k });
+                Object.defineProperty(SBB.prototype, k, { get: g, set: st, enumerable: true, configurable: true });
+            });
+            /* (form and labels: the element it is attached to's, when that is form-associated) */
+            var ownerInternals = function (b) { var o = BEHAVIOR_OWNER.get(b); return o && o[ATT] ? o[ATT] : null; };
+            [['form', function (b) { var i = ownerInternals(b); try { return i ? i.form || null : null; } catch (e) { return null; } }],
+             ['labels', function (b) { var i = ownerInternals(b); try { if (i) return i.labels; } catch (e) { } return global.document.createElement('div').querySelectorAll('x-none'); }]].forEach(function (p) {
+                var g = { [p[0]]: function () { if (!BST.has(this)) throw new TypeError('Illegal invocation'); return p[1](this); } }[p[0]];
+                Object.defineProperty(g, 'name', { value: 'get ' + p[0] });
+                Object.defineProperty(SBB.prototype, p[0], { get: g, enumerable: true, configurable: true });
+            });
+            /* (its activation behavior: a click on the element, not cancelled, submits its form with it as the submitter,
+             * its name, value and form* overrides; not when disabled, or in a disabled fieldset outside its first legend) */
+            var SUBMITTER = new WeakMap(), pendingSubmitter = null;
+            var fieldsetDisabled = function (el) {
+                for (var a = el.parentElement; a; a = a.parentElement) {
+                    if (a.localName === 'fieldset' && a.hasAttribute('disabled')) {
+                        var lg = null;
+                        for (var c = a.firstElementChild; c; c = c.nextElementSibling) if (c.localName === 'legend') { lg = c; break; }
+                        if (!(lg && lg.contains(el))) return true;
+                    }
+                }
+                return false;
+            };
+            var behaviorOf = function (el) {
+                var i = el && el[ATT], bl = i ? INTERNALS_BEHAVIORS.get(i) : null;
+                if (!bl) return null;
+                for (var k = 0; k < bl.length; k++) if (BEHAVIOR_KIND.get(bl[k]) === 'HTMLSubmitButtonBehavior') return bl[k];
+                return null;
+            };
+            (typeof onWin === 'function' ? onWin : function (t, f, c) { if (global.addEventListener) global.addEventListener(t, f, c); })('click', function (e) {
+                if (e.defaultPrevented) return;
+                var path = e.composedPath ? e.composedPath() : [e.target];
+                for (var pi = 0; pi < path.length; pi++) {
+                    var el = path[pi], b = el && el.nodeType === 1 ? behaviorOf(el) : null;
+                    if (!b) continue;
+                    var s = BST.get(b), i = el[ATT], f = null;
+                    try { f = i.form; } catch (x) { f = null; }
+                    if (!f || s.disabled || el.hasAttribute('disabled') || fieldsetDisabled(el) || !el.isConnected) return;
+                    var tmp = f.ownerDocument.createElement('button');
+                    tmp.type = 'submit';
+                    tmp.hidden = true;
+                    if (s.name) tmp.name = s.name;
+                    tmp.value = s.value;
+                    if (s.formAction) tmp.setAttribute('formaction', s.formAction);
+                    if (s.formEnctype) tmp.setAttribute('formenctype', s.formEnctype);
+                    if (s.formMethod) tmp.setAttribute('formmethod', s.formMethod);
+                    if (s.formTarget) tmp.setAttribute('formtarget', s.formTarget);
+                    if (s.formNoValidate) tmp.setAttribute('formnovalidate', '');
+                    f.appendChild(tmp);
+                    pendingSubmitter = el;
+                    try { f.requestSubmit(tmp); } catch (x) { } finally { pendingSubmitter = null; tmp.remove(); }
+                    return;
+                }
+            });
+            (typeof onWin === 'function' ? onWin : function (t, f, c) { if (global.addEventListener) global.addEventListener(t, f, c); })('submit', function (e) { if (pendingSubmitter) SUBMITTER.set(e, pendingSubmitter); }, true);
+            var SEP = global.SubmitEvent && global.SubmitEvent.prototype, sd0 = SEP && Object.getOwnPropertyDescriptor(SEP, 'submitter');
+            if (sd0 && sd0.get) {
+                var og = sd0.get;
+                Object.defineProperty(SEP, 'submitter', { get: Object.defineProperty({ get: function () { var v = og.call(this); return SUBMITTER.has(this) ? SUBMITTER.get(this) : v; } }.get, 'name', { value: 'get submitter' }), enumerable: true, configurable: true });
+            }
+            Object.defineProperty(global, 'HTMLSubmitButtonBehavior', { value: SBB, writable: true, configurable: true });
             Object.defineProperty(HE.prototype, 'attachInternals', { writable: true, enumerable: true, configurable: true, value: function attachInternals() {
                 if (!(this instanceof HE)) throw new TypeError('Illegal invocation');
                 if (this.getAttribute('is') !== null) throw new global.DOMException("Unable to attach ElementInternals to a customized built-in element.", 'NotSupportedError');
@@ -11949,11 +13090,35 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
                 if (C.disabledFeatures && Array.prototype.indexOf.call(C.disabledFeatures, 'internals') >= 0)
                     throw new global.DOMException("ElementInternals is disabled by disabledFeature static field.", 'NotSupportedError');
                 if (this[ATT]) throw new global.DOMException("ElementInternals for the specified element was already attached.", 'NotSupportedError');
+                /* (options.behaviors (platform-provided behaviors, tentative): behavior objects, one of each kind, each on one
+                 * element only) */
+                var bl = [], opt = arguments[0];
+                if (opt !== undefined && opt !== null) {
+                    if (typeof opt !== 'object') throw new TypeError("Failed to execute 'attachInternals' on 'HTMLElement': The provided value is not of type 'ElementInternalsInit'.");
+                    var bv = opt.behaviors;
+                    if (bv !== undefined) {
+                        if (bv === null || typeof bv !== 'object' || typeof bv[Symbol.iterator] !== 'function') throw new TypeError("Failed to execute 'attachInternals' on 'HTMLElement': behaviors is not a sequence.");
+                        bl = Array.from(bv);
+                        var kinds = [];
+                        bl.forEach(function (b) {
+                            var k = BEHAVIOR_KIND.get(b);
+                            if (!k) throw new TypeError("Failed to execute 'attachInternals' on 'HTMLElement': behaviors has a value that is not a behavior.");
+                            if (kinds.indexOf(k) >= 0) throw new TypeError("Failed to execute 'attachInternals' on 'HTMLElement': behaviors has more than one " + k + '.');
+                            if (BEHAVIOR_OWNER.has(b)) throw new TypeError("Failed to execute 'attachInternals' on 'HTMLElement': a behavior is already attached to an element.");
+                            kinds.push(k);
+                        });
+                    }
+                }
                 var i = Object.create(eip);
                 Object.defineProperty(i, EL, { value: this });
                 Object.defineProperty(this, ATT, { value: i });
+                var self_ = this;
+                bl.forEach(function (b) { BEHAVIOR_OWNER.set(b, self_); });
+                INTERNALS_BEHAVIORS.set(i, Object.freeze(bl.slice()));
                 return i;
             } });
+            /* (ElementInternals.behaviors: the frozen list it was attached with) */
+            ga('behaviors', function () { return INTERNALS_BEHAVIORS.get(this) || EMPTY_BEHAVIORS; });
         }
         /* (DOMParser: an interface with a prototype, its operation there) */
         var NDP = global.DOMParser;
@@ -12026,10 +13191,10 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
                     Object.defineProperty(CP, k, { value: w, writable: true, enumerable: true, configurable: true });
                 }
             });
-            var REG = new WeakMap();
+            var RSYM = Symbol.for('cyber.ceRegState');
             var regState = function (r) {
-                var s = REG.get(r);
-                if (!s) { s = { defs: new Map(), ctors: new Map(), pending: new Map(), running: false }; REG.set(r, s); }
+                var s = r[RSYM];
+                if (!s) { s = { defs: new Map(), ctors: new Map(), pending: new Map(), running: false }; Object.defineProperty(r, RSYM, { value: s, configurable: true }); }
                 return s;
             };
             var LOCAL = /^(?:[A-Za-z][^\0\t\n\f\r />]*|[:_\u0080-\u{10FFFF}][A-Za-z0-9-.:_\u0080-\u{10FFFF}]*)$/u;
@@ -12146,165 +13311,401 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
              * one of a shadow root's, an element's or a document's; definitions looked up in the node's registry
              * (misc_api.c js_cyber_upgrade_element asks __cyberScopedCE once a scoped registry exists) ---- */
             (function () {
-                var SCOPED = new WeakSet(), EL_REG = new WeakMap(), ROOT_REG = new WeakMap(), ROOTS = new WeakMap();
-                var createReg = null;
+                /* (DOM's custom element registry of nodes, kept on the node under a key every realm shares: { v, d, k },
+                 * v the registry ("G", the global one of the node's document; null; or a scoped registry), d the document
+                 * it was worked out in (another one now: adopted, DOM "adopt" step 3 done then), k keep-null) */
+                var RK = Symbol.for('cyber.ceRegistry'), SC = Symbol.for('cyber.scopedCER'), G = 'G';
+                var isScoped = function (r) { return !!r && r[SC] === true; };
+                var createReg, FRAG, CLONING = 0, installed = false;
+                var SDOCS = Symbol.for('cyber.scopedDocs');
+                var kd = global.ShadowRoot && Object.getOwnPropertyDescriptor(global.ShadowRoot.prototype, '__cyberKeepNull');
+                var keepNullGet = kd && kd.get;
+                if (kd) { try { delete global.ShadowRoot.prototype.__cyberKeepNull; } catch (e) { } }
                 var upgradeNow = function (el) {
                     if (typeof global.__cyber_upgradeElement !== 'function') return;
                     try { global.__cyber_upgradeElement(el); } catch (e) { if (global.reportError) global.reportError(e); }
                 };
-                var docReg = function (d) { var w = d && d.defaultView; return w && w.customElements ? w.customElements : null; };
-                /* (a node's registry: its own, else its root's (a shadow root's or a document's)) */
-                var regOf = function (n) {
-                    if (!n) return null;
-                    if (n.nodeType === 9) return ROOT_REG.has(n) ? ROOT_REG.get(n) : docReg(n);
-                    if (n.nodeType === 11) {
-                        if (ROOT_REG.has(n)) return ROOT_REG.get(n);
-                        return n.host ? docReg(n.ownerDocument) : null;
-                    }
-                    if (EL_REG.has(n)) return EL_REG.get(n);
-                    var r = n.getRootNode ? n.getRootNode() : null;
-                    if (r && r !== n && (r.nodeType === 11 || r.nodeType === 9)) return regOf(r);
-                    return docReg(n.ownerDocument);
+                var winReg = function (d) { var w = d && d.defaultView; return w && w.customElements ? w.customElements : null; };
+                var docOf = function (n) { return n.nodeType === 9 ? n : n.ownerDocument; };
+                var res = function (v, n) { return v === G ? winReg(docOf(n)) : v; };
+                var rawOf = function (r) { return r && !isScoped(r) ? G : r; };
+                var SEQ = 0;
+                var setRec = function (n, v, d, k) {
+                    var rec = { v: v, d: d, k: !!k, n: ++SEQ };
+                    try { Object.defineProperty(n, RK, { value: rec, writable: true, configurable: true }); } catch (e) { }
+                    return rec;
                 };
-                var wrapped = false;
+                var isSR = function (n) { return n.nodeType === 11 && !!n.host; };
+                var docRaw = function (d) { var rec = d[RK]; if (rec) return rec.v; return winReg(d) ? G : null; };
+                var docEff = function (d) { return docRaw(d) === G ? G : null; };
+                var hostRoot = function (el) {
+                    try { var s = el.shadowRoot; if (s) return s; return el.__shadowRoot || null; } catch (e) { return null; }
+                };
+                var rootRaw = function (sr) {
+                    var rec = sr[RK], d = sr.ownerDocument;
+                    if (!rec) {
+                        if (keepNullGet && keepNullGet.call(sr)) rec = setRec(sr, null, d, true);
+                        else rec = setRec(sr, docRaw(d), d, false);
+                    } else if (rec.d !== d) {
+                        if ((rec.v === null && !rec.k) || rec.v === G) rec.v = docEff(d);
+                        rec.d = d;
+                    }
+                    return rec.v;
+                };
+                var lookupRaw = function (n) {
+                    if (!n) return null;
+                    if (n.nodeType === 1) return elRaw(n);
+                    if (isSR(n)) return rootRaw(n);
+                    if (n.nodeType === 9) return docRaw(n);
+                    return null;
+                };
+                var elRaw = function (el) {
+                    var rec = el[RK], d = el.ownerDocument;
+                    /* (one worked out from its parent, never given: worked out again where it is now (a parser's scratch
+                     * document's elements moved into the target, as the sanitizer's are)) */
+                    if (rec && rec.s && rec.d !== d) rec = null;
+                    if (!rec) {
+                        var v, k = false, soft = false;
+                        if (el.hasAttribute && el.hasAttribute('customelementregistry')) { v = null; k = true; }
+                        else if (FRAG !== undefined) v = FRAG;
+                        else {
+                            var p = el.parentNode;
+                            v = !p || (p.nodeType === 11 && !isSR(p)) ? G : lookupRaw(p);
+                            soft = true;
+                        }
+                        var nr = setRec(el, rawOf(v), d, k);
+                        if (soft) nr.s = true;
+                        return nr.v;
+                    }
+                    if (rec.d !== d) {
+                        if (rec.v === G) rec.v = docEff(d);
+                        else if (rec.v === null && !rec.k) {
+                            var q = el.parentNode;
+                            rec.v = !q || (q.nodeType === 11 && !isSR(q)) ? docEff(d) : (lookupRaw(q) === G ? G : null);
+                        }
+                        rec.d = d;
+                    }
+                    return rec.v;
+                };
+                var addDoc = function (r, d) {
+                    if (!isScoped(r) || !d) return;
+                    var s = r[SDOCS];
+                    if (!s) { s = []; try { Object.defineProperty(r, SDOCS, { value: s, configurable: true }); } catch (e) { } }
+                    if (s.indexOf(d) < 0) s.push(d);
+                };
+                /* (shadow-including tree order, closed shadow roots too) */
+                var walkSI = function (n, f) {
+                    f(n);
+                    if (n.nodeType === 1) { var sr = hostRoot(n); if (sr) walkSI(sr, f); }
+                    for (var c = n.firstChild; c; c = c.nextSibling) walkSI(c, f);
+                };
+                var defOf = function (r, el) {
+                    if (!r || el.namespaceURI !== 'http://www.w3.org/1999/xhtml') return null;
+                    if (isScoped(r)) return regState(r).defs.get(el.localName) || null;
+                    return typeof r.get === 'function' ? r.get(el.localName) || null : null;
+                };
+                var DOMEx2 = function (m) { return new global.DOMException(m, 'NotSupportedError'); };
+                var regArg = function (o, what) {
+                    if (!o || typeof o !== 'object' || !('customElementRegistry' in o)) return undefined;
+                    var r = o.customElementRegistry;
+                    if (r === undefined) return undefined;
+                    if (r !== null && !(r instanceof NCER) && !isScoped(r) && Object.prototype.toString.call(r) !== '[object CustomElementRegistry]')
+                        throw new TypeError(what + "Failed to read the 'customElementRegistry' property: The provided value is not of type 'CustomElementRegistry'.");
+                    return r;
+                };
+                var defineM = function (P, k, w, len) {
+                    Object.defineProperty(w, 'length', { value: len });
+                    Object.defineProperty(P, k, { value: w, writable: true, enumerable: true, configurable: true });
+                };
+                /* (elements a native call made without a registry of their own yet, the context's (fragment parsing)) */
+                var claim = function (root, v, self, since) {
+                    var list = [];
+                    var walk = function (n) {
+                        for (var c = n.firstChild; c; c = c.nextSibling) {
+                            if (c.nodeType === 1) {
+                                var cr = c[RK];
+                                if (!cr || cr.s || (since !== undefined && cr.n > since)) setRec(c, c.hasAttribute('customelementregistry') ? null : v, c.ownerDocument, c.hasAttribute('customelementregistry'));
+                                list.push(c);
+                            }
+                            walk(c);
+                        }
+                    };
+                    walk(root);
+                    void self;
+                    list.forEach(function (el) { var r = res(elRaw(el), el); if (isScoped(r)) { addDoc(r, el.ownerDocument); if (!el.__CE_upgraded && defOf(r, el)) upgradeNow(el); } });
+                };
                 var wrapAll = function () {
-                    if (wrapped) return;
-                    wrapped = true;
-                    /* (createElement(name, { customElementRegistry }): the element of that registry, its definition there) */
-                    ['createElement', 'createElementNS'].forEach(function (k) {
-                        var DP = global.Document && global.Document.prototype, f = DP && DP[k];
+                    if (installed) return;
+                    installed = true;
+                    var DP = global.Document && global.Document.prototype, EP = global.Element && global.Element.prototype;
+                    /* (createElement(name, { customElementRegistry }): DOM "flatten element creation options") */
+                    var DPS = [global.Document, global.HTMLDocument, global.XMLDocument].filter(function (C) { return C && C.prototype; }).map(function (C) { return C.prototype; });
+                    /* (and the document's own, where it has them) */
+                    var DQS = global.document ? DPS.concat([global.document]) : DPS;
+                    DQS.forEach(function (DQ) { ['createElement', 'createElementNS'].forEach(function (k) {
+                        var od = Object.getOwnPropertyDescriptor(DQ, k), f = od && od.value;
                         if (typeof f !== 'function') return;
                         var w = { [k]: function () {
                             var o = arguments[k === 'createElement' ? 1 : 2];
-                            var r = regArg(o, "Failed to execute '" + k + "' on 'Document': ");
-                            if (r === undefined) { var e0 = f.apply(this, arguments); if (e0 && e0.nodeType === 1 && !EL_REG.has(e0)) EL_REG.set(e0, docReg(this)); return e0; }
-                            if (r !== null && SCOPED.has(r)) install();
-                            var prev = createReg;
+                            var what = "Failed to execute '" + k + "' on 'Document': ";
+                            var r = regArg(o, what), d = this;
+                            var dr = d && d.nodeType === 9 ? res(docRaw(d), d) : null;
+                            if (r === undefined) r = dr;
+                            else {
+                                if (o.is !== undefined && o.is !== null) throw DOMEx2(what + "'is' and 'customElementRegistry' cannot both be given.");
+                                if (r !== null && !isScoped(r) && r !== dr) throw DOMEx2(what + 'The registry is not this document\'s.');
+                            }
+                            var prev = createReg, el;
                             createReg = r;
-                            var el;
                             try { el = f.apply(this, arguments); } finally { createReg = prev; }
                             if (el && el.nodeType === 1) {
-                                EL_REG.set(el, r);
-                                if (r) { track(r, el); if (r !== reg && regState(r).defs.has(el.localName) && !el.__CE_upgraded) upgradeNow(el); }
+                                setRec(el, rawOf(r), el.ownerDocument, false);
+                                if (isScoped(r)) { addDoc(r, el.ownerDocument); if (!el.__CE_upgraded && defOf(r, el)) upgradeNow(el); }
                             }
                             return el;
                         } }[k];
-                        Object.defineProperty(w, 'length', { value: f.length });
-                        Object.defineProperty(DP, k, { value: w, writable: true, enumerable: true, configurable: true });
-                    });
-                    /* (attachShadow({ customElementRegistry }): the shadow root's) */
-                    var EP = global.Element && global.Element.prototype, nAttach = EP && EP.attachShadow;
+                        defineM(DQ, k, w, f.length);
+                    }); });
+                    /* (attachShadow({ customElementRegistry }): the node document's registry by default) */
+                    var nAttach = EP && EP.attachShadow;
                     if (typeof nAttach === 'function') {
-                        var aw = { attachShadow: function (init) {
-                            var r = regArg(init, "Failed to execute 'attachShadow' on 'Element': ");
+                        defineM(EP, 'attachShadow', { attachShadow: function (init) {
+                            var what = "Failed to execute 'attachShadow' on 'Element': ";
+                            var r = regArg(init, what), d = this.ownerDocument, dr = res(docRaw(d), d);
+                            if (r === undefined) r = dr;
+                            else if (r !== null && !isScoped(r) && r !== dr) throw DOMEx2(what + 'The registry is not this document\'s.');
+                            var had = this.__shadowRoot;
                             var sr = nAttach.apply(this, arguments);
-                            if (r !== undefined && sr) {
-                                ROOT_REG.set(sr, r);
-                                if (r) { track(r, sr); if (SCOPED.has(r)) install(); }
-                            }
+                            if (sr && sr !== had) { setRec(sr, rawOf(r), d, false); addDoc(r, d); }
                             return sr;
-                        } }.attachShadow;
-                        Object.defineProperty(aw, 'length', { value: 1 });
-                        Object.defineProperty(EP, 'attachShadow', { value: aw, writable: true, enumerable: true, configurable: true });
+                        } }.attachShadow, 1);
                     }
+                    /* (cloning: DOM "clone a single node", the copy's registry the original's, null ones the fallback's) */
+                    var fixClone = function (src, copy, fb, doc, deep) {
+                        if (!src || !copy) return;
+                        if (src.nodeType === 1 && copy.nodeType === 1) {
+                            var v = elRaw(src), k = false;
+                            var srec = src[RK];
+                            if (v === null && srec && srec.k) k = true;
+                            else if (v === null) v = fb;
+                            if (v === G) v = docEff(doc);
+                            setRec(copy, v, copy.ownerDocument, k);
+                            if (isScoped(v)) addDoc(v, copy.ownerDocument);
+                            var ss = hostRoot(src), cs = hostRoot(copy);
+                            if (ss && cs) {
+                                var sv = rootRaw(ss), sk = !!(ss[RK] && ss[RK].k);
+                                if (sv === G) sv = docEff(doc);
+                                setRec(cs, sv, cs.ownerDocument, sk);
+                                for (var a = ss.firstChild, b = cs.firstChild; a && b; a = a.nextSibling, b = b.nextSibling) fixClone(a, b, null, doc, true);
+                            }
+                        }
+                        if (deep) for (var x = src.firstChild, y = copy.firstChild; x && y; x = x.nextSibling, y = y.nextSibling) fixClone(x, y, fb, doc, true);
+                    };
+                    var upgradeTree = function (root) {
+                        walkSI(root, function (n) { if (n.nodeType === 1 && !n.__CE_upgraded && defOf(res(elRaw(n), n), n)) upgradeNow(n); });
+                    };
+                    var NP = global.Node && global.Node.prototype, nClone = NP && NP.cloneNode;
+                    if (typeof nClone === 'function') {
+                        defineM(NP, 'cloneNode', { cloneNode: function () {
+                            CLONING++;
+                            var c;
+                            try { c = nClone.apply(this, arguments); } finally { CLONING--; }
+                            if (c && (this.nodeType === 1 || this.nodeType === 11)) {
+                                try { fixClone(this, c, null, c.ownerDocument, !!arguments[0]); upgradeTree(c); } catch (e) { }
+                            }
+                            return c;
+                        } }.cloneNode, 0);
+                    }
+                    DQS.forEach(function (IP) {
+                    var ip = Object.getOwnPropertyDescriptor(IP, 'importNode'), nImport = ip && ip.value;
+                    if (typeof nImport === 'function') {
+                        defineM(IP, 'importNode', { importNode: function (node, options) {
+                            var what = "Failed to execute 'importNode' on 'Document': ";
+                            var sub = false, r = null;
+                            if (typeof options === 'boolean') sub = options;
+                            else if (options !== undefined && options !== null && typeof options === 'object') {
+                                sub = !options.selfOnly;
+                                var ro = regArg(options, what);
+                                if (ro === null) throw new TypeError(what + "Failed to read the 'customElementRegistry' property: The provided value is not of type 'CustomElementRegistry'.");
+                                if (ro !== undefined) r = ro;
+                                if (r !== null && !isScoped(r) && r !== res(docRaw(this), this)) throw DOMEx2(what + 'The registry is not this document\'s.');
+                            }
+                            if (r === null) r = res(docRaw(this), this);
+                            CLONING++;
+                            var c;
+                            try { c = nImport.call(this, node, sub); } finally { CLONING--; }
+                            if (c && node && (node.nodeType === 1 || node.nodeType === 11)) {
+                                try { fixClone(node, c, rawOf(r), this, sub); upgradeTree(c); } catch (e) { }
+                            }
+                            return c;
+                        } }.importNode, 1);
+                    }
+                    });
+                    /* (fragment parsing: the context's registry; a template's contents, null) */
+                    var ctxRaw = function (n) { if (!n) return null; if (n.nodeType === 1 && n.localName === 'template' && n.namespaceURI === 'http://www.w3.org/1999/xhtml') return null; return lookupRaw(n); };
+                    var withFrag = function (v, f, self, args, after) {
+                        var prev = FRAG, since = SEQ;
+                        FRAG = v;
+                        var out;
+                        try { out = f.apply(self, args); } finally { FRAG = prev; }
+                        if (after) after(out, since);
+                        return out;
+                    };
+                    var wrapSetter = function (P, k, ctxOf, rootOf) {
+                        var d = P && Object.getOwnPropertyDescriptor(P, k);
+                        if (!d || typeof d.set !== 'function') return;
+                        var s = d.set;
+                        Object.defineProperty(P, k, { get: d.get, enumerable: d.enumerable, configurable: true, set: { set: function (v) {
+                            var self = this, cx = ctxOf(this), v0 = ctxRaw(cx), root = rootOf(this);
+                            return withFrag(v0, s, this, [v], function (o, since) { if (root) claim(root, v0, self, since); });
+                        } }.set });
+                    };
+                    var self_ = function (n) { return n; };
+                    wrapSetter(EP, 'innerHTML', self_, function (n) { return n.localName === 'template' && n.content ? n.content : n; });
+                    wrapSetter(EP, 'outerHTML', function (n) { return n.parentNode; }, function () { return null; });
+                    var SRP = global.ShadowRoot && global.ShadowRoot.prototype;
+                    wrapSetter(SRP, 'innerHTML', self_, self_);
+                    var wrapMethod = function (P, k, ctxOf, rootOf) {
+                        var f = P && P[k];
+                        if (typeof f !== 'function') return;
+                        defineM(P, k, { [k]: function () {
+                            var self = this, cx = ctxOf(this, arguments), v0 = ctxRaw(cx), root = rootOf(this, arguments);
+                            return withFrag(v0, f, this, arguments, function (out, since) {
+                                var r = root || (out && out.nodeType === 11 ? out : null);
+                                if (r) claim(r, v0, self, since);
+                                else if (cx && cx.nodeType === 1) claim(cx, v0, self, since);
+                            });
+                        } }[k], f.length);
+                    };
+                    var adjCtx = function (n, a) { var p = String(a[0]).toLowerCase(); return p === 'beforebegin' || p === 'afterend' ? n.parentNode : n; };
+                    wrapMethod(EP, 'insertAdjacentHTML', adjCtx, function (n, a) { var c = adjCtx(n, a); return c && c.nodeType === 1 ? c : null; });
+                    wrapMethod(EP, 'setHTMLUnsafe', self_, function (n) { return n.localName === 'template' && n.content ? n.content : n; });
+                    wrapMethod(SRP, 'setHTMLUnsafe', self_, self_);
+                    var RP = global.Range && global.Range.prototype;
+                    wrapMethod(RP, 'createContextualFragment', function (rg) {
+                        var n = rg.startContainer;
+                        if (n && n.nodeType !== 1 && !isSR(n)) n = n.nodeType === 9 ? n.documentElement : n.parentNode;
+                        return n;
+                    }, function () { return null; });
                 };
                 var install = function () {
                     wrapAll();
                     if (Object.getOwnPropertyDescriptor(global, '__cyberScopedCE')) return;
                     Object.defineProperty(global, '__cyberScopedCE', { configurable: true, value: function (el) {
-                        var r = createReg !== null && !EL_REG.has(el) ? createReg : regOf(el);
+                        if (CLONING && !el[RK]) return null;
+                        var r = createReg !== undefined && !el[RK] ? createReg : res(elRaw(el), el);
+                        if (el.namespaceURI !== 'http://www.w3.org/1999/xhtml') return null;
                         if (r === reg) return undefined;
                         if (!r) return null;
-                        var d = regState(r).defs.get(el.localName);
-                        return d || null;
+                        if (!isScoped(r)) return undefined;
+                        return regState(r).defs.get(el.localName) || null;
                     } });
                 };
+                /* (sanitizer.js's parsed fragments: their elements the context's registry, a declarative shadow root's
+                 * contents the shadow root's; then upgraded where their registry is scoped) */
+                Object.defineProperty(global, '__cyberRegMark', { configurable: true, value: function () { return SEQ; } });
+                Object.defineProperty(global, '__cyberClaimRegistry', { configurable: true, value: function (frag, cx, since) {
+                    if (!installed || !frag || !cx) return;
+                    var v0 = cx.nodeType === 1 && cx.localName === 'template' && cx.namespaceURI === 'http://www.w3.org/1999/xhtml' ? null : lookupRaw(cx);
+                    var list = [];
+                    var walk = function (n, v) {
+                        for (var c = n.firstChild; c; c = c.nextSibling) {
+                            if (c.nodeType === 1) {
+                                var rec = c[RK];
+                                if (!rec || rec.s || (since !== undefined && rec.n > since)) { var kn = c.hasAttribute('customelementregistry'); setRec(c, kn ? null : rawOf(v), c.ownerDocument, kn); }
+                                list.push(c);
+                                var sr = hostRoot(c);
+                                if (sr) walk(sr, rootRaw(sr));
+                                walk(c, elRaw(c));
+                            } else walk(c, v);
+                        }
+                    };
+                    walk(frag, v0);
+                    list.forEach(function (el) { var r = res(elRaw(el), el); if (isScoped(r)) { addDoc(r, el.ownerDocument); if (!el.__CE_upgraded && defOf(r, el)) upgradeNow(el); } });
+                } });
+                Object.defineProperty(global, '__cyberScopedInstall', { configurable: true, value: function () { install(); } });
                 var NCER = function CustomElementRegistry() {
                     if (!new.target) throw new TypeError("Failed to construct 'CustomElementRegistry': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
                     var o = Object.create(new.target.prototype);
-                    SCOPED.add(o);
+                    Object.defineProperty(o, SC, { value: true });
                     install();
                     return o;
                 };
                 NCER.prototype = CP;
                 Object.defineProperty(CP, 'constructor', { value: NCER, writable: true, configurable: true });
                 Object.defineProperty(global, 'CustomElementRegistry', { value: NCER, writable: true, configurable: true });
-                var track = function (r, root) { var s = ROOTS.get(r); if (!s) { s = new Set(); ROOTS.set(r, s); } s.add(root); };
-                /* (a scoped registry's candidates for a name: in the roots and elements that use it) */
-                var candidates = function (r, name) {
-                    var out = [];
-                    var s = ROOTS.get(r);
-                    if (s) s.forEach(function (root) {
-                        try { Array.prototype.forEach.call(root.querySelectorAll(name), function (el) { if (regOf(el) === r) out.push(el); }); } catch (e) { }
-                        if (root.nodeType === 1 && root.localName === name) out.push(root);
-                    });
-                    return out;
-                };
                 var origDefine = CP.define;
                 var sd = function define(name, constructor, options) {
-                    if (this === reg || !SCOPED.has(this)) return origDefine.apply(this, arguments);
+                    if (!isScoped(this)) return origDefine.apply(this, arguments);
+                    var ext = options !== undefined && options !== null && typeof options === 'object' ? options.extends : undefined;
+                    if (ext !== undefined && ext !== null && isConstructor(constructor) && validCEName(String(name))) {
+                        var st0 = regState(this);
+                        if (!st0.defs.has(String(name)) && !st0.ctors.has(constructor))
+                            throw DOMEx("Failed to execute 'define' on 'CustomElementRegistry': a scoped registry cannot define a customized built-in element", 'NotSupportedError');
+                    }
                     var st = regState(this);
                     var had = st.defs.get(String(name));
                     var r = origDefine.apply(this, arguments);
                     if (had === undefined && st.defs.has(String(name))) {
-                        var self = this;
-                        candidates(this, String(name)).forEach(function (el) { if (!el.__CE_upgraded) upgradeNow(el); });
-                        void self;
+                        var self = this, nm = String(name), docs = (this[SDOCS] || []).slice();
+                        docs.forEach(function (d) {
+                            var list = [];
+                            walkSI(d, function (n) { if (n.nodeType === 1 && n.localName === nm && n.namespaceURI === 'http://www.w3.org/1999/xhtml' && res(elRaw(n), n) === self) list.push(n); });
+                            list.forEach(function (el) { if (!el.__CE_upgraded) upgradeNow(el); });
+                        });
                     }
                     return r;
                 };
-                Object.defineProperty(sd, 'length', { value: 2 });
-                Object.defineProperty(CP, 'define', { value: sd, writable: true, enumerable: true, configurable: true });
+                defineM(CP, 'define', sd, 2);
                 var origUpgrade = CP.upgrade;
                 var su = function upgrade(root) {
-                    if (this === reg || !SCOPED.has(this)) return origUpgrade ? origUpgrade.apply(this, arguments) : undefined;
+                    if (!(this instanceof CER) && !isScoped(this)) throw new TypeError("Failed to execute 'upgrade' on 'CustomElementRegistry': Illegal invocation");
                     if (arguments.length < 1) throw new TypeError("Failed to execute 'upgrade' on 'CustomElementRegistry': 1 argument required, but only 0 present.");
+                    if (!installed) return origUpgrade ? origUpgrade.apply(this, arguments) : undefined;
+                    if (!root || typeof root.nodeType !== 'number') throw new TypeError("Failed to execute 'upgrade' on 'CustomElementRegistry': parameter 1 is not of type 'Node'.");
                     var self = this, list = [];
-                    var walk = function (n) {
-                        if (n.nodeType === 1) list.push(n);
-                        for (var c = n.firstChild; c; c = c.nextSibling) walk(c);
-                        if (n.nodeType === 1 && n.shadowRoot) walk(n.shadowRoot);
-                    };
-                    walk(root);
-                    list.forEach(function (el) { if (regOf(el) === self && regState(self).defs.has(el.localName) && !el.__CE_upgraded) upgradeNow(el); });
+                    walkSI(root, function (n) { if (n.nodeType === 1 && res(elRaw(n), n) === self) list.push(n); });
+                    list.forEach(function (el) { if (!el.__CE_upgraded && defOf(self, el)) upgradeNow(el); });
                 };
-                Object.defineProperty(su, 'length', { value: 1 });
-                Object.defineProperty(CP, 'upgrade', { value: su, writable: true, enumerable: true, configurable: true });
-                /* (initialize(root): the document or shadow root, and the elements under it, of null registry: this one's) */
+                defineM(CP, 'upgrade', su, 1);
+                /* (initialize(root): HTML's, the registry of root and of its elements without one) */
                 var si = function initialize(root) {
-                    if (!(this instanceof NCER)) throw new TypeError("Failed to execute 'initialize' on 'CustomElementRegistry': Illegal invocation");
+                    if (!(this instanceof NCER) && !isScoped(this)) throw new TypeError("Failed to execute 'initialize' on 'CustomElementRegistry': Illegal invocation");
                     if (arguments.length < 1 || root === null || typeof root !== 'object' || typeof root.nodeType !== 'number')
                         throw new TypeError("Failed to execute 'initialize' on 'CustomElementRegistry': parameter 1 is not of type 'Node'.");
-                    var self = this;
-                    if ((root.nodeType === 9 || root.nodeType === 11) && regOf(root) === null) { ROOT_REG.set(root, self); track(self, root); }
+                    var self = this, v = rawOf(this);
+                    if (!isScoped(this)) {
+                        var od = docOf(root);
+                        if (root.nodeType === 9 || res(docRaw(od), od) !== this)
+                            throw DOMEx("Failed to execute 'initialize' on 'CustomElementRegistry': the registry is not scoped and not this document's", 'NotSupportedError');
+                    }
+                    install();
+                    if (root.nodeType === 9 && docRaw(root) === null) setRec(root, v, root, false);
+                    else if (isSR(root) && rootRaw(root) === null) { var rk = root[RK]; rk.v = v; }
                     var list = [];
                     var walk = function (n) {
-                        if (n.nodeType === 1 && regOf(n) === null) { EL_REG.set(n, self); list.push(n); }
+                        if (n.nodeType === 1) {
+                            if (res(elRaw(n), n) === null) { var rc = n[RK]; rc.v = v; addDoc(self, n.ownerDocument); }
+                            if (res(elRaw(n), n) === self) list.push(n);
+                        }
                         for (var c = n.firstChild; c; c = c.nextSibling) walk(c);
                     };
                     walk(root);
-                    if (root.nodeType === 1) track(self, root);
-                    if (SCOPED.has(self)) install();
-                    list.forEach(function (el) { if (regState(self).defs.has(el.localName) && !el.__CE_upgraded) upgradeNow(el); });
+                    if (isScoped(this)) addDoc(this, docOf(root));
+                    list.forEach(function (el) { if (!el.__CE_upgraded && defOf(self, el)) upgradeNow(el); });
                 };
-                Object.defineProperty(si, 'length', { value: 1 });
-                Object.defineProperty(CP, 'initialize', { value: si, writable: true, enumerable: true, configurable: true });
+                defineM(CP, 'initialize', si, 1);
                 /* (the customElementRegistry getters: the node's) */
-                [global.Document, global.Element, global.ShadowRoot].forEach(function (C) {
-                    if (!C || !C.prototype) return;
-                    var g = function () { return regOf(this); };
-                    Object.defineProperty(g, 'name', { value: 'get customElementRegistry' });
-                    Object.defineProperty(C.prototype, 'customElementRegistry', { get: g, enumerable: true, configurable: true });
+                [[global.Document, function (n) { return res(docRaw(n), n); }],
+                 [global.Element, function (n) { return res(elRaw(n), n); }],
+                 [global.ShadowRoot, function (n) { return res(rootRaw(n), n); }]].forEach(function (C) {
+                    if (!C[0] || !C[0].prototype) return;
+                    var f = C[1];
+                    var g = { 'get customElementRegistry': function () { if (!installed) install(); return f(this); } }['get customElementRegistry'];
+                    Object.defineProperty(C[0].prototype, 'customElementRegistry', { get: g, enumerable: true, configurable: true });
                 });
-                var regArg = function (o, what) {
-                    if (!o || typeof o !== 'object' || !('customElementRegistry' in o)) return undefined;
-                    var r = o.customElementRegistry;
-                    if (r === undefined) return undefined;
-                    if (r !== null && !(r instanceof NCER)) throw new TypeError(what + "Failed to read the 'customElementRegistry' property: The provided value is not of type 'CustomElementRegistry'.");
-                    return r;
-                };
                 /* (a declarative shadow root with shadowrootcustomelementregistry: null till initialize) */
-                Object.defineProperty(global, '__cyberShadowRegistryNull', { configurable: true, value: function (sr) { ROOT_REG.set(sr, null); install(); } });
+                Object.defineProperty(global, '__cyberShadowRegistryNull', { configurable: true, value: function (sr) { setRec(sr, null, sr.ownerDocument, true); install(); } });
             })();
         }
     })();
@@ -12538,7 +13939,7 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
         if (D && typeof D.parseHTMLUnsafe !== 'function' && typeof global.DOMParser === 'function') {
             Object.defineProperty(D, 'parseHTMLUnsafe', { configurable: true, enumerable: true, writable: true, value: function parseHTMLUnsafe(html) {
                 if (arguments.length < 1) throw new TypeError("Failed to execute 'parseHTMLUnsafe' on 'Document': 1 argument required, but only 0 present.");
-                return new global.DOMParser().parseFromString(String(html), 'text/html');
+                return (global.__cyberParseDoc || function (s_, t_) { return new global.DOMParser().parseFromString(s_, t_); })(String(html), 'text/html');
             } });
         }
         var ME = global.MessageEvent;

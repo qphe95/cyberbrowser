@@ -1633,8 +1633,19 @@
         throw new TypeError("Failed to execute '" + what + "': The provided value is not of type '(CSSImageValue or HTMLCanvasElement or HTMLImageElement or HTMLVideoElement or ImageBitmap or OffscreenCanvas or SVGImageElement or VideoFrame)'.");
     }
 
+    /* (a video playing a MediaStream: the canvas its video track captures, through a peer connection too, webrtc_impl3.js) */
+    var streamCanvas = function (v) {
+        try {
+            var st = v && typeof v === 'object' ? v.__cyberStream : null;
+            if (!st || typeof global.__cyberTrackCanvas !== 'function' || typeof st.ms.getVideoTracks !== 'function') return null;
+            var vt = st.ms.getVideoTracks();
+            return vt.length ? global.__cyberTrackCanvas(vt[0]) : null;
+        } catch (e) { return null; }
+    };
     both('drawImage', function drawImage(image) {
         var n = arguments.length;
+        var sc_ = streamCanvas(image);
+        if (sc_) { var a_ = Array.prototype.slice.call(arguments); a_[0] = sc_; return drawImage.apply(this, a_); }
         if (n !== 3 && n !== 5 && n !== 9)
             throw new TypeError("Failed to execute 'drawImage': Valid arities are: [3, 5, 9], but " + n + " arguments provided.");
         if (this._legacy) { legacyDrawImage.apply(this, arguments); return; }

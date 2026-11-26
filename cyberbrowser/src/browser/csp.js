@@ -35,6 +35,8 @@ function parsePolicy(text, disposition, source, self) {
         if (!/^[a-z0-9-]+$/.test(name)) return;
         if (name in p.directives) return;
         var val = sp < 0 ? [] : trimWS(tok.slice(sp)).split(WS).filter(Boolean);
+        /* (a value with a byte outside printable ASCII: the directive is not one, it is ignored) */
+        if (val.some(function (v) { return /[^!-~]/.test(v); })) return;
         if (source === 'meta' && (name === 'report-uri' || name === 'frame-ancestors' || name === 'sandbox')) return;
         p.directives[name] = val;
     });
@@ -437,20 +439,35 @@ function stripForReport(url) {
     u.hash = ''; u.username = ''; u.password = '';
     return u.href;
 }
+/* (a violation's source file: stripped, its query too, as browsers report it; not a URL, nothing) */
+function stripSource(f) {
+    if (!parseURL(f)) return '';
+    var s = stripForReport(f);
+    var u = parseURL(s);
+    if (u && isHTTP(schemeOf(u))) { u.search = ''; s = u.href; }
+    return s;
+}
 /* (where the violation came from: the first script frame of the stack with a URL) */
 function sourceLoc() {
     var st = '';
     try { st = String(new Error().stack || ''); } catch (e) { }
     var lines = st.split('\n');
     for (var i = 0; i < lines.length; i++) {
-        var m = /((?:https?|file|wss?):\/\/[^\s()]+?):(\d+)(?::(\d+))?\)?\s*$/.exec(lines[i]);
+        var m = /([a-zA-Z][a-zA-Z0-9+.\-]*:(?!\d)[^\s()]*?):(\d+)(?::(\d+))?\)?\s*$/.exec(lines[i]);
         if (m) return { file: m[1], line: +m[2], col: m[3] ? +m[3] : 0 };
+        /* (a URL with parentheses in it, a pipe=header(...) query: the frame's location is what follows "at name (") */
+        var t = lines[i].replace(/^\s*at\s+/, ''), op = t.indexOf(' (');
+        if (op >= 0 && /\)\s*$/.test(t)) t = t.slice(op + 2).replace(/\)\s*$/, '');
+        var m2 = /^([a-zA-Z][a-zA-Z0-9+.\-]*:(?!\d)\S*?):(\d+)(?::(\d+))?$/.exec(t.trim());
+        if (m2) return { file: m2[1], line: +m2[2], col: m2[3] ? +m2[3] : 0 };
     }
     return null;
 }
 function docURL() { try { return String(global.location.href); } catch (e) { return ''; } }
 var reported = [];
 function violate(p, eff, blocked, el, sample, loc) {
+    /* (a WebSocket's URL as its fetch's: http(s), WebSockets "establish a WebSocket connection") */
+    if (typeof blocked === 'string' && /^wss?:/i.test(blocked)) blocked = (/^wss:/i.test(blocked) ? 'https:' : 'http:') + blocked.replace(/^wss?:/i, '');
     /* (the console's note of it, as browsers print one) */
     try { if (global.console && global.console.warn) global.console.warn((p.disposition === 'report' ? '[Report Only] ' : '') + "Refused to load " + blocked + " because it violates the Content Security Policy directive '" + eff + "'"); } catch (e) { }
     var d = global.document;
@@ -462,7 +479,7 @@ function violate(p, eff, blocked, el, sample, loc) {
     try { if (!isHTTP(String(global.location.protocol).slice(0, -1))) st = 0; } catch (e) { }
     var init = {
         documentURI: docu, referrer: ref, blockedURI: blocked, violatedDirective: eff, effectiveDirective: eff,
-        originalPolicy: p.raw, sourceFile: l ? stripForReport(l.file) : '', sample: sample || '',
+        originalPolicy: p.raw, sourceFile: l ? stripSource(l.file) : '', sample: sample || '',
         disposition: p.disposition === 'report' ? 'report' : 'enforce', statusCode: st,
         lineNumber: l ? l.line : 0, columnNumber: l ? l.col : 0, bubbles: true, composed: true
     };
@@ -477,10 +494,69 @@ function violate(p, eff, blocked, el, sample, loc) {
     if (typeof global.__cyberQueueReport === 'function') {
         try { global.__cyberQueueReport('csp-violation', { documentURL: init.documentURI, referrer: init.referrer, blockedURL: init.blockedURI, effectiveDirective: eff,
             originalPolicy: p.raw, sourceFile: init.sourceFile || null, sample: init.sample, disposition: init.disposition, statusCode: init.statusCode,
-            lineNumber: init.lineNumber || null, columnNumber: init.columnNumber || null }, docu); } catch (e) { }
+            lineNumber: init.lineNumber || null, columnNumber: init.columnNumber || null }, docu, reportGroup(p)); } catch (e) { }
     }
     sendReport(p, init);
 }
+/* (a policy's report-to group: its first token) */
+function reportGroup(p) {
+    var l = p && p.directives && p.directives['report-to'];
+    return l && l.length ? String(l[0]) : null;
+}
+/* (CSP 'report-sha256' and the like, csp-hash reports: the algorithms some policy's script-src (or default-src) asks for,
+ * with a report-to group; a script fetched under them: its digest to each group, its hash empty when its response is
+ * opaque (cross-origin, no CORS); never to ReportingObservers) */
+function hashPolicies() {
+    var out = [];
+    policies().forEach(function (p) {
+        var g = reportGroup(p);
+        if (!g) return;
+        var d = p.directives['script-src-elem'] || p.directives['script-src'] || p.directives['default-src'];
+        if (!d) return;
+        (d.list || d).forEach(function (e) {
+            var m = /^'report-(sha256|sha384|sha512)'$/i.exec(e);
+            if (m) out.push({ alg: m[1].toLowerCase(), group: g });
+        });
+    });
+    return out;
+}
+hide('__cyberCspHashAlgs', function () {
+    var a = [];
+    hashPolicies().forEach(function (h) { if (a.indexOf(h.alg) < 0) a.push(h.alg); });
+    return a.join(' ');
+});
+hide('__cyberCspHashReport', function (url, el, digests) {
+    if (typeof global.__cyberReportEndpoint !== 'function') return;
+    var hp = hashPolicies();
+    if (!hp.length) return;
+    var opaque = false;
+    try {
+        var u = new global.URL(String(url), docURL());
+        opaque = u.origin !== global.location.origin && !(el && el.getAttribute && el.getAttribute('crossorigin') !== null);
+    } catch (e) { }
+    hp.forEach(function (h) {
+        var dg = digests && digests[h.alg];
+        global.__cyberReportEndpoint(h.group, 'csp-hash', docURL(), {
+            documentURL: docURL(), subresourceURL: String(url), hash: opaque || !dg ? '' : h.alg + '-' + dg,
+            type: 'subresource', destination: 'script' });
+    });
+});
+/* (WebAssembly compiled: script-src's (or default-src's) 'unsafe-eval' or 'wasm-unsafe-eval', CSP 4.4
+ * EnsureCSPDoesNotBlockWasmByteCompilation; a violation of "wasm-eval" otherwise) */
+hide('__cyberCspWasm', function () {
+    if (trustedDepth) return true;
+    var ps = policies();
+    if (!ps.length) return true;
+    var allowed = true;
+    for (var i = 0; i < ps.length; i++) {
+        var p = ps[i], d = directiveOf(p, 'script-src');
+        if (!d) continue;
+        if (has(d.list, "'unsafe-eval'") || has(d.list, "'wasm-unsafe-eval'")) continue;
+        violate(p, 'script-src', 'wasm-eval', null, '', null);
+        if (p.disposition !== 'report') allowed = false;
+    }
+    return allowed;
+});
 function sendReport(p, init) {
     var uris = p.directives['report-uri'];
     if (!uris || !uris.length || typeof global.fetch !== 'function') return;
@@ -505,7 +581,8 @@ var inReport = 0, exempt = Object.create(null);
 /* (the nonce of the script that ran last: an import() it makes, or code it hands setTimeout or eval, fetches with it,
  * HTML "fetch options" of the active script) */
 var lastNonce = '';
-function allowFetch(kind, url, el, flags) {
+/* (reportURL: what a violation names, the request's first URL after a redirect: CSP 5.4 "request's URL") */
+function allowFetch(kind, url, el, flags, reportURL) {
     var ps = policies();
     if (!ps.length) return 1;
     if (kind === 'script' && el) lastNonce = nonceOf(el);
@@ -543,15 +620,20 @@ function allowFetch(kind, url, el, flags) {
             if (nc && nonces(d.list).indexOf(nc) >= 0) ok = true;
             else if (integrityMatches(d.list, el)) ok = true;
             else if (has(d.list, "'strict-dynamic'")) ok = !parser;
+            else if (has(d.list, "'strict-dynamic-url'") && !parser) ok = true;
             else if (urlHashesOf(d.list).length) {
-                /* (url-sha256- sources (CSP URL hashes, tentative): the URL's digest; with one, host and scheme sources don't count) */
-                var ud = digest('sha256', String(url));
-                ok = !!(ud && urlHashesOf(d.list).indexOf(ud.replace(/=+$/, '')) >= 0) || listMatchesURL(d.list, url, p.self, redirected, true);
+                /* (url-sha256- sources (CSP URL hashes, tentative): the URL's digest, or its src attribute's as written (a
+                 * relative URL); with one, host and scheme sources don't count) */
+                var uh = urlHashesOf(d.list), ud = digest('sha256', String(url));
+                var rawSrc = null;
+                try { rawSrc = el && el.getAttribute ? el.getAttribute('src') : null; } catch (e) { }
+                var rd = rawSrc !== null && rawSrc !== String(url) ? digest('sha256', rawSrc) : null;
+                ok = !!(ud && uh.indexOf(ud.replace(/=+$/, '')) >= 0) || !!(rd && uh.indexOf(rd.replace(/=+$/, '')) >= 0) || listMatchesURL(d.list, url, p.self, redirected, true);
             } else ok = listMatchesURL(d.list, url, p.self, redirected);
         } else if (eff === 'worker-src' && has(d.list, "'strict-dynamic'") && /^(script-src|default-src)$/.test(d.name)) ok = true;
         else ok = listMatchesURL(d.list, url, p.self, redirected);
         if (!ok) {
-            violate(p, eff, stripForReport(url), el, '', null);
+            violate(p, eff, stripForReport(reportURL || url), el, '', null);
             if (p.disposition !== 'report') blocked = true;
         }
     }
@@ -561,11 +643,13 @@ function allowFetch(kind, url, el, flags) {
 function allowInline(el, text, kind) {
     var ps = policies();
     if (!ps.length) return true;
-    if (/^script/.test(kind) && kind !== 'script-attr' && el) lastNonce = nonceOf(el);
+    if (/^script/.test(kind) && kind !== 'script-attr' && kind !== 'script-nav' && el) lastNonce = nonceOf(el);
     var parserInserted = kind === 'script-parser';
     if (parserInserted) kind = 'script';
+    /* (script-nav: a javascript: URL navigated to, CSP 4.2.4: script-src-elem's, its hash only with 'unsafe-hashes', no nonce) */
+    var nav = kind === 'script-nav';
     var eff = kind === 'style' ? 'style-src-elem' : kind === 'style-attr' ? 'style-src-attr' : kind === 'script-attr' ? 'script-src-attr' : 'script-src-elem';
-    var isAttr = /-attr$/.test(eff);
+    var isAttr = /-attr$/.test(eff) || nav;
     var allowed = true;
     text = String(text);
     for (var i = 0; i < ps.length; i++) {
@@ -634,7 +718,7 @@ var api = {
     /* (an inherited policy's too: a local document's, its parent's) */
     uir: function () { return uirSelf || global.__cyberCreatorUIR === true || policies().some(function (p) { return p.disposition !== 'report' && p.directives && p.directives['upgrade-insecure-requests']; }); },
     policies: policies,
-    allow: function (kind, url, el, flags) { return allowFetch(kind, url, el || null, flags | 0) !== 0; },
+    allow: function (kind, url, el, flags, reportURL) { return allowFetch(kind, url, el || null, flags | 0, reportURL) !== 0; },
     allowInline: allowInline,
     allowEval: allowEval,
     serialize: function () {

@@ -249,7 +249,7 @@
         one('ariaActiveDescendantElement', 'aria-activedescendant');
         [['ariaControlsElements', 'aria-controls'], ['ariaDescribedByElements', 'aria-describedby'], ['ariaDetailsElements', 'aria-details'],
          ['ariaErrorMessageElements', 'aria-errormessage'], ['ariaFlowToElements', 'aria-flowto'], ['ariaLabelledByElements', 'aria-labelledby'],
-         ['ariaOwnsElements', 'aria-owns']].forEach(function (p) { many(p[0], p[1]); });
+         ['ariaOwnsElements', 'aria-owns'], ['ariaActionsElements', 'aria-actions']].forEach(function (p) { many(p[0], p[1]); });
         var notify = function ariaNotify(announcement) {
             if (arguments.length < 1) throw new TypeError("Failed to execute 'ariaNotify': 1 argument required, but only 0 present.");
             String(announcement);

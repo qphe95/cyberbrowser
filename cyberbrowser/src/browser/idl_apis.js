@@ -144,7 +144,7 @@ function __cyberIdlInstall(global, impl, only) {
         S.set(o, slots || {});
         return o;
     },
-             slots: function (o) { return S.get(o); }, has: function (o) { return S.has(o); } };
+             slots: function (o) { return S.get(o); }, has: function (o) { return S.has(o); }, adopt: function (o, slots) { S.set(o, slots || {}); } };
 }
 
 /*

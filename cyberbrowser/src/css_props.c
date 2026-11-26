@@ -10242,6 +10242,34 @@ static char *css_prop_canon_in(const CssPropDef *p, const char *v)
         free(s.s);
         return NULL;
     }
+    /* (computed: a stroke length that's a plain number is that many px; dash lists comma separated, SVG 2 / CSS Fill and Stroke) */
+    if (g_canon_computed && (!strcmp(n, "stroke-width") || !strcmp(n, "stroke-dashoffset") || !strcmp(n, "stroke-dasharray")) &&
+        strncasecmp(v, "none", 4) && !strchr(v, '(')) {
+        bool list = !strcmp(n, "stroke-dasharray");
+        Buf b = { 0 };
+        int k = 0;
+        bool changed = false;
+        for (const char *p = v; *p; ) {
+            while (*p == ' ' || *p == ',' || *p == '	') p++;
+            if (!*p) break;
+            const char *e = p;
+            while (*e && *e != ' ' && *e != ',' && *e != '	') e++;
+            if (k++) { buf_str(&b, list ? ", " : " "); }
+            char tok[64];
+            size_t l = (size_t)(e - p) < sizeof tok - 1 ? (size_t)(e - p) : sizeof tok - 1;
+            memcpy(tok, p, l); tok[l] = 0;
+            char *end = NULL;
+            strtod(tok, &end);
+            buf_str(&b, tok);
+            if (end && end != tok && !*end) { buf_str(&b, "px"); changed = true; }
+            p = e;
+        }
+        buf_ch(&b, 0);
+        if (k > 1 && list) changed = true;
+        if (!changed || !b.s) { free(b.s); return NULL; }
+        if (!strcmp(b.s, v)) { free(b.s); return NULL; }
+        return b.s;
+    }
     if (!strcmp(n, "text-box-edge")) return canon_box_edge(v);
     if (!strcmp(n, "offset-rotate")) return canon_offset_rotate(v);
     if (!strcmp(n, "offset-path") && !strncmp(v, "ray(", 4)) return canon_ray(v);

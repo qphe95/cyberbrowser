@@ -1189,7 +1189,7 @@ static bool css_pseudo_known(const char *n, size_t nl, bool elem)
         "nth-of-type", "only-child", "only-of-type", "open", "interest-source", "interest-target", "optional", "out-of-range", "past", "paused",
         "picture-in-picture", "placeholder-shown", "playing", "popover-open", "read-only", "read-write",
         "required", "right", "root", "scope", "seeking", "stalled", "state", "target", "target-after", "target-before",
-        "target-current", "target-within",
+        "target-current", "target-within", "tool-form-active", "tool-submit-active",
         "user-invalid", "user-valid", "valid", "visited", "volume-locked", "where", "xr-overlay", NULL };
     static const char *const elements[] = {
         "after", "backdrop", "before", "checkmark", "column", "cue", "cue-region", "details-content",
@@ -2794,7 +2794,10 @@ uint32_t css_state_bit(const char *name, size_t nl)
         { "focus-visible", DOM_ST_FOCUS_VISIBLE }, { "focus-within", DOM_ST_FOCUS_WITHIN }, { "target", DOM_ST_TARGET },
         { "checked", DOM_ST_CHECKED }, { "indeterminate", DOM_ST_INDETERMINATE }, { "playing", DOM_ST_PLAYING },
         { "paused", DOM_ST_PAUSED }, { "muted", DOM_ST_MUTED }, { "seeking", DOM_ST_SEEKING },
-        { "buffering", DOM_ST_BUFFERING }, { "stalled", DOM_ST_STALLED }, { "enabled", DOM_ST_ENABLED },
+        { "buffering", DOM_ST_BUFFERING }, { "stalled", DOM_ST_STALLED },
+        /* (WebMCP's, a declarative tool's form and its submit button while it runs: the media bits, which no form or
+         * button has otherwise; webmcp.js sets them) */
+        { "tool-form-active", DOM_ST_STALLED }, { "tool-submit-active", DOM_ST_SEEKING }, { "enabled", DOM_ST_ENABLED },
         { "disabled", DOM_ST_DISABLED }, { "read-write", DOM_ST_READ_WRITE }, { "read-only", DOM_ST_READ_ONLY },
         { "required", DOM_ST_REQUIRED }, { "optional", DOM_ST_OPTIONAL },
         { "modal", DOM_ST_MODAL }, { "popover-open", DOM_ST_POPOVER_OPEN }, { "has-slotted", DOM_ST_HAS_SLOTTED },

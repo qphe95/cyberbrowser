@@ -25,7 +25,31 @@ var impl = {
             if (u.protocol !== 'https:') throw DE('SyntaxError', "Failed to construct 'WebTransport': The URL's scheme must be 'https'.");
             if (u.hash) throw DE('SyntaxError', "Failed to construct 'WebTransport': The URL contains a fragment identifier.");
             var o = a[1] === undefined || a[1] === null ? {} : a[1];
-            if (o.serverCertificateHashes !== undefined && o.allowPooling) throw DE('NotSupportedError', "Failed to construct 'WebTransport': serverCertificateHashes and allowPooling can't both be set.");
+            /* (WebTransportOptions as WebIDL converts it: [EnforceRange] unsigned shorts, WebTransportHash's required members) */
+            ['anticipatedConcurrentIncomingUnidirectionalStreams', 'anticipatedConcurrentIncomingBidirectionalStreams'].forEach(function (k) {
+                var v = o[k];
+                if (v === undefined || v === null) return;
+                var n = Number(v);
+                if (!isFinite(n) || Math.trunc(n) < 0 || Math.trunc(n) > 65535) throw TE("Failed to construct 'WebTransport': Failed to read the '" + k + "' property from 'WebTransportOptions': Value is outside the 'unsigned short' value range.");
+            });
+            if (o.serverCertificateHashes !== undefined && o.serverCertificateHashes !== null) {
+                if (typeof o.serverCertificateHashes !== 'object' || typeof o.serverCertificateHashes[Symbol.iterator] !== 'function')
+                    throw TE("Failed to construct 'WebTransport': Failed to read the 'serverCertificateHashes' property from 'WebTransportOptions': The provided value cannot be converted to a sequence.");
+                Array.from(o.serverCertificateHashes).forEach(function (h) {
+                    if (h === null || typeof h !== 'object') throw TE("Failed to construct 'WebTransport': The provided value is not of type 'WebTransportHash'.");
+                    if (h.algorithm === undefined) throw TE("Failed to construct 'WebTransport': Failed to read the 'algorithm' property from 'WebTransportHash': Required member is undefined.");
+                    if (h.value === undefined) throw TE("Failed to construct 'WebTransport': Failed to read the 'value' property from 'WebTransportHash': Required member is undefined.");
+                });
+            }
+            /* (protocols: each a structured field string of 1 to 512 printable ASCII characters, none twice) */
+            if (o.protocols !== undefined) {
+                var pl = Array.from(o.protocols, String), seenP = Object.create(null);
+                pl.forEach(function (p) {
+                    if (!p.length || p.length > 512 || /[^\x20-\x7e]/.test(p) || seenP[p]) throw DE('SyntaxError', "Failed to construct 'WebTransport': Invalid protocol name.");
+                    seenP[p] = true;
+                });
+            }
+            if (o.serverCertificateHashes && Array.from(o.serverCertificateHashes).length && o.allowPooling) throw DE('NotSupportedError', "Failed to construct 'WebTransport': serverCertificateHashes and allowPooling can't both be set.");
             var cc = o.congestionControl === undefined ? 'default' : String(o.congestionControl);
             s.reliability = 'pending';
             s.congestionControl = cc;
@@ -90,8 +114,158 @@ function usbBytesLen(v) {
     if (ArrayBuffer.isView(v)) { try { return v.byteLength; } catch (e) { return 0; } }
     throw TE('The provided value is not of type BufferSource.');
 }
-/* (encoded transforms: no RTP pipeline here to run one in, so none is made) */
-impl.RTCRtpScriptTransform = { construct: function () { throw DE('NotSupportedError', "Failed to construct 'RTCRtpScriptTransform': Encoded transforms are not supported."); } };
+/* ---- WebRTC Encoded Transform (RTCRtpScriptTransform, RTCEncoded*Frame): frames made for an attached transform by
+ * webrtc_impl3.js's pump while its connection is up, carried to the worker that runs the transformer (workers share
+ * this thread: their state in __cyberShared.encT), what it writes back sent on to the remote receiver ---- */
+var ENC = function () {
+    var sh = global.__cyberShared || global.__cyberEncLocal || (global.__cyberEncLocal = {});
+    return sh.encT || (sh.encT = { next: 1, map: {} });
+};
+var encCopy = function (x) { return x === undefined ? undefined : JSON.parse(JSON.stringify(x)); };
+var encFrame = function (o, kind) {
+    var s = R && R.has(o) ? R.slots(o) : null;
+    return s && s.encKind && (!kind || s.encKind === kind) ? s : null;
+};
+/* (a frame of this realm from a record: its own buffer) */
+function encMake(spec) {
+    var s = { encKind: spec.kind, type: spec.type, data: spec.data instanceof ArrayBuffer ? spec.data : new Uint8Array(spec.bytes || []).buffer,
+              meta: encCopy(spec.meta) || {}, timestamp: spec.timestamp, owner: spec.owner || 0, counter: spec.counter || 0 };
+    return R.create(spec.kind === 'video' ? 'RTCEncodedVideoFrame' : 'RTCEncodedAudioFrame', s);
+}
+var ENC_META = {
+    video: ['synchronizationSource', 'payloadType', 'contributingSources', 'rtpTimestamp', 'receiveTime', 'captureTime', 'senderCaptureTimeOffset',
+            'mimeType', 'frameId', 'dependencies', 'width', 'height', 'spatialIndex', 'temporalIndex', 'timestamp'],
+    audio: ['synchronizationSource', 'payloadType', 'contributingSources', 'rtpTimestamp', 'receiveTime', 'captureTime', 'senderCaptureTimeOffset',
+            'mimeType', 'sequenceNumber', 'audioLevel']
+};
+function encFrameImpl(kind, name) {
+    return {
+        construct: function (self, a, s) {
+            var orig = encFrame(a[0], kind);
+            if (!orig) throw TE("Failed to construct '" + name + "': parameter 1 is not of type '" + name + "'.");
+            var o = a[1];
+            if (o !== undefined && o !== null && typeof o !== 'object') throw TE("Failed to construct '" + name + "': The provided value is not of type '" + name + "Options'.");
+            var meta = encCopy(orig.meta) || {};
+            if (o && o.metadata !== undefined) {
+                if (o.metadata === null || typeof o.metadata !== 'object') throw TE("Failed to construct '" + name + "': Failed to read the 'metadata' property: The provided value is not an object.");
+                Object.keys(o.metadata).forEach(function (k) { if (ENC_META[kind].indexOf(k) >= 0 && o.metadata[k] !== undefined) meta[k] = encCopy(o.metadata[k]); });
+            }
+            var d = orig.data;
+            if (d && d.detached) throw DE('DataCloneError', "Failed to construct '" + name + "': The frame's data has been transferred.");
+            s.encKind = kind; s.type = orig.type; s.timestamp = orig.timestamp; s.meta = meta;
+            s.data = d && d.byteLength ? d.slice(0) : new ArrayBuffer(0);
+            /* (made by script: no transformer's to write) */
+            s.owner = 0; s.counter = 0;
+        },
+        get_type: function (self, s) { return s.type; },
+        get_data: function (self, s) { return s.data; },
+        set_data: function (self, v, s) {
+            if (!(v instanceof ArrayBuffer) && Object.prototype.toString.call(v) !== '[object ArrayBuffer]')
+                throw TE("Failed to set the 'data' property on '" + name + "': The provided value is not of type 'ArrayBuffer'.");
+            if (v.resizable) throw TE("Failed to set the 'data' property on '" + name + "': The provided ArrayBuffer value must not be resizable.");
+            s.data = v;
+        },
+        getMetadata: function (self, a, s) { return encCopy(s.meta); }
+    };
+}
+impl.RTCEncodedVideoFrame = encFrameImpl('video', 'RTCEncodedVideoFrame');
+impl.RTCEncodedAudioFrame = encFrameImpl('audio', 'RTCEncodedAudioFrame');
+/* (structuredClone and postMessage, platform_api.js wire: a copy, not a transformer's to write) */
+Object.defineProperty(global, '__cyberEncWire', { configurable: true, value: function (v) {
+    var s = encFrame(v);
+    if (!s) return null;
+    if (s.data && s.data.detached) throw DE('DataCloneError', "Failed to execute 'structuredClone': The frame's data has been transferred.");
+    return { k: s.encKind, t: s.type, ts: s.timestamp, m: encCopy(s.meta), data: s.data };
+} });
+Object.defineProperty(global, '__cyberEncUnwire', { configurable: true, value: function (w, data) {
+    return encMake({ kind: w.k, type: w.t, timestamp: w.ts, meta: w.m, data: data instanceof ArrayBuffer ? data : new ArrayBuffer(0) });
+} });
+var RID_RE = /^[A-Za-z0-9]{1,255}$/;
+impl.RTCRtpScriptTransform = {
+    construct: function (self, a, s) {
+        var w = a[0];
+        if (!global.Worker || !(w instanceof global.Worker)) throw TE("Failed to construct 'RTCRtpScriptTransform': parameter 1 is not of type 'Worker'.");
+        var E = ENC(), id = E.next++;
+        var rec = { id: id, side: null, kind: null, push: null, pending: [], out: null, attached: false, keyWaiters: [], keyReq: null, onKeyReq: null };
+        E.map[id] = rec;
+        s.rec = rec;
+        var opts = a[1];
+        var msg = { __cyberEncT: id, options: opts };
+        w.postMessage(msg, a[2] === undefined ? [] : a[2]);
+    }
+};
+var encSharedApi = {
+    isTransform: function (v) { return !!(R && R.has(v) && R.slots(v).rec); },
+    inUse: function (v) { return !!R.slots(v).rec.used; },
+    attach: function (v, info) {
+        var rec = R.slots(v).rec;
+        rec.attached = true; rec.used = true; rec.side = info.side; rec.kind = info.kind;
+        rec.onKeyFrame = info.onKeyFrame || null; rec.onKeyRequest = info.onKeyRequest || null;
+        rec.out = info.out || null;
+    },
+    detach: function (v) { var rec = R.slots(v).rec; rec.attached = false; rec.out = null; rec.onKeyFrame = null; rec.onKeyRequest = null; },
+    /* (a frame record for the transformer: queued until its worker has it) */
+    push: function (v, spec) {
+        var rec = R.slots(v).rec;
+        spec.owner = rec.id;
+        spec.counter = (rec.counter = (rec.counter || 0) + 1);
+        if (rec.push) rec.push(spec); else if (rec.pending.length < 64) rec.pending.push(spec);
+        if (spec.type === 'key' && rec.keyWaiters.length) {
+            var ws = rec.keyWaiters.splice(0);
+            global.setTimeout(function () { ws.forEach(function (f) { f(spec.timestamp); }); }, 0);
+        }
+    },
+    /* (a key frame request from the remote receiver: the sender's transformer told) */
+    keyRequest: function (v) { var rec = R.slots(v).rec; if (rec.fireKeyReq) rec.fireKeyReq(); }
+};
+if (!global.__cyberEnc) Object.defineProperty(global, '__cyberEnc', { configurable: true, value: encSharedApi });
+/* (in a worker: the transformer a transform's message makes, its rtctransform event) */
+Object.defineProperty(global, '__cyberEncTransformIn', { configurable: true, value: function (id, options) {
+    var rec = ENC().map[id];
+    if (!rec || !global.ReadableStream) return;
+    var ctl = null, last = 0;
+    var readable = new global.ReadableStream({ start: function (c) { ctl = c; } }, { highWaterMark: Infinity });
+    var writable = new global.WritableStream({ write: function (chunk) {
+        var fs = encFrame(chunk);
+        if (!fs) throw TE("Failed to write to the transformer's writable: The chunk is not an RTCEncodedVideoFrame or RTCEncodedAudioFrame.");
+        /* (only its own frames, in order: one made or cloned by script, or written again or out of order, dropped) */
+        if (fs.owner !== rec.id || fs.counter <= last) return;
+        last = fs.counter;
+        var bytes;
+        try { var nb = fs.data.transfer ? fs.data.transfer() : fs.data.slice(0); bytes = new Uint8Array(nb).slice(); } catch (e) { bytes = new Uint8Array(0); }
+        if (rec.out) rec.out({ kind: fs.encKind, type: fs.type, bytes: bytes, meta: encCopy(fs.meta), timestamp: fs.timestamp });
+    } });
+    var tr = R.create('RTCRtpScriptTransformer', { readable: readable, writable: writable, options: options, rec: rec });
+    rec.push = function (spec) { try { ctl.enqueue(encMake(spec)); } catch (e) { } };
+    rec.fireKeyReq = function () { try { tr.dispatchEvent(new global.Event('keyframerequest')); } catch (e) { } };
+    rec.pending.splice(0).forEach(rec.push);
+    var ev = new global.Event('rtctransform');
+    if (global.RTCTransformEvent) { Object.setPrototypeOf(ev, global.RTCTransformEvent.prototype); R.adopt(ev, { transformer: tr }); }
+    else Object.defineProperty(ev, 'transformer', { value: tr });
+    global.dispatchEvent(ev);
+} });
+impl.RTCRtpScriptTransformer = {
+    generateKeyFrame: function (self, a, s) {
+        var rec = s.rec, rid = a[0];
+        if (rid !== undefined && rid !== null) {
+            rid = String(rid);
+            if (!RID_RE.test(rid)) return Promise.reject(DE('NotAllowedError', "Failed to execute 'generateKeyFrame' on 'RTCRtpScriptTransformer': The rid is not valid."));
+        }
+        if (!rec.attached) return new Promise(function () { });
+        if (rec.side !== 'sender') return Promise.reject(DE('InvalidStateError', "Failed to execute 'generateKeyFrame' on 'RTCRtpScriptTransformer': Not attached to a sender."));
+        if (rec.kind !== 'video') return Promise.reject(DE('InvalidStateError', "Failed to execute 'generateKeyFrame' on 'RTCRtpScriptTransformer': Not a video sender."));
+        if (rid !== undefined && rid !== null) return Promise.reject(DE('NotFoundError', "Failed to execute 'generateKeyFrame' on 'RTCRtpScriptTransformer': No encoding with that rid."));
+        return new Promise(function (res) { rec.keyWaiters.push(res); if (rec.onKeyFrame) rec.onKeyFrame(); });
+    },
+    sendKeyFrameRequest: function (self, a, s) {
+        var rec = s.rec;
+        if (!rec.attached) return Promise.resolve(undefined);
+        if (rec.side !== 'receiver') return Promise.reject(DE('InvalidStateError', "Failed to execute 'sendKeyFrameRequest' on 'RTCRtpScriptTransformer': Not attached to a receiver."));
+        if (rec.kind !== 'video') return Promise.reject(DE('InvalidStateError', "Failed to execute 'sendKeyFrameRequest' on 'RTCRtpScriptTransformer': Not a video receiver."));
+        if (rec.onKeyRequest) rec.onKeyRequest();
+        return Promise.resolve(undefined);
+    }
+};
 /* Document Picture-in-Picture: the PiP window a popup of its own, its opener this window */
 impl.DocumentPictureInPicture = {
     get_window: function (self, s) {
@@ -1915,7 +2089,733 @@ var shapeDetect = function (what, a) {
     } catch (e) { return Promise.reject(e); }
 };
 impl.TextDetector = { detect: function (self, a, s) { return shapeDetect('TextDetector', a); } };
+/* ================================================================ WebAuthn (Web Authentication Level 3)
+ * Authenticators are the virtual ones testdriver makes (__cyberVirtualAuth, shared by the realms of a heap): CTAP2 or
+ * U2F, a transport, resident keys and user verification as configured.  Credentials are ECDSA P-256 keys (COSE -7) of
+ * WebCrypto's; attestation "none".  With no authenticator, an operation waits out its timeout, as for a user who never
+ * touches one, and fails with NotAllowedError. */
+var WA = (function () {
+    var SH = global.__cyberShared && typeof global.__cyberShared === 'object' ? global.__cyberShared : {};
+    return SH.webauthn || (SH.webauthn = { auths: [], next: 1 });
+})();
+var waBytes = function (v) {
+    if (v instanceof ArrayBuffer) return new Uint8Array(v.slice(0));
+    if (ArrayBuffer.isView(v)) return new Uint8Array(v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength));
+    return null;
+};
+var waIsSAB = function (v) {
+    var t = Object.prototype.toString.call(v);
+    if (t === '[object SharedArrayBuffer]') return true;
+    return ArrayBuffer.isView(v) && Object.prototype.toString.call(v.buffer) === '[object SharedArrayBuffer]';
+};
+var b64u = function (u8) {
+    var s = '';
+    for (var i = 0; i < u8.length; i++) s += String.fromCharCode(u8[i]);
+    return global.btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+};
+var b64uDecode = function (s) {
+    s = String(s).replace(/-/g, '+').replace(/_/g, '/');
+    while (s.length % 4) s += '=';
+    var b = global.atob(s), u = new Uint8Array(b.length);
+    for (var i = 0; i < b.length; i++) u[i] = b.charCodeAt(i);
+    return u;
+};
+var waConcat = function (list) {
+    var n = 0;
+    list.forEach(function (x) { n += x.length; });
+    var o = new Uint8Array(n), k = 0;
+    list.forEach(function (x) { o.set(x, k); k += x.length; });
+    return o;
+};
+var utf8 = function (s) { return new global.TextEncoder().encode(String(s)); };
+/* (CBOR, RFC 8949: what attestation objects and COSE keys need) */
+var cbor = function (v) {
+    var out = [];
+    var head = function (major, n) {
+        if (n < 24) out.push(major << 5 | n);
+        else if (n < 256) out.push(major << 5 | 24, n);
+        else if (n < 65536) out.push(major << 5 | 25, n >> 8, n & 255);
+        else out.push(major << 5 | 26, n >>> 24, n >> 16 & 255, n >> 8 & 255, n & 255);
+    };
+    var enc = function (x) {
+        if (typeof x === 'number') { if (x >= 0) head(0, x); else head(1, -1 - x); }
+        else if (typeof x === 'string') { var b = utf8(x); head(3, b.length); for (var i = 0; i < b.length; i++) out.push(b[i]); }
+        else if (x instanceof Uint8Array) { head(2, x.length); for (var j = 0; j < x.length; j++) out.push(x[j]); }
+        else if (typeof x === 'boolean') out.push(x ? 0xf5 : 0xf4);
+        else if (Array.isArray(x)) { head(4, x.length); x.forEach(enc); }
+        else if (x instanceof Map) { head(5, x.size); x.forEach(function (val, key) { enc(key); enc(val); }); }
+        else if (x && typeof x === 'object') { var ks = Object.keys(x); head(5, ks.length); ks.forEach(function (k) { enc(k); enc(x[k]); }); }
+        else out.push(0xf6);
+    };
+    enc(v);
+    return new Uint8Array(out);
+};
+var sha256 = function (u8) { return global.crypto.subtle.digest('SHA-256', u8).then(function (d) { return new Uint8Array(d); }); };
+/* (an ECDSA signature: WebCrypto's r || s, as DER, which WebAuthn has) */
+var derSig = function (raw) {
+    var int = function (b) {
+        var i = 0;
+        while (i < b.length - 1 && b[i] === 0) i++;
+        b = b.slice(i);
+        if (b[0] & 0x80) b = waConcat([new Uint8Array([0]), b]);
+        return waConcat([new Uint8Array([2, b.length]), b]);
+    };
+    var r = int(raw.slice(0, 32)), s = int(raw.slice(32, 64));
+    return waConcat([new Uint8Array([0x30, r.length + s.length]), r, s]);
+};
+var waDE = function (n, m) { return new global.DOMException(m, n); };
+var waDomain = function () { try { return String(global.location.hostname); } catch (e) { return ''; } };
+var waOrigin = function () { try { return String(global.location.origin); } catch (e) { return ''; } };
+/* (an RP ID the origin may use: its effective domain, or a registrable suffix of it) */
+var waRpOk = function (id) {
+    var d = waDomain();
+    if (!id || /^\d+\.\d+\.\d+\.\d+$/.test(id) && id !== d) return id === d;
+    return id === d || (d.length > id.length && d.slice(-id.length - 1) === '.' + id && id.indexOf('.') > 0);
+};
+var waAuthFor = function (attachment) {
+    return WA.auths.filter(function (a) {
+        if (!attachment) return true;
+        var plat = a.transport === 'internal';
+        return attachment === 'platform' ? plat : attachment === 'cross-platform' ? !plat : true;
+    })[0] || null;
+};
+/* (waiting out the timeout: what a ceremony with no authenticator does; an abort ends it sooner) */
+var waWait = function (ms, signal, reject) {
+    var t = global.setTimeout(function () { reject(waDE('NotAllowedError', 'The operation either timed out or was not allowed.')); }, ms);
+    if (signal) signal.addEventListener('abort', function () { global.clearTimeout(t); reject(signal.reason); }, { once: true });
+};
+var waTimeout = function (t, uv) {
+    var d = uv === 'discouraged' ? 120000 : 300000;
+    if (t === undefined || t === null) return d;
+    t = Number(t) >>> 0;
+    return Math.max(10, Math.min(t, 600000));
+};
+var waClientData = function (type, challenge) {
+    var o = { type: type, challenge: b64u(challenge), origin: waOrigin(), crossOrigin: false };
+    try { if (global.top !== global) { o.crossOrigin = true; try { o.topOrigin = String(global.top.location.origin); } catch (e) { } } } catch (e) { }
+    return utf8(JSON.stringify(o));
+};
+var waCredObj = function (rawId, response, attachment, ext) {
+    var C = R.made.PublicKeyCredential || global.PublicKeyCredential;
+    var slots = { id: b64u(rawId), type: 'public-key', rawId: rawId.buffer.slice(0), response: response,
+                  authenticatorAttachment: attachment, ext: ext || {} };
+    var c = R.create('PublicKeyCredential', slots);
+    if (typeof global.__cyberIdl2Adopt === 'function') global.__cyberIdl2Adopt(c, slots);
+    return c;
+};
+impl.PublicKeyCredential = {
+    getClientExtensionResults: function (self, a, s) { return JSON.parse(JSON.stringify(s.ext || {})); },
+    toJSON: function (self, a, s) {
+        var r = R.slots(s.response) || {}, o = { id: s.id, rawId: s.id, type: 'public-key', authenticatorAttachment: s.authenticatorAttachment,
+            clientExtensionResults: JSON.parse(JSON.stringify(s.ext || {})) };
+        var resp = { clientDataJSON: b64u(new Uint8Array(r.clientDataJSON)) };
+        if (r.attestationObject) {
+            resp.attestationObject = b64u(new Uint8Array(r.attestationObject));
+            resp.authenticatorData = b64u(new Uint8Array(r.authData));
+            resp.transports = r.transports.slice();
+            resp.publicKey = b64u(new Uint8Array(r.spki));
+            resp.publicKeyAlgorithm = -7;
+        } else {
+            resp.authenticatorData = b64u(new Uint8Array(r.authenticatorData));
+            resp.signature = b64u(new Uint8Array(r.signature));
+            if (r.userHandle) resp.userHandle = b64u(new Uint8Array(r.userHandle));
+        }
+        o.response = resp;
+        return o;
+    },
+    static_isUserVerifyingPlatformAuthenticatorAvailable: function () {
+        return Promise.resolve(WA.auths.some(function (a) { return a.transport === 'internal' && a.hasUserVerification; }));
+    },
+    static_isConditionalMediationAvailable: function () { return Promise.resolve(true); },
+    static_getClientCapabilities: function () {
+        var caps = { conditionalCreate: true, conditionalGet: true, hybridTransport: false, passkeyPlatformAuthenticator: false,
+                     relatedOrigins: false, signalAllAcceptedCredentials: true, signalCurrentUserDetails: true, signalUnknownCredential: true,
+                     userVerifyingPlatformAuthenticator: WA.auths.some(function (a) { return a.transport === 'internal' && a.hasUserVerification; }),
+                     'extension:appid': false, 'extension:credProps': true, 'extension:largeBlob': true, 'extension:prf': true };
+        var o = {};
+        Object.keys(caps).sort().forEach(function (k) { o[k] = caps[k]; });
+        return Promise.resolve(o);
+    },
+    static_signalUnknownCredential: function (a) { return waSignal(a[0], ['rpId', 'credentialId']); },
+    static_signalAllAcceptedCredentials: function (a) { return waSignal(a[0], ['rpId', 'userId', 'allAcceptedCredentialIds']); },
+    static_signalCurrentUserDetails: function (a) { return waSignal(a[0], ['rpId', 'userId', 'name', 'displayName']); },
+    static_parseCreationOptionsFromJSON: function (a) {
+        var j = a[0];
+        if (!j || typeof j !== 'object') throw TE("Failed to execute 'parseCreationOptionsFromJSON': not an object");
+        var o = JSON.parse(JSON.stringify(j));
+        o.challenge = b64uDecode(j.challenge).buffer;
+        if (o.user) o.user.id = b64uDecode(j.user.id).buffer;
+        if (o.excludeCredentials) o.excludeCredentials = j.excludeCredentials.map(function (c) { var d = JSON.parse(JSON.stringify(c)); d.id = b64uDecode(c.id).buffer; return d; });
+        return o;
+    },
+    static_parseRequestOptionsFromJSON: function (a) {
+        var j = a[0];
+        if (!j || typeof j !== 'object') throw TE("Failed to execute 'parseRequestOptionsFromJSON': not an object");
+        var o = JSON.parse(JSON.stringify(j));
+        o.challenge = b64uDecode(j.challenge).buffer;
+        if (o.allowCredentials) o.allowCredentials = j.allowCredentials.map(function (c) { var d = JSON.parse(JSON.stringify(c)); d.id = b64uDecode(c.id).buffer; return d; });
+        return o;
+    }
+};
+var waSignal = function (o, req) {
+    if (!o || typeof o !== 'object') return Promise.reject(TE('The provided value is not an object.'));
+    for (var i = 0; i < req.length; i++) if (o[req[i]] === undefined) return Promise.reject(TE("required member " + req[i] + " is undefined."));
+    if (!waRpOk(String(o.rpId))) return Promise.reject(waDE('SecurityError', 'The RP ID is invalid for this domain.'));
+    try {
+        if (o.credentialId !== undefined) b64uDecode(o.credentialId);
+        if (o.userId !== undefined) b64uDecode(o.userId);
+        if (o.allAcceptedCredentialIds) Array.from(o.allAcceptedCredentialIds).forEach(b64uDecode);
+    } catch (e) { return Promise.reject(TE('Invalid base64url value.')); }
+    return Promise.resolve(undefined);
+};
+impl.AuthenticatorAttestationResponse = {
+    getTransports: function (self, a, s) { return s.transports.slice(); },
+    getAuthenticatorData: function (self, a, s) { return s.authData.slice(0); },
+    getPublicKey: function (self, a, s) { return s.spki.slice(0); },
+    getPublicKeyAlgorithm: function (self, a, s) { return -7; }
+};
+var waMakeAttResp = function (clientData, attObj, authData, spki, transports) {
+    return R.create('AuthenticatorAttestationResponse', { clientDataJSON: clientData.buffer.slice(0), attestationObject: attObj.buffer.slice(0),
+        authData: authData.buffer.slice(0), spki: spki, transports: transports });
+};
+var waAuthData = function (rpIdHash, flags, counter, attested, ext) {
+    var parts = [rpIdHash, new Uint8Array([flags, counter >>> 24, counter >> 16 & 255, counter >> 8 & 255, counter & 255])];
+    if (attested) parts.push(attested);
+    if (ext) parts.push(ext);
+    return waConcat(parts);
+};
+var waCreate = function (opts) {
+    var pk = opts.publicKey, signal = opts.signal;
+    return new Promise(function (resolve, reject) {
+        if (!pk || typeof pk !== 'object') { reject(TE("Failed to execute 'create': The provided value is not of type 'PublicKeyCredentialCreationOptions'.")); return; }
+        var miss = ['rp', 'user', 'challenge', 'pubKeyCredParams'].filter(function (k) { return pk[k] === undefined; })[0];
+        if (miss) { reject(TE("Failed to execute 'create': required member " + miss + " is undefined.")); return; }
+        if (!pk.rp || typeof pk.rp !== 'object' || pk.rp.name === undefined) { reject(TE("Failed to execute 'create': required member name is undefined.")); return; }
+        var user = pk.user;
+        if (!user || typeof user !== 'object') { reject(TE("Failed to execute 'create': user is not an object.")); return; }
+        var um = ['id', 'name', 'displayName'].filter(function (k) { return user[k] === undefined; })[0];
+        if (um) { reject(TE("Failed to execute 'create': required member " + um + " is undefined.")); return; }
+        if (waIsSAB(pk.challenge) || waIsSAB(user.id)) { reject(TE("Failed to execute 'create': The provided ArrayBufferView value must not be shared.")); return; }
+        var challenge = waBytes(pk.challenge), uid = waBytes(user.id);
+        if (!challenge) { reject(TE("Failed to execute 'create': challenge is not a BufferSource.")); return; }
+        if (!uid) { reject(TE("Failed to execute 'create': user.id is not a BufferSource.")); return; }
+        if (uid.length < 1 || uid.length > 64) { reject(TE("Failed to execute 'create': user.id must be between 1 and 64 bytes.")); return; }
+        if (!pk.pubKeyCredParams || typeof pk.pubKeyCredParams !== 'object' || typeof pk.pubKeyCredParams[Symbol.iterator] !== 'function') { reject(TE("Failed to execute 'create': pubKeyCredParams is not a sequence.")); return; }
+        var params = Array.from(pk.pubKeyCredParams);
+        for (var i = 0; i < params.length; i++) {
+            if (!params[i] || typeof params[i] !== 'object' || params[i].type === undefined || params[i].alg === undefined) { reject(TE("Failed to execute 'create': required member of PublicKeyCredentialParameters is undefined.")); return; }
+        }
+        /* (dictionary members of the wrong type: TypeError, as WebIDL converts them) */
+        var notDict = function (v) { return v !== undefined && v !== null && typeof v !== 'object' && typeof v !== 'function'; };
+        if (notDict(pk.authenticatorSelection)) { reject(TE("Failed to execute 'create': authenticatorSelection is not an object.")); return; }
+        if (notDict(pk.extensions)) { reject(TE("Failed to execute 'create': extensions is not an object.")); return; }
+        if (pk.excludeCredentials !== undefined && (pk.excludeCredentials === null || typeof pk.excludeCredentials !== 'object' || typeof pk.excludeCredentials[Symbol.iterator] !== 'function')) { reject(TE("Failed to execute 'create': excludeCredentials is not a sequence.")); return; }
+        var exList = pk.excludeCredentials ? Array.from(pk.excludeCredentials) : [];
+        for (var xi = 0; xi < exList.length; xi++) {
+            var xc = exList[xi];
+            if (!xc || typeof xc !== 'object' || xc.type === undefined || xc.id === undefined) { reject(TE("Failed to execute 'create': required member of PublicKeyCredentialDescriptor is undefined.")); return; }
+            if (waIsSAB(xc.id)) { reject(TE("Failed to execute 'create': The provided ArrayBufferView value must not be shared.")); return; }
+            if (!waBytes(xc.id)) { reject(TE("Failed to execute 'create': excludeCredentials id is not a BufferSource.")); return; }
+        }
+        var ex0 = pk.extensions && typeof pk.extensions === 'object' ? pk.extensions : {};
+        if (ex0.appid !== undefined) { reject(waDE('NotSupportedError', 'The appid extension is not valid at creation.')); return; }
+        if (ex0.largeBlob && typeof ex0.largeBlob === 'object' && (ex0.largeBlob.read !== undefined || ex0.largeBlob.write !== undefined)) { reject(waDE('NotSupportedError', 'largeBlob read and write are for get().')); return; }
+        /* (the conversions first: an aborted signal after them) */
+        if (signal && signal.aborted) { reject(signal.reason); return; }
+        var rpId = pk.rp.id === undefined ? waDomain() : String(pk.rp.id);
+        if (!waRpOk(rpId)) { reject(waDE('SecurityError', 'The relying party ID is not a registrable domain suffix of, nor equal to the current domain.')); return; }
+        var sel = pk.authenticatorSelection && typeof pk.authenticatorSelection === 'object' ? pk.authenticatorSelection : {};
+        var uvReq = sel.userVerification === undefined ? 'preferred' : String(sel.userVerification);
+        var ms = waTimeout(pk.timeout, uvReq);
+        var supported = params.length === 0 || params.some(function (p) { return String(p.type) === 'public-key' && Number(p.alg) === -7; });
+        if (!supported) { reject(waDE('NotSupportedError', 'None of the algorithms in pubKeyCredParams are supported.')); return; }
+        var att = sel.authenticatorAttachment === 'platform' || sel.authenticatorAttachment === 'cross-platform' ? sel.authenticatorAttachment : null;
+        var A = waAuthFor(att);
+        var rkWanted = sel.residentKey === 'required' || (sel.residentKey === undefined && sel.requireResidentKey === true);
+        var rkPreferred = sel.residentKey === 'preferred';
+        if (!A) { waWait(ms, signal, reject); return; }
+        if ((rkWanted && !A.hasResidentKey) || (uvReq === 'required' && !(A.hasUserVerification && A.isUserVerified))) {
+            reject(waDE('NotAllowedError', 'The operation either timed out or was not allowed.'));
+            return;
+        }
+        /* (a credential of the exclude list on it: InvalidStateError, once the user consents) */
+        var excl = pk.excludeCredentials ? Array.from(pk.excludeCredentials) : [];
+        for (var e = 0; e < excl.length; e++) {
+            var ex = waBytes(excl[e] && excl[e].id);
+            if (ex && A.creds.some(function (c) { return c.rpId === rpId && b64u(c.id) === b64u(ex); })) { reject(waDE('InvalidStateError', 'The user attempted to register an authenticator that contains one of the credentials already registered with the relying party.')); return; }
+        }
+        var ext = pk.extensions && typeof pk.extensions === 'object' ? pk.extensions : {};
+        var rk = A.hasResidentKey && (rkWanted || rkPreferred);
+        if (A.protocol === 'ctap1/u2f') rk = false;
+        var extOut = {};
+        if (ext.credProps) extOut.credProps = { rk: rk };
+        if (ext.largeBlob !== undefined) {
+            var lbs = ext.largeBlob && ext.largeBlob.support;
+            if (lbs === 'required' && !A.hasLargeBlob) { reject(waDE('NotSupportedError', 'The authenticator does not support largeBlob.')); return; }
+            extOut.largeBlob = { supported: !!(A.hasLargeBlob && rk) };
+        }
+        if (ext.prf !== undefined) extOut.prf = { enabled: !!A.hasPrf };
+        var cancelled = false;
+        if (signal) signal.addEventListener('abort', function () { cancelled = true; reject(signal.reason); }, { once: true });
+        var subtle = global.crypto.subtle, key, credId = new Uint8Array(16);
+        global.crypto.getRandomValues(credId);
+        var clientData = waClientData('webauthn.create', challenge);
+        subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']).then(function (k) {
+            key = k;
+            return Promise.all([subtle.exportKey('raw', k.publicKey), subtle.exportKey('spki', k.publicKey), sha256(utf8(rpId))]);
+        }).then(function (r) {
+            if (cancelled) return;
+            var pt = new Uint8Array(r[0]), x = pt.slice(1, 33), y = pt.slice(33, 65);
+            var cose = cbor(new Map([[1, 2], [3, -7], [-1, 1], [-2, x], [-3, y]]));
+            var attested = waConcat([new Uint8Array(16), new Uint8Array([credId.length >> 8, credId.length & 255]), credId, cose]);
+            var uv = A.hasUserVerification && A.isUserVerified && uvReq !== 'discouraged';
+            var flags = 0x01 | (uv ? 0x04 : 0) | 0x40;
+            var authData = waAuthData(r[2], flags, 0, attested, null);
+            var attObj = cbor(new Map([['fmt', 'none'], ['attStmt', new Map()], ['authData', authData]]));
+            A.creds.push({ id: credId, rpId: rpId, key: key.privateKey, pub: key.publicKey, userHandle: uid, rk: rk, counter: 0, largeBlob: null });
+            var transports = A.transport === 'internal' ? ['internal'] : [A.transport];
+            var resp = waMakeAttResp(clientData, attObj, authData, r[1], transports);
+            resolve(waCredObj(credId, resp, A.transport === 'internal' ? 'platform' : 'cross-platform', extOut));
+        }).catch(function (err) { if (!cancelled) reject(waDE('NotAllowedError', String(err && err.message || err))); });
+    });
+};
+var waGet = function (opts) {
+    var pk = opts.publicKey, signal = opts.signal;
+    return new Promise(function (resolve, reject) {
+        if (!pk || typeof pk !== 'object') { reject(TE("Failed to execute 'get': The provided value is not of type 'PublicKeyCredentialRequestOptions'.")); return; }
+        if (pk.challenge === undefined) { reject(TE("Failed to execute 'get': required member challenge is undefined.")); return; }
+        if (waIsSAB(pk.challenge)) { reject(TE("Failed to execute 'get': The provided ArrayBufferView value must not be shared.")); return; }
+        var challenge = waBytes(pk.challenge);
+        if (!challenge) { reject(TE("Failed to execute 'get': challenge is not a BufferSource.")); return; }
+        if (pk.extensions !== undefined && pk.extensions !== null && typeof pk.extensions !== 'object') { reject(TE("Failed to execute 'get': extensions is not an object.")); return; }
+        if (pk.allowCredentials !== undefined && (pk.allowCredentials === null || typeof pk.allowCredentials !== 'object' || typeof pk.allowCredentials[Symbol.iterator] !== 'function')) { reject(TE("Failed to execute 'get': allowCredentials is not a sequence.")); return; }
+        var al0 = pk.allowCredentials ? Array.from(pk.allowCredentials) : [];
+        for (var ai = 0; ai < al0.length; ai++) {
+            if (!al0[ai] || typeof al0[ai] !== 'object' || al0[ai].type === undefined || al0[ai].id === undefined) { reject(TE("Failed to execute 'get': required member of PublicKeyCredentialDescriptor is undefined.")); return; }
+            if (waIsSAB(al0[ai].id)) { reject(TE("Failed to execute 'get': The provided ArrayBufferView value must not be shared.")); return; }
+        }
+        var gx = pk.extensions && typeof pk.extensions === 'object' ? pk.extensions : {};
+        if (gx.credProps !== undefined) { reject(waDE('NotSupportedError', 'credProps is for create().')); return; }
+        if (gx.payment !== undefined) { reject(waDE('NotAllowedError', 'The payment extension is for create().')); return; }
+        if (signal && signal.aborted) { reject(signal.reason); return; }
+        var rpId = pk.rpId === undefined ? waDomain() : String(pk.rpId);
+        if (!waRpOk(rpId)) { reject(waDE('SecurityError', 'The relying party ID is not a registrable domain suffix of, nor equal to the current domain.')); return; }
+        var uvReq = pk.userVerification === undefined ? 'preferred' : String(pk.userVerification);
+        var ms = waTimeout(pk.timeout, uvReq);
+        var allow = pk.allowCredentials ? Array.from(pk.allowCredentials) : [];
+        var ids = allow.filter(function (c) { return c && String(c.type) === 'public-key'; }).map(function (c) { var b = waBytes(c && c.id); return b ? b64u(b) : null; }).filter(Boolean);
+        var onlyUnknown = allow.length > 0 && !ids.length;
+        var A = null, cred = null;
+        WA.auths.some(function (a) {
+            if (uvReq === 'required' && !(a.hasUserVerification && a.isUserVerified)) return false;
+            var c = onlyUnknown ? null : a.creds.filter(function (x) { return x.rpId === rpId && (ids.length ? ids.indexOf(b64u(x.id)) >= 0 : x.rk); })[0];
+            if (c) { A = a; cred = c; return true; }
+            return false;
+        });
+        if (!A) {
+            if (WA.auths.length) reject(waDE('NotAllowedError', 'The operation either timed out or was not allowed.'));
+            else waWait(ms, signal, reject);
+            return;
+        }
+        var cancelled = false;
+        if (signal) signal.addEventListener('abort', function () { cancelled = true; reject(signal.reason); }, { once: true });
+        var clientData = waClientData('webauthn.get', challenge);
+        var ext = pk.extensions && typeof pk.extensions === 'object' ? pk.extensions : {};
+        var extOut = {};
+        if (ext.largeBlob !== undefined) {
+            if (ext.largeBlob.read) extOut.largeBlob = { blob: cred.largeBlob ? cred.largeBlob.buffer.slice(0) : undefined };
+            if (ext.largeBlob.write !== undefined) { var wb = waBytes(ext.largeBlob.write); if (wb && A.hasLargeBlob) cred.largeBlob = wb; extOut.largeBlob = { written: !!(wb && A.hasLargeBlob) }; }
+            if (extOut.largeBlob && extOut.largeBlob.blob === undefined && ext.largeBlob.read) delete extOut.largeBlob.blob;
+        }
+        Promise.all([sha256(utf8(rpId)), sha256(clientData)]).then(function (h) {
+            cred.counter++;
+            var uv = A.hasUserVerification && A.isUserVerified && uvReq !== 'discouraged';
+            var authData = waAuthData(h[0], 0x01 | (uv ? 0x04 : 0), cred.counter, null, null);
+            return global.crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, cred.key, waConcat([authData, h[1]])).then(function (sig) {
+                if (cancelled) return;
+                var resp = R.create('AuthenticatorAssertionResponse', { clientDataJSON: clientData.buffer.slice(0), authenticatorData: authData.buffer.slice(0),
+                    signature: derSig(new Uint8Array(sig)).buffer.slice(0), userHandle: cred.rk ? cred.userHandle.buffer.slice(0) : null });
+                resolve(waCredObj(cred.id, resp, A.transport === 'internal' ? 'platform' : 'cross-platform', extOut));
+            });
+        }).catch(function (err) { if (!cancelled) reject(waDE('NotAllowedError', String(err && err.message || err))); });
+    });
+};
+Object.defineProperty(global, '__cyberWebAuthn', { configurable: true, value: { create: waCreate, get: waGet } });
+/* (testdriver's virtual authenticators, WebAuthn 11: testdriver-vendor.js calls these) */
+Object.defineProperty(global, '__cyberVirtualAuth', { configurable: true, value: {
+    add: function (cfg) {
+        cfg = cfg || {};
+        var id = 'cyber-auth-' + (WA.next++);
+        WA.auths.push({ id: id, protocol: String(cfg.protocol || 'ctap2'), transport: String(cfg.transport || 'usb'),
+            hasResidentKey: !!cfg.hasResidentKey, hasUserVerification: !!cfg.hasUserVerification, isUserVerified: !!cfg.isUserVerified,
+            hasLargeBlob: !!cfg.extensions && Array.from(cfg.extensions).indexOf('largeBlob') >= 0 || !!cfg.hasLargeBlob,
+            hasPrf: !!cfg.extensions && Array.from(cfg.extensions).indexOf('prf') >= 0 || !!cfg.hasPrf, creds: [] });
+        return id;
+    },
+    remove: function (id) { WA.auths = WA.auths.filter(function (a) { return a.id !== id; }); },
+    setUV: function (id, uv) { WA.auths.forEach(function (a) { if (a.id === id) a.isUserVerified = !!uv; }); },
+    addCredential: function (id, c) {
+        var A = WA.auths.filter(function (a) { return a.id === id; })[0];
+        if (!A) return Promise.reject(new Error('no such authenticator'));
+        return global.crypto.subtle.importKey('pkcs8', b64uDecode(c.privateKey), { name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign']).then(function (k) {
+            A.creds.push({ id: b64uDecode(c.credentialId), rpId: String(c.rpId), key: k, userHandle: c.userHandle ? b64uDecode(c.userHandle) : new Uint8Array(0),
+                rk: !!c.isResidentCredential, counter: c.signCount >>> 0, largeBlob: c.largeBlob ? b64uDecode(c.largeBlob) : null });
+        });
+    },
+    credentials: function (id) {
+        var A = WA.auths.filter(function (a) { return a.id === id; })[0];
+        if (!A) return Promise.resolve([]);
+        return Promise.all(A.creds.map(function (c) {
+            return global.crypto.subtle.exportKey('pkcs8', c.key).then(function (p) {
+                return { credentialId: b64u(c.id), isResidentCredential: c.rk, rpId: c.rpId, privateKey: b64u(new Uint8Array(p)),
+                         userHandle: c.rk ? b64u(c.userHandle) : undefined, signCount: c.counter, largeBlob: c.largeBlob ? b64u(c.largeBlob) : undefined };
+            });
+        }));
+    },
+    removeCredential: function (id, credId) { WA.auths.forEach(function (a) { if (a.id === id) a.creds = a.creds.filter(function (c) { return b64u(c.id) !== credId; }); }); },
+    removeAll: function (id) { WA.auths.forEach(function (a) { if (a.id === id) a.creds = []; }); }
+} });
+
+
+/* ================================================================ FedCM (Federated Credential Management)
+ * navigator.credentials.get({identity}) (idl_apis2_impl.js hands it here): the IdP's well-known file and config, its
+ * accounts (credentialed) and client metadata, an account chooser the testdriver works (get_fedcm_dialog_type,
+ * select_fedcm_account, cancel_fedcm_dialog; state in __cyberShared.fedcm), then the token POST. Requests are shaped by
+ * fetch.js's Symbol.for('cyber.fedcm'): Sec-Fetch-Dest webidentity, no Referer, an opaque initiator's cross-site. */
+var FCS = (function () {
+    var sh = global.__cyberShared, d = { dialog: null, status: {}, approved: {}, preventSilent: false };
+    if (!sh) return d;
+    return sh.fedcm || (sh.fedcm = d);
+})();
+var FC_PENDING = { p: null };
+function fcErr(msg) { return DE('NetworkError', msg || 'Error retrieving a token.'); }
+function fcFetch(url, o) {
+    var init = { method: o.method || 'GET', credentials: o.cred ? 'include' : 'omit', mode: o.cors ? 'cors' : 'no-cors', referrerPolicy: 'no-referrer',
+                 headers: { 'Accept': 'application/json' }, redirect: o.redirect || 'error', cache: 'no-store' };
+    if (o.body !== undefined) { init.body = o.body; init.headers['Content-Type'] = 'application/x-www-form-urlencoded'; }
+    init[Symbol.for('cyber.destination')] = 'webidentity';
+    init[Symbol.for('cyber.fedcm')] = { site: o.site || null, origin: !!o.origin };
+    return global.fetch(url, init).then(function (r) {
+        if (!r.ok) { var e = fcErr('The ' + (o.what || 'request') + ' failed (' + r.status + ').'); e.__status = r.status; throw e; }
+        return r.text().then(function (t) {
+            try { return JSON.parse(t); } catch (x) { throw fcErr('The ' + (o.what || 'response') + ' is not JSON.'); }
+        });
+    }, function (e) { throw fcErr('The ' + (o.what || 'request') + ' could not be fetched (' + url + ': ' + (e && e.message) + ').'); });
+}
+function fcSite(u) { var h = u.hostname.split('.'); return u.protocol + '//' + h.slice(-2).join('.') + (u.port ? ':' + u.port : ''); }
+function fcAbs(base, v) { try { return new global.URL(String(v), base).href; } catch (e) { return null; } }
+function fcSameOrigin(a, b) { try { return new global.URL(a).origin === new global.URL(b).origin; } catch (e) { return false; } }
+/* (one provider: its config, checked against its well-known file; its accounts and client metadata) */
+function fcProvider(p, rpOrigin) {
+    var cfgURL;
+    try { cfgURL = new global.URL(String(p.configURL), global.location.href); } catch (e) { return Promise.reject(fcErr('The configURL is invalid.')); }
+    var wk = fcSite(cfgURL) + '/.well-known/web-identity';
+    var origin = cfgURL.origin;
+    if (FCS.status[origin] === 'logged-out') return Promise.reject(fcErr('The user is not signed in to the identity provider.'));
+    var wkP = fcFetch(wk, { what: 'well-known file', site: 'cross-site' });
+    var cfgP = fcFetch(cfgURL.href, { what: 'config file', site: 'cross-site' });
+    return Promise.all([wkP, cfgP]).then(function (two) {
+        var w = two[0] || {}, c = two[1] || {};
+        var acc = fcAbs(cfgURL.href, c.accounts_endpoint), tok = fcAbs(cfgURL.href, c.id_assertion_endpoint), login = fcAbs(cfgURL.href, c.login_url);
+        if (!acc || !tok || !login) throw fcErr('The config file is missing an endpoint.');
+        if (!fcSameOrigin(acc, cfgURL.href) || !fcSameOrigin(tok, cfgURL.href) || !fcSameOrigin(login, cfgURL.href)) throw fcErr('The config file endpoints must be same-origin.');
+        /* (the well-known file: the config URL listed, or its accounts endpoint and login URL the same) */
+        var listed = Array.isArray(w.provider_urls) && w.provider_urls.some(function (u) { return fcAbs(wk, u) === cfgURL.href; });
+        var direct = w.accounts_endpoint !== undefined && fcAbs(wk, w.accounts_endpoint) === acc && fcAbs(wk, w.login_url) === login;
+        if (!listed && !direct) throw fcErr('The config URL is not in the well-known file (' + cfgURL.href + ' vs ' + JSON.stringify(w).slice(0, 200) + ').');
+        var meta = c.client_metadata_endpoint ? fcAbs(cfgURL.href, c.client_metadata_endpoint) : null;
+        var accP = fcFetch(acc, { what: 'accounts endpoint', cred: true });
+        var metaP = meta ? fcFetch(meta + (meta.indexOf('?') >= 0 ? '&' : '?') + 'client_id=' + encodeURIComponent(String(p.clientId)), { what: 'client metadata', site: 'cross-site', origin: true }).catch(function () { return {}; }) : Promise.resolve({});
+        return Promise.all([accP, metaP]).then(function (am) {
+            var list = am[0] && Array.isArray(am[0].accounts) ? am[0].accounts : null;
+            if (!list || !list.length) throw fcErr('The identity provider has no accounts.');
+            list = list.filter(function (a) { return a && typeof a.id === 'string' && a.id; });
+            if (p.loginHint !== undefined) list = list.filter(function (a) { return Array.isArray(a.login_hints) && a.login_hints.indexOf(String(p.loginHint)) >= 0; });
+            if (p.domainHint !== undefined) list = list.filter(function (a) { return Array.isArray(a.domain_hints) && (String(p.domainHint) === 'any' ? a.domain_hints.length > 0 : a.domain_hints.indexOf(String(p.domainHint)) >= 0); });
+            if (!list.length) throw fcErr('No account matches the hints.');
+            return { p: p, cfgURL: cfgURL.href, origin: origin, config: c, token: tok, disconnect: c.disconnect_endpoint ? fcAbs(cfgURL.href, c.disconnect_endpoint) : null,
+                     accounts: list, metadata: am[1] || {} };
+        });
+    });
+}
+function fcApprovedKey(prov) { return prov.cfgURL + '|' + String(prov.p.clientId); }
+function fcReturning(prov, a) {
+    var ap = FCS.approved[fcApprovedKey(prov)];
+    return (Array.isArray(a.approved_clients) && a.approved_clients.indexOf(String(prov.p.clientId)) >= 0) || !!(ap && ap[a.id]);
+}
+function fcToken(prov, a, auto) {
+    var p = prov.p, body = 'client_id=' + encodeURIComponent(String(p.clientId));
+    if (p.nonce !== undefined) body += '&nonce=' + encodeURIComponent(String(p.nonce));
+    body += '&account_id=' + encodeURIComponent(a.id);
+    body += '&disclosure_text_shown=' + (fcReturning(prov, a) || auto ? 'false' : 'true');
+    body += '&is_auto_selected=' + (auto ? 'true' : 'false');
+    if (p.params !== undefined) body += '&params=' + encodeURIComponent(JSON.stringify(p.params));
+    if (Array.isArray(p.fields)) body += '&fields=' + encodeURIComponent(p.fields.join(',')) + '&disclosure_shown_for=' + encodeURIComponent(p.fields.join(','));
+    return fcFetch(prov.token, { what: 'id assertion endpoint', method: 'POST', body: body, cred: true, cors: true });
+}
+function fcDialog(kind, extra) {
+    var d = { type: kind, settle: null };
+    for (var k in extra) d[k] = extra[k];
+    FCS.dialog = d;
+    return new Promise(function (res, rej) { d.settle = function (ok, v) { if (FCS.dialog === d) FCS.dialog = null; (ok ? res : rej)(v); }; });
+}
+function fcCredential(prov, tokenVal, auto) {
+    var c = R.create('IdentityCredential', { token: tokenVal, isAutoSelected: !!auto, configURL: prov.cfgURL, id: '', type: 'identity' });
+    return c;
+}
+function fcGet(o) {
+    var id = o.identity;
+    if (!id || typeof id !== 'object') return Promise.reject(TE("Failed to execute 'get' on 'CredentialsContainer': The 'identity' member is not an object."));
+    if (!Array.isArray(id.providers)) return Promise.reject(TE("Failed to execute 'get' on 'CredentialsContainer': Required member 'providers' is not a sequence."));
+    if (!id.providers.length) return Promise.reject(TE("Failed to execute 'get' on 'CredentialsContainer': The 'providers' list is empty."));
+    for (var i = 0; i < id.providers.length; i++) {
+        var pv = id.providers[i];
+        if (!pv || pv.configURL === undefined) return Promise.reject(TE("Failed to execute 'get' on 'CredentialsContainer': Required member 'configURL' is undefined."));
+        if (pv.clientId === undefined) return Promise.reject(TE("Failed to execute 'get' on 'CredentialsContainer': Required member 'clientId' is undefined."));
+    }
+    var mediation = o.mediation === undefined ? 'optional' : String(o.mediation);
+    if (mediation === 'conditional') return Promise.reject(TE("Failed to execute 'get' on 'CredentialsContainer': Conditional mediation is not supported for FedCM."));
+    var signal = o.signal;
+    if (signal && signal.aborted) return Promise.reject(signal.reason);
+    if (typeof global.__cyberPermissionsPolicyAllows === 'function' && !global.__cyberPermissionsPolicyAllows('identity-credentials-get'))
+        return Promise.reject(DE('NotAllowedError', "The 'identity-credentials-get' feature is not enabled in this document."));
+    /* (one request at a time) */
+    if (FC_PENDING.p) return Promise.reject(DE('NotAllowedError', 'Only one navigator.credentials.get request may be outstanding at one time.'));
+    var rp = global.location.origin, aborted = false, dialogP = null;
+    var run = Promise.all(id.providers.map(function (p) { return fcProvider(p, rp).catch(function (e) { return { failed: e }; }); })).then(function (provs) {
+        if (aborted) throw signal.reason;
+        var ok = provs.filter(function (x) { return !x.failed; });
+        if (!ok.length) throw provs[0].failed;
+        var choices = [];
+        ok.forEach(function (prov) { prov.accounts.forEach(function (a) { choices.push({ prov: prov, a: a }); }); });
+        /* (a returning account, the only one: signed in again without a dialog, unless mediation is required or silent access was prevented) */
+        var returning = choices.filter(function (c) { return fcReturning(c.prov, c.a); });
+        if (mediation !== 'required' && !FCS.preventSilent && returning.length === 1 && choices.length >= 1) {
+            var r0 = returning[0];
+            return fcFinish(r0.prov, r0.a, true);
+        }
+        if (mediation === 'silent') throw fcErr('Silent mediation needs a returning account.');
+        dialogP = fcDialog('AccountChooser', { accounts: choices.map(function (c) {
+            var a = c.a;
+            return { accountId: a.id, email: a.email || '', name: a.name || '', givenName: a.given_name || '', pictureUrl: a.picture || '',
+                     idpConfigUrl: c.prov.cfgURL, loginState: fcReturning(c.prov, a) ? 'SignIn' : 'SignUp',
+                     termsOfServiceUrl: c.prov.metadata.terms_of_service_url || '', privacyPolicyUrl: c.prov.metadata.privacy_policy_url || '' };
+        }), title: 'Sign in to ' + global.location.hostname + ' with ' + new global.URL(ok[0].cfgURL).hostname, choices: choices });
+        return dialogP.then(function (idx) {
+            var c = choices[idx];
+            return fcFinish(c.prov, c.a, false);
+        });
+    });
+    function fcFinish(prov, a, auto) {
+        return fcToken(prov, a, auto).then(function (j) {
+            if (aborted) throw signal.reason;
+            if (j && j.error) {
+                var er = j.error, code = er.code === undefined ? '' : String(er.code), url = er.url === undefined ? '' : String(er.url);
+                return fcDialog('Error', {}).then(function () { throw fcIcErr(code, url); }, function () { throw fcIcErr(code, url); });
+            }
+            if (j && j.continue_on !== undefined) {
+                var cu = fcAbs(prov.token, j.continue_on);
+                if (!cu || !fcSameOrigin(cu, prov.cfgURL)) throw fcErr('The continue_on URL is invalid.');
+                return new Promise(function (res, rej) {
+                    var w = null;
+                    FCS.resolveHook = function (t, opts) {
+                        FCS.resolveHook = null;
+                        var acct = opts && opts.accountId !== undefined ? String(opts.accountId) : a.id;
+                        fcApprove(prov, acct);
+                        res(fcCredential(prov, t, auto));
+                        try { if (w) w.close(); } catch (e) { }
+                    };
+                    FCS.closeHook = function () { FCS.closeHook = null; FCS.resolveHook = null; rej(fcErr('The identity provider closed the popup.')); };
+                    try { w = global.open(cu, '_blank'); } catch (e) { rej(fcErr('The popup could not be opened.')); }
+                });
+            }
+            if (!j || j.token === undefined) throw fcErr('The id assertion endpoint gave no token.');
+            fcApprove(prov, a.id);
+            if (!auto) FCS.preventSilent = false;
+            return fcCredential(prov, j.token, auto);
+        });
+    }
+    var out = new Promise(function (res, rej) {
+        if (signal && typeof signal.addEventListener === 'function') signal.addEventListener('abort', function () {
+            aborted = true;
+            if (FCS.dialog) { var d = FCS.dialog; FCS.dialog = null; }
+            rej(signal.reason);
+        });
+        run.then(res, rej);
+    });
+    FC_PENDING.p = out;
+    var clear = function () { if (FC_PENDING.p === out) FC_PENDING.p = null; if (FCS.dialog && !aborted && dialogP && FCS.dialog.settle && false) { } };
+    out.then(clear, clear);
+    return out;
+}
+function fcApprove(prov, acct) { var k = fcApprovedKey(prov); (FCS.approved[k] || (FCS.approved[k] = {}))[acct] = true; }
+function fcIcErr(code, url) {
+    var E = global.IdentityCredentialError;
+    try { return new E('Error retrieving a token.', { error: code, url: url }); } catch (e) { return fcErr(); }
+}
+impl.IdentityCredential = {
+    get_token: function (self, s) { return s.token; },
+    get_isAutoSelected: function (self, s) { return !!s.isAutoSelected; },
+    get_configURL: function (self, s) { return s.configURL; },
+    static_disconnect: function (o) {
+        if (!o || typeof o !== 'object' || o.configURL === undefined || o.clientId === undefined || o.accountHint === undefined)
+            return Promise.reject(TE("Failed to execute 'disconnect' on 'IdentityCredential': a required member is undefined."));
+        var cfgURL;
+        try { cfgURL = new global.URL(String(o.configURL), global.location.href); } catch (e) { return Promise.reject(fcErr('The configURL is invalid.')); }
+        if (typeof global.__cyberPermissionsPolicyAllows === 'function' && !global.__cyberPermissionsPolicyAllows('identity-credentials-get'))
+            return Promise.reject(DE('NotAllowedError', "The 'identity-credentials-get' feature is not enabled in this document."));
+        return fcFetch(cfgURL.href, { what: 'config file', site: 'cross-site' }).then(function (c) {
+            var dis = c && c.disconnect_endpoint ? fcAbs(cfgURL.href, c.disconnect_endpoint) : null;
+            if (!dis || !fcSameOrigin(dis, cfgURL.href)) throw fcErr('The config file has no disconnect endpoint.');
+            var body = 'client_id=' + encodeURIComponent(String(o.clientId)) + '&account_hint=' + encodeURIComponent(String(o.accountHint));
+            return fcFetch(dis, { what: 'disconnect endpoint', method: 'POST', body: body, cred: true, cors: true });
+        }).then(function (j) {
+            if (!j || typeof j.account_id !== 'string') throw fcErr('The disconnect endpoint gave no account_id.');
+            var k = cfgURL.href + '|' + String(o.clientId), ap = FCS.approved[k];
+            if (ap) { if (j.account_id === '*') FCS.approved[k] = {}; else delete ap[j.account_id]; }
+            return undefined;
+        });
+    }
+};
+impl.IdentityCredentialError = {
+    parentArgs: function (a) { return [a.length > 0 && a[0] !== undefined ? String(a[0]) : '', 'IdentityCredentialError']; },
+    construct: function (self, a, s) {
+        var o = a[1] === undefined || a[1] === null ? {} : a[1];
+        s.error = o.error === undefined ? '' : String(o.error);
+        s.url = o.url === undefined ? '' : String(o.url);
+    },
+    get_error: function (self, s) { return s.error; },
+    get_url: function (self, s) { return s.url; }
+};
+impl.IdentityProvider = {
+    static_close: function () { if (FCS.closeHook) FCS.closeHook(); },
+    static_resolve: function (t, opts) {
+        if (!FCS.resolveHook) return Promise.reject(fcErr('There is no pending continuation.'));
+        FCS.resolveHook(t, opts || {});
+        return Promise.resolve(undefined);
+    },
+    static_getUserInfo: function (cfg) {
+        if (!cfg || typeof cfg !== 'object' || cfg.configURL === undefined || cfg.clientId === undefined) return Promise.reject(TE("Failed to execute 'getUserInfo' on 'IdentityProvider': a required member is undefined."));
+        var u;
+        try { u = new global.URL(String(cfg.configURL), global.location.href); } catch (e) { return Promise.reject(fcErr('The configURL is invalid.')); }
+        if (u.origin !== global.location.origin) return Promise.reject(fcErr('getUserInfo must be called from the identity provider.'));
+        return fcProvider(cfg, global.location.origin).then(function (prov) {
+            var ret = prov.accounts.filter(function (a) { return fcReturning(prov, a); });
+            if (!ret.length) throw fcErr('No returning accounts.');
+            return ret.map(function (a) { return { email: a.email, name: a.name, givenName: a.given_name, picture: a.picture }; });
+        });
+    }
+};
+impl.NavigatorLogin = {
+    setStatus: function (self, a, s) {
+        var v = String(a[0]);
+        if (v !== 'logged-in' && v !== 'logged-out') return Promise.reject(TE("Failed to execute 'setStatus' on 'NavigatorLogin': The provided value '" + v + "' is not a valid enum value of type LoginStatus."));
+        FCS.status[global.location.origin] = v;
+        return Promise.resolve(undefined);
+    }
+};
+Object.defineProperty(global, '__cyberFedCM', { configurable: true, value: { get: fcGet, state: FCS,
+    preventSilent: function () { FCS.preventSilent = true; } } });
+
+/* ---- ImageCapture (W3C mediacapture-image) of a video track: the photo state and photos of the realm's image capture
+ * service (webrtc_impl5.js __cyberImageCapture, the ImageCaptureTest mock); grabFrame the frame of the canvas the track
+ * shows (__cyberTrackCanvas) ---- */
+var icApi = function () { void global.MediaStream; return global.__cyberImageCapture || null; };
+var icOp = function (s, what, f) {
+    var t = s.track;
+    if (t.readyState === 'ended') return Promise.reject(DE('InvalidStateError', "Failed to execute '" + what + "' on 'ImageCapture': The associated Track is in an invalid state."));
+    /* (in a task: a track stopped meanwhile fails it) */
+    return new Promise(function (res, rej) {
+        global.setTimeout(function () {
+            if (t.readyState === 'ended') { rej(DE('OperationError', "Failed to execute '" + what + "' on 'ImageCapture': The track was stopped.")); return; }
+            try { res(f()); } catch (e) { rej(e); }
+        }, 0);
+    });
+};
+impl.ImageCapture = {
+    construct: function (self, a, s) {
+        var t = a[0];
+        if (!(global.MediaStreamTrack && t instanceof global.MediaStreamTrack)) throw new TypeError("Failed to construct 'ImageCapture': parameter 1 is not of type 'MediaStreamTrack'.");
+        if (t.kind !== 'video') throw DE('NotSupportedError', "Failed to construct 'ImageCapture': Cannot construct an ImageCapture with a non-video MediaStreamTrack.");
+        s.track = t;
+    },
+    get_track: function (self, s) { return s.track; },
+    getPhotoCapabilities: function (self, a, s) {
+        return icOp(s, 'getPhotoCapabilities', function () {
+            var api = icApi(), st = api && api.state();
+            if (!st) throw DE('UnknownError', 'No photo capabilities.');
+            return { redEyeReduction: api.RE[st.redEyeReduction], imageHeight: { min: st.height.min, max: st.height.max, step: st.height.step },
+                     imageWidth: { min: st.width.min, max: st.width.max, step: st.width.step }, fillLightMode: st.fillLightMode.map(function (i) { return api.FL[i]; }) };
+        });
+    },
+    getPhotoSettings: function (self, a, s) {
+        return icOp(s, 'getPhotoSettings', function () {
+            var api = icApi(), st = api && api.state();
+            if (!st) return {};
+            return { fillLightMode: api.FL[st.fillLightMode[0]], imageHeight: st.height.current, imageWidth: st.width.current, redEyeReduction: st.redEyeReduction === 1 };
+        });
+    },
+    takePhoto: function (self, a, s) {
+        var o = a[0] === undefined || a[0] === null ? {} : a[0];
+        if (typeof o !== 'object') return Promise.reject(new TypeError("Failed to execute 'takePhoto' on 'ImageCapture': The provided value is not of type 'PhotoSettings'."));
+        return icOp(s, 'takePhoto', function () {
+            var api = icApi(), st = api && api.state();
+            if (!st) throw DE('UnknownError', 'The track has no photo capabilities.');
+            var opts = api.newOptions(), ns = function (m) { return DE('NotSupportedError', "Failed to execute 'takePhoto' on 'ImageCapture': " + m); };
+            if (o.redEyeReduction !== undefined) {
+                if (st.redEyeReduction !== 2) throw ns('redEyeReduction is not controllable.');
+                opts.hasRedEyeReduction = true; opts.redEyeReduction = !!o.redEyeReduction;
+            }
+            if (o.imageHeight !== undefined) {
+                var h = Number(o.imageHeight);
+                if (!(h >= st.height.min && h <= st.height.max)) throw ns('imageHeight out of range.');
+                opts.hasHeight = true; opts.height = h;
+            }
+            if (o.imageWidth !== undefined) {
+                var w = Number(o.imageWidth);
+                if (!(w >= st.width.min && w <= st.width.max)) throw ns('imageWidth out of range.');
+                opts.hasWidth = true; opts.width = w;
+            }
+            if (o.fillLightMode !== undefined) {
+                var fi = api.FL.indexOf(String(o.fillLightMode));
+                if (st.fillLightMode.indexOf(fi) < 0) throw ns('fillLightMode not supported.');
+                opts.hasFillLightMode = true; opts.fillLightMode = fi;
+            }
+            api.setOptions(opts);
+            var ph = api.photo();
+            return new global.Blob([new Uint8Array(ph.data.length)], { type: ph.mimeType });
+        });
+    },
+    grabFrame: function (self, a, s) {
+        var t = s.track;
+        if (t.readyState === 'ended' || !t.enabled || t.muted) return Promise.reject(DE('InvalidStateError', "Failed to execute 'grabFrame' on 'ImageCapture': The associated Track is in an invalid state."));
+        var cv = typeof global.__cyberTrackCanvas === 'function' ? global.__cyberTrackCanvas(t) : null;
+        if (cv && typeof global.createImageBitmap === 'function') return global.createImageBitmap(cv);
+        var c = global.document.createElement('canvas');
+        var set = t.getSettings();
+        c.width = set.width || 640; c.height = set.height || 480;
+        return global.createImageBitmap(c);
+    }
+};
+
 R = __cyberIdlInstall(global, impl);
+/* (an encoded frame's timestamp, the one browsers still have, and its constructor's length) */
+['RTCEncodedVideoFrame', 'RTCEncodedAudioFrame'].forEach(function (n) {
+    var C = R.made[n];
+    if (!C || Object.getOwnPropertyDescriptor(C.prototype, 'timestamp')) return;
+    var g = function () { var s = R.slots(this); if (!s || !s.encKind) throw TE('Illegal invocation'); return s.timestamp; };
+    Object.defineProperty(g, 'name', { value: 'get timestamp' });
+    Object.defineProperty(C.prototype, 'timestamp', { get: g, enumerable: true, configurable: true });
+});
+/* (navigator.login, the Login Status API's: one NavigatorLogin per navigator) */
+(function () {
+    var NP = global.Navigator && global.Navigator.prototype;
+    if (!NP || !R.made.NavigatorLogin || Object.getOwnPropertyDescriptor(NP, 'login')) return;
+    var one = null;
+    var get = function () { return one || (one = R.create('NavigatorLogin', {})); };
+    Object.defineProperty(get, 'name', { value: 'get login' });
+    Object.defineProperty(NP, 'login', { get: get, enumerable: true, configurable: true });
+})();
 /* (a registration's index, sw.js's ServiceWorkerRegistration.index) */
 if (R.made.ContentIndex) {
     var ciOf = new Map();

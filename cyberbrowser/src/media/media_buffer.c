@@ -1059,11 +1059,16 @@ static enum AVCodecID codec_id_of(int video, const char *c) {
     if (video) {
         if (!strncmp(c, "avc1.", 5) || !strncmp(c, "avc3.", 5)) return AV_CODEC_ID_H264;
         if (!strncmp(c, "vp09.", 5) || !strcmp(c, "vp9")) return AV_CODEC_ID_VP9;
+        /* (WebCodecs' only: MSE's type check has its own list, codec_supported) */
+        if (!strcmp(c, "vp8")) return AV_CODEC_ID_VP8;
         return AV_CODEC_ID_NONE;
     }
     if (!strcmp(c, "mp4a.40.2") || !strcmp(c, "mp4a.40.02") || !strcmp(c, "mp4a.40.5") || !strcmp(c, "mp4a.40.05") ||
         !strcmp(c, "mp4a.40.29") || !strcmp(c, "mp4a.67")) return AV_CODEC_ID_AAC;
     if (!strcmp(c, "opus")) return AV_CODEC_ID_OPUS;
+    if (!strcmp(c, "mp3") || !strcmp(c, "mp4a.6B") || !strcmp(c, "mp4a.69") || !strcmp(c, "mp4a.40.34")) return AV_CODEC_ID_MP3;
+    if (!strcmp(c, "flac")) return AV_CODEC_ID_FLAC;
+    if (!strcmp(c, "vorbis")) return AV_CODEC_ID_VORBIS;
     return AV_CODEC_ID_NONE;
 }
 

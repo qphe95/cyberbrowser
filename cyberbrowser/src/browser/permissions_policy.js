@@ -269,7 +269,28 @@ if (IF) {
     Object.defineProperty(IF, 'featurePolicy', { get: fp2, enumerable: true, configurable: true });
 }
 Object.defineProperty(global, '__cyberPPDoc', { configurable: true, value: documentPolicy });
+/* (a feature a policy disallows, used: a permissions-policy-violation report, Permissions Policy 9; one only the
+ * Permissions-Policy-Report-Only header disallows: allowed, reported with disposition "report") */
+var ppReport = function (feature, disposition) {
+    if (typeof global.__cyberQueueReport !== 'function') return;
+    var href = '';
+    try { href = String(global.location.href); } catch (e) { }
+    try { global.__cyberQueueReport('permissions-policy-violation', { featureId: String(feature), sourceFile: href, lineNumber: 0, columnNumber: 0,
+                                                                     disposition: disposition, allowAttribute: null, srcAttribute: null }); } catch (e) { }
+};
+var RO_POLICY = null;
 Object.defineProperty(global, '__cyberPermissionsPolicyAllows', { configurable: true, value: function (feature) {
-    try { return documentPolicy(global.document).enabled(feature, documentPolicy(global.document).origin); } catch (e) { return true; }
+    var ok = true;
+    try { ok = documentPolicy(global.document).enabled(feature, documentPolicy(global.document).origin); } catch (e) { return true; }
+    if (!ok) { ppReport(feature, 'enforce'); return false; }
+    var ro = '';
+    try { ro = typeof global.__cyberPPROHeader === 'function' ? String(global.__cyberPPROHeader() || '') : ''; } catch (e) { }
+    if (ro) {
+        try {
+            if (!RO_POLICY || RO_POLICY.doc !== global.document) RO_POLICY = { doc: global.document, p: computePolicy(null, null, documentPolicy(global.document).origin, ro) };
+            if (!RO_POLICY.p.enabled(feature, RO_POLICY.p.origin)) ppReport(feature, 'report');
+        } catch (e) { }
+    }
+    return true;
 } });
 })

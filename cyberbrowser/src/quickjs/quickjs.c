@@ -1863,22 +1863,46 @@ static GCHandle js_job_queue_dequeue(JSRuntimeHandle rt)
 
 
 /* return 0 if OK, < 0 if exception */
+/* The continuation-preserved value (what HTML calls the embedder's state kept across promise jobs, scheduler.yield's
+ * task state): a job made while one is set carries it, and it is set again while the job runs.  The value lives on
+ * the realm's global (__cyberCont, so the collector sees it); g_cont_on, while one is set, keeps jobs from looking. */
+static __thread int g_cont_on;
+static void js_cont_put(JSContextHandle ctx, GCValue v)
+{
+    JS_DefinePropertyValueStr(ctx, JS_GetGlobalObject(ctx), "__cyberCont", v, JS_PROP_CONFIGURABLE | JS_PROP_WRITABLE);
+    g_cont_on = !JS_IsUndefined(v);
+}
+void JS_SetContinuationValue(JSContextHandle ctx, GCValue v) { js_cont_put(ctx, v); }
+GCValue JS_GetContinuationValue(JSContextHandle ctx)
+{
+    return g_cont_on ? JS_GetPropertyStr(ctx, JS_GetGlobalObject(ctx), "__cyberCont") : GC_UNDEFINED;
+}
+
+static int js_enqueue_job_cont(JSContextHandle ctx, JSJobFunc *job_func, int argc, GCValue *argv, GCValue cv);
 int JS_EnqueueJob(JSContextHandle ctx, JSJobFunc *job_func,
                   int argc, GCValue *argv)
 {
+    return js_enqueue_job_cont(ctx, job_func, argc, argv, JS_GetContinuationValue(ctx));
+}
+/* (a job carrying the continuation-preserved value cv, none when undefined) */
+static int js_enqueue_job_cont(JSContextHandle ctx, JSJobFunc *job_func, int argc, GCValue *argv, GCValue cv)
+{
     JSRuntimeHandle rt = ctx_rt;
     int i;
+    int cont = !JS_IsUndefined(cv) && !JS_IsException(cv);
 
-    GCHandle e_handle = gc_alloc(sizeof(JSJobEntry) + argc * sizeof(GCValue), JS_GC_OBJ_TYPE_JOB_ENTRY);
+    GCHandle e_handle = gc_alloc(sizeof(JSJobEntry) + (argc + cont) * sizeof(GCValue), JS_GC_OBJ_TYPE_JOB_ENTRY);
     if (e_handle == GC_HANDLE_NULL)
         return -1;
     JSJobEntryHandle e = e_handle;
     SAFE_SET_HANDLE(e, JSJobEntryHandle, realm_handle, SAFE_HANDLE(ctx));
     SAFE_SET(e, JSJobEntryHandle, job_func, job_func);
-    SAFE_SET(e, JSJobEntryHandle, argc, argc);
+    SAFE_SET(e, JSJobEntryHandle, argc, argc + cont);
+    SAFE_SET(e, JSJobEntryHandle, cont, cont);
     for(i = 0; i < argc; i++) {
         js_job_set_argv_at(e, i, argv[i]);
     }
+    if (cont) js_job_set_argv_at(e, argc, cv);
     /* Make sure the runtime has a job queue, then publish the job. */
     if (js_job_queue_ensure(rt) == GC_HANDLE_NULL)
         return -1;
@@ -1920,7 +1944,14 @@ int JS_ExecutePendingJob(JSRuntimeHandle rt, JSContextHandle *pctx)
         return -1;
     }
     ctx = (JSContextHandle)(SAFE_GET_OR(e, JSJobEntryHandle, realm_handle, GC_HANDLE_NULL));
-    res = SAFE_GET_OR(e, JSJobEntryHandle, job_func, NULL)(ctx, SAFE_GET_OR(e, JSJobEntryHandle, argc, 0), SAFE_GET_OR(e, JSJobEntryHandle, argv, NULL));
+    {
+        int jn = SAFE_GET_OR(e, JSJobEntryHandle, argc, 0), jc = SAFE_GET_OR(e, JSJobEntryHandle, cont, 0);
+        /* (the value it was made with, set while it runs; none after) */
+        bool swap = jc || g_cont_on;
+        if (swap) js_cont_put(ctx, jc ? SAFE_GET_OR(e, JSJobEntryHandle, argv, NULL)[jn - 1] : GC_UNDEFINED);
+        res = SAFE_GET_OR(e, JSJobEntryHandle, job_func, NULL)(ctx, jn - jc, SAFE_GET_OR(e, JSJobEntryHandle, argv, NULL));
+        if (swap) js_cont_put(ctx, GC_UNDEFINED);
+    }
     
     if (JS_IsException(res))
         ret = -1;
@@ -7345,7 +7376,7 @@ void mark_children(JSRuntimeHandle rt, GCHandle handle,
             }
             /* Validate shape pointer */
             if (!gc_ptr_is_valid_handle(SAFE_HANDLE(sh))) {
-                QJS_LOGE("mark_children: OBJECT %p shape %p is not in valid heap range!", 
+                QJS_LOGE("mark_children: OBJECT %p shape %p is not in valid heap range!",
                          SAFE_HANDLE(p), SAFE_HANDLE(sh));
                 break;
             }
@@ -39257,6 +39288,26 @@ JSAtom JS_GetScriptOrModuleName(JSContextHandle ctx, int n_stack_levels)
     }
 }
 
+/* (the outermost frame's script that is a page's: an inline one ("<script_N>") or one with a URL; the script whose
+ * task this is, for Resource Timing's initiatorUrl) */
+JSAtom JS_GetOutermostScriptName(JSContextHandle ctx)
+{
+    JSStackFrame *sf = js_rt_current_stack_frame(ctx_rt);
+    JSAtom last = JS_ATOM_NULL;
+    for (; sf; sf = JS_SF_PREV(sf)) {
+        if (JS_VALUE_GET_TAG(sf->cur_func) != JS_TAG_OBJECT) continue;
+        JSObjectHandle p = JS_VALUE_GET_OBJ(sf->cur_func);
+        if (!js_class_has_bytecode(SAFE_GET_OR(p, JSObjectHandle, class_id, 0))) continue;
+        JSFunctionBytecodeHandle b = (JSFunctionBytecodeHandle)(SAFE_GET_OR(p, JSObjectHandle, u.func.function_bytecode_handle, GC_HANDLE_NULL));
+        if (!SAFE_GET_OR(b, JSFunctionBytecodeHandle, has_debug, 0)) continue;
+        JSAtom fa = SAFE_GET_OR(b, JSFunctionBytecodeHandle, debug.filename, 0);
+        char fb[80];
+        const char *fs = JS_AtomGetStr(ctx, fb, sizeof fb, fa);
+        if (fs && (!strncmp(fs, "<script", 7) || strstr(fs, "://"))) last = fa;
+    }
+    return last == JS_ATOM_NULL ? JS_ATOM_NULL : JS_DupAtom(ctx, last);
+}
+
 JSAtom JS_GetModuleName(JSContextHandle ctx, JSModuleDefHandle m)
 {
     if (!SAFE_VALID(m)) return JS_ATOM_NULL;
@@ -65487,7 +65538,7 @@ static void fulfill_or_reject_promise(JSContextHandle ctx, GCValue promise,
             args[2] = SAFE_GET_OR(rd_h, JSPromiseReactionDataHandle, handler, GC_UNDEFINED);
             args[3] = JS_NewBool(ctx, is_reject);
             args[4] = value;
-            JS_EnqueueJob(ctx, promise_reaction_job, 5, args);
+            js_enqueue_job_cont(ctx, promise_reaction_job, 5, args, SAFE_GET_OR(rd_h, JSPromiseReactionDataHandle, cont, GC_UNDEFINED));
             gc_list_del_in_container(rd_handle, SAFE_HANDLE(ph), reaction_list_offset, offsetof(JSPromiseReactionData, link));
             /* Use fresh pointer for free - safe because used immediately */
             JSPromiseReactionData *rd = SAFE_PTR(rd_h, JSPromiseReactionDataHandle);
@@ -65735,6 +65786,7 @@ static void js_promise_mark(JSRuntimeHandle rt, GCValue val,
             JS_MarkValue(rt, js_promise_reaction_resolving_func(rd_h, 0), mark_func);
             JS_MarkValue(rt, js_promise_reaction_resolving_func(rd_h, 1), mark_func);
             JS_MarkValue(rt, SAFE_GET_OR(rd_h, JSPromiseReactionDataHandle, handler, GC_UNDEFINED), mark_func);
+            JS_MarkValue(rt, SAFE_GET_OR(rd_h, JSPromiseReactionDataHandle, cont, GC_UNDEFINED), mark_func);
         }
     }
     JS_MarkValue(rt, SAFE_GET_OR(ph, JSPromiseDataHandle, promise_result, GC_UNDEFINED), mark_func);
@@ -66291,6 +66343,7 @@ static __exception int perform_promise_then(JSContextHandle ctx,
         if (!JS_IsFunction(ctx, handler))
             handler = JS_UNDEFINED;
         SAFE_SET_VALUE(rd, JSPromiseReactionDataHandle, handler, handler);
+        SAFE_SET_VALUE(rd, JSPromiseReactionDataHandle, cont, JS_GetContinuationValue(ctx));
     }
 
     JSPromiseDataHandle ph = s;
@@ -68962,6 +69015,11 @@ static GCValue js_array_buffer_constructor3(JSContextHandle ctx,
     // abuf.shared is read-only, set via max_byte_length check
     // abuf.opaque not accessible via handle - use raw ptr if needed
     // abuf.free_func not accessible via handle - use raw ptr if needed
+    /* (cyber) an engine-allocated buffer is marked as such, so resize() and transfer() see it as theirs to
+     * reallocate (it was left NULL: every resizable buffer looked externally managed); an external buffer's
+     * free function is still not kept, as before */
+    if (free_func == js_array_buffer_free)
+        SAFE_SET(abuf, JSArrayBufferHandle, free_func, js_array_buffer_free);
     if (alloc_flag && buf)
         memcpy(js_abuf_data(abuf), buf, len);
     /* Store handle to array buffer in the object */
@@ -69392,14 +69450,27 @@ static GCValue js_array_buffer_transfer(JSContextHandle ctx,
             }
         }
         /* neuter the backing buffer */
+        /* (cyber) the GC allocation holding the bytes goes with them to the new buffer: kept by the detached one,
+         * it would be freed with it under the new one) */
+        GCHandle moved_dh = SAFE_GET_OR(abuf, JSArrayBufferHandle, data_handle, GC_HANDLE_NULL);
+        if (moved_dh != GC_HANDLE_NULL && (uint8_t *)gc_deref(moved_dh) != bs) moved_dh = GC_HANDLE_NULL;
         SAFE_SET(abuf, JSArrayBufferHandle, data, NULL);
         SAFE_SET(abuf, JSArrayBufferHandle, byte_length, 0);
         SAFE_SET(abuf, JSArrayBufferHandle, detached, TRUE);
         js_array_buffer_update_typed_arrays(abuf);
-        return js_array_buffer_constructor3(ctx, JS_UNDEFINED, new_len, pmax_len,
-                                            JS_CLASS_ARRAY_BUFFER,
-                                            bs, free_func,
-                                            NULL, FALSE);
+        GCValue nobj = js_array_buffer_constructor3(ctx, JS_UNDEFINED, new_len, pmax_len,
+                                                    JS_CLASS_ARRAY_BUFFER,
+                                                    bs, free_func,
+                                                    NULL, FALSE);
+        if (!JS_IsException(nobj) && moved_dh != GC_HANDLE_NULL) {
+            GCHandle nh = JS_GetOpaqueHandle2(ctx, nobj, JS_CLASS_ARRAY_BUFFER);
+            if (nh != GC_HANDLE_NULL) {
+                JSArrayBufferHandle nab = nh;
+                SAFE_SET_HANDLE(nab, JSArrayBufferHandle, data_handle, moved_dh);
+                SAFE_SET_HANDLE(abuf, JSArrayBufferHandle, data_handle, GC_HANDLE_NULL);
+            }
+        }
+        return nobj;
     }
 }
 
@@ -73392,4 +73463,16 @@ int JS_SnapshotRestore(JSRuntimeHandle *prt, JSContextHandle *pctx)
     *prt = rt;
     *pctx = ctx;
     return 1;
+}
+
+/* (cyberbrowser: a bound function's target function, bound again or not: Long Animation Frames' source locations) */
+GCValue JS_UnwrapBoundFunction(JSContextHandle ctx, GCValue v)
+{
+    for (int i = 0; i < 16 && JS_IsFunction(ctx, v); i++) {
+        JSObjectHandle p = JS_VALUE_GET_OBJ(v);
+        if (SAFE_GET_OR(p, JSObjectHandle, class_id, 0) != JS_CLASS_BOUND_FUNCTION) break;
+        JSBoundFunctionHandle s = SAFE_GET_OR(p, JSObjectHandle, u.bound_function_handle, GC_HANDLE_NULL);
+        v = SAFE_GET_OR(s, JSBoundFunctionHandle, func_obj, GC_UNDEFINED);
+    }
+    return v;
 }

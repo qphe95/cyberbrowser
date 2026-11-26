@@ -832,7 +832,21 @@ impl.MediaStreamAudioDestinationNode = {
         applyNodeOptions(s, o, 'MediaStreamAudioDestinationNode');
         s.stream = typeof global.MediaStream === 'function' ? (function () { try { var MS = global.MediaStream; return new MS(typeof global.__cyberNewTrack === 'function' ? [global.__cyberNewTrack('audio', 'MediaStreamAudioDestinationNode')] : []); } catch (e) { return null; } })() : null;
         s.alwaysRun = true;
-        s.process = function () { inputBus(s, 0); return []; };
+        /* (what it renders: its track's audio, mixed to one channel, for the contexts its stream feeds; webrtc_impl3.js
+         * keeps the feed on the track and its clones) */
+        var feed = { rate: c.sampleRate, ring: new Float32Array(FEED_N), w: 0, wall: 0 };
+        s.feed = feed;
+        if (s.stream && typeof global.__cyberTrackFeed === 'function') s.stream.getAudioTracks().forEach(function (t) { global.__cyberTrackFeed(t, feed); });
+        s.process = function () {
+            var b = inputBus(s, 0), n = b.length;
+            for (var i = 0; i < Q; i++) {
+                var v = 0;
+                for (var ch = 0; ch < n; ch++) v += b[ch][i];
+                feed.ring[(feed.w + i) & (FEED_N - 1)] = n ? v / n : 0;
+            }
+            feed.w += Q; feed.wall = Date.now();
+            return [];
+        };
     },
     get_stream: function (self, s) { return s.stream; }
 };
@@ -846,7 +860,28 @@ impl.MediaStreamAudioDestinationNode = {
             if (c.offline) throw TE("Failed to construct '" + n + "': the context is not an AudioContext.");
             initNode(self, c, { inputs: 0, outputs: 1, channelCount: 2, mode: 'max', interp: 'speakers', kind: 'mediastream' });
             s.mediaStream = st;
-            s.process = function () { return [silence(1)]; };
+            /* (its track: a MediaStream's first audio track by id, Web Audio 1.21) */
+            var tr = st;
+            if (n === 'MediaStreamAudioSourceNode') {
+                var at = typeof st.getAudioTracks === 'function' ? st.getAudioTracks().slice() : [];
+                if (!at.length) throw DE('InvalidStateError', "Failed to construct 'MediaStreamAudioSourceNode': MediaStream has no audio track");
+                at.sort(function (x, y) { return x.id < y.id ? -1 : x.id > y.id ? 1 : 0; });
+                tr = at[0];
+            } else if (st.kind !== 'audio') throw DE('InvalidStateError', "Failed to construct 'MediaStreamTrackAudioSourceNode': the track is not an audio track");
+            s.track = tr;
+            /* (the track's audio, resampled to this context's rate; silence when the track is disabled or ended, or what
+             * feeds it has stopped rendering) */
+            s.process = function () {
+                var out = new Float32Array(Q);
+                var info = typeof global.__cyberTrackFeed === 'function' ? global.__cyberTrackFeed(s.track) : null;
+                var f = info && info.feed;
+                if (!f || !info.live || !info.enabled || !f.w || Date.now() - f.wall > 250) { s.rpos = undefined; return [[out]]; }
+                var ratio = f.rate / c.sampleRate, need = Q * ratio;
+                if (s.rpos === undefined || s.rpos + need > f.w || f.w - s.rpos > FEED_N / 2) s.rpos = Math.max(0, f.w - need);
+                for (var i = 0; i < Q; i++) out[i] = f.ring[Math.floor(s.rpos + i * ratio) & (FEED_N - 1)];
+                s.rpos += need;
+                return [[out]];
+            };
         },
         get_mediaStream: function (self, s) { return s.mediaStream; }
     };
@@ -882,12 +917,23 @@ impl.AudioWorklet = {
                 return p.then(function () { if (seen[d]) return; seen[d] = true; return get(d).then(function (t) { return graph(d, t); }, function (e) { if (!(e && e.__httpStatus)) throw e; }); });
             }, Promise.resolve()).then(function () { order.push([u, text]); });
         };
-        return get(url).then(function (text) { return graph(url, text); }).then(function () {
-            order.forEach(function (m) { runWorkletModule(ctx, m[1], m[0]); });
+        /* (the worklet's module map: a module fetched and run once, a later addModule of it waits for that one) */
+        var mm = ctx.moduleMap || (ctx.moduleMap = Object.create(null));
+        if (mm[url]) return mm[url].then(function () { return undefined; });
+        var run = get(url).then(function (text) { return graph(url, text); }).then(function () {
+            order.forEach(function (m) { if (!mm['ran:' + m[0]]) { mm['ran:' + m[0]] = true; runWorkletModule(ctx, m[1], m[0]); } });
         });
+        mm[url] = run;
+        run.then(null, function () { if (mm[url] === run) delete mm[url]; });
+        return run;
     }
 };
-impl.AudioWorklet.get_port = function () { return null; };
+/* (the worklet's own port, the global scope's port its other end: AudioWorklet.port) */
+function workletChannel(ctx) {
+    if (!ctx.wchan && global.MessageChannel) ctx.wchan = new global.MessageChannel();
+    return ctx.wchan || null;
+}
+impl.AudioWorklet.get_port = function (self, s) { var ch = workletChannel(s.ctx); return ch ? ch.port1 : null; };
 var AudioWorkletProcessorBase = null;
 function workletScope(ctx) {
     if (ctx.wscope) return ctx.wscope;
@@ -896,7 +942,6 @@ function workletScope(ctx) {
         if (!name) throw DE('NotSupportedError', 'The processor name is empty.');
         if (ctx.processors[name]) throw DE('NotSupportedError', "A processor named '" + name + "' is already registered.");
         if (typeof C !== 'function' || !C.prototype) throw TE('The processor constructor is not a constructor.');
-        if (typeof C.prototype.process !== 'function') throw TE("The processor's prototype has no process().");
         var desc = C.parameterDescriptors, list = [];
         if (desc !== undefined) {
             Array.from(desc).forEach(function (d) {
@@ -917,6 +962,7 @@ function workletScope(ctx) {
     };
     var scope = {
         registerProcessor: registerProcessor, AudioWorkletProcessor: Base,
+        get port() { var ch = workletChannel(ctx); return ch ? ch.port2 : null; },
         get sampleRate() { return ctx.sampleRate; }, get currentFrame() { return ctx.frame; }, get currentTime() { return ctx.frame / ctx.sampleRate; },
         console: global.console, Math: Math
     };
@@ -932,6 +978,15 @@ function runWorkletModule(ctx, text, url) {
     var f = typeof global.__cyberTrustedEval === 'function' ? global.__cyberTrustedEval(code) : (0, eval)(code);
     f(scope).call(scope);
     void url;
+}
+/* (a processor's error: its message, the error, and where it was, from its stack) */
+function procErrInit(e) {
+    var o = { message: e && e.message !== undefined ? String(e.message) : String(e), error: e, filename: '', lineno: 1, colno: 1 };
+    try {
+        var m = /([a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\s()]*?):(\d+):(\d+)/.exec(String(e && e.stack || ''));
+        if (m) { o.filename = m[1]; o.lineno = +m[2]; o.colno = +m[3]; }
+    } catch (x) { }
+    return o;
 }
 impl.AudioWorkletNode = {
     construct: function (self, a, s) {
@@ -963,7 +1018,7 @@ impl.AudioWorkletNode = {
             proc = new def.C(o.processorOptions === undefined ? {} : o.processorOptions);
         } catch (e) {
             c.pendingInit = null;
-            global.setTimeout(function () { try { self.dispatchEvent(new global.ErrorEvent('processorerror', { message: String(e) })); } catch (x) { } }, 0);
+            global.setTimeout(function () { try { self.dispatchEvent(new global.ErrorEvent('processorerror', procErrInit(e))); } catch (x) { } }, 0);
             proc = null;
         }
         c.pendingInit = null;
@@ -988,7 +1043,7 @@ impl.AudioWorkletNode = {
                     if (!keep && !s.ins.some(function (x) { return x.length; })) s.alive = false;
                 } catch (e) {
                     s.alive = false;
-                    global.setTimeout(function () { try { self.dispatchEvent(new global.ErrorEvent('processorerror', { message: String(e) })); } catch (x) { } }, 0);
+                    global.setTimeout(function () { try { self.dispatchEvent(new global.ErrorEvent('processorerror', procErrInit(e))); } catch (x) { } }, 0);
                 }
             }
             return outs;

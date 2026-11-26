@@ -1439,6 +1439,44 @@ static bool atom_in(CssAtom a, const CssAtom *set, int n) {
     return false;
 }
 
+/* Declarative shadow roots with shadowrootadoptedstylesheets the parser made: their hosts and the attribute's
+ * values, for the page stream to hand to script (__cyberAdoptDeclared) before the next script runs. */
+static struct { NodeId *host; char **spec; uint32_t n, cap; } g_dsd_sheets;
+
+static void dsd_sheets_note(NodeId host, const char *spec) {
+    if (g_dsd_sheets.n == g_dsd_sheets.cap) {
+        uint32_t nc = g_dsd_sheets.cap ? g_dsd_sheets.cap * 2 : 8;
+        NodeId *h = (NodeId *)realloc(g_dsd_sheets.host, nc * sizeof *h);
+        if (!h) return;
+        g_dsd_sheets.host = h;
+        char **s = (char **)realloc(g_dsd_sheets.spec, nc * sizeof *s);
+        if (!s) return;
+        g_dsd_sheets.spec = s;
+        g_dsd_sheets.cap = nc;
+    }
+    char *c = strdup(spec);
+    if (!c) return;
+    g_dsd_sheets.host[g_dsd_sheets.n] = host;
+    g_dsd_sheets.spec[g_dsd_sheets.n++] = c;
+}
+
+/* (a page reset: the last document's are gone, their node ids reused) */
+void dom_parse_dsd_sheets_reset(void) {
+    for (uint32_t i = 0; i < g_dsd_sheets.n; i++) free(g_dsd_sheets.spec[i]);
+    g_dsd_sheets.n = 0;
+}
+
+/* The oldest noted one (the caller frees *spec), false when none is left. */
+bool dom_parse_dsd_sheets_take(NodeId *host, char **spec) {
+    if (!g_dsd_sheets.n) return false;
+    *host = g_dsd_sheets.host[0];
+    *spec = g_dsd_sheets.spec[0];
+    g_dsd_sheets.n--;
+    memmove(g_dsd_sheets.host, g_dsd_sheets.host + 1, g_dsd_sheets.n * sizeof *g_dsd_sheets.host);
+    memmove(g_dsd_sheets.spec, g_dsd_sheets.spec + 1, g_dsd_sheets.n * sizeof *g_dsd_sheets.spec);
+    return true;
+}
+
 /* A declarative shadow root (HTML 13.2.6.4.7, a template start tag with
  * shadowrootmode): when the parser closes template t, its content becomes
  * its parent's shadow root (open or closed) and the template goes. */
@@ -1460,6 +1498,11 @@ static void declarative_shadow(Builder *b, uint32_t t) {
     if (closed) g_dom.flags[f] |= DOMF_SHADOW_CLOSED;
     if (dom_get_attr_str(dom_id_of(t), "shadowrootclonable")) g_dom.flags[f] |= DOMF_SHADOW_CLONABLE;
     if (dom_get_attr_str(dom_id_of(t), "shadowrootserializable")) g_dom.flags[f] |= DOMF_SHADOW_SERIALIZABLE;
+    if (dom_get_attr_str(dom_id_of(t), "shadowrootcustomelementregistry")) g_dom.flags[f] |= DOMF_SHADOW_REG_NULL;
+    {
+        const char *as = dom_get_attr_str(dom_id_of(t), "shadowrootadoptedstylesheets");
+        if (as) dsd_sheets_note(dom_id_of(host), as);
+    }
     dom_detach(dom_id_of(t), false);
 }
 
@@ -2209,6 +2252,13 @@ static bool build_tokens(Builder *b, TokChunk *c, size_t *pi, size_t *detour) {
                     }
                 }
             }
+            /* (a whole document parsed apart (DOMParser's): a second html or body start tag adds its attributes the
+             * element lacks, "in body" insertion mode) */
+            if (b->html_rules && !b->doc_mode && !b->keep_top_text && (doc_atoms(), t->tag == g_a_html || t->tag == g_a_body)) {
+                uint32_t found = 0;
+                for (uint32_t k = 0; k < b->sp && !found; k++) if (g_dom.tag[b->stack[k]] == t->tag && g_dom.ns[b->stack[k]] == DOM_NS_HTML) found = b->stack[k];
+                if (found) { merge_attrs(found, t); break; }
+            }
             /* (a fragment, but for the html element's: its html, head, body, frameset and frame start tags ignored) */
             if (b->html_rules && !b->doc_mode && b->keep_top_text && (!top || !foreign_current(top)) &&
                 !(g_frag_context && g_dom.tag[g_frag_context] == g_t.html && g_dom.ns[g_frag_context] == DOM_NS_HTML)) {
@@ -2443,7 +2493,22 @@ static bool build_tokens(Builder *b, TokChunk *c, size_t *pi, size_t *detour) {
                 }
                 build_text(b, t, top, top_fresh);
             }
-            else if (b->keep_top_text) build_text(b, t, b->frag, false);
+            else if (b->keep_top_text) {
+                /* (a fragment's top level: the formatting elements still open reconstructed first, as in an element) */
+                if (b->html_rules && b->afl_n) afl_reconstruct(b);
+                if (b->sp) build_text(b, t, b->stack[b->sp - 1], b->streaming && b->fresh[b->sp - 1]);
+                else build_text(b, t, b->frag, false);
+            }
+            else if (b->html_rules && !b->doc_mode && !all_space(&t->text)) {
+                /* (a whole document's text before any element (DOMParser's, an XHR's): its leading white space dropped,
+                 * the rest kept at the top for the implied body, "before html" mode) */
+                size_t k = 0;
+                while (k < t->text.len && c_isspace((unsigned char)t->text.s[k])) k++;
+                DomTok tt = *t;
+                tt.text = dom_str_dup(t->text.s + k, t->text.len - k);
+                build_text(b, &tt, b->frag, false);
+                dom_str_release(&tt.text);
+            }
             break;
         case TK_COMMENT:
             if (top) build_comment(b, t, top, top_fresh);
@@ -2540,6 +2605,7 @@ struct DomStream {
     bool have_cur;
     size_t insert_pos;          /* document.write's insertion point */
     size_t limit;               /* build no further than this (0: no limit) */
+    bool eager_end;             /* (the input ends at a document.write boundary: a tag ending there is whole) */
     Builder b;
 };
 
@@ -2587,6 +2653,22 @@ static bool text_plain(const char *p, size_t n) {
     for (size_t i = 0; i < n; i++) if (p[i] == '<' || p[i] == '&' || p[i] == 13) return false;
     return true;
 }
+/* (a tag a document.write ended with: whole when it is a start or end tag with its quotes balanced) */
+static bool eager_tag_whole(const char *buf, const DomTok *t) {
+    if (t->kind != TK_START && t->kind != TK_END) return false;
+    /* (not a raw-text or RCDATA element's start: its content is what comes next) */
+    if (t->kind == TK_START) {
+        static const char *const raw[] = { "script", "style", "textarea", "title", "xmp", "iframe", "noembed", "noframes", "noscript", "plaintext", "template", "svg", "math" };
+        size_t i = t->src + 1, n = 0;
+        char nm[16];
+        while (i < t->end && n + 1 < sizeof nm && ((buf[i] >= 0x61 && buf[i] <= 0x7a) || (buf[i] >= 0x41 && buf[i] <= 0x5a))) { nm[n++] = (char)(buf[i] | 0x20); i++; }
+        nm[n] = 0;
+        for (size_t k = 0; k < sizeof raw / sizeof raw[0]; k++) if (!strcmp(nm, raw[k])) return false;
+    }
+    int dq = 0, sq = 0;
+    for (size_t i = t->src; i < t->end; i++) { if (buf[i] == 0x22) dq++; else if (buf[i] == 0x27) sq++; }
+    return !(dq & 1) && !(sq & 1);
+}
 NodeId dom_stream_pump(DomStream *st, bool final) {
     if (!st) return DOM_NULL;
     Builder *b = &st->b;
@@ -2633,7 +2715,7 @@ NodeId dom_stream_pump(DomStream *st, bool final) {
              * whole; at the end of what has arrived it may be cut short. */
             keep = 0;
             while (keep < c->n && (c->toks[keep].end < end ||
-                                   (end < st->len && c->toks[keep].end == end &&
+                                   ((end < st->len || (st->eager_end && eager_tag_whole(st->buf, &c->toks[keep]))) && c->toks[keep].end == end &&
                                     /* (written text: its characters inserted now, HTML 8.4.3; what follows the insertion point a run of its own) */
                                     (c->toks[keep].kind == TK_TEXT ? text_plain(st->buf + c->toks[keep].src, c->toks[keep].end - c->toks[keep].src) : st->buf[end - 1] == '>'))))
                 keep++;
@@ -2680,6 +2762,7 @@ void dom_stream_insert(DomStream *st, const char *data, size_t n) {
 size_t dom_stream_insertion_point(DomStream *st) { return st ? st->insert_pos : 0; }
 void dom_stream_set_insertion_point(DomStream *st, size_t pos) { if (st) st->insert_pos = pos; }
 void dom_stream_set_limit(DomStream *st, size_t limit) { if (st) st->limit = limit; }
+void dom_stream_set_eager(DomStream *st, bool eager) { if (st) st->eager_end = eager; }
 
 const uint32_t *dom_stream_new_roots(DomStream *st, uint32_t *n) {
     *n = st ? st->b.nroots : 0;

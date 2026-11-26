@@ -105,6 +105,7 @@ typedef struct Frame {
     uint8_t *post_body;         /* (a form's POST navigation of it: the body and its Content-Type, __cyberFramePost) */
     size_t post_len;
     char post_type[256];
+    char init_origin[512];      /* (the origin of the document that began the navigation due: Sec-Fetch-Site's; "" the parent's) */
     char post_origin[512];      /* (the form's document's origin: the POST's Origin header) */
     char sw_url[2048];
     HttpBuffer sw_buf;
@@ -112,6 +113,9 @@ typedef struct Frame {
     char csp[2][4096];          /* its document's Content-Security-Policy and -Report-Only headers (each joined with ", ") */
     char req_csp[1024];         /* its required CSP (CSP Embedded Enforcement): its element's csp attribute, else its parent's */
     char pp[2048];              /* its document's Permissions-Policy header */
+    char re[2048];              /* its document's Reporting-Endpoints header */
+    char st[2048];              /* its document's Server-Timing header */
+    char ppro[2048];            /* its document's Permissions-Policy-Report-Only header */
     char cal[2048];             /* its document's Connection-Allowlist header */
 } Frame;
 
@@ -477,6 +481,9 @@ static bool xfo_allows(const char *h, size_t n, const char *csp, const char *des
 }
 static char g_page_csp[2][4096];
 static char g_page_pp[2048];
+static char g_page_re[2048];
+static char g_page_st[2048];
+static char g_page_ppro[2048];
 static char g_page_cal[2048];
 /* (a header's values, joined with ", ") */
 static void header_join(const char *h, size_t n, const char *name, char *out, size_t cap) {
@@ -603,6 +610,9 @@ void frame_api_set_page_coop(const char *headers, size_t n) {
     { extern void http_set_page_referrer_policy(const char *p); http_set_page_referrer_policy(g_page_refpol); }
     csp_of_headers(headers, n, false, g_page_csp[0], sizeof g_page_csp[0]);
     header_join(headers, n, "permissions-policy", g_page_pp, sizeof g_page_pp);
+    header_join(headers, n, "reporting-endpoints", g_page_re, sizeof g_page_re);
+    header_join(headers, n, "server-timing", g_page_st, sizeof g_page_st);
+    header_join(headers, n, "permissions-policy-report-only", g_page_ppro, sizeof g_page_ppro);
     header_join(headers, n, "connection-allowlist", g_page_cal, sizeof g_page_cal);
     /* (upgrade-insecure-requests in the page's header policy: its requests upgraded from the first, before any script) */
     for (const char *q = g_page_csp[0]; *q; q++) if (!strncasecmp(q, "upgrade-insecure-requests", 25)) { http_note_uir_page(); break; }
@@ -1506,11 +1516,13 @@ static Prefetched *prefetched_for(const char *url) {
 static void frame_referrer_from(Frame *f, JSContextHandle initiator) {
     f->referrer[0] = 0;
     f->initpol[0] = 0;
+    f->init_origin[0] = 0;
     /* (a new navigation: no POST body of an earlier one) */
     free(f->post_body);
     f->post_body = NULL;
     f->post_len = 0;
     if (!SAFE_VALID(initiator)) return;
+    { char *o_ = realm_origin(initiator); if (o_) { snprintf(f->init_origin, sizeof f->init_origin, "%s", o_); free(o_); } }
     char *u = realm_url(initiator);
     if (!u) return;
     char *h = strchr(u, '#');
@@ -1928,7 +1940,7 @@ static void frame_load(Frame *f) {
     char *parent_origin = realm_origin(f->parent);
     HttpRequestContext was;
     http_request_context_get(&was);
-    http_request_context_set(HTTP_MODE_FRAME, parent_origin);
+    http_request_context_set(HTTP_MODE_FRAME, f->init_origin[0] ? f->init_origin : parent_origin);
     free(parent_origin);
     HttpBuffer buf = {0};
     char err[256] = {0};
@@ -2083,6 +2095,9 @@ static void frame_load(Frame *f) {
     refpol_of_headers(fetched && !data ? buf.headers : NULL, fetched && !data ? buf.headers_size : 0, f->refpol, sizeof f->refpol);
     csp_of_headers(fetched && !data ? buf.headers : NULL, fetched && !data ? buf.headers_size : 0, false, f->csp[0], sizeof f->csp[0]);
     header_join(fetched && !data ? buf.headers : NULL, fetched && !data ? buf.headers_size : 0, "permissions-policy", f->pp, sizeof f->pp);
+    header_join(fetched && !data ? buf.headers : NULL, fetched && !data ? buf.headers_size : 0, "reporting-endpoints", f->re, sizeof f->re);
+    header_join(fetched && !data ? buf.headers : NULL, fetched && !data ? buf.headers_size : 0, "server-timing", f->st, sizeof f->st);
+    header_join(fetched && !data ? buf.headers : NULL, fetched && !data ? buf.headers_size : 0, "permissions-policy-report-only", f->ppro, sizeof f->ppro);
     header_join(fetched && !data ? buf.headers : NULL, fetched && !data ? buf.headers_size : 0, "connection-allowlist", f->cal, sizeof f->cal);
     if (fetched && !data) {
         /* (the realm made for it sees what its Link header preloads: layout_api.c g_rt_realm_floor) */
@@ -2691,13 +2706,14 @@ int frame_api_process(void) {
                 /* (and the navigation's referrer and policy: the initiating document's) */
                 const char *pl_ = f->initpol[0] ? f->initpol : !f->popup && dom_valid(f->iframe) ? dom_get_attr_str(f->iframe, "referrerpolicy") : NULL;
                 /* (a form's POST: its method, body, type and origin for the fetch event's request) */
-                GCValue a[8] = { JS_NewString(f->parent, f->url), JS_NewInt32(f->parent, (int32_t)f->id),
+                GCValue a[9] = { JS_NewString(f->parent, f->url), JS_NewInt32(f->parent, (int32_t)f->id),
                                  JS_NewString(f->parent, f->referrer), JS_NewString(f->parent, pl_ ? pl_ : ""),
                                  JS_NewString(f->parent, f->post_body ? "POST" : "GET"),
                                  f->post_body ? JS_NewArrayBufferCopy(f->parent, f->post_body, f->post_len) : JS_NULL,
                                  JS_NewString(f->parent, f->post_body ? (f->post_type[0] ? f->post_type : "application/x-www-form-urlencoded") : ""),
-                                 JS_NewString(f->parent, f->post_body ? f->post_origin : "") };
-                GCValue r = JS_Call(f->parent, fn, JS_UNDEFINED, 8, a);
+                                 JS_NewString(f->parent, f->post_body ? f->post_origin : ""),
+                                 JS_NewString(f->parent, f->init_origin) };
+                GCValue r = JS_Call(f->parent, fn, JS_UNDEFINED, 9, a);
                 if (JS_IsException(r)) { JS_GetException(f->parent); r = JS_FALSE; }
                 if (JS_ToBool(f->parent, r) > 0) {
                     f->sw_state = 1;
@@ -3546,6 +3562,24 @@ static GCValue js_face_define(JSContextHandle ctx, GCValue this_val, int argc, G
     if (n) { dom_face_define(n); JS_FreeCString(ctx, n); }
     return JS_UNDEFINED;
 }
+/* __cyberREHeader(): this realm's document's Reporting-Endpoints header (reporting.js) */
+static GCValue js_re_header(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    (void)this_val; (void)argc; (void)argv;
+    Frame *f = frame_of_realm(ctx);
+    return JS_NewString(ctx, f ? f->re : g_page_re);
+}
+/* __cyberSTHeader(): this realm's document's Server-Timing header (platform_api.js) */
+static GCValue js_st_header(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    (void)this_val; (void)argc; (void)argv;
+    Frame *f = frame_of_realm(ctx);
+    return JS_NewString(ctx, f ? f->st : g_page_st);
+}
+/* __cyberPPROHeader(): this realm's document's Permissions-Policy-Report-Only header (permissions_policy.js) */
+static GCValue js_ppro_header(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    (void)this_val; (void)argc; (void)argv;
+    Frame *f = frame_of_realm(ctx);
+    return JS_NewString(ctx, f ? f->ppro : g_page_ppro);
+}
 /* __cyberCalHeader(): this realm's document's Connection-Allowlist header (csp.js) */
 static GCValue js_cal_header(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
     (void)this_val; (void)argc; (void)argv;
@@ -3577,6 +3611,9 @@ void frame_api_install(JSContextHandle ctx, GCValue global) {
     JS_DefinePropertyValueStr(ctx, global, "__cyberCalHeader", JS_NewCFunction(ctx, js_cal_header, "__cyberCalHeader", 0), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, global, "__cyberFaceDefine", JS_NewCFunction(ctx, js_face_define, "__cyberFaceDefine", 1), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, global, "__cyberPPHeader", JS_NewCFunction(ctx, js_pp_header, "__cyberPPHeader", 0), JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, global, "__cyberREHeader", JS_NewCFunction(ctx, js_re_header, "__cyberREHeader", 0), JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, global, "__cyberSTHeader", JS_NewCFunction(ctx, js_st_header, "__cyberSTHeader", 0), JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, global, "__cyberPPROHeader", JS_NewCFunction(ctx, js_ppro_header, "__cyberPPROHeader", 0), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, global, "__cyberSwNavDone", JS_NewCFunction(ctx, js_sw_nav_done, "__cyberSwNavDone", 4), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, global, "__cyberReferrerPolicy", JS_NewCFunction(ctx, js_referrer_policy, "__cyberReferrerPolicy", 0), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, global, "__cyberDomain", JS_NewCFunction(ctx, js_cyber_domain, "__cyberDomain", 1), JS_PROP_CONFIGURABLE);

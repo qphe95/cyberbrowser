@@ -235,6 +235,17 @@ static void sri_b64(const unsigned char *in, size_t n, char *out) {
     out[k] = 0;
 }
 static bool sri_ws(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f'; }
+/* The base64 digest of data by alg ("sha256", "sha384", "sha512") into out (at least 90 bytes); false for another alg. */
+bool dom_digest_b64(const char *alg, const void *data, size_t n, char *out) {
+    unsigned char h[64];
+    size_t hl;
+    if (!strcmp(alg, "sha256")) { mbedtls_sha256((const unsigned char *)data, n, h, 0); hl = 32; }
+    else if (!strcmp(alg, "sha384")) { mbedtls_sha512((const unsigned char *)data, n, h, 1); hl = 48; }
+    else if (!strcmp(alg, "sha512")) { mbedtls_sha512((const unsigned char *)data, n, h, 0); hl = 64; }
+    else return false;
+    sri_b64(h, hl, out);
+    return true;
+}
 bool dom_sri_match(const char *meta, const void *data, size_t n) {
     if (!meta) return true;
     /* (the tokens: alg-digest[?options]; the strongest algorithm among the valid ones decides) */

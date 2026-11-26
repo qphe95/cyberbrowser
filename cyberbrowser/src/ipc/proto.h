@@ -172,7 +172,8 @@ enum {
     NT_WS_EVENT,        /* u32 id, u32 kind (NET_WS_*), i32 code, u32 clean + bytes (open: protocol NUL extensions; a message's;
                          * close: the reason) */
 };
-enum { NET_WS_OPEN = 1, NET_WS_TEXT = 2, NET_WS_BINARY = 3, NET_WS_CLOSE = 4, NET_WS_ERROR = 5 };
+enum { NET_WS_OPEN = 1, NET_WS_TEXT = 2, NET_WS_BINARY = 3, NET_WS_CLOSE = 4, NET_WS_ERROR = 5,
+       NET_WS_SENT = 6 /* (code: the bytes of a message the server now has, of what send() gave) */ };
 
 typedef struct NetRequest {
     uint32_t id;

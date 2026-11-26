@@ -1559,6 +1559,16 @@ bool image_cache_bytes(ImageCache *c, const char *url_or_path, const uint8_t **o
     return ok;
 }
 
+/* (whether the cache has an entry for it already: asking image_cache_status makes one, its fetch started) */
+bool image_cache_known(ImageCache *c, const char *url_or_path)
+{
+    if (!c || !url_or_path || !url_or_path[0]) return false;
+    pthread_mutex_lock(&c->mu);
+    ImageEntry *e = find_locked(c, url_or_path, hash_str(url_or_path));
+    pthread_mutex_unlock(&c->mu);
+    return e != NULL;
+}
+
 int image_cache_status(ImageCache *c, const char *url_or_path)
 {
     if (!c || !url_or_path || !url_or_path[0]) return -1;
@@ -1844,4 +1854,18 @@ int image_cache_put_rgba(ImageCache *c, const char *key, int w, int h, const uin
     }
     pthread_mutex_unlock(&c->mu);
     return handle;
+}
+
+/* (a new load of an image whose last fetch failed: fetched again, as an img element's "update the image data" finds
+ * no available image for a failed response) */
+void image_cache_retry_failed(ImageCache *c, const char *url_or_path)
+{
+    if (!c || !url_or_path || !url_or_path[0]) return;
+    pthread_mutex_lock(&c->mu);
+    ImageEntry *e = find_locked(c, url_or_path, hash_str(url_or_path));
+    if (e && atomic_load(&e->state) == ST_ERROR && strncmp(url_or_path, "data:", 5) && strncmp(url_or_path, "cbfilter:", 9)) {
+        atomic_store(&e->state, ST_QUEUED);
+        enqueue_locked(c, e);
+    }
+    pthread_mutex_unlock(&c->mu);
 }

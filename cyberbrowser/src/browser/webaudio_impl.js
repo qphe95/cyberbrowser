@@ -9,6 +9,7 @@ var DE = function (name, m) { return new global.DOMException(m, name); };
 var isObj = function (x) { return x !== null && (typeof x === 'object' || typeof x === 'function'); };
 var R = null;
 var Q = 128;                      /* (the render quantum) */
+var FEED_N = 1 << 16;             /* (a MediaStream's audio kept for the contexts it feeds, samples: a power of two) */
 var FLT_MAX = 3.4028234663852886e38;
 
 /* ---- conversions ---- */
@@ -115,6 +116,12 @@ function pTime(v, what) {
     if (t < 0) throw new RangeError("Failed to execute '" + what + "' on 'AudioParam': The time " + t + ' is negative.');
     return t;
 }
+/* (a time before the context's current time: that time, as the automation methods clamp it) */
+function nowClamp(s, t) {
+    var now = 0;
+    try { now = +s.ctx.currentTime || 0; } catch (e) { now = 0; }
+    return t < now ? now : t;
+}
 function insertEvent(s, e) {
     /* (a curve overlapping an event, or an event inside a curve: NotSupportedError) */
     for (var i = 0; i < s.events.length; i++) {
@@ -192,25 +199,25 @@ impl.AudioParam = {
     },
     setValueAtTime: function (self, a, s) {
         var v = fl(a[0], 'value'), t = pTime(a[1], 'setValueAtTime');
-        insertEvent(s, { type: 'set', time: Math.max(t, 0), value: v });
+        insertEvent(s, { type: 'set', time: nowClamp(s, Math.max(t, 0)), value: v });
         return self;
     },
     linearRampToValueAtTime: function (self, a, s) {
         var v = fl(a[0], 'value'), t = pTime(a[1], 'linearRampToValueAtTime');
-        insertEvent(s, { type: 'linear', time: t, value: v });
+        insertEvent(s, { type: 'linear', time: nowClamp(s, t), value: v });
         return self;
     },
     exponentialRampToValueAtTime: function (self, a, s) {
         var v = fl(a[0], 'value');
         if (v === 0) throw new RangeError("Failed to execute 'exponentialRampToValueAtTime' on 'AudioParam': The float target value provided (0) should not be in the range (-1.40130e-45, 1.40130e-45).");
         var t = pTime(a[1], 'exponentialRampToValueAtTime');
-        insertEvent(s, { type: 'exp', time: t, value: v });
+        insertEvent(s, { type: 'exp', time: nowClamp(s, t), value: v });
         return self;
     },
     setTargetAtTime: function (self, a, s) {
         var v = fl(a[0], 'target'), t = pTime(a[1], 'setTargetAtTime'), tau = fl(a[2], 'timeConstant');
         if (tau < 0) throw new RangeError("Failed to execute 'setTargetAtTime' on 'AudioParam': The timeConstant is negative.");
-        insertEvent(s, { type: 'target', time: t, value: v, tau: tau });
+        insertEvent(s, { type: 'target', time: nowClamp(s, t), value: v, tau: tau });
         return self;
     },
     setValueCurveAtTime: function (self, a, s) {
@@ -220,7 +227,7 @@ impl.AudioParam = {
         var t = pTime(a[1], 'setValueCurveAtTime'), d = dbl(a[2], 'duration');
         if (!(d > 0)) throw new RangeError("Failed to execute 'setValueCurveAtTime' on 'AudioParam': The duration is not positive.");
         if (curve.length < 2) throw DE('InvalidStateError', 'The curve has fewer than 2 values.');
-        insertEvent(s, { type: 'curve', time: t, duration: d, curve: curve });
+        insertEvent(s, { type: 'curve', time: nowClamp(s, t), duration: d, curve: curve });
         return self;
     },
     cancelScheduledValues: function (self, a, s) {
@@ -250,25 +257,34 @@ impl.AudioParam = {
         return self;
     }
 };
+impl.AudioPlaybackStats = {
+    get_totalDuration: function (self, s) { return s.ctx.frame / s.ctx.sampleRate; },
+    get_underrunDuration: function () { return 0; }, get_underrunEvents: function () { return 0; },
+    get_averageLatency: function () { return 0; }, get_minimumLatency: function () { return 0; }, get_maximumLatency: function () { return 0; },
+    resetLatency: function () { return undefined; },
+    toJSON: function (self, a, s) { return { underrunDuration: 0, underrunEvents: 0, totalDuration: s.ctx.frame / s.ctx.sampleRate, averageLatency: 0, minimumLatency: 0, maximumLatency: 0 }; }
+};
 /* this quantum's values of a param: an array (a-rate) or its one value (k-rate) */
 function paramValues(ps, n) {
     var ctx = ps.ctx, sr = ctx.sampleRate, f0 = ctx.frame;
     var inputs = ps.inputs.length ? mixInputs(ps.inputs, 1, 'speakers', 'max', 1)[0] : null;
     var simple = !ps.events.length && !inputs;
+    /* (ps.v: the intrinsic value, the timeline's; an input adds to the computed value only, Web Audio "computedValue") */
     if (ps.automationRate === 'k-rate' || simple) {
-        var v = timelineValue(ps, f0 / sr);
+        var tv = timelineValue(ps, f0 / sr), v = tv;
         if (inputs) v += inputs[0];
         v = clampP(ps, Math.fround(v));
-        ps.v = v;
+        ps.v = inputs ? clampP(ps, Math.fround(tv)) : v;
         if (ps.automationRate === 'k-rate' || simple) return v;
     }
-    var out = new Float32Array(n);
+    var out = new Float32Array(n), t0v = null;
     for (var i = 0; i < n; i++) {
         var x = timelineValue(ps, (f0 + i) / sr);
+        if (i === 0) t0v = x;
         if (inputs) x += inputs[i];
         out[i] = clampP(ps, x);
     }
-    ps.v = out[0];
+    ps.v = inputs ? clampP(ps, t0v) : out[0];
     return out;
 }
 function pv(vals, i) { return typeof vals === 'number' ? vals : vals[i]; }
@@ -400,6 +416,8 @@ mergeImpl('AudioContext', {
         global.setTimeout(function () { if (s.state === 'suspended' && !s.userSuspended && !s.closed) { setState(s, 'running'); startRealtime(s); } }, 0);
     },
     get_baseLatency: function (self, s) { return s.baseLatency; },
+    /* (its playback statistics: how much it has played, in seconds; no underruns, no latency measured here) */
+    get_playbackStats: function (self, s) { return s.pbStats || (s.pbStats = R.create('AudioPlaybackStats', { ctx: s })); },
     get_outputLatency: function (self, s) { return s.outputLatency; },
     get_sinkId: function (self, s) { return s.sinkId; },
     getOutputTimestamp: function (self, a, s) { return { contextTime: s.frame / s.sampleRate, performanceTime: global.performance ? global.performance.now() : 0 }; },
@@ -508,7 +526,7 @@ function startRealtime(s) {
         last += want * Q / s.sampleRate * 1000;
         if (want > 400) want = 400;
         /* (nothing that needs samples: only time passes, and sources end when they would) */
-        if (!s.nodes.some(function (n) { return n.kind === 'script' || n.kind === 'analyser' || n.kind === 'worklet'; })) {
+        if (!s.nodes.some(function (n) { return n.kind === 'script' || n.kind === 'analyser' || n.kind === 'worklet' || n.kind === 'msdest'; })) {
             s.frame += want * Q;
             var now = s.frame / s.sampleRate;
             s.nodes.forEach(function (n) {

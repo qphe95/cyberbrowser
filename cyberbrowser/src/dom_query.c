@@ -210,7 +210,7 @@ static const char *const k_pseudo_classes[] = {
     "not", "nth-child", "nth-col", "nth-last-child", "nth-last-col", "nth-last-of-type", "nth-of-type",
     "only-child", "only-of-type", "open", "optional", "out-of-range", "past", "paused", "picture-in-picture",
     "placeholder-shown", "playing", "popover-open", "read-only", "read-write", "required", "right", "root",
-    "scope", "seeking", "stalled", "state", "target", "target-within", "user-invalid", "user-valid", "valid",
+    "scope", "seeking", "stalled", "state", "target", "target-within", "tool-form-active", "tool-submit-active", "user-invalid", "user-valid", "valid",
     "visited", "volume-locked", "where", "xr-overlay", "-webkit-any", "-webkit-any-link", "-webkit-autofill",
     "-webkit-drag", "-webkit-full-screen",
     NULL };

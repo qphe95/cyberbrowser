@@ -487,6 +487,17 @@ static GCValue js_ws_poll(JSContextHandle ctx, GCValue this_val, int argc, GCVal
     }
     return out;
 }
+/* __cyberSetCont(v) / __cyberGetCont(): the continuation-preserved value (quickjs.c JS_SetContinuationValue): what
+ * the promise jobs made while it is set carry, scheduler.js's task state for scheduler.yield */
+static GCValue js_set_cont(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    (void)this_val;
+    JS_SetContinuationValue(ctx, argc > 0 ? argv[0] : JS_UNDEFINED);
+    return JS_UNDEFINED;
+}
+static GCValue js_get_cont(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    (void)this_val; (void)argc; (void)argv;
+    return JS_GetContinuationValue(ctx);
+}
 /* __cyberNoteUIR(origin): a document of that origin has upgrade-insecure-requests (csp.js) */
 static GCValue js_note_uir(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
     (void)this_val;
@@ -636,6 +647,8 @@ static void ws_natives_install(JSContextHandle ctx, GCValue global) {
     JS_DefinePropertyValueStr(ctx, global, "__cyberWsSend", JS_NewCFunction(ctx, js_ws_send, "__cyberWsSend", 3), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, global, "__cyberWsClose", JS_NewCFunction(ctx, js_ws_close, "__cyberWsClose", 3), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, global, "__cyberWsPoll", JS_NewCFunction(ctx, js_ws_poll, "__cyberWsPoll", 1), JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, global, "__cyberSetCont", JS_NewCFunction(ctx, js_set_cont, "__cyberSetCont", 1), JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, global, "__cyberGetCont", JS_NewCFunction(ctx, js_get_cont, "__cyberGetCont", 0), JS_PROP_CONFIGURABLE);
 }
 
 void platform_api_install(JSContextHandle ctx, GCValue global, GCValue window)

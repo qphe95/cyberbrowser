@@ -38,6 +38,7 @@ function setGathering(pc, st) {
 /* ---- negotiation needed (JSEP: what the descriptions don't say yet) ---- */
 function negotiationNeeded(pc) {
     if (pc.closed || pc.signalingState !== 'stable') return false;
+    if (pc.iceRestart) return true;
     var local = pc.currentLocal ? parseSdp(slots(pc.currentLocal).sdp) : null;
     if (pc.channels.length && pc.dataMid === null) return true;
     for (var i = 0; i < pc.transceivers.length; i++) {
@@ -58,15 +59,17 @@ function negotiationNeeded(pc) {
     }
     return false;
 }
-function updateNegotiationNeeded(pc) {
-    task(function () { checkNegotiation(pc); });
+/* (force: a description set that leaves the connection stable, WebRTC 4.4.1.6 2.2.10: the event again if the flag was set
+ * before and still is) */
+function updateNegotiationNeeded(pc, force) {
+    task(function () { checkNegotiation(pc, force); });
 }
-function checkNegotiation(pc) {
+function checkNegotiation(pc, force) {
     if (pc.closed || pc.chainLen > 0) return;
     if (pc.signalingState !== 'stable') return;
     var need = negotiationNeeded(pc);
     if (!need) { pc.negNeeded = false; return; }
-    if (pc.negNeeded) return;
+    if (pc.negNeeded && !force) return;
     pc.negNeeded = true;
     task(function () {
         if (pc.closed || !pc.negNeeded || pc.signalingState !== 'stable' || pc.chainLen > 0) return;
@@ -198,6 +201,23 @@ function remoteWithCandidates0(pc, d) {
     }
     if (!/\r\n$/.test(out)) out += '\r\n';
     return descObj(ds.type, out);
+}
+/* (rollback: the transceivers' mids and transports as they were before the offer being rolled back was set) */
+function snapOffer(pc) {
+    pc.preOffer = { order: pc.mlineOrder.slice(), dataMid: pc.dataMid, dataMline: pc.dataMline,
+                    tr: pc.transceivers.map(function (t) { var ts = slots(t); return { t: t, mid: ts.mid, pendingMid: ts.pendingMid, st: slots(ts.sender).transport, rt: slots(ts.receiver).transport }; }) };
+}
+function restoreOffer(pc) {
+    var p = pc.preOffer;
+    if (!p) return;
+    pc.preOffer = null;
+    pc.mlineOrder = p.order;
+    pc.dataMid = p.dataMid; pc.dataMline = p.dataMline;
+    pc.transceivers.forEach(function (t) {
+        var ts = slots(t), was = p.tr.filter(function (x) { return x.t === t; })[0];
+        if (was) { ts.mid = was.mid; ts.pendingMid = was.pendingMid; slots(ts.sender).transport = was.st; slots(ts.receiver).transport = was.rt; }
+        else if (!ts.everNegotiated) { ts.mid = null; ts.pendingMid = null; slots(ts.sender).transport = null; slots(ts.receiver).transport = null; }
+    });
 }
 function applyMids(pc) {
     pc.transceivers.forEach(function (t) { var ts = slots(t); if (ts.pendingMid && ts.mid === null) ts.mid = ts.pendingMid; if (pc.mlineOrder.indexOf(t) < 0 && ts.mid !== null) pc.mlineOrder.push(t); });
@@ -411,7 +431,8 @@ impl.RTCPeerConnection = {
             if (type === 'rollback') {
                 if (s.signalingState !== 'have-local-offer' && s.signalingState !== 'have-local-pranswer') throw DE('InvalidStateError', 'Nothing to roll back.');
                 s.pendingLocal = null;
-                s.transceivers.forEach(function (t) { var ts = slots(t); if (ts.mid === null || !s.mlineOrder.length || s.mlineOrder.indexOf(t) < 0) ts.pendingMid = ts.mid; });
+                if (s.preOffer) restoreOffer(s);
+                else s.transceivers.forEach(function (t) { var ts = slots(t); if (ts.mid === null || !s.mlineOrder.length || s.mlineOrder.indexOf(t) < 0) ts.pendingMid = ts.mid; });
                 setSignaling(s, 'stable');
                 updateNegotiationNeeded(s);
                 return undefined;
@@ -420,9 +441,13 @@ impl.RTCPeerConnection = {
                 if (s.signalingState !== 'stable' && s.signalingState !== 'have-local-offer') throw DE('InvalidStateError', "An offer can't be set in state " + s.signalingState + '.');
                 if (!sdp) { sdp = buildSdp(s, 'offer', null); s.lastOffer = sdp; }
                 else if (sdp !== s.lastOffer) throw DE('InvalidModificationError', "The offer isn't the last one createOffer made.");
+                if (s.signalingState === 'stable') snapOffer(s);
                 s.pendingLocal = descObj('offer', sdp);
                 s.lastLocalType = 'offer';
                 applyMids(s);
+                /* (the transports the offer's sections will use, and the offerer's ICE role) */
+                s.transceivers.forEach(function (t) { var ts = slots(t); if (ts.mid === null || ts.stopped) return; if (!slots(ts.sender).transport) slots(ts.sender).transport = s.t.dtls; if (!slots(ts.receiver).transport) slots(ts.receiver).transport = s.t.dtls; });
+                if (slots(s.t.ice).role === 'unknown') slots(s.t.ice).role = 'controlling';
                 if (s.channels.length || s.dataMid !== null) ensureSctp(s);
                 setSignaling(s, 'have-local-offer');
             } else {
@@ -445,7 +470,7 @@ impl.RTCPeerConnection = {
                 }
             }
             startGathering(s);
-            if (s.signalingState === 'stable') { tryConnect(s); updateNegotiationNeeded(s); }
+            if (s.signalingState === 'stable') { tryConnect(s); updateNegotiationNeeded(s, true); }
             return undefined;
         });
     },
@@ -461,7 +486,9 @@ impl.RTCPeerConnection = {
             if (type === 'rollback') {
                 if (s.signalingState !== 'have-remote-offer' && s.signalingState !== 'have-remote-pranswer') throw DE('InvalidStateError', 'Nothing to roll back.');
                 s.pendingRemote = null; s.remoteParsed = s.currentRemote ? parseSdp(slots(s.currentRemote).sdp) : null;
-                s.transceivers = s.transceivers.filter(function (t) { var ts = slots(t); if (ts.createdByRemote && !ts.everNegotiated) { s.mlineOrder = s.mlineOrder.filter(function (x) { return x !== t; }); return false; } return true; });
+                /* (a transceiver the offer made goes, unless addTrack has used it since; the others get their state back) */
+                s.transceivers = s.transceivers.filter(function (t) { var ts = slots(t); if (ts.createdByRemote && !ts.everNegotiated && !ts.addTrackUsed) { s.mlineOrder = s.mlineOrder.filter(function (x) { return x !== t; }); return false; } return true; });
+                restoreOffer(s);
                 setSignaling(s, 'stable');
                 updateNegotiationNeeded(s);
                 return undefined;
@@ -478,10 +505,16 @@ impl.RTCPeerConnection = {
                 }
             } else if (s.signalingState !== 'have-local-offer' && s.signalingState !== 'have-remote-pranswer') throw DE('InvalidStateError', "An answer can't be set in state " + s.signalingState + '.');
             s.remoteParsed = parsed;
-            if (parsed.ufrag && s.remoteUfrag && parsed.ufrag !== s.remoteUfrag) { s.connected = false; s.remoteCandidates = []; s.remoteCandStrs = []; }
+            if (type === 'offer' && slots(s.t.ice).role === 'unknown') slots(s.t.ice).role = 'controlled';
+            if (parsed.ufrag && s.remoteUfrag && parsed.ufrag !== s.remoteUfrag) {
+                s.connected = false; s.remoteCandidates = []; s.remoteCandStrs = [];
+                /* (a remote ICE restart: an answer to it with fresh credentials of our own) */
+                if (type === 'offer' && s.currentLocal) { s.ufrag = rnd(4, 'abcdefghijklmnopqrstuvwxyz0123456789'); s.pwd = rnd(24); }
+            }
             s.remoteUfrag = parsed.ufrag; s.remotePwd = parsed.pwd;
             s.canTrickle = parsed.trickle;
             parsed.media.forEach(function (m) { m.candidates.forEach(function (c) { s.remoteCandStrs.push({ mid: m.mid, str: c }); }); });
+            if (type === 'offer' && s.signalingState === 'stable') snapOffer(s);
             var before = s.transceivers.length;
             var events = applyRemote(s, parsed, type);
             s.transceivers.slice(before).forEach(function (t) { slots(t).createdByRemote = true; });
@@ -500,17 +533,28 @@ impl.RTCPeerConnection = {
                 transportsFor(s);
             }
             fireTracks(s, events);
-            if (s.signalingState === 'stable') { tryConnect(s); updateNegotiationNeeded(s); }
+            if (s.signalingState === 'stable') { tryConnect(s); updateNegotiationNeeded(s, true); }
             return undefined;
         });
     },
     addIceCandidate: function (self, a, s) {
+        /* (a line into the remote description's m-section (all of them: -1), RTCPeerConnection "add ICE candidate") */
+        var sdpAdd = function (rd, which, line) {
+            /* (as remote candidates are: the description read back gets the line in that section, remoteWithCandidates) */
+            var med = parseSdp(slots(rd).sdp).media;
+            med.forEach(function (m, i) {
+                if (which >= 0 && i !== which) return;
+                var str = line.replace(/^a=/, '');
+                if (!s.remoteCandStrs.some(function (c) { return c.mid === m.mid && c.str === str; })) s.remoteCandStrs.push({ mid: m.mid, str: str });
+            });
+        };
         if (legacy(a)) return legacyWrap(impl.RTCPeerConnection.addIceCandidate(self, [a[0]], s), a[1], a[2]);
         var c = a[0];
         if (typeof a[0] === 'function') c = undefined;
         return chain(s, function () {
-            if (c === undefined || c === null || (isObj(c) && (c.candidate === '' || c.candidate === undefined) && !slots(c))) {
+            if (c === undefined || c === null || (isObj(c) && (c.candidate === '' || c.candidate === undefined) && !slots(c) && c.sdpMid == null && c.sdpMLineIndex == null)) {
                 if (!s.pendingRemote && !s.currentRemote) throw DE('InvalidStateError', 'There is no remote description.');
+                sdpAdd(s.pendingRemote || s.currentRemote, -1, 'a=end-of-candidates');
                 return undefined;
             }
             var cs = slots(c), cand, mid, idx, uf;
@@ -524,7 +568,7 @@ impl.RTCPeerConnection = {
             var m = mid !== null ? media.filter(function (x) { return x.mid === String(mid); })[0] : media[idx];
             if (!m) throw DE('OperationError', 'The candidate names no media section of the remote description.');
             if (uf !== null && uf !== undefined && String(uf) !== (m.ufrag || parsed.ufrag)) throw DE('OperationError', 'The candidate is for another ICE generation.');
-            if (cand === '') return undefined;
+            if (cand === '') { sdpAdd(rd, media.indexOf(m), 'a=end-of-candidates'); return undefined; }
             /* (an SDP attribute line's form too, a=candidate:...) */
             var p = parseCandidate(cand.replace(/^a=/, ''));
             if (!p.foundation || p.port === null || !p.type) throw DE('OperationError', 'The candidate does not parse.');
@@ -538,10 +582,9 @@ impl.RTCPeerConnection = {
     },
     restartIce: function (self, a, s) {
         if (s.closed) return;
-        s.iceRestart = true;
-        s.negNeeded = false;
+        /* (the credentials to replace: those of the local descriptions there are; none yet, nothing to restart) */
+        if (s.currentLocal || s.pendingLocal) { s.iceRestart = true; s.negNeeded = false; }
         updateNegotiationNeeded(s);
-        task(function () { if (!s.closed && s.signalingState === 'stable' && s.chainLen === 0) fire(s.self, 'negotiationneeded'); });
     },
     close: function (self, a, s) {
         if (s.closed) return;
@@ -595,6 +638,7 @@ impl.RTCPeerConnection = {
         if (init.id !== undefined && s.channels.some(function (c) { var x = slots(c); return x.id === init.id && x.readyState !== 'closed'; })) throw DE('OperationError', 'The id is in use.');
         var first = !s.channels.length && s.dataMid === null;
         var ch = newChannel(s, label, init);
+        if (typeof noTransferSoon === 'function') noTransferSoon(ch);
         if (s.connected && s.sctp) { allocId(s, slots(ch)); sctpUp(s); }
         else if (s.dtlsRole) allocId(s, slots(ch));
         if (first) updateNegotiationNeeded(s);
@@ -615,6 +659,7 @@ impl.RTCPeerConnection = {
         if (reuse) {
             t = reuse;
             var rs = slots(t);
+            rs.addTrackUsed = true;
             slots(rs.sender).track = track;
             slots(rs.sender).streams = streams;
             rs.direction = rs.direction === 'recvonly' ? 'sendrecv' : rs.direction === 'inactive' ? 'sendonly' : rs.direction;
@@ -782,8 +827,57 @@ if (R.made.MediaDevices) (function () {
     Object.defineProperty(get, 'name', { value: 'get mediaDevices' });
     Object.defineProperty(proto, 'mediaDevices', { get: get, enumerable: true, configurable: true });
 })();
+/* (a transferred track, platform_api.js wire: the source ended without an event; one arriving here: a track as it was) */
+Object.defineProperty(global, '__cyberMstDetach', { configurable: true, value: function (t) {
+    var s = slots(t);
+    if (!s || !s.kind) return false;
+    s.readyState = 'ended';
+    if (s.onstop) { try { s.onstop(); } catch (e) { } }
+} });
+Object.defineProperty(global, '__cyberMstIn', { configurable: true, value: function (snap) {
+    if (!R.made.MediaStreamTrack || !snap || (snap.kind !== 'audio' && snap.kind !== 'video')) return null;
+    var t = newTrack(snap.kind, { label: snap.label, muted: snap.muted, constraints: snap.constraints || {} });
+    var s = slots(t);
+    s.id = snap.id; s.enabled = !!snap.enabled; s.readyState = snap.readyState === 'ended' ? 'ended' : 'live';
+    s.contentHint = snap.contentHint || '';
+    if (snap.settings) s.settings = JSON.parse(JSON.stringify(snap.settings));
+    return t;
+} });
+/* (track.stats: a getter of its own, mediacapture-extensions' partial interface is another bundle's) */
+if (R.made.MediaStreamTrack) (function () {
+    var P = R.made.MediaStreamTrack.prototype;
+    if (Object.getOwnPropertyDescriptor(P, 'stats')) return;
+    var g = function () { var s = slots(this); if (!s || !s.kind) throw TE('Illegal invocation'); return trackStats(s); };
+    Object.defineProperty(g, 'name', { value: 'get stats' });
+    Object.defineProperty(P, 'stats', { get: g, enumerable: true, configurable: true });
+})();
 /* (tracks for the other APIs: web audio's destination stream, a canvas's captureStream) */
+/* (a track's audio feed, a MediaStreamAudioDestinationNode's (webaudio_impl2.js): set, or got with the track's state) */
+Object.defineProperty(global, '__cyberTrackFeed', { configurable: true, value: function (t, feed) {
+    var s;
+    try { s = slots(t); } catch (e) { return null; }
+    if (!s || !s.kind) return null;
+    if (feed !== undefined) { s.feed = feed; return null; }
+    return { feed: s.feed || null, live: s.readyState === 'live', enabled: !!s.enabled };
+} });
 Object.defineProperty(global, '__cyberNewTrack', { configurable: true, value: function (kind, label) { var t = newTrack(kind, { label: label }); slots(t).settings = kind === 'audio' ? { sampleRate: 48000, channelCount: 2 } : {}; return t; } });
+/* (the canvas a video track shows: a captureStream's, or for a received track the one the peer's sender track shows) */
+Object.defineProperty(global, '__cyberTrackCanvas', { configurable: true, value: function (t) {
+    for (var hops = 0; t && hops < 8; hops++) {
+        var s;
+        try { s = slots(t); } catch (e) { return null; }
+        if (!s) return null;
+        if (s.canvas) return s.canvas;
+        var rs = s.recv, pc = rs && rs.pc, peer = pc && pc.peer, ts = rs && rs.transceiver;
+        if (!peer || !ts || ts.mid === null || ts.mid === undefined) return null;
+        t = null;
+        for (var i = 0; i < peer.transceivers.length; i++) {
+            var pt = slots(peer.transceivers[i]);
+            if (pt.mid === ts.mid && !pt.stopped) { t = slots(pt.sender).track; break; }
+        }
+    }
+    return null;
+} });
 Object.defineProperty(global, '__cyberCanvasStream', { configurable: true, value: function (canvas, fps) {
     if (fps !== undefined && (Number(fps) < 0 || isNaN(Number(fps)))) throw DE('NotSupportedError', "Failed to execute 'captureStream' on 'HTMLCanvasElement': Given frame rate is not supported.");
     var t = newTrack('video', { label: '' });
@@ -794,3 +888,145 @@ Object.defineProperty(global, '__cyberCanvasStream', { configurable: true, value
     return makeStream([t]);
 } });
 /* (legacy aliases browsers have) */
+/* ---- WebRTC Encoded Transform: RTCRtpSender/RTCRtpReceiver.transform, and the encoded frames a connection carries for
+ * the transforms set (idl_apis3_impl.js __cyberEnc): every 20 ms, a sender's track's next frame to its transform (or,
+ * with none, straight to the remote receiver), what the sender's transformer writes to the remote receiver's ---- */
+(function () {
+    var active = [];
+    var timer = null, tick = 0;
+    var api = function () { return global.__cyberEnc || null; };
+    var remoteReceiverOf = function (ss) {
+        var pc = ss.pc, peer = pc && pc.peer, ts = ss.transceiver;
+        if (!peer || !ts || ts.mid === null || ts.mid === undefined) return null;
+        for (var i = 0; i < peer.transceivers.length; i++) {
+            var pt = slots(peer.transceivers[i]);
+            if (pt.mid === ts.mid && !pt.stopped) return slots(pt.receiver);
+        }
+        return null;
+    };
+    var remoteSenderOf = function (rs) {
+        var pc = rs.pc, peer = pc && pc.peer, ts = rs.transceiver;
+        if (!peer || !ts || ts.mid === null || ts.mid === undefined) return null;
+        for (var i = 0; i < peer.transceivers.length; i++) {
+            var pt = slots(peer.transceivers[i]);
+            if (pt.mid === ts.mid && !pt.stopped) return slots(pt.sender);
+        }
+        return null;
+    };
+    var nextFrame = function (ss) {
+        var e = ss.enc || (ss.enc = { ssrc: (Math.random() * 0xffffffff) >>> 0 || 1, n: 0, rtp: (Math.random() * 0x7fffffff) >>> 0, seq: 1, key: true });
+        var kind = ss.kind, codecs = ss.transceiver && ss.transceiver.negotiatedCodecs || [];
+        var c = codecs[0] || { payloadType: kind === 'video' ? 96 : 111, mimeType: kind === 'video' ? 'video/VP8' : 'audio/opus' };
+        e.n++;
+        e.rtp = (e.rtp + (kind === 'video' ? 3600 : 960)) >>> 0;
+        var key = kind === 'video' && (e.key || e.n % 100 === 1);
+        e.key = false;
+        var len = kind === 'video' ? (key ? 400 : 120) : 60, bytes = new Uint8Array(len);
+        for (var i = 0; i < len; i++) bytes[i] = (e.n * 31 + i * 7) & 255;
+        var now = global.performance ? global.performance.now() : Date.now();
+        var meta = { synchronizationSource: e.ssrc, payloadType: c.payloadType, contributingSources: [], rtpTimestamp: e.rtp, mimeType: c.mimeType,
+                     captureTime: now };
+        if (kind === 'video') {
+            var st = ss.track ? slots(ss.track).settings || {} : {};
+            meta.frameId = e.n; meta.dependencies = key ? [] : [e.n - 1]; meta.width = st.width || 640; meta.height = st.height || 480;
+            meta.spatialIndex = 0; meta.temporalIndex = 0; meta.timestamp = Math.round(now * 1000);
+        } else meta.audioLevel = 0.5;
+        return { kind: kind, type: kind === 'video' ? (key ? 'key' : 'delta') : undefined, bytes: bytes, meta: meta, timestamp: e.rtp };
+    };
+    /* (on the wire: the receiving side's metadata, its sequence number, receive time, sender's capture time offset) */
+    var received = function (spec, rs) {
+        var m = JSON.parse(JSON.stringify(spec.meta || {}));
+        delete m.captureTime;
+        m.receiveTime = global.performance ? global.performance.now() : Date.now();
+        m.senderCaptureTimeOffset = 0;
+        if (spec.kind === 'audio') { var e = rs.encRx || (rs.encRx = { seq: 1 }); m.sequenceNumber = e.seq++; }
+        return { kind: spec.kind, type: spec.type, bytes: spec.bytes, meta: m, timestamp: spec.timestamp };
+    };
+    /* (what a sender's transformer wrote: to the remote receiver once it is there with its transform, held a while till then
+     * as if in flight) */
+    var deliver = function (ss, spec) {
+        var rs = remoteReceiverOf(ss), a = api();
+        if (!a) return;
+        if (rs && rs.transform && !(ss.encHeld && ss.encHeld.length)) { a.push(rs.transform, received(spec, rs)); return; }
+        var h = ss.encHeld || (ss.encHeld = []);
+        if (h.length < 100) h.push({ spec: spec, at: Date.now() });
+        if (!timer) timer = global.setTimeout(run, 20);
+    };
+    var flushHeld = function (ss) {
+        var h = ss.encHeld;
+        if (!h || !h.length) return;
+        var rs = remoteReceiverOf(ss), a = api();
+        if (rs && rs.transform && a) { ss.encHeld = []; h.forEach(function (x) { a.push(rs.transform, received(x.spec, rs)); }); return; }
+        var now = Date.now();
+        ss.encHeld = h.filter(function (x) { return now - x.at < 3000; });
+    };
+    var run = function () {
+        timer = null;
+        var a = api();
+        if (!a) return;
+        active.forEach(function (x) { if (x.side === 'sender') flushHeld(x.s); });
+        active = active.filter(function (x) { return x.s.transform || (x.s.encHeld && x.s.encHeld.length); });
+        if (!active.length) return;
+        tick++;
+        active.forEach(function (x) {
+            var s = x.s;
+            if (!s.transform) return;
+            if (x.side === 'sender') {
+                var pc = s.pc;
+                if (!pc || !pc.connected || pc.closed || !s.track || slots(s.track).readyState !== 'live') return;
+                if (s.kind === 'video' && tick % 2) return;
+                a.push(s.transform, nextFrame(s));
+            } else {
+                /* (a receiver with a transform whose remote sender has none: that sender's frames straight to it) */
+                var rsnd = remoteSenderOf(s);
+                if (!rsnd || rsnd.transform || !rsnd.pc || !rsnd.pc.connected || rsnd.pc.closed || !rsnd.track || slots(rsnd.track).readyState !== 'live') return;
+                if (s.kind === 'video' && tick % 2) return;
+                a.push(s.transform, received(nextFrame(rsnd), s));
+            }
+        });
+        timer = global.setTimeout(run, 20);
+    };
+    var defT = function (C, side) {
+        if (!C || Object.getOwnPropertyDescriptor(C.prototype, 'transform')) return;
+        var g = function () { var s = slots(this); if (!s || !s.pc) throw TE('Illegal invocation'); return s.transform || null; };
+        var st = function (v) {
+            var s = slots(this);
+            if (!s || !s.pc) throw TE('Illegal invocation');
+            if (v === undefined) v = null;
+            var a = api();
+            if (v !== null && !(a && a.isTransform(v))) throw TE("Failed to set the 'transform' property on '" + (side === 'sender' ? 'RTCRtpSender' : 'RTCRtpReceiver') + "': The provided value is not of type 'RTCRtpScriptTransform'.");
+            if (v === (s.transform || null)) return;
+            if (v !== null && a.inUse(v)) throw DE('InvalidStateError', "Failed to set the 'transform' property: The transform is already in use.");
+            if (s.transform && a) a.detach(s.transform);
+            s.transform = v;
+            if (!v) return;
+            var info = { side: side, kind: s.kind };
+            if (side === 'sender') {
+                info.out = function (spec) { deliver(s, spec); };
+                info.onKeyFrame = function () { if (s.enc) s.enc.key = true; };
+            } else {
+                info.out = function () { };
+                info.onKeyRequest = function () { var rsnd = remoteSenderOf(s); if (rsnd) { if (rsnd.enc) rsnd.enc.key = true; if (rsnd.transform) a.keyRequest(rsnd.transform); } };
+            }
+            a.attach(v, info);
+            active.push({ s: s, side: side });
+            if (!timer) timer = global.setTimeout(run, 20);
+        };
+        Object.defineProperty(g, 'name', { value: 'get transform' });
+        Object.defineProperty(st, 'name', { value: 'set transform' });
+        Object.defineProperty(C.prototype, 'transform', { get: g, set: st, enumerable: true, configurable: true });
+    };
+    defT(R.made.RTCRtpSender, 'sender');
+    defT(R.made.RTCRtpReceiver, 'receiver');
+    /* (getSynchronizationSources: while connected and the remote sender has a live track, its packets "arriving" now) */
+    if (impl.RTCRtpReceiver) impl.RTCRtpReceiver.getSynchronizationSources = function (self, a, s) {
+        var rsnd = remoteSenderOf(s);
+        if (!s.pc || !s.pc.connected || s.pc.closed || !rsnd || !rsnd.track || slots(rsnd.track).readyState !== 'live') return [];
+        var e = rsnd.enc || (rsnd.enc = { ssrc: (Math.random() * 0xffffffff) >>> 0 || 1, n: 0, rtp: (Math.random() * 0x7fffffff) >>> 0, seq: 1, key: true });
+        var P = global.performance, now = P ? P.timeOrigin + P.now() : Date.now();
+        var rate = s.kind === 'video' ? 90 : 48;
+        var o = { timestamp: Math.floor(now), source: e.ssrc, rtpTimestamp: (e.rtp + Math.floor((P ? P.now() : 0) * rate)) >>> 0 };
+        if (s.kind === 'audio') o.audioLevel = 0.5;
+        return [o];
+    };
+})();

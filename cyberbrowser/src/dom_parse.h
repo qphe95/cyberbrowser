@@ -79,6 +79,7 @@ void dom_stream_insert(DomStream *st, const char *data, size_t len);
 size_t dom_stream_insertion_point(DomStream *st);
 void dom_stream_set_insertion_point(DomStream *st, size_t pos);
 void dom_stream_set_limit(DomStream *st, size_t limit);
+void dom_stream_set_eager(DomStream *st, bool eager);
 
 /* Head / body / root of a parsed fragment, as html_parse() reports them. */
 typedef struct DomParseRoots { NodeId root, head, body; } DomParseRoots;

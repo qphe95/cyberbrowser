@@ -549,6 +549,7 @@ static void engine_snap_restored(JSRuntimeHandle rt, JSContextHandle ctx) {
     g_global = g_esnap.global;
     g_js_runtime = rt;
     g_js_context = ctx;
+    { extern void dom_wrap_engine_reset(JSContextHandle ctx); dom_wrap_engine_reset(ctx); }
     dom_store_snap_restore();
     g_dom_document = g_esnap.doc;
     g_dom_index_root = g_esnap.index_root;
@@ -593,6 +594,7 @@ static bool init_browser_context(void) {
         JS_FreeRuntime(g_rt);
         return false;
     }
+    { extern void dom_wrap_engine_reset(JSContextHandle ctx); dom_wrap_engine_reset(g_ctx); }
 
     JS_AddIntrinsicBaseObjects(g_ctx);
     JS_AddIntrinsicEval(g_ctx);
@@ -926,6 +928,8 @@ static bool pump_event_loop(JSContextHandle ctx, bool wait) {
      * ahead exactly as they bounded what it slept. */
     unsigned long long pump_start = page_time_ms();
     while (iterations < 100) {
+        /* (a task starts no earlier than here: what came before was waiting, Long Tasks, timer_api.c) */
+        { extern void timer_task_mark(void); timer_task_mark(); }
         // Give idle callbacks a real, per-iteration idle budget.
         unsigned long long idle_deadline = page_time_ms() + 8;
         timer_set_idle_deadline(idle_deadline);
@@ -1980,6 +1984,7 @@ bool page_engine_reset(void) {
     uint64_t t1 = gc_os_now_ns();
     uint64_t t2 = t1;
     dom_store_reset();
+    { extern void dom_parse_dsd_sheets_reset(void); dom_parse_dsd_sheets_reset(); }
     display_list_canvas_reset();
     canvas2d_reset_all();
     font_feature_values_reset();
@@ -2102,6 +2107,7 @@ static void page_scroll_clamp(void) {
 }
 
 void page_turn(bool run_timers, bool wait, int width, int height, PageTurn *out) {
+    { extern void timer_task_mark(void); timer_task_mark(); }
     bool had_timers = false;
     bool had_images = false;
     out->new_frame = false;

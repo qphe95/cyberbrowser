@@ -809,7 +809,10 @@ GCValue js_range_constructor(JSContextHandle ctx, GCValue new_target, int argc, 
 }
 
 /* document.createRange(): a Range at (the document, 0). */
+extern JSContextHandle dom_realm_of_node(NodeId id);
 GCValue js_document_create_range(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    /* (made in the realm of the document it is called on, Web IDL's "current realm" as browsers have it) */
+    if (SAFE_VALID(dom_realm_of_node(dom_node_of(this_val)))) ctx = dom_realm_of_node(dom_node_of(this_val));
     (void)argc; (void)argv;
     NodeId d = dom_node_of(this_val);
     if (dom_kind(d) != DOM_K_DOCUMENT) d = realm_document(ctx);

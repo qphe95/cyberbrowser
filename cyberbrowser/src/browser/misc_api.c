@@ -719,7 +719,17 @@ GCValue js_html_element_constructor(JSContextHandle ctx, GCValue new_target, int
     if (JS_IsException(obj))
         return JS_EXCEPTION;
     GCValue proto = JS_GetPropertyStr(ctx, new_target, "prototype");
-    if (!JS_IsException(proto) && JS_IsObject(proto)) {
+    /* (getting it threw: rethrown; not an object: HTMLElement.prototype of NewTarget's realm, WebIDL "internally create
+     * a new object implementing the interface" via GetFunctionRealm) */
+    if (JS_IsException(proto)) return JS_EXCEPTION;
+    if (!JS_IsObject(proto) && JS_IsFunction(ctx, new_target)) {
+        JSContextHandle rl = JS_GetFunctionRealmOf(ctx, new_target);
+        if (rl == GC_HANDLE_NULL) rl = ctx;
+        GCValue he = JS_GetPropertyStr(rl, JS_GetGlobalObject(rl), "HTMLElement");
+        proto = JS_IsObject(he) ? JS_GetPropertyStr(rl, he, "prototype") : JS_UNDEFINED;
+        if (JS_IsException(proto)) { JS_GetException(rl); proto = JS_UNDEFINED; }
+    }
+    if (JS_IsObject(proto)) {
         JS_SetPrototype(ctx, obj, proto);
     }
     /* `new Ctor()` for a defined custom element: the element itself, in the
@@ -1601,12 +1611,33 @@ JSClassDef js_custom_element_registry_class_def = {
 /* (the names defined, for :defined; a custom element is one with a hyphen) */
 static char *g_ce_names[1024];
 static int g_ce_n;
+extern JSContextHandle g_js_context;
 static bool ce_defined_hook(NodeId el)
 {
     const char *t = dom_tag_name(el);
     if (!t || !strchr(t, '-')) return true;
-    for (int k = 0; k < g_ce_n; k++) if (!strcasecmp(g_ce_names[k], t)) return true;
-    return false;
+    /* (not a custom element name: another namespace's element, or one of the reserved hyphenated names: uncustomized,
+     * so defined, HTML "valid custom element name") */
+    if (dom_ns(el) != DOM_NS_HTML) return true;
+    static const char *const reserved[] = { "annotation-xml", "color-profile", "font-face", "font-face-src", "font-face-uri",
+                                            "font-face-format", "font-face-name", "missing-glyph" };
+    for (size_t k = 0; k < sizeof reserved / sizeof reserved[0]; k++) if (!strcasecmp(reserved[k], t)) return true;
+    bool named = false;
+    for (int k = 0; k < g_ce_n && !named; k++) if (!strcasecmp(g_ce_names[k], t)) named = true;
+    if (!named) return false;
+    /* (a document with no browsing context: no registry, never upgraded) */
+    {
+        extern JSContextHandle frame_api_ctx_of_doc(NodeId doc, char *base, size_t cap);
+        NodeId od = dom_owner(el);
+        bool bc = false;
+        static JSContextHandle main_ctx_;
+        static NodeId main_doc_;
+        if (g_js_context != GC_HANDLE_NULL && (main_ctx_ != g_js_context || !dom_valid(main_doc_))) { main_ctx_ = g_js_context; main_doc_ = dom_node_of(JS_GetPropertyStr(g_js_context, JS_GetGlobalObject(g_js_context), "document")); }
+        if (g_js_context != GC_HANDLE_NULL && od == main_doc_) bc = true;
+        else { char b_[8]; if (frame_api_ctx_of_doc(od, b_, sizeof b_)) bc = true; }
+        if (!bc) return false;
+    }
+    return true;
 }
 
 // customElements.define(name, constructor, options)
@@ -1734,6 +1765,25 @@ GCValue js_cyber_upgrade_element(JSContextHandle ctx, GCValue this_val, int argc
     JS_ToInt32(ctx, &node_type, node_type_val);
     if (node_type != 1) return JS_UNDEFINED;
 
+    /* (HTML "look up a custom element definition": none outside the HTML namespace; an element of a document
+     * without a browsing context has no registry, so no definition (a template's contents, createHTMLDocument's)) */
+    bool no_bc_ = false;
+    {
+        NodeId en_ = dom_node_of(el);
+        if (en_ && dom_ns(en_) != DOM_NS_HTML) return JS_UNDEFINED;
+        NodeId od_ = en_ ? dom_owner(en_) : DOM_NULL;
+        if (od_) {
+            GCValue rd_ = JS_GetPropertyStr(ctx, JS_GetGlobalObject(ctx), "document");
+            if (dom_node_of(rd_) != od_) {
+                GCValue ow_ = dom_js_existing(od_);
+                if (JS_IsObject(ow_)) {
+                    GCValue dv_ = JS_GetPropertyStr(ctx, ow_, "defaultView");
+                    if (JS_IsException(dv_)) JS_GetException(ctx);
+                    else if (JS_IsNull(dv_) || JS_IsUndefined(dv_)) no_bc_ = true;
+                }
+            }
+        }
+    }
     GCValue tag_val = JS_GetPropertyStr(ctx, el, "tagName");
     const char *tag = JS_ToCString(ctx, tag_val);
     if (!tag) return JS_UNDEFINED;
@@ -1800,6 +1850,8 @@ GCValue js_cyber_upgrade_element(JSContextHandle ctx, GCValue this_val, int argc
         if (JS_IsNull(sc_)) { JS_FreeCString(ctx, tag); return JS_UNDEFINED; }
         if (JS_IsFunction(ctx, sc_)) ctor = sc_;
     }
+    /* (no browsing context and no scoped registry's definition: none) */
+    if (no_bc_ && !JS_IsFunction(ctx, ctor)) { JS_FreeCString(ctx, tag); return JS_UNDEFINED; }
 
     // Use the original C get() to retrieve the actual registered class (g),
     // not the ES5 shim's user-constructor wrapper (b).

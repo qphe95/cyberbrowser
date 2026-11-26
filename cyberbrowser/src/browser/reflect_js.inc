@@ -250,7 +250,7 @@
 "        one('ariaActiveDescendantElement', 'aria-activedescendant');\n"
 "        [['ariaControlsElements', 'aria-controls'], ['ariaDescribedByElements', 'aria-describedby'], ['ariaDetailsElements', 'aria-details'],\n"
 "         ['ariaErrorMessageElements', 'aria-errormessage'], ['ariaFlowToElements', 'aria-flowto'], ['ariaLabelledByElements', 'aria-labelledby'],\n"
-"         ['ariaOwnsElements', 'aria-owns']].forEach(function (p) { many(p[0], p[1]); });\n"
+"         ['ariaOwnsElements', 'aria-owns'], ['ariaActionsElements', 'aria-actions']].forEach(function (p) { many(p[0], p[1]); });\n"
 "        var notify = function ariaNotify(announcement) {\n"
 "            if (arguments.length < 1) throw new TypeError(\"Failed to execute 'ariaNotify': 1 argument required, but only 0 present.\");\n"
 "            String(announcement);\n"

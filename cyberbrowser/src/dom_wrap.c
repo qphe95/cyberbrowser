@@ -400,6 +400,20 @@ uint16_t dom_realm_index(JSContextHandle ctx) {
     return (uint16_t)g_realms.n++;
 }
 
+/* A new document's engine: ctx its context.  Contexts of the last document
+ * (an iframe's realm) are gone with its heap, whether wiped or put back to a
+ * snapshot, without dom_realm_drop: neither the wrapper context nor a realm
+ * entry may name one (a stale context's fields are a dead heap's: its array
+ * shape, say, a freed object). */
+void dom_wrap_engine_reset(JSContextHandle ctx) {
+    g_ctx = ctx;
+    for (uint32_t i = 1; i < g_realms.n; i++) {
+        JSContextHandle c = g_realms.ctx[i];
+        if (c && c != ctx && (!gc_handle_live(c) || gc_handle_get_type(c) != JS_GC_OBJ_TYPE_JS_CONTEXT))
+            g_realms.ctx[i] = GC_HANDLE_NULL;
+    }
+}
+
 void dom_realm_drop(JSContextHandle ctx) {
     for (uint32_t i = 1; i < g_realms.n; i++) if (g_realms.ctx[i] == ctx) g_realms.ctx[i] = GC_HANDLE_NULL;
 }

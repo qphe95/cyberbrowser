@@ -311,7 +311,8 @@ function compliant(expected, input, sink, el, attr) {
     if (sink === 'Element innerHTML' && el && global.ShadowRoot && el instanceof global.ShadowRoot) sink = 'ShadowRoot innerHTML';
     /* (an HTML setter: the default policy's createParserOptions first, where it has one) */
     if (expected === 'TrustedHTML' && defaultPolicy && PARSE_SINKS[sink] && typeof PS.get(defaultPolicy).options.createParserOptions === 'function' && !xmlDocOf(el) && ttPolicies().length) {
-        var po = PS.get(defaultPolicy).options.createParserOptions.call(undefined, {}, 'TrustedHTMLParserOptions', sink);
+        /* (the options the setter parses with: no scripts run, but a contextual fragment's) */
+        var po = PS.get(defaultPolicy).options.createParserOptions.call(undefined, { runScripts: sink === 'Range createContextualFragment' }, 'TrustedHTMLParserOptions', sink);
         if (!isObj(po) && ttViolation(sink, '')) throw TE("Failed to set '" + sink + "': the default policy's createParserOptions did not return an object.");
         if (isObj(po) && hasSanitizer(po)) {
             var dv = isObj(input) ? DATA.get(input) : null;
@@ -346,6 +347,22 @@ function compliant(expected, input, sink, el, attr) {
     return s;
 }
 Object.defineProperty(global, '__cyberTTCompliant', { configurable: true, value: compliant });
+/* (DOMParser's parseFromString: a TrustedHTML sink, HTML "DOMParser" step 1) */
+(function () {
+    var DPP = global.DOMParser && global.DOMParser.prototype;
+    var pfs = DPP && DPP.parseFromString;
+    if (typeof pfs !== 'function') return;
+    var w = { parseFromString: function parseFromString(string, type) {
+        if (arguments.length < 2 || !(this instanceof global.DOMParser)) return pfs.apply(this, arguments);
+        var t = String(type);
+        if (!/^(text\/html|text\/xml|application\/xml|application\/xhtml\+xml|image\/svg\+xml)$/.test(t)) return pfs.apply(this, arguments);
+        return pfs.call(this, compliant('TrustedHTML', string, 'DOMParser parseFromString', null), type);
+    } }.parseFromString;
+    Object.defineProperty(w, 'length', { value: pfs.length });
+    /* (the engine's own parses: not the page's sink) */
+    Object.defineProperty(global, '__cyberParseDoc', { configurable: true, value: function (s, ty) { return pfs.call(new global.DOMParser(), s, ty); } });
+    Object.defineProperty(DPP, 'parseFromString', { configurable: true, enumerable: true, writable: true, value: w });
+})();
 /* (document.write and writeln: TrustedHTML sinks, Trusted Types "Document write": the arguments joined, all TrustedHTML or else
  * the whole text made compliant) */
 /* (run again each time the engine puts its own write methods in: html_media_extract.c install_document_write) */

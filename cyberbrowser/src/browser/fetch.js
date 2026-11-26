@@ -1005,7 +1005,8 @@ function Request(input, init) {
     r.headerList = request.headerList.map(function (h) { return h.slice(); });
     r.unsafe = true;
     r.window = window;
-    r.origin = 'client';
+    /* (the request's origin carried over: a navigation's a service worker passes through, its initiator's) */
+    r.origin = request.origin || 'client';
     r.taintedOrigin = false;
     r.redirectCount = 0;
     r.tainting = 'basic';
@@ -1014,6 +1015,7 @@ function Request(input, init) {
         if (r.mode === 'navigate') r.mode = 'same-origin';
         r.reloadNavigation = false;
         r.historyNavigation = false;
+        r.origin = 'client';
         r.referrer = 'client';
         r.referrerPolicy = '';
         r.urlList = [r.urlList[r.urlList.length - 1]];
@@ -1287,7 +1289,7 @@ function networkFetch(req, preflight, ctl) {
     var includeCredentials = !preflight && (req.credentials === 'include' || (req.credentials === 'same-origin' && req.tainting === 'basic'));
     if (req.referrer !== 'no-referrer' && req.referrer !== 'client' && req.referrer) hl.push(['Referer', req.referrer.href]);
     var so = serializedOrigin(req);
-    if (req.tainting === 'cors') hl.push(['Origin', so]);
+    if (req.tainting === 'cors' || (req.fedcm && req.fedcm.origin)) hl.push(['Origin', so]);
     else if (req.method !== 'GET' && req.method !== 'HEAD') {
         var o = so;
         switch (req.referrerPolicy) {
@@ -1304,6 +1306,7 @@ function networkFetch(req, preflight, ctl) {
         hl.push(['Sec-Fetch-Mode', req.mode]);
         var site = 'same-origin';
         if (req.taintedOrigin) site = 'cross-site';
+        else if (req.fedcm && req.fedcm.site) site = req.fedcm.site;
         else for (var i = 0; i < req.urlList.length; i++) {
             var uo = urlOrigin(req.urlList[i]);
             if (sameOrigin(uo, req.origin)) continue;
@@ -1365,9 +1368,9 @@ function networkFetch(req, preflight, ctl) {
         if (bytes === null && (req.method === 'POST' || req.method === 'PUT')) bytes = new Uint8Array(0);
         var sent;
         if (ctl.sync) {
-            try { sent = syncRes(true, cyberHttp(noFrag.href, req.method, lines, bytes, { cors: req.tainting === 'cors', frame: req.mode === 'navigate', origin: so, sync: true })); }
+            try { sent = syncRes(true, cyberHttp(noFrag.href, req.method, lines, bytes, { cors: req.tainting === 'cors', frame: req.mode === 'navigate' || !!(req.fedcm && req.mode === 'no-cors'), origin: so, sync: true })); }
             catch (e) { sent = syncRes(false, e); }
-        } else sent = cyberHttp(noFrag.href, req.method, lines, bytes, { cors: req.tainting === 'cors', frame: req.mode === 'navigate', origin: so });
+        } else sent = cyberHttp(noFrag.href, req.method, lines, bytes, { cors: req.tainting === 'cors', frame: req.mode === 'navigate' || !!(req.fedcm && req.mode === 'no-cors'), origin: so });
         return then(sent, function (rec) {
             var head = parseHead(rec.head);
             var resp = newResponseState();
@@ -1570,7 +1573,7 @@ function cspBlocks(req, url) {
     if (c.calBlocks && c.calBlocks(url.href, req.redirectCount > 0)) return true;
     var kind = CSP_KIND[req.destination];
     if (!kind) return false;
-    return !c.allow(kind, url.href, null, req.redirectCount > 0 ? 1 : 0);
+    return !c.allow(kind, url.href, null, req.redirectCount > 0 ? 1 : 0, req.redirectCount > 0 && req.urlList[0] ? String(req.urlList[0].href || req.urlList[0]) : undefined);
 }
 function mainFetch(req, recursive, ctl) {
     var url = currentURL(req);
@@ -1609,7 +1612,7 @@ function mainFetch(req, recursive, ctl) {
         if (!internal.urlList.length) internal.urlList = req.urlList.slice();
         if (resp.type === 'basic' && !resp.internal) {
             if (req.tainting === 'cors') resp = filterCors(req, resp);
-            else if (req.tainting === 'opaque') resp = filterOpaque(resp);
+            else if (req.tainting === 'opaque' && !req.fedcm) resp = filterOpaque(resp);
             else resp = filterBasic(resp);
         }
         if (resp.type === 'opaqueredirect') resp.urlList = internal.urlList;
@@ -1912,13 +1915,15 @@ function rtLog(url, t0, resp, initiator) {
         var inner = resp && (resp.internal || resp);
         var err = !resp || resp.type === 'error';
         var status = err || resp.type === 'opaque' || resp.type === 'opaqueredirect' ? 0 : inner.status || 0;
-        var mime = '', tao = !err && resp.type === 'basic';
+        var mime = '', tao = !err && resp.type === 'basic', enc = null;
         (inner && inner.headerList || []).forEach(function (h) {
             var n = String(h[0]).toLowerCase();
             if (n === 'content-type' && !mime) mime = String(h[1]).split(';')[0].trim().toLowerCase();
+            if (n === 'content-encoding') enc = enc === null ? String(h[1]) : enc + ',' + String(h[1]);
             if (n === 'timing-allow-origin' && (/\*/.test(h[1]) || String(h[1]).indexOf(global.location ? global.location.origin : '') >= 0)) tao = true;
         });
         add(String(url), t0, Date.now(), status, err || !inner.bytes ? 0 : inner.bytes.length, mime, initiator, tao);
+        if (typeof global.__cyberNoteEncoding === 'function') global.__cyberNoteEncoding(String(url), enc);
     } catch (e) { }
 }
 function fetch(input, init) {
@@ -1926,6 +1931,7 @@ function fetch(input, init) {
     var rtStart = Date.now();
     var reqObj;
     try { reqObj = new Request(input, init); } catch (e) { return P.reject(e); }
+    if (typeof global.__cyberNoteInitiator === 'function') { try { global.__cyberNoteInitiator(reqObj.url); } catch (e) { } }
     var req = RQ.get(reqObj), signal = SIG.get(reqObj);
     var ctl = { aborted: false };
     var respObj = null;
@@ -1946,6 +1952,20 @@ function fetch(input, init) {
     var work = cloneRequestStateShallow(req);
     /* (the engine's own fetches of a destination, a worklet's module: Symbol.for('cyber.destination') in init) */
     if (init && typeof init === 'object' && typeof init[DEST_SYM] === 'string') work.destination = init[DEST_SYM];
+    /* (FedCM's own requests, idl_apis3_impl.js: their Sec-Fetch-Site and Origin as FedCM sets them, a no-cors body readable) */
+    if (init && typeof init === 'object' && init[Symbol.for('cyber.fedcm')]) work.fedcm = init[Symbol.for('cyber.fedcm')];
+    /* (a navigation preload request, sw.js: the navigation's own mode, destination, origin and referrer) */
+    var navPre = init && typeof init === 'object' ? init[Symbol.for('cyber.navpreload')] : null;
+    if (navPre) {
+        work.mode = 'navigate';
+        work.destination = navPre.destination || 'document';
+        if (navPre.origin) work.origin = navPre.origin;
+        work.referrer = navPre.referrer && typeof navPre.referrer === 'object' ? navPre.referrer : 'no-referrer';
+        if (navPre.referrerPolicy) work.referrerPolicy = navPre.referrerPolicy;
+    } else if (global.ServiceWorkerGlobalScope && global instanceof global.ServiceWorkerGlobalScope && /^(document|iframe|frame|embed|object)$/.test(work.destination || '')) {
+        /* (a service worker's fetch of a navigation's request: no destination of its own) */
+        work.destination = '';
+    }
     var go = function () {
         then(mainFetch(work, false, ctl), function (resp) {
             rtLog(req.urlList[0] && req.urlList[0].href, rtStart, resp, 'fetch');
@@ -1957,10 +1977,16 @@ function fetch(input, init) {
         }, function (e) { if (!ctl.aborted) p.reject(e instanceof Error ? e : TE('Failed to fetch')); });
     };
     /* (a controlled window's request: its service worker's fetch event first, sw.js) */
-    var swp = typeof global.__cyberSwFetch === 'function' && !(init && typeof init === 'object' && init[DEST_SYM]) ? global.__cyberSwFetch(reqObj) : null;
+    /* (main fetch's same-origin mode check comes before the service worker sees the request) */
+    var soBlocked = false;
+    try { soBlocked = work.mode === 'same-origin' && !sameOrigin(urlOrigin(work.urlList[0]), work.origin === 'client' ? envOrigin() : work.origin); } catch (e) { }
+    var swp = !soBlocked && typeof global.__cyberSwFetch === 'function' && !(init && typeof init === 'object' && init[DEST_SYM]) ? global.__cyberSwFetch(reqObj) : null;
     if (swp) {
         then(swp, function (r) {
             if (ctl.aborted) return;
+            /* (HTTP fetch: a service worker's cors response to a same-origin request, an opaque one to a non-no-cors one, a network error) */
+            if (r && r.res && ((r.res.type === 'cors' && work.mode === 'same-origin') || (r.res.type === 'opaque' && work.mode !== 'no-cors') ||
+                (r.res.type === 'opaqueredirect' && work.redirect !== 'manual') || (work.redirect !== 'follow' && r.res.urlList && r.res.urlList.length > 1))) { done = true; p.reject(TE('Failed to fetch')); return; }
             if (r && r.res) {
                 var st = Object.assign({}, r.res);
                 st.urlList = (r.res.urlList || []).slice();
@@ -2105,10 +2131,10 @@ function docResponse(x, s) {
             var mm = /<meta[^>]+charset\s*=\s*["']?([A-Za-z0-9._-]+)/i.exec(pre);
             if (mm) cs = mm[1];
         }
-        doc = new global.DOMParser().parseFromString(decodeText(s.bytes, cs || 'utf-8'), 'text/html');
+        doc = (global.__cyberParseDoc || function (s_, t_) { return new global.DOMParser().parseFromString(s_, t_); })(decodeText(s.bytes, cs || 'utf-8'), 'text/html');
     } else if (isXmlMime(m)) {
         var t = textResponse(s);
-        doc = new global.DOMParser().parseFromString(t, 'application/xml');
+        doc = (global.__cyberParseDoc || function (s_, t_) { return new global.DOMParser().parseFromString(s_, t_); })(t, 'application/xml');
         if (doc && doc.documentElement && doc.documentElement.localName === 'parsererror') return null;
     } else return null;
     try { Object.defineProperty(doc, '__cyber_url', { value: respURL(s.response), configurable: true }); } catch (e) { }
@@ -2447,11 +2473,31 @@ iface('XMLHttpRequest', XMLHttpRequest, 0);
     Object.defineProperty(ga, 'name', { value: 'get activated' });
     Object.defineProperty(FetchLaterResult.prototype, 'activated', { get: ga, enumerable: true, configurable: true });
     Object.defineProperty(global, 'FetchLaterResult', { value: FetchLaterResult, writable: true, configurable: true });
-    var pending = [], used = 0;
+    var pending = [];
+    /* (the deferred-fetch quota: a document and its same-origin ancestors up to the top share one pool, 640 KiB less
+     * the 128 KiB kept for cross-origin frames' minimal quota, at most 64 KiB of it for one request origin; a frame
+     * of another origin than its parent has its own pool of the minimal 8 KiB) */
+    var poolOf = function () {
+        var w = global;
+        for (;;) {
+            var p = null;
+            try { p = w.parent; } catch (e) { p = null; }
+            if (!p || p === w) break;
+            var same = false;
+            try { same = p.location.origin === w.location.origin; } catch (e) { same = false; }
+            if (!same) break;
+            w = p;
+        }
+        var top = false;
+        try { top = !w.parent || w.parent === w; } catch (e) { top = false; }
+        if (!w.__cyberFLPool) Object.defineProperty(w, '__cyberFLPool', { value: { recs: [], total: top ? 524288 : 8192, perOrigin: top ? 65536 : 8192 }, configurable: true });
+        return w.__cyberFLPool;
+    };
+    var poolFree = function (rec) { var p = rec.pool, i = p.recs.indexOf(rec); if (i >= 0) p.recs.splice(i, 1); };
     var send = function (rec) {
         if (rec.done) return;
         rec.done = true;
-        used -= rec.size;
+        poolFree(rec);
         var i = pending.indexOf(rec);
         if (i >= 0) pending.splice(i, 1);
         if (rec.timer) global.clearTimeout(rec.timer);
@@ -2477,20 +2523,29 @@ iface('XMLHttpRequest', XMLHttpRequest, 0);
         }
         var sig = SIG.get(req);
         if (sig && sig.aborted) throw sig.reason !== undefined ? sig.reason : new global.DOMException('The operation was aborted.', 'AbortError');
-        /* (its size against the document's deferred-fetching quota: URL, headers, body) */
+        /* (its total request length against the deferred-fetch quota: URL, referrer, headers, body) */
         var size = u.href.length + (r.body ? r.body.length || 0 : 0);
+        var rf = req.referrer;
+        if (rf && rf !== 'about:client') size += rf.length;
         r.headerList.forEach(function (h) { size += h[0].length + h[1].length; });
-        if (used + size > QUOTA) throw new global.DOMException("Failed to execute 'fetchLater' on 'Window': The deferred-fetching quota is exceeded.", 'QuotaExceededError');
-        used += size;
+        var pool = poolOf(), org = u.origin, usedAll = 0, usedOrg = 0;
+        pool.recs.forEach(function (x) { usedAll += x.size; if (x.origin === org) usedOrg += x.size; });
+        var avail = Math.max(0, Math.min(pool.total - usedAll, pool.perOrigin - usedOrg));
+        if (size > avail) {
+            var QE = global.QuotaExceededError;
+            throw typeof QE === 'function' ? new QE("Failed to execute 'fetchLater' on 'Window': The deferred-fetching quota is exceeded.", { quota: avail, requested: size })
+                : new global.DOMException("Failed to execute 'fetchLater' on 'Window': The deferred-fetching quota is exceeded.", 'QuotaExceededError');
+        }
         var res = Object.create(FetchLaterResult.prototype), d = { activated: false };
         FLR.set(res, d);
-        var rec = { req: new global.Request(req, { keepalive: true }), d: d, size: size, done: false, timer: 0 };
+        var rec = { req: new global.Request(req, { keepalive: true }), d: d, size: size, origin: org, pool: pool, done: false, timer: 0 };
+        pool.recs.push(rec);
         pending.push(rec);
         if (after !== null) rec.timer = global.setTimeout(function () { send(rec); }, after);
         if (sig) sig.addEventListener('abort', function () {
             if (rec.done) return;
             rec.done = true;
-            used -= rec.size;
+            poolFree(rec);
             var i = pending.indexOf(rec);
             if (i >= 0) pending.splice(i, 1);
             if (rec.timer) global.clearTimeout(rec.timer);

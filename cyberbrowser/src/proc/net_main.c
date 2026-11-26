@@ -895,8 +895,10 @@ ssize_t tls_client_write(TlsClient *client, const unsigned char *buf, size_t len
 void tls_client_close(TlsClient *client);
 void tls_client_set_timeouts(TlsClient *client, unsigned recv_ms, unsigned send_ms);
 bool tls_client_readable(TlsClient *client, unsigned ms);
+void tls_next_alpn(const char **list);
+const char *tls_client_alpn(TlsClient *client);
 
-typedef struct WsOut { uint8_t *frame; size_t len; struct WsOut *next; } WsOut;
+typedef struct WsOut { uint8_t *frame; size_t len, payload; struct WsOut *next; } WsOut;   /* (payload: a message's bytes, 0 for a control frame) */
 typedef struct Ws {
     Client *c;
     uint32_t id;
@@ -981,10 +983,10 @@ static uint8_t *ws_frame(int op, const uint8_t *data, size_t n, size_t *outlen) 
     *outlen = h + n;
     return f;
 }
-static void ws_queue(Ws *w, uint8_t *f, size_t n) {
+static void ws_queue(Ws *w, uint8_t *f, size_t n, size_t payload) {
     WsOut *o = (WsOut *)malloc(sizeof *o);
     if (!o) { free(f); return; }
-    o->frame = f; o->len = n; o->next = NULL;
+    o->frame = f; o->len = n; o->payload = payload; o->next = NULL;
     EnterCriticalSection(&w->lock);
     *w->outq_end = o;
     w->outq_end = &o->next;
@@ -997,6 +999,19 @@ static bool ws_write_all(TlsClient *tc, const uint8_t *p, size_t n) {
         p += k; n -= (size_t)k;
     }
     return true;
+}
+#include "ws_h2.inc"
+/* (a cookie an HTTP/2 handshake's answer sets) */
+typedef struct WsCk { Client *c; const char *hurl; } WsCk;
+static void ws_h2_cookie(void *ud, const char *v) {
+    WsCk *k = (WsCk *)ud;
+    http_cookie_jar_use(k->c->jar);
+    http_cookie_set_for_document(k->hurl, v);
+    http_cookie_jar_use(NULL);
+}
+/* (bytes for the server: on the HTTP/2 stream, or the connection) */
+static bool ws_out(TlsClient *tc, H2 *hh, const uint8_t *p, size_t n) {
+    return hh ? h2_ws_write(hh, p, n, false) : ws_write_all(tc, p, n);
 }
 static bool ws_utf8_ok(const uint8_t *s, size_t n) {
     for (size_t i = 0; i < n; ) {
@@ -1050,7 +1065,11 @@ static DWORD WINAPI ws_thread(void *arg) {
     char *hash = strchr(path, '#');
     if (hash) *hash = 0;
     tls_set_space_limit((int)c->space);
+    /* (wss: HTTP/2 offered, RFC 8441, a WebSocket on a stream when the server chooses it) */
+    static const char *alpn_h2[] = { "h2", "http/1.1", NULL };
+    if (tls) tls_next_alpn(alpn_h2);
     bool ok = tls ? tls_client_connect(&tc, host, port, err, sizeof err) : tcp_client_connect(&tc, host, port, err, sizeof err);
+    if (!tls) tls_next_alpn(NULL);
     tls_set_space_limit(-1);
     if (!ok) { ws_event(c, w->id, NET_WS_ERROR, 1006, 0, err, strlen(err)); ws_drop(w); return 0; }
     tls_client_set_timeouts(&tc, 15000, 15000);
@@ -1069,6 +1088,72 @@ static DWORD WINAPI ws_thread(void *arg) {
         if (ck && ck[0]) snprintf(cookie_line, sizeof cookie_line, "Cookie: %s\r\n", ck);
         http_cookie_jar_use(NULL);
     }
+    size_t cap = 65536, have = 0;
+    uint8_t *buf = NULL;
+    char *head_end = NULL;
+    char proto[256] = "", ext[256] = "", accept[64] = "";
+    H2 h2s;
+    H2 *hh = NULL;
+    memset(&h2s, 0, sizeof h2s);
+    {
+        const char *al = tls ? tls_client_alpn(&tc) : NULL;
+        if (al && !strcmp(al, "h2")) {
+            char hurl[4400], auth[300];
+            snprintf(hurl, sizeof hurl, "https://%s", u + 6);
+            snprintf(auth, sizeof auth, "%s%s%s", host, dflt ? "" : ":", dflt ? "" : port);
+            const char *ckv = cookie_line[0] ? cookie_line + 8 : "";
+            char ckb[4200];
+            snprintf(ckb, sizeof ckb, "%s", ckv);
+            size_t cl = strlen(ckb);
+            while (cl && (ckb[cl - 1] == '\n' || ckb[cl - 1] == '\r')) ckb[--cl] = 0;
+            WsCk ck = { c, hurl };
+            h2s.on_cookie = ws_h2_cookie;
+            h2s.ud = &ck;
+            bool no_ws = false;
+            bool h2ok = h2_ws_open(&h2s, &tc, auth, path, w->origin, w->protos, ckb, &w->stop, err, sizeof err, &no_ws);
+            h2s.on_cookie = NULL;
+            if (h2ok) {
+                bool proto_ok = !h2s.proto[0];
+                if (h2s.proto[0]) {
+                    char list[2048];
+                    snprintf(list, sizeof list, "%s", w->protos);
+                    for (char *tok = strtok(list, ","); tok && !proto_ok; tok = strtok(NULL, ",")) proto_ok = !strcmp(tok, h2s.proto);
+                }
+                if (!proto_ok || h2s.ext[0]) { h2ok = false; snprintf(err, sizeof err, "handshake failed (200)"); }
+            }
+            if (h2ok) {
+                hh = &h2s;
+                snprintf(proto, sizeof proto, "%s", h2s.proto);
+                buf = (uint8_t *)malloc(cap);
+                char ev[520];
+                size_t pl = strlen(proto);
+                memcpy(ev, proto, pl); ev[pl] = 0;
+                ws_event(c, w->id, NET_WS_OPEN, 0, 0, ev, pl + 1);
+                if (!buf) { h2_free(&h2s); tls_client_close(&tc); tls_client_free(tcp_); ws_drop(w); return 0; }
+                goto ws_frames;
+            }
+            h2_free(&h2s);
+            if (!no_ws) {
+                tls_client_close(&tc);
+                ws_event(c, w->id, NET_WS_ERROR, 1006, 0, err, strlen(err));
+                tls_client_free(tcp_);
+                ws_drop(w);
+                return 0;
+            }
+            /* (no WebSockets on its HTTP/2: HTTP/1.1 on a connection of its own) */
+            tls_client_close(&tc);
+            tls_client_free(tcp_);
+            tcp_ = tls_client_new();
+            if (!tcp_) { ws_drop(w); return 0; }
+            static const char *alpn_h1[] = { "http/1.1", NULL };
+            tls_next_alpn(alpn_h1);
+            tls_set_space_limit((int)c->space);
+            ok = tls_client_connect(&tc, host, port, err, sizeof err);
+            tls_set_space_limit(-1);
+            if (!ok) { ws_event(c, w->id, NET_WS_ERROR, 1006, 0, err, strlen(err)); tls_client_free(tcp_); ws_drop(w); return 0; }
+            tls_client_set_timeouts(&tc, 15000, 15000);
+        }
+    }
     size_t reqcap = strlen(path) + strlen(host) + strlen(w->protos) + strlen(w->origin) + strlen(cookie_line) + 512;
     char *req = (char *)malloc(reqcap);
     if (!req) { tls_client_close(&tc); ws_drop(w); return 0; }
@@ -1078,9 +1163,7 @@ static DWORD WINAPI ws_thread(void *arg) {
              w->protos[0] ? "\r\n" : "", cookie_line);
     ok = ws_write_all(&tc, (const uint8_t *)req, strlen(req));
     free(req);
-    size_t cap = 65536, have = 0;
-    uint8_t *buf = (uint8_t *)malloc(cap);
-    char *head_end = NULL;
+    buf = (uint8_t *)malloc(cap);
     ULONGLONG t0 = GetTickCount64();
     while (ok && buf && !w->stop && !head_end && GetTickCount64() - t0 < 15000) {
         if (!tls_client_readable(&tc, 50)) continue;
@@ -1091,7 +1174,6 @@ static DWORD WINAPI ws_thread(void *arg) {
         head_end = strstr((char *)buf, "\r\n\r\n");
         if (have + 1 >= cap) ok = false;
     }
-    char proto[256] = "", ext[256] = "", accept[64] = "";
     if (ok && head_end) {
         *head_end = 0;
         int status = 0;
@@ -1153,6 +1235,7 @@ static DWORD WINAPI ws_thread(void *arg) {
     size_t extra = have - (size_t)((uint8_t *)head_end + 4 - buf);
     memmove(buf, head_end + 4, extra);
     have = extra;
+ws_frames:;
     uint8_t *msg = NULL;
     size_t mlen = 0, mcap = 0;
     int mop = 0;
@@ -1169,7 +1252,9 @@ static DWORD WINAPI ws_thread(void *arg) {
         LeaveCriticalSection(&w->lock);
         for (WsOut *o = q, *n; o; o = n) {
             n = o->next;
-            if (!failed && !ws_write_all(&tc, o->frame, o->len)) failed = true;
+            if (!failed && !ws_out(&tc, hh, o->frame, o->len)) failed = true;
+            /* (a message written: the tab's bufferedAmount less it) */
+            else if (!failed && o->payload) ws_event(w->c, w->id, NET_WS_SENT, o->payload > 0x7fffffff ? 0x7fffffff : (int32_t)o->payload, 0, NULL, 0);
             if ((o->frame[0] & 15) == 8 && !close_at) close_at = GetTickCount64();
             free(o->frame); free(o);
         }
@@ -1198,7 +1283,7 @@ static DWORD WINAPI ws_thread(void *arg) {
             if (masked || (b0 & 0x70) || (op > 2 && op < 8) || op > 10 || (op >= 8 && (!fin || len > 125))) { failed = true; close_code = 1002; break; }
             if (op == 9) {
                 size_t fl; uint8_t *f = ws_frame(10, p, (size_t)len, &fl);
-                if (f) { ws_write_all(&tc, f, fl); free(f); }
+                if (f) { ws_out(&tc, hh, f, fl); free(f); }
             } else if (op == 8) {
                 got_close = true;
                 int code = 1005;
@@ -1215,7 +1300,7 @@ static DWORD WINAPI ws_thread(void *arg) {
                 if (!w->close_sent) {
                     uint8_t cb[2] = { (uint8_t)(code >> 8), (uint8_t)code };
                     size_t fl; uint8_t *f = ws_frame(8, cb, code == 1005 ? 0 : 2, &fl);
-                    if (f) { ws_write_all(&tc, f, fl); free(f); }
+                    if (f) { ws_out(&tc, hh, f, fl); free(f); }
                 }
                 clean = true;
             } else if (op == 10) {
@@ -1241,8 +1326,14 @@ static DWORD WINAPI ws_thread(void *arg) {
         }
         if (failed || got_close) break;
         if (progressed) continue;
-        if (!tls_client_readable(&tc, 10)) continue;
         if (have + 65536 > cap) { uint8_t *nb = (uint8_t *)realloc(buf, have + 65537); if (!nb) break; buf = nb; cap = have + 65537; }
+        if (hh) {
+            ssize_t k2 = h2_ws_read(hh, buf + have, cap - have - 1, 10);
+            if (k2 < 0) break;
+            have += (size_t)k2;
+            continue;
+        }
+        if (!tls_client_readable(&tc, 10)) continue;
         ssize_t k = tls_client_read(&tc, buf + have, cap - have - 1);
         if (k < 0) break;
         have += (size_t)k;
@@ -1251,13 +1342,15 @@ static DWORD WINAPI ws_thread(void *arg) {
         /* (the connection fails: a close frame for the server when it can take one, then the close as abnormal) */
         uint8_t cb[2] = { (uint8_t)(close_code >> 8), (uint8_t)close_code };
         size_t fl; uint8_t *f = ws_frame(8, cb, 2, &fl);
-        if (f) { ws_write_all(&tc, f, fl); free(f); }
+        if (f) { ws_out(&tc, hh, f, fl); free(f); }
         clean = false;
         close_code = 1006;
         close_reason[0] = 0;
     }
     free(buf);
     free(msg);
+    /* (the stream ended from our side too) */
+    if (hh) { h2_ws_write(hh, NULL, 0, true); h2_free(hh); }
     tls_client_close(&tc);
     if (!w->stop) ws_event(c, w->id, NET_WS_CLOSE, clean ? close_code : 1006, clean ? 1 : 0, close_reason, clean ? strlen(close_reason) : 0);
     tls_client_free(tcp_);
@@ -1305,7 +1398,7 @@ static void ws_send(Client *c, const uint8_t *m, uint32_t len) {
     if (!w) return;
     size_t fl;
     uint8_t *f = ws_frame(op == 2 ? 2 : 1, m + 8, len - 8, &fl);
-    if (f) ws_queue(w, f, fl);
+    if (f) ws_queue(w, f, fl, len - 8);
 }
 static void ws_close(Client *c, const uint8_t *m, uint32_t len) {
     if (len < 8) return;
@@ -1323,7 +1416,7 @@ static void ws_close(Client *c, const uint8_t *m, uint32_t len) {
     if (already) return;
     size_t fl;
     uint8_t *f = ws_frame(8, body, n, &fl);
-    if (f) ws_queue(w, f, fl);
+    if (f) ws_queue(w, f, fl, 0);
 }
 /* (the tab is gone: its sockets' threads end) */
 static void ws_client_gone(Client *c) {

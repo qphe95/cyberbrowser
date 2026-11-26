@@ -139,6 +139,9 @@ static const CssTypeDef g_types[] = {
                      "path( [ <fill-rule> , ]? <string> ) | "
                      "xywh( <length-percentage>{2} <length-percentage [0,inf]>{2} [ round <'border-radius'> ]? ) | "
                      "rect( [ <length-percentage> | auto ]{4} [ round <'border-radius'> ]? )" },
+    /* (SVG 2's text shapes: circle(), ellipse() and polygon() only) */
+    { "svg-text-shape", "circle( <shape-radius>? [ at <position> ]? ) | ellipse( [ <shape-radius> <shape-radius> ]? [ at <position> ]? ) | "
+                        "polygon( [ <fill-rule>? , ]? [ <length-percentage> <length-percentage> ]# )" },
     { "shape-radius", "<length-percentage [0,inf]> | closest-side | farthest-side | closest-corner | farthest-corner" },
     { "param-fn", "param( <dashed-ident> , <any-value>* )" },
     { "text-spacing-value", "none | auto | [ normal | space-all | space-first | trim-start | trim-both | trim-all ] || [ normal | no-autospace | ideograph-alpha || ideograph-numeric || punctuation || insert || replace ]" },
@@ -880,7 +883,9 @@ static CssPropDef g_props[] = {
     L("scrollbar-gutter", "auto | stable && both-edges?", "auto", 0),
     L("scrollbar-width", "auto | thin | none", "auto", 0),
     L("shape-image-threshold", "<alpha-value>", "0", 0),
+    L("shape-inside", "auto | [ <svg-text-shape> | <url> ]+", "auto", 0),
     L("shape-margin", "<length-percentage [0,inf]>", "0px", 0),
+    L("shape-subtract", "auto | [ <svg-text-shape> | <url> ]+", "auto", 0),
     L("shape-outside", "none | [ <basic-shape> || <shape-box> ] | <image>", "none", 0),
     L("shape-rendering", "auto | optimizespeed | crispedges | geometricprecision", "auto", 1),
     L("ruby-merge", "separate | merge | auto", "separate", 1),

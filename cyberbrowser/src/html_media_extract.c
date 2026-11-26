@@ -1368,6 +1368,7 @@ struct HtmlPageStream {
     HtmlPageStream *prev;       /* the page being parsed when this one began */
     HtmlDocStream *doc;
     bool doc_ended;             /* parsing is over (deferred scripts may run) */
+    bool final_parse;           /* the rest of the document is here: its scripts don't stop to run timers before it is parsed */
     bool script_created;        /* opened by document.open(): writes append */
     int run, ok;                /* scripts run, and run without an exception */
     size_t src_cursor;          /* (where the last inline script's text was found in the source: the next is looked for after it) */
@@ -1445,8 +1446,35 @@ static void queue_push(ScriptQueue *q, GCValue script, const char *url, bool pre
     q->tail = e;
 }
 
+/* Declarative shadow roots the parser made with shadowrootadoptedstylesheets: their sheets adopted (platform_api.js
+ * __cyberAdoptDeclared), before script can look at them. */
+static void drain_dsd_sheets(JSContextHandle ctx) {
+    extern bool dom_parse_dsd_sheets_take(NodeId *host, char **spec);
+    NodeId host;
+    char *spec;
+    while (dom_parse_dsd_sheets_take(&host, &spec)) {
+        GCValue fn = JS_GetPropertyStr(ctx, JS_GetGlobalObject(ctx), "__cyberAdoptDeclared");
+        NodeId f = dom_valid(host) ? dom_shadow_root(host) : DOM_NULL;
+        if (f && JS_IsFunction(ctx, fn)) {
+            GCValue el = dom_js(ctx, host);
+            /* (its shadow root's object: made by the getter, which hides a closed one) */
+            GCValue g = JS_GetPropertyStr(ctx, el, "shadowRoot");
+            (void)g;
+            GCValue sr = JS_GetPropertyStr(ctx, el, "__shadowRoot");
+            if (JS_IsObject(sr)) {
+                GCValue args[2] = { sr, JS_NewString(ctx, spec) };
+                GCValue r = JS_Call(ctx, fn, JS_UNDEFINED, 2, args);
+                if (JS_IsException(r)) JS_GetException(ctx);
+            }
+        }
+        free(spec);
+    }
+}
+
+void timer_microtask_checkpoint(JSContextHandle ctx);
 static void run_script(HtmlPageStream *ps, GCValue script, bool nonblocking_external) {
     JSContextHandle ctx = ps->ctx;
+    drain_dsd_sheets(ctx);
     if (!ps->normalized) {
         /* As before the whole-page run: polyfills read documentElement.style. */
         const char *guard = "(function(){var de=document.documentElement;"
@@ -1647,6 +1675,9 @@ static HtmlPageStream *page_stream_open(void) {
     return ps;
 }
 
+/* (HTML "throw-on-dynamic-markup-insertion counter": the parser creating custom elements, html_dom.c) */
+int g_tomi_counter;
+extern GCValue throw_dom_exception(JSContextHandle ctx, const char *name, const char *msg);
 static GCValue js_document_write_common(JSContextHandle ctx, int argc, GCValue *argv, bool newline) {
     StrBuf text SB_AUTO = sb_from("", 0);
     for (int i = 0; i < argc; i++) {
@@ -1690,6 +1721,7 @@ static GCValue js_document_proto_close(JSContextHandle ctx, GCValue this_val, in
 static struct HtmlPageStream *g_frame_write;
 static NodeId g_frame_write_doc;
 static GCValue js_document_write(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    if (g_tomi_counter > 0) return throw_dom_exception(ctx, "InvalidStateError", "The document cannot be written while a custom element is being created for the parser.");
     /* (a frame's document another realm is writing: that stream, its own write methods notwithstanding) */
     if (g_frame_write && g_frame_write_doc == dom_node_of(this_val)) return js_document_proto_w(ctx, this_val, argc, argv);
     if (!doc_is_streamed(ctx, this_val)) return js_document_proto_w(ctx, this_val, argc, argv);
@@ -1697,12 +1729,14 @@ static GCValue js_document_write(JSContextHandle ctx, GCValue this_val, int argc
 }
 
 static GCValue js_document_writeln(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    if (g_tomi_counter > 0) return throw_dom_exception(ctx, "InvalidStateError", "The document cannot be written while a custom element is being created for the parser.");
     if (g_frame_write && g_frame_write_doc == dom_node_of(this_val)) return js_document_proto_wl(ctx, this_val, argc, argv);
     if (!doc_is_streamed(ctx, this_val)) return js_document_proto_wl(ctx, this_val, argc, argv);
     return js_document_write_common(ctx, argc, argv, true);
 }
 
 static GCValue js_document_open(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    if (g_tomi_counter > 0 && argc < 3) return throw_dom_exception(ctx, "InvalidStateError", "The document cannot be written while a custom element is being created for the parser.");
     if (!doc_is_streamed(ctx, this_val)) return js_document_proto_open(ctx, this_val, argc, argv);
     /* (While the page is parsed, or already opened, it is a no-op.) */
     if (!g_page && !g_opened) g_opened = page_stream_open();
@@ -1733,10 +1767,12 @@ static void frame_write_feed(const char *s, size_t n, bool all) {
         g_fw_hold = (char *)malloc(tn - cut + 1);
         if (g_fw_hold) { memcpy(g_fw_hold, t + cut, tn - cut); g_fw_hold_n = tn - cut; }
     }
-    if (cut && g_frame_write) html_page_stream_feed(g_frame_write, t, cut);
+    /* (what is written ends at a tag boundary, the rest held back above: parsed now, not when more arrives) */
+    if (cut && g_frame_write) { dom_stream_set_eager(html_doc_stream_parser(g_frame_write->doc), true); html_page_stream_feed(g_frame_write, t, cut); }
     free(t);
 }
-static GCValue js_document_close(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) { if (g_frame_write && g_frame_write_doc == dom_node_of(this_val)) return js_document_proto_close(ctx, this_val, argc, argv);
+static GCValue js_document_close(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    if (g_tomi_counter > 0) return throw_dom_exception(ctx, "InvalidStateError", "The document cannot be written while a custom element is being created for the parser."); if (g_frame_write && g_frame_write_doc == dom_node_of(this_val)) return js_document_proto_close(ctx, this_val, argc, argv);
     if (!doc_is_streamed(ctx, this_val)) return js_document_proto_close(ctx, this_val, argc, argv);
     if (g_opened && g_opened == g_page) {
         HtmlPageStream *ps = g_opened;
@@ -1772,6 +1808,7 @@ static void doc_write_end(void) {
 }
 
 static GCValue js_document_proto_write(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv, int newline) {
+    if (g_tomi_counter > 0) return throw_dom_exception(ctx, "InvalidStateError", "The document cannot be written while a custom element is being created for the parser.");
     NodeId d = dom_node_of(this_val);
     if (!d || dom_kind(d) != DOM_K_DOCUMENT) return JS_ThrowTypeError(ctx, "Illegal invocation");
     if (dom_flags(d) & DOMF_XML_DOCUMENT)
@@ -1824,6 +1861,7 @@ static GCValue js_document_proto_w(JSContextHandle ctx, GCValue this_val, int ar
 static GCValue js_document_proto_wl(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) { return js_document_proto_write(ctx, this_val, argc, argv, 1); }
 
 static GCValue js_document_proto_open(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    if (g_tomi_counter > 0 && argc < 3) return throw_dom_exception(ctx, "InvalidStateError", "The document cannot be written while a custom element is being created for the parser.");
     (void)argc; (void)argv;
     NodeId d = dom_node_of(this_val);
     if (!d || dom_kind(d) != DOM_K_DOCUMENT) return this_val;
@@ -1843,6 +1881,7 @@ static GCValue js_document_proto_open(JSContextHandle ctx, GCValue this_val, int
 }
 
 static GCValue js_document_proto_close(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    if (g_tomi_counter > 0) return throw_dom_exception(ctx, "InvalidStateError", "The document cannot be written while a custom element is being created for the parser.");
     (void)argc; (void)argv;
     if (g_frame_write && g_frame_write_doc == dom_node_of(this_val)) {
         if (g_fw_hold_n) frame_write_feed("", 0, true);
@@ -2082,6 +2121,7 @@ bool html_page_stream_finish(HtmlPageStream *ps, JsExecResult *out_result) {
     }
     html_doc_stream_end(ps->doc);
     ps->doc_ended = true;
+    drain_dsd_sheets(ctx);
     /* Parsing is over: "interactive", then the deferred scripts in order and
      * the async ones still downloading, before DOMContentLoaded. */
     GCValue doc = JS_GetPropertyStr(ctx, JS_GetGlobalObject(ctx), "document");

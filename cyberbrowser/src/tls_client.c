@@ -661,6 +661,13 @@ static double net_now_ms(void) {
     return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
 }
 
+/* ALPN: the next tls_client_connect of this thread offers list (NULL-terminated, kept alive by the caller);
+ * tls_client_alpn: what the server chose, NULL for none. */
+static __thread const char **t_next_alpn;
+void tls_next_alpn(const char **list) { t_next_alpn = list; }
+const char *tls_client_alpn(TlsClient *client) {
+    return client && !client->plain ? mbedtls_ssl_get_alpn_protocol(&client->ssl) : NULL;
+}
 bool tls_client_connect(TlsClient *client, const char *host, const char *port,
                         char *err, size_t errLen) {
     double t_start = 0, t_dns = 0, t_tcp = 0;
@@ -788,6 +795,11 @@ bool tls_client_connect(TlsClient *client, const char *host, const char *port,
     }
     mbedtls_ssl_conf_ca_chain(&client->conf, &g_ca, NULL);
     (void)psa_generate_random;
+    /* (the protocols tls_next_alpn asked this thread's next connection to offer) */
+    if (t_next_alpn) {
+        mbedtls_ssl_conf_alpn_protocols(&client->conf, t_next_alpn);
+        t_next_alpn = NULL;
+    }
     ret = mbedtls_ssl_setup(&client->ssl, &client->conf);
     if (ret != 0) {
         set_err(err, errLen, "TLS setup failed", ret);

@@ -144,7 +144,7 @@ function __cyberIdlInstall(global, impl, only) {
         S.set(o, slots || {});
         return o;
     },
-             slots: function (o) { return S.get(o); }, has: function (o) { return S.has(o); } };
+             slots: function (o) { return S.get(o); }, has: function (o) { return S.has(o); }, adopt: function (o, slots) { S.set(o, slots || {}); } };
 }
 
 /*
@@ -199,14 +199,63 @@ function newTrack(kind, opts) {
         : { sampleRate: 48000, sampleSize: 16, echoCancellation: true, autoGainControl: true, noiseSuppression: true, latency: 0.01, channelCount: 1, deviceId: DEVICES.audio.id, groupId: DEVICES.audio.group };
     if (s.remote) { s.settings = {}; s.label = 'remote ' + kind; }
     s.self = t;
+    s.acc = 0; s.since = frameTick; s.captureFps = s.settings.frameRate || 30;
     return t;
+}
+/* (track.stats, mediacapture-extensions: the fake source's frames counted on a clock that moves once per run of
+ * script that looks at them (a microtask checkpoint after) -- none move within one; a track counts while enabled and
+ * live, a clone from zero; frames its frame rate leaves out of the source's: discarded) */
+var frameTick = 0, tickSeen = false;
+function tickNow() {
+    if (!tickSeen) {
+        tickSeen = true;
+        frameTick++;
+        Promise.resolve().then(function () { tickSeen = false; });
+    }
+    return frameTick;
+}
+function trackFrames(s) {
+    var now = tickNow();
+    return s.acc + (s.enabled && s.readyState === 'live' ? now - s.since : 0);
+}
+function trackStats(s) {
+    if (s.remote || s.canvas || s.display === undefined && !s.settings.deviceId) return null;
+    if (s.statsObj) return s.statsObj;
+    var o = Object.create(Object.prototype), video = s.kind === 'video';
+    var def = function (k, f) { Object.defineProperty(o, k, { get: f, enumerable: true, configurable: true }); };
+    if (video) {
+        var parts = function () {
+            var n = trackFrames(s), r = Math.min(1, (s.settings.frameRate || s.captureFps) / s.captureFps), d = Math.floor(n * r);
+            return { deliveredFrames: d, discardedFrames: n - d, totalFrames: n };
+        };
+        def('deliveredFrames', function () { return parts().deliveredFrames; });
+        def('discardedFrames', function () { return parts().discardedFrames; });
+        def('totalFrames', function () { return parts().totalFrames; });
+        Object.defineProperty(o, 'toJSON', { value: function () { return parts(); }, enumerable: true, configurable: true, writable: true });
+    } else {
+        var au = function () {
+            var n = trackFrames(s);
+            return { deliveredFrames: n * 480, deliveredFramesDuration: n * 10, totalFrames: n * 480, totalFramesDuration: n * 10,
+                     latency: 10, averageLatency: 10, minimumLatency: 10, maximumLatency: 10 };
+        };
+        ['deliveredFrames', 'deliveredFramesDuration', 'totalFrames', 'totalFramesDuration', 'latency', 'averageLatency', 'minimumLatency', 'maximumLatency']
+            .forEach(function (k) { def(k, function () { return au()[k]; }); });
+        Object.defineProperty(o, 'resetLatency', { value: function resetLatency() { }, enumerable: true, configurable: true, writable: true });
+        Object.defineProperty(o, 'toJSON', { value: function () { return au(); }, enumerable: true, configurable: true, writable: true });
+    }
+    s.statsObj = o;
+    return o;
 }
 impl.MediaStreamTrack = {
     get_kind: function (self, s) { return s.kind; },
     get_id: function (self, s) { return s.id; },
     get_label: function (self, s) { return s.label; },
     get_enabled: function (self, s) { return s.enabled; },
-    set_enabled: function (self, v, s) { s.enabled = !!v; },
+    set_enabled: function (self, v, s) {
+        var on = !!v;
+        if (on !== s.enabled) { var now = tickNow(); if (s.enabled) s.acc += now - s.since; s.since = now; }
+        s.enabled = on;
+    },
     get_muted: function (self, s) { return s.muted; },
     get_readyState: function (self, s) { return s.readyState; },
     get_contentHint: function (self, s) { return s.contentHint; },
@@ -220,6 +269,8 @@ impl.MediaStreamTrack = {
         var cs = slots(c);
         cs.enabled = s.enabled; cs.readyState = s.readyState; cs.contentHint = s.contentHint;
         cs.settings = JSON.parse(JSON.stringify(s.settings));
+        cs.captureFps = s.captureFps; cs.acc = 0; cs.since = tickNow();
+        if (s.feed) cs.feed = s.feed;
         return c;
     },
     getCapabilities: function (self, a, s) {
@@ -338,7 +389,10 @@ impl.MediaDevices = {
     getSupportedConstraints: function () {
         var o = {};
         ['width', 'height', 'aspectRatio', 'frameRate', 'facingMode', 'resizeMode', 'sampleRate', 'sampleSize', 'echoCancellation', 'autoGainControl',
-         'noiseSuppression', 'latency', 'channelCount', 'deviceId', 'groupId', 'backgroundBlur'].forEach(function (k) { o[k] = true; });
+         'noiseSuppression', 'latency', 'channelCount', 'deviceId', 'groupId', 'backgroundBlur',
+         /* (Image Capture's, webrtc_impl5.js) */
+         'whiteBalanceMode', 'exposureMode', 'focusMode', 'pointsOfInterest', 'exposureCompensation', 'exposureTime', 'colorTemperature', 'iso',
+         'brightness', 'contrast', 'saturation', 'sharpness', 'focusDistance', 'pan', 'tilt', 'zoom', 'torch'].forEach(function (k) { o[k] = true; });
         return o;
     },
     getUserMedia: function (self, a, s) {
@@ -356,6 +410,11 @@ impl.MediaDevices = {
             ['audio', 'video'].forEach(function (k) {
                 if (!want(c[k])) return;
                 var cc = isObj(c[k]) ? c[k] : {};
+                /* (pan, tilt and zoom asked of getUserMedia: true or a value, never a range or an exact one, Image Capture 6.2) */
+                if (k === 'video') ['pan', 'tilt', 'zoom'].forEach(function (p) {
+                    var pv = cc[p];
+                    if (isObj(pv) && (pv.min !== undefined || pv.max !== undefined || pv.exact !== undefined)) throw TE("Failed to execute 'getUserMedia' on 'MediaDevices': '" + p + "' may not be a range or an exact value.");
+                });
                 var bad = overconstrained(k, cc);
                 if (bad) throw new global.OverconstrainedError(bad, 'Cannot satisfy constraints');
                 var t = newTrack(k, { constraints: JSON.parse(JSON.stringify(cc)) });
@@ -569,6 +628,215 @@ function generateCertificate(alg) {
     return Promise.resolve(newCertificate(exp));
 }
 
+/* ---- MediaStream Image Capture (W3C mediacapture-image): a video track's image capture controls (white balance,
+ * exposure, focus, PTZ, torch...) and the photo state ImageCapture reads (idl_apis3_impl.js), over the realm's image
+ * capture service.  There is no camera behind it: the service is the ImageCaptureTest interface's mock, with the
+ * semantics of the Chromium polyfill (resources/chromium/mock-imagecapture.js): its state in the mojom form, enums as
+ * numbers.  Without the mock, a track has none of these controls. ---- */
+var IC = { mock: null, inited: false };
+var IC_MM = ['none', 'manual', 'single-shot', 'continuous'], IC_FL = ['off', 'auto', 'flash'], IC_RE = ['never', 'always', 'controllable'];
+var IC_MODES = { whiteBalanceMode: ['supportedWhiteBalanceModes', 'currentWhiteBalanceMode', 'WhiteBalanceMode'],
+                 exposureMode: ['supportedExposureModes', 'currentExposureMode', 'ExposureMode'],
+                 focusMode: ['supportedFocusModes', 'currentFocusMode', 'FocusMode'] };
+var IC_RANGES = ['exposureCompensation', 'exposureTime', 'colorTemperature', 'iso', 'brightness', 'contrast', 'saturation', 'sharpness',
+                 'focusDistance', 'pan', 'tilt', 'zoom'];
+var IC_PTZ = ['pan', 'tilt', 'zoom'];
+var IC_KEYS = Object.keys(IC_MODES).concat(IC_RANGES, ['pointsOfInterest', 'torch']);
+function icDefaultState() {
+    var r = function (min, max, cur, step) { return { min: min, max: max, current: cur, step: step }; };
+    return {
+        supportedWhiteBalanceModes: [2, 3], currentWhiteBalanceMode: 3,
+        supportedExposureModes: [1, 2, 3], currentExposureMode: 1,
+        supportedFocusModes: [1, 2], currentFocusMode: 1,
+        pointsOfInterest: [{ x: 0.4, y: 0.6 }],
+        exposureCompensation: r(-200, 200, 33, 33), exposureTime: r(100, 100000, 1000, 100), colorTemperature: r(2500, 6500, 6000, 1000),
+        iso: r(100, 12000, 400, 1), brightness: r(1, 10, 5, 1), contrast: r(2, 9, 5, 1), saturation: r(3, 8, 6, 1), sharpness: r(4, 7, 7, 1),
+        focusDistance: r(1, 10, 3, 1), pan: r(0, 10, 5, 2), tilt: r(0, 10, 5, 2), zoom: r(0, 10, 5, 5),
+        supportsTorch: true, torch: false, redEyeReduction: 2,
+        height: r(240, 2448, 240, 2), width: r(320, 3264, 320, 3), fillLightMode: [1, 2],
+        supportedBackgroundBlurModes: [0, 1], backgroundBlurMode: 0,
+        supportedFaceFramingModes: [], supportedEyeGazeCorrectionModes: [], supportedBackgroundSegmentationMaskStates: []
+    };
+}
+function IcMock() { this.state_ = { state: icDefaultState() }; this.settings_ = null; }
+IcMock.prototype = {
+    state: function () { return this.state_.state; },
+    options: function () { return this.settings_; },
+    reset: function () { },
+    turnOffBackgroundBlurMode: function () { this.state_.state.backgroundBlurMode = 0; },
+    turnOnBackgroundBlurMode: function () { this.state_.state.backgroundBlurMode = 1; },
+    turnOffSupportedBackgroundBlurModes: function () { this.state_.state.supportedBackgroundBlurModes = [0]; },
+    turnOnSupportedBackgroundBlurModes: function () { this.state_.state.supportedBackgroundBlurModes = [1]; },
+    /* (the polyfill's setPhotoOptions: the settings kept, the state's current values set from them) */
+    setPhotoOptions: function (st) {
+        var s = this.state_.state;
+        this.settings_ = st;
+        if (st.hasIso) s.iso.current = st.iso;
+        if (st.hasHeight) s.height.current = st.height;
+        if (st.hasWidth) s.width.current = st.width;
+        if (st.hasPan) s.pan.current = st.pan;
+        if (st.hasTilt) s.tilt.current = st.tilt;
+        if (st.hasZoom) s.zoom.current = st.zoom;
+        if (st.hasFocusMode) s.currentFocusMode = st.focusMode;
+        if (st.hasFocusDistance) s.focusDistance.current = st.focusDistance;
+        if (st.pointsOfInterest.length > 0) s.pointsOfInterest = st.pointsOfInterest;
+        if (st.hasExposureMode) s.currentExposureMode = st.exposureMode;
+        if (st.hasExposureCompensation) s.exposureCompensation.current = st.exposureCompensation;
+        if (st.hasExposureTime) s.exposureTime.current = st.exposureTime;
+        if (st.hasWhiteBalanceMode) s.currentWhiteBalanceMode = st.whiteBalanceMode;
+        if (st.hasFillLightMode) s.fillLightMode = [st.fillLightMode];
+        if (st.hasRedEyeReduction) s.redEyeReduction = st.redEyeReduction;
+        if (st.hasColorTemperature) s.colorTemperature.current = st.colorTemperature;
+        if (st.hasBrightness) s.brightness.current = st.brightness;
+        if (st.hasContrast) s.contrast.current = st.contrast;
+        if (st.hasSaturation) s.saturation.current = st.saturation;
+        if (st.hasSharpness) s.sharpness.current = st.sharpness;
+        if (st.hasTorch) s.torch = st.torch;
+        return true;
+    },
+    takePhoto: function () { return { mimeType: 'image/cat', data: new Array(2) }; }
+};
+/* (the options a set of constraints or photo settings makes, the mojom form: hasX and X) */
+function icNewOptions() {
+    var o = { pointsOfInterest: [] };
+    IC_RANGES.concat(['WhiteBalanceMode', 'ExposureMode', 'FocusMode', 'Torch', 'Height', 'Width', 'RedEyeReduction', 'FillLightMode', 'BackgroundBlurMode']).forEach(function (k) {
+        o['has' + k.charAt(0).toUpperCase() + k.slice(1)] = false;
+    });
+    return o;
+}
+function icPtzAllowed() {
+    var g = global.__cyberPermissionGet;
+    return typeof g === 'function' && g('camera-ptz') === 'granted';
+}
+function icOn(s) { return !!IC.mock && s.kind === 'video' && !s.remote && s.readyState !== 'ended'; }
+function icCaps(st) {
+    var c = {};
+    Object.keys(IC_MODES).forEach(function (k) { c[k] = st[IC_MODES[k][0]].map(function (i) { return IC_MM[i]; }); });
+    IC_RANGES.forEach(function (k) {
+        if (IC_PTZ.indexOf(k) >= 0 && !icPtzAllowed()) return;
+        var r = st[k];
+        if (r && r.max !== undefined) c[k] = { min: r.min, max: r.max, step: r.step };
+    });
+    c.torch = !!st.supportsTorch;
+    return c;
+}
+function icSettings(st) {
+    var o = {};
+    Object.keys(IC_MODES).forEach(function (k) { o[k] = IC_MM[st[IC_MODES[k][1]]]; });
+    o.pointsOfInterest = (st.pointsOfInterest || []).map(function (p) { return { x: p.x, y: p.y }; });
+    IC_RANGES.forEach(function (k) {
+        if (IC_PTZ.indexOf(k) >= 0 && !icPtzAllowed()) return;
+        var r = st[k];
+        if (r && r.current !== undefined) o[k] = r.current;
+    });
+    o.torch = !!st.torch;
+    return o;
+}
+/* (one constraint's value: may the device take it?  a mode one of its modes, a number in its range, torch only with a
+ * torch, PTZ only with the permission) */
+function icFits(st, k, v) {
+    if (IC_MODES[k]) return st[IC_MODES[k][0]].indexOf(IC_MM.indexOf(String(v))) >= 0;
+    if (k === 'torch') return !v || !!st.supportsTorch;
+    if (k === 'pointsOfInterest') return Array.isArray(v);
+    if (IC_PTZ.indexOf(k) >= 0 && !icPtzAllowed()) return false;
+    var r = st[k], n = Number(v);
+    return !!r && r.max !== undefined && isFinite(n) && n >= r.min && n <= r.max;
+}
+function icValueOf(v) {
+    if (isObj(v) && !Array.isArray(v)) return v.exact !== undefined ? v.exact : v.ideal !== undefined ? v.ideal : undefined;
+    return v;
+}
+/* (constraints taken by the device: their options, or the name of a required one it can't meet) */
+function icOptions(st, c) {
+    var opts = icNewOptions(), bad = null;
+    var take = function (set, required) {
+        IC_KEYS.forEach(function (k) {
+            if (bad || !(k in set)) return;
+            var raw = set[k];
+            if (required && isObj(raw) && !Array.isArray(raw)) {
+                var lo = raw.min !== undefined ? Number(raw.min) : null, hi = raw.max !== undefined ? Number(raw.max) : null;
+                if (raw.exact !== undefined && !icFits(st, k, raw.exact)) { bad = k; return; }
+                if (lo !== null && st[k] && st[k].max !== undefined && lo > st[k].max) { bad = k; return; }
+                if (hi !== null && st[k] && st[k].min !== undefined && hi < st[k].min) { bad = k; return; }
+            }
+            var v = icValueOf(raw);
+            if (v === undefined || !icFits(st, k, v)) return;
+            if (k === 'pointsOfInterest') { opts.pointsOfInterest = v.map(function (p) { return { x: Number(p.x), y: Number(p.y) }; }); return; }
+            var hk = 'has' + (IC_MODES[k] ? IC_MODES[k][2] : k.charAt(0).toUpperCase() + k.slice(1));
+            opts[hk] = true;
+            opts[IC_MODES[k] ? k : k] = IC_MODES[k] ? IC_MM.indexOf(String(v)) : k === 'torch' ? !!v : Number(v);
+        });
+    };
+    take(c, true);
+    if (Array.isArray(c.advanced)) c.advanced.forEach(function (a) { if (isObj(a)) take(a, false); });
+    return { opts: opts, bad: bad };
+}
+function icStrip(c) {
+    var o = {};
+    Object.keys(c).forEach(function (k) {
+        if (IC_KEYS.indexOf(k) >= 0) return;
+        if (k === 'advanced' && Array.isArray(c.advanced)) {
+            o.advanced = c.advanced.map(function (a) { var b = {}; if (isObj(a)) Object.keys(a).forEach(function (x) { if (IC_KEYS.indexOf(x) < 0) b[x] = a[x]; }); return b; });
+            return;
+        }
+        o[k] = c[k];
+    });
+    return o;
+}
+(function () {
+    var T = impl.MediaStreamTrack;
+    var caps0 = T.getCapabilities, set0 = T.getSettings, apply0 = T.applyConstraints;
+    T.getCapabilities = function (self, a, s) {
+        var c = caps0(self, a, s);
+        if (icOn(s)) { var x = icCaps(IC.mock.state()); Object.keys(x).forEach(function (k) { c[k] = x[k]; }); }
+        return c;
+    };
+    T.getSettings = function (self, a, s) {
+        var c = set0(self, a, s);
+        if (icOn(s)) { var x = icSettings(IC.mock.state()); Object.keys(x).forEach(function (k) { c[k] = x[k]; }); }
+        return c;
+    };
+    T.applyConstraints = function (self, a, s) {
+        var c = a[0] === undefined ? {} : a[0];
+        if (!icOn(s) || !isObj(c)) return apply0(self, a, s);
+        var st = IC.mock.state(), r = icOptions(st, c);
+        if (r.bad) return Promise.reject(new global.OverconstrainedError(r.bad, 'Cannot satisfy constraints'));
+        var p = apply0(self, [icStrip(c)], s);
+        s.constraints = JSON.parse(JSON.stringify(c));
+        IC.mock.setPhotoOptions(r.opts);
+        return p;
+    };
+})();
+/* (what idl_apis3_impl.js's ImageCapture asks: the service's state for a track, its photo options set, a photo) */
+Object.defineProperty(global, '__cyberImageCapture', { configurable: true, value: {
+    state: function () { return IC.mock ? IC.mock.state() : null; },
+    setOptions: function (o) { if (IC.mock) IC.mock.setPhotoOptions(o); },
+    photo: function () { return IC.mock ? IC.mock.takePhoto() : null; },
+    newOptions: icNewOptions, MM: IC_MM, FL: IC_FL, RE: IC_RE
+} });
+/* (the test interface, ImageCaptureTest, the polyfill's ImageCaptureTestChromium) */
+(function () {
+    if (typeof global.importScripts === 'function') return;
+    var ImageCaptureTest = function ImageCaptureTest() {
+        if (!new.target) throw new TypeError("Class constructor ImageCaptureTest cannot be invoked without 'new'");
+        Object.freeze(this);
+    };
+    ImageCaptureTest.prototype.initialize = function () {
+        if (IC.inited) throw new Error('Call reset() before initialize().');
+        IC.mock = new IcMock();
+        IC.inited = true;
+    };
+    ImageCaptureTest.prototype.reset = function () {
+        if (!IC.inited) return Promise.reject(new Error('Call initialize() before reset().'));
+        IC.mock.reset();
+        IC.mock = null;
+        IC.inited = false;
+        return new Promise(function (res) { global.setTimeout(res, 0); });
+    };
+    ImageCaptureTest.prototype.mockImageCapture = function () { return IC.mock; };
+    Object.defineProperty(global, 'ImageCaptureTest', { value: ImageCaptureTest, writable: true, configurable: true, enumerable: false });
+})();
+
 /* webrtc_impl2.js - RTCPeerConnection and the rest of webrtc_impl.js's WebRTC. */
 
 var AUDIO_CODECS = [
@@ -763,7 +1031,9 @@ function newSender(pc, kind, track) {
 }
 function newReceiver(pc, kind) {
     var track = newTrack(kind, { remote: true, muted: true });
-    return R.create('RTCRtpReceiver', { pc: pc, kind: kind, track: track, transport: null, jitterBufferTarget: null });
+    var r = R.create('RTCRtpReceiver', { pc: pc, kind: kind, track: track, transport: null, jitterBufferTarget: null });
+    slots(track).recv = slots(r);
+    return r;
 }
 function newTransceiver(pc, kind, track, init) {
     var tr = R.create('RTCRtpTransceiver', { pc: pc, kind: kind, mid: null, direction: init && init.direction ? init.direction : 'sendrecv', currentDirection: null, stopped: false, stopping: false });
@@ -842,6 +1112,15 @@ function encodingCheck(list, kind) {
         void i;
     });
 }
+/* (an encoding's codec: one of list, by MIME type (any case), clock rate, channels and fmtp line where it says them) */
+function codecIn(c, list) {
+    if (!c || typeof c !== 'object') return false;
+    var mt = String(c.mimeType || '').toLowerCase();
+    return (list || []).some(function (x) {
+        return String(x.mimeType).toLowerCase() === mt && (c.clockRate === undefined || Number(c.clockRate) === x.clockRate) &&
+               (c.channels === undefined || Number(c.channels) === (x.channels || 1)) && (c.sdpFmtpLine === undefined || String(c.sdpFmtpLine) === (x.sdpFmtpLine || ''));
+    });
+}
 function normEncodings(list, kind) {
     var out = Array.from(list).map(function (e) {
         var o = {};
@@ -851,6 +1130,7 @@ function normEncodings(list, kind) {
         return o;
     });
     encodingCheck(out, kind);
+    out.forEach(function (o) { if (o.codec !== undefined && !codecIn(o.codec, codecCaps(kind))) throw DE('OperationError', 'The codec of an encoding is not supported.'); });
     if (kind === 'video' && out.length > 1) {
         /* (simulcast: each layer half the one after it, by default) */
         var n = out.length;
@@ -869,8 +1149,12 @@ impl.RTCRtpSender = {
         var p = { transactionId: tid, encodings: s.encodings.map(function (e) { var o = {}; Object.keys(e).forEach(function (k) { o[k] = e[k]; }); return o; }),
                   headerExtensions: [], rtcp: { cname: s.pc.cname, reducedSize: true }, codecs: codecs.map(function (c) { return Object.assign({}, c); }) };
         if (s.kind === 'audio') p.encodings.forEach(function (e) { delete e.scaleResolutionDownBy; });
-        s.lastParams = p;
-        task(function () { if (s.lastParams === p) s.lastParams = null; });
+        /* (a codec negotiated away: no longer the encoding's) */
+        if (codecs.length) p.encodings.forEach(function (e) { if (e.codec !== undefined && !codecIn(e.codec, codecs)) delete e.codec; });
+        /* (what setParameters compares with: a copy, the page free to change the one it got) */
+        var kept = JSON.parse(JSON.stringify(p));
+        s.lastParams = kept;
+        task(function () { if (s.lastParams === kept) s.lastParams = null; });
         return p;
     },
     setParameters: function (self, a, s) {
@@ -890,6 +1174,10 @@ impl.RTCRtpSender = {
         if (p.headerExtensions !== undefined && JSON.stringify(p.headerExtensions) !== JSON.stringify(last.headerExtensions)) return Promise.reject(DE('InvalidModificationError', 'headerExtensions changed.'));
         try { encodingCheck(p.encodings.map(function (e) { return Object.assign({}, e); }), s.kind); }
         catch (e) { return Promise.reject(e); }
+        /* (a codec chosen: one negotiated, or before negotiation one of those it may use) */
+        var cl = s.transceiver && s.transceiver.negotiatedCodecs && s.transceiver.negotiatedCodecs.length ? s.transceiver.negotiatedCodecs : codecCaps(s.kind);
+        if (s.transceiver && s.transceiver.codecPrefs && s.transceiver.codecPrefs.length && !(s.transceiver.negotiatedCodecs && s.transceiver.negotiatedCodecs.length)) cl = s.transceiver.codecPrefs;
+        for (var ci = 0; ci < p.encodings.length; ci++) if (p.encodings[ci].codec !== undefined && !codecIn(p.encodings[ci].codec, cl)) return Promise.reject(DE('InvalidModificationError', 'The codec is not one that can be used.'));
         s.encodings = p.encodings.map(function (e) { var o = Object.assign({}, e); if (s.kind === 'video' && o.scaleResolutionDownBy === undefined) o.scaleResolutionDownBy = 1; return o; });
         s.lastParams = null;
         return Promise.resolve(undefined);
@@ -959,8 +1247,9 @@ impl.RTCDTMFSender = {
 /* ================================================================ data channels */
 function byteLen(d) {
     if (typeof d === 'string') return new global.TextEncoder().encode(d).length;
-    if (global.Blob && d instanceof global.Blob) return d.size;
-    if (d instanceof ArrayBuffer) return d.byteLength;
+    var tg = d !== null && typeof d === 'object' ? Object.prototype.toString.call(d) : '';
+    if (tg === '[object Blob]' || tg === '[object File]') return d.size;
+    if (tg === '[object ArrayBuffer]') return d.byteLength;
     if (ArrayBuffer.isView(d)) return d.byteLength;
     return -1;
 }
@@ -980,7 +1269,7 @@ impl.RTCDataChannel = {
     get_binaryType: function (self, s) { return s.binaryType; },
     set_binaryType: function (self, v, s) {
         var t = String(v);
-        if (t !== 'blob' && t !== 'arraybuffer') throw DE('SyntaxError', "The binaryType '" + t + "' is not 'blob' or 'arraybuffer'.");
+        if (t !== 'blob' && t !== 'arraybuffer') return;   /* (an enumerated attribute: a value of none of its keywords ignored) */
         s.binaryType = t;
     },
     set_bufferedAmountLowThreshold: function (self, v, s) { s.bufferedAmountLowThreshold = Number(v) >>> 0; },
@@ -993,25 +1282,37 @@ impl.RTCDataChannel = {
         if (n > max) throw TE('The message is larger than the maximum message size.');
         s.bufferedAmount += n;
         var peerCh = s.remote;
-        var payload;
+        var payload, dtag = Object.prototype.toString.call(d);
+        /* (by brand: a worker it was transferred to sends its own realm's) */
         if (typeof d === 'string') payload = d;
-        else if (global.Blob && d instanceof global.Blob) payload = d;
-        else if (d instanceof ArrayBuffer) payload = d.slice(0);
+        else if (dtag === '[object Blob]' || dtag === '[object File]') payload = d;
+        else if (dtag === '[object ArrayBuffer]') payload = new Uint8Array(d).slice().buffer;
         else payload = new Uint8Array(d.buffer, d.byteOffset, d.byteLength).slice().buffer;
         var before = s.bufferedAmount;
         task(function () {
             var deliver = function (data) {
-                var rs = peerCh ? slots(peerCh) : null;
-                if (rs && rs.readyState === 'open') {
-                    var v = data;
-                    if (typeof v !== 'string' && rs.binaryType === 'blob' && !(global.Blob && v instanceof global.Blob)) v = new global.Blob([v]);
-                    fire(peerCh, 'message', global.MessageEvent, { data: v });
-                }
+                /* (sent: off the sender's buffer before the other end has it) */
                 var old = s.bufferedAmount;
                 s.bufferedAmount = Math.max(0, s.bufferedAmount - n);
                 if (old > s.bufferedAmountLowThreshold && s.bufferedAmount <= s.bufferedAmountLowThreshold) fire(self, 'bufferedamountlow');
+                var rs = peerCh ? slots(peerCh) : null;
+                if (rs && rs.readyState === 'open') {
+                    /* (in the realm the channel was transferred to, if it was: that realm's Blob, ArrayBuffer, event) */
+                    var RG = peerCh[Symbol.for('cyber.dcRealm')] || global;
+                    var v = data;
+                    if (typeof v !== 'string') {
+                        var isBlob = /^\[object (Blob|File)\]$/.test(Object.prototype.toString.call(v));
+                        if (rs.binaryType === 'blob') {
+                            /* (another realm's Blob: its bytes first, that realm's Blob of them then) */
+                            if (isBlob && !(v instanceof RG.Blob)) { v.arrayBuffer().then(function (b) { if (rs.readyState === 'open') fire(peerCh, 'message', RG.MessageEvent || global.MessageEvent, { data: new RG.Blob([b], { type: data.type }) }); }); return; }
+                            if (!isBlob) v = new RG.Blob([v]);
+                        }
+                        else if (!(v instanceof RG.ArrayBuffer)) { var ab = new RG.ArrayBuffer(v.byteLength); new RG.Uint8Array(ab).set(new Uint8Array(v)); v = ab; }
+                    }
+                    fire(peerCh, 'message', RG.MessageEvent || global.MessageEvent, { data: v });
+                }
             };
-            if (global.Blob && payload instanceof global.Blob && peerCh && slots(peerCh).binaryType === 'arraybuffer') payload.arrayBuffer().then(deliver);
+            if (typeof payload !== 'string' && /^\[object (Blob|File)\]$/.test(Object.prototype.toString.call(payload)) && peerCh && slots(peerCh).binaryType === 'arraybuffer') payload.arrayBuffer().then(deliver);
             else deliver(payload);
         });
         void before;
@@ -1032,11 +1333,18 @@ function closeChannel(s, both) {
         });
     });
 }
+/* (a channel transferable only until the task that gave it out ends: webrtc-extensions [[IsTransferable]]) */
+function noTransferSoon(c) { global.queueMicrotask(function () { try { c[Symbol.for('cyber.dcNoTransfer')] = true; } catch (e) { } }); }
+/* (a channel being transferred to a worker: its open event waits until the worker has it, platform_api.js) */
+function fireOpen(c) {
+    if (c[Symbol.for('cyber.dcHold')]) { c[Symbol.for('cyber.dcOpenPending')] = true; return; }
+    fire(c, 'open');
+}
 function openChannel(cs) {
     if (cs.readyState !== 'connecting') return;
     cs.readyState = 'open';
     cs.pc.openedChannels = (cs.pc.openedChannels || 0) + 1;
-    fire(cs.self, 'open');
+    fireOpen(cs.self);
 }
 function allocId(pc, cs) {
     if (cs.id !== null) return;
@@ -1072,7 +1380,8 @@ function sctpUp(pc) {
             rs.readyState = 'open';
             peer.openedChannels = (peer.openedChannels || 0) + 1;
             fire(peer.self, 'datachannel', global.RTCDataChannelEvent, { channel: rc });
-            fire(rc, 'open');
+            noTransferSoon(rc);
+            fireOpen(rc);
         });
     });
 }
@@ -1239,6 +1548,9 @@ function recTypeSupported(t) {
     if (!codecs.length) return false;
     var audioOnly = c.indexOf('audio/') === 0;
     return codecs.every(function (k) {
+        /* (a profile after vp8, vp9 or av1: ignored, the codec alone decides) */
+        var base = k.split('.')[0];
+        if (/^(vp8|vp9|av1)$/i.test(base)) k = base;
         if (!REC_CODECS.test(k)) return false;
         if (audioOnly && !/^(opus|vorbis|pcm|mp4a|aac|flac)/i.test(k)) return false;
         if (c === 'audio/ogg' && !/^(opus|vorbis|flac)$/i.test(k)) return false;
@@ -1264,7 +1576,15 @@ function recChosenType(s) {
 }
 function recBlob(s, first) {
     var head = first ? (/mp4/.test(s.chosen) ? [0, 0, 0, 0x18, 0x66, 0x74, 0x79, 0x70] : [0x1A, 0x45, 0xDF, 0xA3]) : [0x1F, 0x43, 0xB6, 0x75];
-    return new global.Blob([new Uint8Array(head)], { type: s.chosen });
+    /* (as much as the tracks' bitrates give for the time since the last chunk, a container's header first) */
+    var now = Date.now(), since = s.lastData ? now - s.lastData : 0;
+    s.lastData = now;
+    var tr = typeof recTracks === 'function' ? recTracks(s) : [], bps = 0;
+    tr.forEach(function (t) { var ts = slots(t); if (ts && ts.readyState === 'live' && ts.enabled !== false) bps += ts.kind === 'video' ? (s.videoBitsPerSecond || 2500000) : (s.audioBitsPerSecond || 128000); });
+    var n = Math.min(262144, Math.round(since / 1000 * bps / 8));
+    var b = new Uint8Array(head.length + n);
+    b.set(head);
+    return new global.Blob([b], { type: s.chosen });
 }
 function recData(s) {
     var first = !s.sentHeader;
@@ -1339,12 +1659,16 @@ impl.MediaRecorder = {
         s.state = 'recording';
         s.trackSet = tr;
         s.sentHeader = false;
+        s.lastData = Date.now();
         s.chosen = recChosenType(s);
         s.mimeType = s.chosen;
         var slice = a[0] === undefined ? 0 : Math.max(Number(a[0]) >>> 0, 0);
+        /* (a timeslice of 0: as soon as there is data, once; then at stop or requestData) */
+        var zero = a[0] !== undefined && !slice;
         task(function () {
             recFire(s.self, 'start');
             if (slice && s.state !== 'inactive') s.slice = global.setInterval(function () { if (s.state === 'recording') recData(s); }, Math.max(slice, 10));
+            if (zero && s.state !== 'inactive') global.setTimeout(function () { if (s.state === 'recording') recData(s); }, 100);
         });
         recWatch(s);
     },
@@ -1407,6 +1731,7 @@ function setGathering(pc, st) {
 /* ---- negotiation needed (JSEP: what the descriptions don't say yet) ---- */
 function negotiationNeeded(pc) {
     if (pc.closed || pc.signalingState !== 'stable') return false;
+    if (pc.iceRestart) return true;
     var local = pc.currentLocal ? parseSdp(slots(pc.currentLocal).sdp) : null;
     if (pc.channels.length && pc.dataMid === null) return true;
     for (var i = 0; i < pc.transceivers.length; i++) {
@@ -1427,15 +1752,17 @@ function negotiationNeeded(pc) {
     }
     return false;
 }
-function updateNegotiationNeeded(pc) {
-    task(function () { checkNegotiation(pc); });
+/* (force: a description set that leaves the connection stable, WebRTC 4.4.1.6 2.2.10: the event again if the flag was set
+ * before and still is) */
+function updateNegotiationNeeded(pc, force) {
+    task(function () { checkNegotiation(pc, force); });
 }
-function checkNegotiation(pc) {
+function checkNegotiation(pc, force) {
     if (pc.closed || pc.chainLen > 0) return;
     if (pc.signalingState !== 'stable') return;
     var need = negotiationNeeded(pc);
     if (!need) { pc.negNeeded = false; return; }
-    if (pc.negNeeded) return;
+    if (pc.negNeeded && !force) return;
     pc.negNeeded = true;
     task(function () {
         if (pc.closed || !pc.negNeeded || pc.signalingState !== 'stable' || pc.chainLen > 0) return;
@@ -1567,6 +1894,23 @@ function remoteWithCandidates0(pc, d) {
     }
     if (!/\r\n$/.test(out)) out += '\r\n';
     return descObj(ds.type, out);
+}
+/* (rollback: the transceivers' mids and transports as they were before the offer being rolled back was set) */
+function snapOffer(pc) {
+    pc.preOffer = { order: pc.mlineOrder.slice(), dataMid: pc.dataMid, dataMline: pc.dataMline,
+                    tr: pc.transceivers.map(function (t) { var ts = slots(t); return { t: t, mid: ts.mid, pendingMid: ts.pendingMid, st: slots(ts.sender).transport, rt: slots(ts.receiver).transport }; }) };
+}
+function restoreOffer(pc) {
+    var p = pc.preOffer;
+    if (!p) return;
+    pc.preOffer = null;
+    pc.mlineOrder = p.order;
+    pc.dataMid = p.dataMid; pc.dataMline = p.dataMline;
+    pc.transceivers.forEach(function (t) {
+        var ts = slots(t), was = p.tr.filter(function (x) { return x.t === t; })[0];
+        if (was) { ts.mid = was.mid; ts.pendingMid = was.pendingMid; slots(ts.sender).transport = was.st; slots(ts.receiver).transport = was.rt; }
+        else if (!ts.everNegotiated) { ts.mid = null; ts.pendingMid = null; slots(ts.sender).transport = null; slots(ts.receiver).transport = null; }
+    });
 }
 function applyMids(pc) {
     pc.transceivers.forEach(function (t) { var ts = slots(t); if (ts.pendingMid && ts.mid === null) ts.mid = ts.pendingMid; if (pc.mlineOrder.indexOf(t) < 0 && ts.mid !== null) pc.mlineOrder.push(t); });
@@ -1780,7 +2124,8 @@ impl.RTCPeerConnection = {
             if (type === 'rollback') {
                 if (s.signalingState !== 'have-local-offer' && s.signalingState !== 'have-local-pranswer') throw DE('InvalidStateError', 'Nothing to roll back.');
                 s.pendingLocal = null;
-                s.transceivers.forEach(function (t) { var ts = slots(t); if (ts.mid === null || !s.mlineOrder.length || s.mlineOrder.indexOf(t) < 0) ts.pendingMid = ts.mid; });
+                if (s.preOffer) restoreOffer(s);
+                else s.transceivers.forEach(function (t) { var ts = slots(t); if (ts.mid === null || !s.mlineOrder.length || s.mlineOrder.indexOf(t) < 0) ts.pendingMid = ts.mid; });
                 setSignaling(s, 'stable');
                 updateNegotiationNeeded(s);
                 return undefined;
@@ -1789,9 +2134,13 @@ impl.RTCPeerConnection = {
                 if (s.signalingState !== 'stable' && s.signalingState !== 'have-local-offer') throw DE('InvalidStateError', "An offer can't be set in state " + s.signalingState + '.');
                 if (!sdp) { sdp = buildSdp(s, 'offer', null); s.lastOffer = sdp; }
                 else if (sdp !== s.lastOffer) throw DE('InvalidModificationError', "The offer isn't the last one createOffer made.");
+                if (s.signalingState === 'stable') snapOffer(s);
                 s.pendingLocal = descObj('offer', sdp);
                 s.lastLocalType = 'offer';
                 applyMids(s);
+                /* (the transports the offer's sections will use, and the offerer's ICE role) */
+                s.transceivers.forEach(function (t) { var ts = slots(t); if (ts.mid === null || ts.stopped) return; if (!slots(ts.sender).transport) slots(ts.sender).transport = s.t.dtls; if (!slots(ts.receiver).transport) slots(ts.receiver).transport = s.t.dtls; });
+                if (slots(s.t.ice).role === 'unknown') slots(s.t.ice).role = 'controlling';
                 if (s.channels.length || s.dataMid !== null) ensureSctp(s);
                 setSignaling(s, 'have-local-offer');
             } else {
@@ -1814,7 +2163,7 @@ impl.RTCPeerConnection = {
                 }
             }
             startGathering(s);
-            if (s.signalingState === 'stable') { tryConnect(s); updateNegotiationNeeded(s); }
+            if (s.signalingState === 'stable') { tryConnect(s); updateNegotiationNeeded(s, true); }
             return undefined;
         });
     },
@@ -1830,7 +2179,9 @@ impl.RTCPeerConnection = {
             if (type === 'rollback') {
                 if (s.signalingState !== 'have-remote-offer' && s.signalingState !== 'have-remote-pranswer') throw DE('InvalidStateError', 'Nothing to roll back.');
                 s.pendingRemote = null; s.remoteParsed = s.currentRemote ? parseSdp(slots(s.currentRemote).sdp) : null;
-                s.transceivers = s.transceivers.filter(function (t) { var ts = slots(t); if (ts.createdByRemote && !ts.everNegotiated) { s.mlineOrder = s.mlineOrder.filter(function (x) { return x !== t; }); return false; } return true; });
+                /* (a transceiver the offer made goes, unless addTrack has used it since; the others get their state back) */
+                s.transceivers = s.transceivers.filter(function (t) { var ts = slots(t); if (ts.createdByRemote && !ts.everNegotiated && !ts.addTrackUsed) { s.mlineOrder = s.mlineOrder.filter(function (x) { return x !== t; }); return false; } return true; });
+                restoreOffer(s);
                 setSignaling(s, 'stable');
                 updateNegotiationNeeded(s);
                 return undefined;
@@ -1847,10 +2198,16 @@ impl.RTCPeerConnection = {
                 }
             } else if (s.signalingState !== 'have-local-offer' && s.signalingState !== 'have-remote-pranswer') throw DE('InvalidStateError', "An answer can't be set in state " + s.signalingState + '.');
             s.remoteParsed = parsed;
-            if (parsed.ufrag && s.remoteUfrag && parsed.ufrag !== s.remoteUfrag) { s.connected = false; s.remoteCandidates = []; s.remoteCandStrs = []; }
+            if (type === 'offer' && slots(s.t.ice).role === 'unknown') slots(s.t.ice).role = 'controlled';
+            if (parsed.ufrag && s.remoteUfrag && parsed.ufrag !== s.remoteUfrag) {
+                s.connected = false; s.remoteCandidates = []; s.remoteCandStrs = [];
+                /* (a remote ICE restart: an answer to it with fresh credentials of our own) */
+                if (type === 'offer' && s.currentLocal) { s.ufrag = rnd(4, 'abcdefghijklmnopqrstuvwxyz0123456789'); s.pwd = rnd(24); }
+            }
             s.remoteUfrag = parsed.ufrag; s.remotePwd = parsed.pwd;
             s.canTrickle = parsed.trickle;
             parsed.media.forEach(function (m) { m.candidates.forEach(function (c) { s.remoteCandStrs.push({ mid: m.mid, str: c }); }); });
+            if (type === 'offer' && s.signalingState === 'stable') snapOffer(s);
             var before = s.transceivers.length;
             var events = applyRemote(s, parsed, type);
             s.transceivers.slice(before).forEach(function (t) { slots(t).createdByRemote = true; });
@@ -1869,17 +2226,28 @@ impl.RTCPeerConnection = {
                 transportsFor(s);
             }
             fireTracks(s, events);
-            if (s.signalingState === 'stable') { tryConnect(s); updateNegotiationNeeded(s); }
+            if (s.signalingState === 'stable') { tryConnect(s); updateNegotiationNeeded(s, true); }
             return undefined;
         });
     },
     addIceCandidate: function (self, a, s) {
+        /* (a line into the remote description's m-section (all of them: -1), RTCPeerConnection "add ICE candidate") */
+        var sdpAdd = function (rd, which, line) {
+            /* (as remote candidates are: the description read back gets the line in that section, remoteWithCandidates) */
+            var med = parseSdp(slots(rd).sdp).media;
+            med.forEach(function (m, i) {
+                if (which >= 0 && i !== which) return;
+                var str = line.replace(/^a=/, '');
+                if (!s.remoteCandStrs.some(function (c) { return c.mid === m.mid && c.str === str; })) s.remoteCandStrs.push({ mid: m.mid, str: str });
+            });
+        };
         if (legacy(a)) return legacyWrap(impl.RTCPeerConnection.addIceCandidate(self, [a[0]], s), a[1], a[2]);
         var c = a[0];
         if (typeof a[0] === 'function') c = undefined;
         return chain(s, function () {
-            if (c === undefined || c === null || (isObj(c) && (c.candidate === '' || c.candidate === undefined) && !slots(c))) {
+            if (c === undefined || c === null || (isObj(c) && (c.candidate === '' || c.candidate === undefined) && !slots(c) && c.sdpMid == null && c.sdpMLineIndex == null)) {
                 if (!s.pendingRemote && !s.currentRemote) throw DE('InvalidStateError', 'There is no remote description.');
+                sdpAdd(s.pendingRemote || s.currentRemote, -1, 'a=end-of-candidates');
                 return undefined;
             }
             var cs = slots(c), cand, mid, idx, uf;
@@ -1893,7 +2261,7 @@ impl.RTCPeerConnection = {
             var m = mid !== null ? media.filter(function (x) { return x.mid === String(mid); })[0] : media[idx];
             if (!m) throw DE('OperationError', 'The candidate names no media section of the remote description.');
             if (uf !== null && uf !== undefined && String(uf) !== (m.ufrag || parsed.ufrag)) throw DE('OperationError', 'The candidate is for another ICE generation.');
-            if (cand === '') return undefined;
+            if (cand === '') { sdpAdd(rd, media.indexOf(m), 'a=end-of-candidates'); return undefined; }
             /* (an SDP attribute line's form too, a=candidate:...) */
             var p = parseCandidate(cand.replace(/^a=/, ''));
             if (!p.foundation || p.port === null || !p.type) throw DE('OperationError', 'The candidate does not parse.');
@@ -1907,10 +2275,9 @@ impl.RTCPeerConnection = {
     },
     restartIce: function (self, a, s) {
         if (s.closed) return;
-        s.iceRestart = true;
-        s.negNeeded = false;
+        /* (the credentials to replace: those of the local descriptions there are; none yet, nothing to restart) */
+        if (s.currentLocal || s.pendingLocal) { s.iceRestart = true; s.negNeeded = false; }
         updateNegotiationNeeded(s);
-        task(function () { if (!s.closed && s.signalingState === 'stable' && s.chainLen === 0) fire(s.self, 'negotiationneeded'); });
     },
     close: function (self, a, s) {
         if (s.closed) return;
@@ -1964,6 +2331,7 @@ impl.RTCPeerConnection = {
         if (init.id !== undefined && s.channels.some(function (c) { var x = slots(c); return x.id === init.id && x.readyState !== 'closed'; })) throw DE('OperationError', 'The id is in use.');
         var first = !s.channels.length && s.dataMid === null;
         var ch = newChannel(s, label, init);
+        if (typeof noTransferSoon === 'function') noTransferSoon(ch);
         if (s.connected && s.sctp) { allocId(s, slots(ch)); sctpUp(s); }
         else if (s.dtlsRole) allocId(s, slots(ch));
         if (first) updateNegotiationNeeded(s);
@@ -1984,6 +2352,7 @@ impl.RTCPeerConnection = {
         if (reuse) {
             t = reuse;
             var rs = slots(t);
+            rs.addTrackUsed = true;
             slots(rs.sender).track = track;
             slots(rs.sender).streams = streams;
             rs.direction = rs.direction === 'recvonly' ? 'sendrecv' : rs.direction === 'inactive' ? 'sendonly' : rs.direction;
@@ -2151,8 +2520,57 @@ if (R.made.MediaDevices) (function () {
     Object.defineProperty(get, 'name', { value: 'get mediaDevices' });
     Object.defineProperty(proto, 'mediaDevices', { get: get, enumerable: true, configurable: true });
 })();
+/* (a transferred track, platform_api.js wire: the source ended without an event; one arriving here: a track as it was) */
+Object.defineProperty(global, '__cyberMstDetach', { configurable: true, value: function (t) {
+    var s = slots(t);
+    if (!s || !s.kind) return false;
+    s.readyState = 'ended';
+    if (s.onstop) { try { s.onstop(); } catch (e) { } }
+} });
+Object.defineProperty(global, '__cyberMstIn', { configurable: true, value: function (snap) {
+    if (!R.made.MediaStreamTrack || !snap || (snap.kind !== 'audio' && snap.kind !== 'video')) return null;
+    var t = newTrack(snap.kind, { label: snap.label, muted: snap.muted, constraints: snap.constraints || {} });
+    var s = slots(t);
+    s.id = snap.id; s.enabled = !!snap.enabled; s.readyState = snap.readyState === 'ended' ? 'ended' : 'live';
+    s.contentHint = snap.contentHint || '';
+    if (snap.settings) s.settings = JSON.parse(JSON.stringify(snap.settings));
+    return t;
+} });
+/* (track.stats: a getter of its own, mediacapture-extensions' partial interface is another bundle's) */
+if (R.made.MediaStreamTrack) (function () {
+    var P = R.made.MediaStreamTrack.prototype;
+    if (Object.getOwnPropertyDescriptor(P, 'stats')) return;
+    var g = function () { var s = slots(this); if (!s || !s.kind) throw TE('Illegal invocation'); return trackStats(s); };
+    Object.defineProperty(g, 'name', { value: 'get stats' });
+    Object.defineProperty(P, 'stats', { get: g, enumerable: true, configurable: true });
+})();
 /* (tracks for the other APIs: web audio's destination stream, a canvas's captureStream) */
+/* (a track's audio feed, a MediaStreamAudioDestinationNode's (webaudio_impl2.js): set, or got with the track's state) */
+Object.defineProperty(global, '__cyberTrackFeed', { configurable: true, value: function (t, feed) {
+    var s;
+    try { s = slots(t); } catch (e) { return null; }
+    if (!s || !s.kind) return null;
+    if (feed !== undefined) { s.feed = feed; return null; }
+    return { feed: s.feed || null, live: s.readyState === 'live', enabled: !!s.enabled };
+} });
 Object.defineProperty(global, '__cyberNewTrack', { configurable: true, value: function (kind, label) { var t = newTrack(kind, { label: label }); slots(t).settings = kind === 'audio' ? { sampleRate: 48000, channelCount: 2 } : {}; return t; } });
+/* (the canvas a video track shows: a captureStream's, or for a received track the one the peer's sender track shows) */
+Object.defineProperty(global, '__cyberTrackCanvas', { configurable: true, value: function (t) {
+    for (var hops = 0; t && hops < 8; hops++) {
+        var s;
+        try { s = slots(t); } catch (e) { return null; }
+        if (!s) return null;
+        if (s.canvas) return s.canvas;
+        var rs = s.recv, pc = rs && rs.pc, peer = pc && pc.peer, ts = rs && rs.transceiver;
+        if (!peer || !ts || ts.mid === null || ts.mid === undefined) return null;
+        t = null;
+        for (var i = 0; i < peer.transceivers.length; i++) {
+            var pt = slots(peer.transceivers[i]);
+            if (pt.mid === ts.mid && !pt.stopped) { t = slots(pt.sender).track; break; }
+        }
+    }
+    return null;
+} });
 Object.defineProperty(global, '__cyberCanvasStream', { configurable: true, value: function (canvas, fps) {
     if (fps !== undefined && (Number(fps) < 0 || isNaN(Number(fps)))) throw DE('NotSupportedError', "Failed to execute 'captureStream' on 'HTMLCanvasElement': Given frame rate is not supported.");
     var t = newTrack('video', { label: '' });
@@ -2163,5 +2581,286 @@ Object.defineProperty(global, '__cyberCanvasStream', { configurable: true, value
     return makeStream([t]);
 } });
 /* (legacy aliases browsers have) */
+/* ---- WebRTC Encoded Transform: RTCRtpSender/RTCRtpReceiver.transform, and the encoded frames a connection carries for
+ * the transforms set (idl_apis3_impl.js __cyberEnc): every 20 ms, a sender's track's next frame to its transform (or,
+ * with none, straight to the remote receiver), what the sender's transformer writes to the remote receiver's ---- */
+(function () {
+    var active = [];
+    var timer = null, tick = 0;
+    var api = function () { return global.__cyberEnc || null; };
+    var remoteReceiverOf = function (ss) {
+        var pc = ss.pc, peer = pc && pc.peer, ts = ss.transceiver;
+        if (!peer || !ts || ts.mid === null || ts.mid === undefined) return null;
+        for (var i = 0; i < peer.transceivers.length; i++) {
+            var pt = slots(peer.transceivers[i]);
+            if (pt.mid === ts.mid && !pt.stopped) return slots(pt.receiver);
+        }
+        return null;
+    };
+    var remoteSenderOf = function (rs) {
+        var pc = rs.pc, peer = pc && pc.peer, ts = rs.transceiver;
+        if (!peer || !ts || ts.mid === null || ts.mid === undefined) return null;
+        for (var i = 0; i < peer.transceivers.length; i++) {
+            var pt = slots(peer.transceivers[i]);
+            if (pt.mid === ts.mid && !pt.stopped) return slots(pt.sender);
+        }
+        return null;
+    };
+    var nextFrame = function (ss) {
+        var e = ss.enc || (ss.enc = { ssrc: (Math.random() * 0xffffffff) >>> 0 || 1, n: 0, rtp: (Math.random() * 0x7fffffff) >>> 0, seq: 1, key: true });
+        var kind = ss.kind, codecs = ss.transceiver && ss.transceiver.negotiatedCodecs || [];
+        var c = codecs[0] || { payloadType: kind === 'video' ? 96 : 111, mimeType: kind === 'video' ? 'video/VP8' : 'audio/opus' };
+        e.n++;
+        e.rtp = (e.rtp + (kind === 'video' ? 3600 : 960)) >>> 0;
+        var key = kind === 'video' && (e.key || e.n % 100 === 1);
+        e.key = false;
+        var len = kind === 'video' ? (key ? 400 : 120) : 60, bytes = new Uint8Array(len);
+        for (var i = 0; i < len; i++) bytes[i] = (e.n * 31 + i * 7) & 255;
+        var now = global.performance ? global.performance.now() : Date.now();
+        var meta = { synchronizationSource: e.ssrc, payloadType: c.payloadType, contributingSources: [], rtpTimestamp: e.rtp, mimeType: c.mimeType,
+                     captureTime: now };
+        if (kind === 'video') {
+            var st = ss.track ? slots(ss.track).settings || {} : {};
+            meta.frameId = e.n; meta.dependencies = key ? [] : [e.n - 1]; meta.width = st.width || 640; meta.height = st.height || 480;
+            meta.spatialIndex = 0; meta.temporalIndex = 0; meta.timestamp = Math.round(now * 1000);
+        } else meta.audioLevel = 0.5;
+        return { kind: kind, type: kind === 'video' ? (key ? 'key' : 'delta') : undefined, bytes: bytes, meta: meta, timestamp: e.rtp };
+    };
+    /* (on the wire: the receiving side's metadata, its sequence number, receive time, sender's capture time offset) */
+    var received = function (spec, rs) {
+        var m = JSON.parse(JSON.stringify(spec.meta || {}));
+        delete m.captureTime;
+        m.receiveTime = global.performance ? global.performance.now() : Date.now();
+        m.senderCaptureTimeOffset = 0;
+        if (spec.kind === 'audio') { var e = rs.encRx || (rs.encRx = { seq: 1 }); m.sequenceNumber = e.seq++; }
+        return { kind: spec.kind, type: spec.type, bytes: spec.bytes, meta: m, timestamp: spec.timestamp };
+    };
+    /* (what a sender's transformer wrote: to the remote receiver once it is there with its transform, held a while till then
+     * as if in flight) */
+    var deliver = function (ss, spec) {
+        var rs = remoteReceiverOf(ss), a = api();
+        if (!a) return;
+        if (rs && rs.transform && !(ss.encHeld && ss.encHeld.length)) { a.push(rs.transform, received(spec, rs)); return; }
+        var h = ss.encHeld || (ss.encHeld = []);
+        if (h.length < 100) h.push({ spec: spec, at: Date.now() });
+        if (!timer) timer = global.setTimeout(run, 20);
+    };
+    var flushHeld = function (ss) {
+        var h = ss.encHeld;
+        if (!h || !h.length) return;
+        var rs = remoteReceiverOf(ss), a = api();
+        if (rs && rs.transform && a) { ss.encHeld = []; h.forEach(function (x) { a.push(rs.transform, received(x.spec, rs)); }); return; }
+        var now = Date.now();
+        ss.encHeld = h.filter(function (x) { return now - x.at < 3000; });
+    };
+    var run = function () {
+        timer = null;
+        var a = api();
+        if (!a) return;
+        active.forEach(function (x) { if (x.side === 'sender') flushHeld(x.s); });
+        active = active.filter(function (x) { return x.s.transform || (x.s.encHeld && x.s.encHeld.length); });
+        if (!active.length) return;
+        tick++;
+        active.forEach(function (x) {
+            var s = x.s;
+            if (!s.transform) return;
+            if (x.side === 'sender') {
+                var pc = s.pc;
+                if (!pc || !pc.connected || pc.closed || !s.track || slots(s.track).readyState !== 'live') return;
+                if (s.kind === 'video' && tick % 2) return;
+                a.push(s.transform, nextFrame(s));
+            } else {
+                /* (a receiver with a transform whose remote sender has none: that sender's frames straight to it) */
+                var rsnd = remoteSenderOf(s);
+                if (!rsnd || rsnd.transform || !rsnd.pc || !rsnd.pc.connected || rsnd.pc.closed || !rsnd.track || slots(rsnd.track).readyState !== 'live') return;
+                if (s.kind === 'video' && tick % 2) return;
+                a.push(s.transform, received(nextFrame(rsnd), s));
+            }
+        });
+        timer = global.setTimeout(run, 20);
+    };
+    var defT = function (C, side) {
+        if (!C || Object.getOwnPropertyDescriptor(C.prototype, 'transform')) return;
+        var g = function () { var s = slots(this); if (!s || !s.pc) throw TE('Illegal invocation'); return s.transform || null; };
+        var st = function (v) {
+            var s = slots(this);
+            if (!s || !s.pc) throw TE('Illegal invocation');
+            if (v === undefined) v = null;
+            var a = api();
+            if (v !== null && !(a && a.isTransform(v))) throw TE("Failed to set the 'transform' property on '" + (side === 'sender' ? 'RTCRtpSender' : 'RTCRtpReceiver') + "': The provided value is not of type 'RTCRtpScriptTransform'.");
+            if (v === (s.transform || null)) return;
+            if (v !== null && a.inUse(v)) throw DE('InvalidStateError', "Failed to set the 'transform' property: The transform is already in use.");
+            if (s.transform && a) a.detach(s.transform);
+            s.transform = v;
+            if (!v) return;
+            var info = { side: side, kind: s.kind };
+            if (side === 'sender') {
+                info.out = function (spec) { deliver(s, spec); };
+                info.onKeyFrame = function () { if (s.enc) s.enc.key = true; };
+            } else {
+                info.out = function () { };
+                info.onKeyRequest = function () { var rsnd = remoteSenderOf(s); if (rsnd) { if (rsnd.enc) rsnd.enc.key = true; if (rsnd.transform) a.keyRequest(rsnd.transform); } };
+            }
+            a.attach(v, info);
+            active.push({ s: s, side: side });
+            if (!timer) timer = global.setTimeout(run, 20);
+        };
+        Object.defineProperty(g, 'name', { value: 'get transform' });
+        Object.defineProperty(st, 'name', { value: 'set transform' });
+        Object.defineProperty(C.prototype, 'transform', { get: g, set: st, enumerable: true, configurable: true });
+    };
+    defT(R.made.RTCRtpSender, 'sender');
+    defT(R.made.RTCRtpReceiver, 'receiver');
+    /* (getSynchronizationSources: while connected and the remote sender has a live track, its packets "arriving" now) */
+    if (impl.RTCRtpReceiver) impl.RTCRtpReceiver.getSynchronizationSources = function (self, a, s) {
+        var rsnd = remoteSenderOf(s);
+        if (!s.pc || !s.pc.connected || s.pc.closed || !rsnd || !rsnd.track || slots(rsnd.track).readyState !== 'live') return [];
+        var e = rsnd.enc || (rsnd.enc = { ssrc: (Math.random() * 0xffffffff) >>> 0 || 1, n: 0, rtp: (Math.random() * 0x7fffffff) >>> 0, seq: 1, key: true });
+        var P = global.performance, now = P ? P.timeOrigin + P.now() : Date.now();
+        var rate = s.kind === 'video' ? 90 : 48;
+        var o = { timestamp: Math.floor(now), source: e.ssrc, rtpTimestamp: (e.rtp + Math.floor((P ? P.now() : 0) * rate)) >>> 0 };
+        if (s.kind === 'audio') o.audioLevel = 0.5;
+        return [o];
+    };
+})();
+
+/* ---- MediaStream Insertable Streams in a window: Chromium's MediaStreamTrackGenerator and MediaStreamTrackProcessor
+ * (the legacy breakout box) and the tentative window VideoTrackGenerator.  A generator's video track shows the frames
+ * written to it on a canvas of its own (slots.canvas, so a video element playing it and __cyberTrackCanvas see them);
+ * a processor reads a generator's frames as they are written, another video track's from the canvas it shows, an audio
+ * track's as silence. ---- */
+(function () {
+    if (typeof global.importScripts === 'function' || !global.document) return;
+    var MST = global.MediaStreamTrack;
+    if (typeof MST !== 'function' || typeof global.WritableStream !== 'function' || typeof global.ReadableStream !== 'function') return;
+    var tagOf = function (o) { return Object.prototype.toString.call(o); };
+    var nowUs = function () { return Math.round((global.performance ? global.performance.now() : Date.now()) * 1000); };
+    var WRITABLE = new WeakMap();
+    /* (the sink of a generator's track: frames of its kind, shown and passed on, then closed) */
+    var makeSink = function (t, kind) {
+        var s = slots(t);
+        s.genListeners = [];
+        if (kind === 'video') {
+            var cv = global.document.createElement('canvas');
+            cv.width = 1; cv.height = 1;
+            s.canvas = cv;
+        }
+        return new global.WritableStream({
+            write: function (frame) {
+                if (tagOf(frame) !== (kind === 'video' ? '[object VideoFrame]' : '[object AudioData]'))
+                    throw new TypeError("Failed to write to the generator: a " + (kind === 'video' ? 'VideoFrame' : 'AudioData') + ' is expected.');
+                if (s.readyState === 'ended') { try { frame.close(); } catch (e) { } throw new global.DOMException('The track has ended.', 'InvalidStateError'); }
+                if (kind === 'video') {
+                    var w = frame.displayWidth, h = frame.displayHeight;
+                    if (s.canvas.width !== w) s.canvas.width = w;
+                    if (s.canvas.height !== h) s.canvas.height = h;
+                    try { s.canvas.getContext('2d').drawImage(frame, 0, 0, w, h); } catch (e) { }
+                    s.settings.width = w; s.settings.height = h; s.settings.aspectRatio = h ? w / h : 0;
+                }
+                s.genListeners.slice().forEach(function (l) { try { l(frame.clone()); } catch (e) { } });
+                frame.close();
+            },
+            close: function () { s.readyState = 'ended'; }
+        });
+    };
+    var defGetter = function (P, name, f) {
+        Object.defineProperty(P, name, { configurable: true, enumerable: true, get: Object.defineProperty(function () { return f(this); }, 'name', { value: 'get ' + name }) });
+    };
+    /* MediaStreamTrackGenerator({kind}): a MediaStreamTrack with a writable */
+    if (typeof global.MediaStreamTrackGenerator !== 'function') {
+        var MSTG = function MediaStreamTrackGenerator(init) {
+            if (!new.target) throw new TypeError("Failed to construct 'MediaStreamTrackGenerator': Please use the 'new' operator");
+            var kind = typeof init === 'string' ? init : init && typeof init === 'object' ? init.kind : undefined;
+            if (kind !== 'audio' && kind !== 'video') throw new TypeError("Failed to construct 'MediaStreamTrackGenerator': The kind must be 'audio' or 'video'.");
+            var t = newTrack(kind, { label: '' });
+            Object.setPrototypeOf(t, new.target.prototype);
+            WRITABLE.set(t, makeSink(t, kind));
+            return t;
+        };
+        MSTG.prototype = Object.create(MST.prototype, { constructor: { value: MSTG, writable: true, configurable: true } });
+        Object.setPrototypeOf(MSTG, MST);
+        Object.defineProperty(MSTG.prototype, Symbol.toStringTag, { value: 'MediaStreamTrackGenerator', configurable: true });
+        defGetter(MSTG.prototype, 'writable', function (o) { var w = WRITABLE.get(o); if (!w) throw new TypeError('Illegal invocation'); return w; });
+        Object.defineProperty(global, 'MediaStreamTrackGenerator', { value: MSTG, writable: true, configurable: true });
+    }
+    /* VideoTrackGenerator(): its track, writable and muted */
+    if (typeof global.VideoTrackGenerator !== 'function') {
+        var VTG_S = new WeakMap();
+        var VTG = function VideoTrackGenerator() {
+            if (!new.target) throw new TypeError("Failed to construct 'VideoTrackGenerator': Please use the 'new' operator");
+            var t = newTrack('video', { label: '' });
+            VTG_S.set(this, { track: t, writable: makeSink(t, 'video'), muted: false });
+        };
+        var vs = function (o) { var s = VTG_S.get(o); if (!s) throw new TypeError('Illegal invocation'); return s; };
+        defGetter(VTG.prototype, 'writable', function (o) { return vs(o).writable; });
+        defGetter(VTG.prototype, 'track', function (o) { return vs(o).track; });
+        Object.defineProperty(VTG.prototype, 'muted', { configurable: true, enumerable: true,
+            get: function () { return vs(this).muted; },
+            set: function (v) {
+                var s = vs(this), m = !!v;
+                if (m === s.muted) return;
+                s.muted = m;
+                var ts = slots(s.track);
+                ts.muted = m;
+                global.setTimeout(function () { s.track.dispatchEvent(new global.Event(m ? 'mute' : 'unmute')); }, 0);
+            } });
+        Object.defineProperty(VTG.prototype, Symbol.toStringTag, { value: 'VideoTrackGenerator', configurable: true });
+        Object.defineProperty(global, 'VideoTrackGenerator', { value: VTG, writable: true, configurable: true });
+    }
+    /* MediaStreamTrackProcessor(track | {track, maxBufferSize}): a readable of the track's frames */
+    if (typeof global.MediaStreamTrackProcessor !== 'function') {
+        var MP_S = new WeakMap();
+        var MSTPr = function MediaStreamTrackProcessor(init) {
+            if (!new.target) throw new TypeError("Failed to construct 'MediaStreamTrackProcessor': Please use the 'new' operator");
+            var t = init instanceof MST ? init : init && typeof init === 'object' ? init.track : undefined;
+            if (!(t instanceof MST)) throw new TypeError("Failed to construct 'MediaStreamTrackProcessor': The track is not a MediaStreamTrack.");
+            if (t.readyState === 'ended') throw new TypeError("Failed to construct 'MediaStreamTrackProcessor': The track has ended.");
+            var ts = slots(t), kind = t.kind, queue = [], waiting = null, total = 0;
+            var listener = null;
+            if (ts.genListeners) {
+                listener = function (f) { total++; if (waiting) { var w = waiting; waiting = null; w(f); } else queue.push(f); };
+                ts.genListeners.push(listener);
+            }
+            var frameOfTrack = function () {
+                if (kind === 'audio') {
+                    var n = 480;
+                    return new global.AudioData({ format: 'f32-planar', sampleRate: 48000, numberOfFrames: n, numberOfChannels: 1, timestamp: nowUs(), data: new Float32Array(n) });
+                }
+                var cv = typeof global.__cyberTrackCanvas === 'function' ? global.__cyberTrackCanvas(t) : null;
+                if (!cv) {
+                    cv = global.document.createElement('canvas');
+                    var st = t.getSettings();
+                    cv.width = st.width || 640; cv.height = st.height || 480;
+                }
+                return new global.VideoFrame(cv, { timestamp: nowUs() });
+            };
+            var readable = new global.ReadableStream({
+                pull: function (c) {
+                    if (t.readyState === 'ended') { try { c.close(); } catch (e) { } return; }
+                    if (listener) {
+                        if (queue.length) { c.enqueue(queue.shift()); return; }
+                        return new Promise(function (res) { waiting = function (f) { c.enqueue(f); res(); }; });
+                    }
+                    return new Promise(function (res) {
+                        global.setTimeout(function () {
+                            if (t.readyState === 'ended') { try { c.close(); } catch (e) { } res(); return; }
+                            total++;
+                            try { c.enqueue(frameOfTrack()); } catch (e) { }
+                            res();
+                        }, kind === 'audio' ? 10 : 33);
+                    });
+                },
+                cancel: function () { if (listener) { var i = ts.genListeners.indexOf(listener); if (i >= 0) ts.genListeners.splice(i, 1); } }
+            }, { highWaterMark: 0 });
+            MP_S.set(this, { readable: readable, total: function () { return total; } });
+        };
+        var ps = function (o) { var s = MP_S.get(o); if (!s) throw new TypeError('Illegal invocation'); return s; };
+        defGetter(MSTPr.prototype, 'readable', function (o) { return ps(o).readable; });
+        defGetter(MSTPr.prototype, 'totalFrames', function (o) { return ps(o).total(); });
+        defGetter(MSTPr.prototype, 'discardedFrames', function (o) { ps(o); return 0; });
+        Object.defineProperty(MSTPr.prototype, Symbol.toStringTag, { value: 'MediaStreamTrackProcessor', configurable: true });
+        Object.defineProperty(global, 'MediaStreamTrackProcessor', { value: MSTPr, writable: true, configurable: true });
+    }
+})();
 
 })(typeof globalThis !== 'undefined' ? globalThis : this, typeof window !== 'undefined' ? window : undefined);

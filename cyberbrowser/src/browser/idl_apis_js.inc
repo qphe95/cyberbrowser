@@ -145,7 +145,7 @@
 "        S.set(o, slots || {});\n"
 "        return o;\n"
 "    },\n"
-"             slots: function (o) { return S.get(o); }, has: function (o) { return S.has(o); } };\n"
+"             slots: function (o) { return S.get(o); }, has: function (o) { return S.has(o); }, adopt: function (o, slots) { S.set(o, slots || {}); } };\n"
 "}\n"
 "\n"
 "/*\n"

@@ -2294,6 +2294,9 @@
         }
         function rendered(el) {
             if (!el.isConnected) return el.textContent;
+            /* (a document with no browsing context (DOMParser's, createHTMLDocument's): nothing rendered) */
+            var od = el.ownerDocument;
+            if (!od || !od.defaultView) return el.textContent;
             if (EMPTY_ROOT[el.localName] && el.namespaceURI === 'http://www.w3.org/1999/xhtml') {
                 var rcs0 = csOf(el);
                 if (rcs0 && rcs0.display !== 'none') return '';

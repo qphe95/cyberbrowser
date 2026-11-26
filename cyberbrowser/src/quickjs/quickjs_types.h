@@ -1214,6 +1214,7 @@ typedef struct JSJobEntry {
     GCHandle realm_handle; /* handle to JSContext realm */
     JSJobFunc *job_func;
     int argc;
+    int cont;              /* 1: argv[argc - 1] is the continuation-preserved value it was made with (not the job's) */
     GCValue argv[0];
 } JSJobEntry;
 

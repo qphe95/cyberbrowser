@@ -125,6 +125,7 @@ uint32_t dom_tree_object_count(void);
  * one it was created in while that's alive, else its document's. */
 uint16_t dom_realm_index(JSContextHandle ctx);
 void dom_realm_drop(JSContextHandle ctx);
+void dom_wrap_engine_reset(JSContextHandle ctx);
 JSContextHandle dom_realm_of_node(NodeId id);
 
 #endif /* DOM_WRAP_H */

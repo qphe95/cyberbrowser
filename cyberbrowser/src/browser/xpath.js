@@ -247,7 +247,7 @@
             if (colon < 0) return { k: 'name', ns: null, local: t.v };
             var prefix = t.v.slice(0, colon), local = t.v.slice(colon + 1);
             var ns = resolve(prefix);
-            if (ns === null || ns === undefined || ns === '')
+            if (ns === null || ns === undefined)
                 throw domError("The prefix '" + prefix + "' cannot be resolved.", 'NamespaceError');
             return local === '*' ? { k: 'nsany', ns: ns } : { k: 'name', ns: ns, local: local, prefixed: true };
         }
@@ -812,15 +812,22 @@
 
     function resolverFn(resolver) {
         if (resolver === null || resolver === undefined) return function () { return null; };
+        /* (a callback interface: a function called itself, an object's lookupNamespaceURI; what it throws reported, the
+         * prefix then unresolved, WebIDL "call a user object's operation" as browsers handle it here) */
         return function (prefix) {
             var r;
-            if (typeof resolver === 'function') r = resolver.call(undefined, prefix);
-            else {
-                var f = resolver.lookupNamespaceURI;
-                if (typeof f !== 'function') throw new TypeError('The resolver has no lookupNamespaceURI.');
-                r = f.call(resolver, prefix);
+            try {
+                if (typeof resolver === 'function') r = resolver.call(undefined, prefix);
+                else {
+                    var f = resolver.lookupNamespaceURI;
+                    if (typeof f !== 'function') throw new TypeError('The resolver has no lookupNamespaceURI.');
+                    r = f.call(resolver, prefix);
+                }
+                return r === null || r === undefined ? null : String(r);
+            } catch (e) {
+                if (typeof global.reportError === 'function') { try { global.reportError(e); } catch (e2) { } }
+                return null;
             }
-            return r === null || r === undefined ? null : String(r);
         };
     }
 

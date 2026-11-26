@@ -70,7 +70,8 @@ for (let i = 0; i < n; i++) {
         const [k, url, ms, shot] = l.split(' ');
         /* (the page's clock is virtual, so a real wait this long means it is stuck, not slow) */
         /* (WPT_REAL: from wpt serve, https for .https. pages and service worker ones) */
-        const real = process.env.WPT_REAL ? (/\.https\.|\.serviceworker\.|\.h2\./.test(url) ? 'https://web-platform.test:8443' : 'http://web-platform.test:8000') : null;
+        /* (.h2. pages from its HTTP/2 server, as wptrunner has them) */
+        const real = process.env.WPT_REAL ? (/\.h2\./.test(url) ? 'https://web-platform.test:9000' : /\.https\.|\.serviceworker\./.test(url) ? 'https://web-platform.test:8443' : 'http://web-platform.test:8000') : null;
         if (js) script += `go ${url.replace(/^http:\/\/[^/]+/, real || origin)}\nwaitfile ${W}/step-${k}.flag ${+ms > 20000 ? 70000 : 8000}\n`;
         else script += `go ${url}\nwaitfile ${W}/step-${k}.flag ${ms}\nshotc ${shot}\n`;
     }

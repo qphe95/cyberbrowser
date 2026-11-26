@@ -2911,8 +2911,30 @@ static GCValue create_element_named(JSContextHandle ctx, GCValue this_val, uint3
 
 /* document.createElementNS(namespace, qualifiedName) (DOM "validate and
  * extract"). */
+/* (an options object naming a customElementRegistry where this realm has no scoped registries set up yet:
+ * platform_api.js's set up (__cyberScopedInstall), the call made again through what it wraps) */
+bool cyber_scoped_ce_redirect(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv, int idx, const char *method, GCValue *out) {
+    if (argc <= idx || !JS_IsObject(argv[idx])) return false;
+    GCValue g = JS_GetGlobalObject(ctx);
+    GCValue done = JS_GetPropertyStr(ctx, g, "__cyberScopedCE");
+    if (!JS_IsUndefined(done)) return false;
+    GCValue key = JS_GetPropertyStr(ctx, argv[idx], "customElementRegistry");
+    if (JS_IsException(key)) { *out = key; return true; }
+    if (JS_IsUndefined(key)) return false;
+    GCValue inst = JS_GetPropertyStr(ctx, g, "__cyberScopedInstall");
+    if (!JS_IsFunction(ctx, inst)) return false;
+    GCValue r = JS_Call(ctx, inst, g, 0, NULL);
+    if (JS_IsException(r)) { *out = r; return true; }
+    GCValue f = JS_GetPropertyStr(ctx, this_val, method);
+    if (!JS_IsFunction(ctx, f)) return false;
+    *out = JS_Call(ctx, f, this_val, argc, argv);
+    return true;
+}
+
 GCValue js_document_create_element_ns(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
     if (argc < 2) return JS_ThrowTypeError(ctx, "Failed to execute 'createElementNS' on 'Document': 2 arguments required.");
+    GCValue redo_;
+    if (cyber_scoped_ce_redirect(ctx, this_val, argc, argv, 2, "createElementNS", &redo_)) return redo_;
     size_t un = 0, qn = 0;
     const char *uri = NULL;
     if (!JS_IsNull(argv[0]) && !JS_IsUndefined(argv[0])) {
@@ -2946,6 +2968,8 @@ GCValue js_document_create_element_ns(JSContextHandle ctx, GCValue this_val, int
  * document is XHTML).  options ({is}) is ignored. */
 GCValue js_document_create_element(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
     if (argc < 1) return JS_ThrowTypeError(ctx, "Failed to execute 'createElement' on 'Document': 1 argument required.");
+    GCValue redo_;
+    if (cyber_scoped_ce_redirect(ctx, this_val, argc, argv, 1, "createElement", &redo_)) return redo_;
     size_t n = 0;
     const char *name = JS_ToCStringLen(ctx, &n, argv[0]);
     if (!name) return JS_EXCEPTION;
@@ -3320,12 +3344,16 @@ void js_quickjs_clear_captured_urls(void) {
     pthread_mutex_unlock(&g_url_mutex);
 }
 
+/* (rounds of due timers a pump runs: a parser script's pump only one, html_media_extract.c run_script, so timers the
+ * script's own timers queue wait for the parser, as an event loop's tasks would) */
+int g_script_pump_rounds = 100;
 void js_quickjs_pump_timers_and_jobs(void) {
     if (!SAFE_VALID(g_js_context)) return;
     JSRuntimeHandle rt = JS_GetRuntime(g_js_context);
     int iterations = 0;
     int callbacks_remaining = 1000;  /* Guard against runaway interval loops */
-    while (iterations < 100 && callbacks_remaining > 0) {
+    int rounds = g_script_pump_rounds;
+    while (iterations < rounds && callbacks_remaining > 0) {
         int processed = timer_process_due(g_js_context);
         if (processed > callbacks_remaining) processed = callbacks_remaining;
         callbacks_remaining -= processed;

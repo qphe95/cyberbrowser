@@ -503,6 +503,14 @@ if (win && global.HTMLIFrameElement && global.HTMLIFrameElement.prototype && !Ob
     Object.defineProperty(g, 'name', { value: 'get csp' });
     Object.defineProperty(st, 'name', { value: 'set csp' });
     Object.defineProperty(IF.prototype, 'csp', { get: g, set: st, enumerable: true, configurable: true });
+    /* (connectionAllowlist, Connection Allowlists' embedded enforcement: its connectionallowlist attribute, reflected) */
+    if (!Object.getOwnPropertyDescriptor(IF.prototype, 'connectionAllowlist')) {
+        var cg = function () { if (!(this instanceof IF)) throw TE('Illegal invocation'); var v = this.getAttribute('connectionallowlist'); return v === null ? '' : v; };
+        var cs = function (v) { if (!(this instanceof IF)) throw TE('Illegal invocation'); this.setAttribute('connectionallowlist', String(v)); };
+        Object.defineProperty(cg, 'name', { value: 'get connectionAllowlist' });
+        Object.defineProperty(cs, 'name', { value: 'set connectionAllowlist' });
+        Object.defineProperty(IF.prototype, 'connectionAllowlist', { get: cg, set: cs, enumerable: true, configurable: true });
+    }
 })();
 
 /* ---- SVGAElement.referrerPolicy: its referrerpolicy attribute, an enumerated one ---- */
@@ -635,6 +643,8 @@ if (win && global.HTMLSlotElement && global.HTMLSlotElement.prototype && global.
         return findSlot(this, true);
     };
     Object.defineProperty(as, 'name', { value: 'get assignedSlot' });
+    /* (the slot a node is assigned to, closed shadow trees too: the event path's, event_path.c) */
+    Object.defineProperty(global, '__cyberSlotFor', { configurable: true, value: function (n) { try { return findSlot(n, false); } catch (e) { return null; } } });
     [global.Element && global.Element.prototype, global.Text && global.Text.prototype].forEach(function (P) {
         if (P) Object.defineProperty(P, 'assignedSlot', { get: as, enumerable: true, configurable: true });
     });

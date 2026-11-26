@@ -30,6 +30,9 @@ function eq(a, b) { if (a.length !== b.length) return false; for (var i = 0; i <
 function isBuffer(v) { return v instanceof ArrayBuffer || (typeof SharedArrayBuffer === 'function' && v instanceof SharedArrayBuffer) || ArrayBuffer.isView(v); }
 /* (a detached buffer: no bytes, as WebIDL's copy of it) */
 function bytesOf(v, what) {
+    /* (BufferSource is not [AllowShared]: a shared buffer, or a view of one, a TypeError) */
+    var sh_ = Object.prototype.toString.call(v) === '[object SharedArrayBuffer]' || (ArrayBuffer.isView(v) && Object.prototype.toString.call(v.buffer) === '[object SharedArrayBuffer]');
+    if (sh_) throw new TypeError((what || 'Argument') + ' must not be a shared buffer');
     if (v instanceof ArrayBuffer || (typeof SharedArrayBuffer === 'function' && v instanceof SharedArrayBuffer)) { try { return new Uint8Array(v).slice(); } catch (e) { return new Uint8Array(0); } }
     if (ArrayBuffer.isView(v)) { try { return new Uint8Array(v.buffer, v.byteOffset, v.byteLength).slice(); } catch (e) { return new Uint8Array(0); } }
     throw new TypeError((what || 'Argument') + ' is not a BufferSource');
@@ -1181,7 +1184,7 @@ function okpAlg(name, pubUses, privUses) {
                 } else h = { pub: x };
             } else throw DE('NotSupportedError', 'format not supported');
             if (priv && !us.length) throw DE('SyntaxError', 'a private key needs a usage');
-            if (!priv && !ed && !N.ecCheck(name, ab(h.pub))) throw DE('DataError', 'invalid public key');
+            /* (an X25519 / X448 public key: any 32 / 56 bytes, RFC 7748; one of small order fails at deriveBits, its secret all zero) */
             return makeKey(priv ? 'private' : 'public', ext, { name: name }, us, h);
         },
         exportKey: function (fmt, K) {

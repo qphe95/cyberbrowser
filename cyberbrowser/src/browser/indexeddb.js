@@ -473,6 +473,8 @@ function step(t) {
     if ((t.state === 'inactive' || t.commitRequested) && t.requests.every(function (r) { return RQ.get(r).done; })) commit(t);
 }
 function runOp(t, op) {
+    /* (the engine's own step, in the requests' order: no request, no events) */
+    if (op.internal) { try { op.run(); } catch (e) { } return; }
     var rs = RQ.get(op.request);
     var result, error = null;
     try { result = op.run(); } catch (e) { error = e; }
@@ -658,7 +660,7 @@ function storeRecord(t, store, value, key, noOverwrite) {
     var ikeys = [];
     store.indexes.forEach(function (index) {
         var ks = indexKeys(index, value);
-        if (index.unique) ks.forEach(function (ik) {
+        if (index.unique && !index.populating) ks.forEach(function (ik) {
             var i = lowerBoundIdx(index.records, ik);
             for (; i < index.records.length && cmp(index.records[i].k, ik) === 0; i++)
                 if (cmp(index.records[i].p, key) !== 0) throw DE('ConstraintError', 'Unable to add key to index: at least one key does not satisfy the uniqueness requirements.');
@@ -720,8 +722,8 @@ function putOrAdd(self, value, key, noOverwrite, what) {
             if (!canInject(cl, store.keyPath)) throw DE('DataError', "Failed to execute '" + what + "' on 'IDBObjectStore': A generated key could not be inserted into the value.");
         } else k = kk;
     }
+    /* (queued before its store was deleted: it still runs, as browsers do; the record goes with the store) */
     return addRequest(t, self, function () {
-        if (store.deleted) throw DE('InvalidStateError', 'The object store has been deleted.');
         return keyValue(storeRecord(t, store, cl, k, noOverwrite));
     });
 }
@@ -834,17 +836,31 @@ methods(IDBObjectStore.prototype, {
         if (!validKeyPath(kp)) throw DE('SyntaxError', "Failed to execute 'createIndex' on 'IDBObjectStore': The keyPath argument contains an invalid key path.");
         if (multi && Array.isArray(kp)) throw DE('InvalidAccessError', "Failed to execute 'createIndex' on 'IDBObjectStore': The keyPath argument was an array and the multiEntry option is true.");
         var index = { name: name, keyPath: kp, unique: unique, multiEntry: multi, records: [], deleted: false, store: s.store };
-        var violated = false;
-        s.store.records.forEach(function (rec) {
-            indexKeys(index, rec.v).forEach(function (ik) {
-                if (unique && index.records.some(function (x) { return cmp(x.k, ik) === 0; })) violated = true;
-                index.records.splice(lowerBoundIdx(index.records, ik, rec.k), 0, { k: ik, p: rec.k });
+        /* (populated from the store's records: those the requests queued before it have written too, IndexedDB
+         * "createIndex" step 11 runs after them; a uniqueness violation aborts the transaction) */
+        var populate = function () {
+            var violated = false;
+            index.records = [];
+            index.store.records.forEach(function (rec) {
+                indexKeys(index, rec.v).forEach(function (ik) {
+                    if (unique && index.records.some(function (x) { return cmp(x.k, ik) === 0; })) violated = true;
+                    index.records.splice(lowerBoundIdx(index.records, ik, rec.k), 0, { k: ik, p: rec.k });
+                });
             });
-        });
-        s.store.indexes.set(name, index);
+            index.populating = false;
+            return violated;
+        };
         var store = s.store;
+        if (t.queue.length) {
+            index.populating = true;
+            t.queue.push({ internal: true, run: function () {
+                if (index.deleted || t.state === 'finished') return;
+                if (populate()) abortTx(t, DE('ConstraintError', 'Unable to create index: the uniqueness requirement was not met.'));
+            } });
+            schedule(t);
+        } else if (populate()) later(function () { abortTx(t, DE('ConstraintError', 'Unable to create index: the uniqueness requirement was not met.')); });
+        s.store.indexes.set(name, index);
         t.undo.push(function () { index.deleted = true; store.indexes.delete(name); });
-        if (violated) later(function () { abortTx(t, DE('ConstraintError', 'Unable to create index: the uniqueness requirement was not met.')); });
         return indexHandle(this, s, index);
     }, 2],
     deleteIndex: [function (name) {

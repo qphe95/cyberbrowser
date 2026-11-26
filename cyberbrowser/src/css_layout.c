@@ -4918,6 +4918,39 @@ static void layout_apply_declaration_in(LayoutBox *box, const CssDeclaration *de
             }
         }
     }
+    /* (an SVG reference of another document, fill: url(paint.svg#g) and the like: that document fetched, as browsers
+     * fetch an external resource reference, with the referrer a style subresource has; mask-image: an image) */
+    if (strchr(value, '(') && (!strcasecmp(prop, "fill") || !strcasecmp(prop, "stroke") || !strcasecmp(prop, "filter") ||
+        !strcasecmp(prop, "clip-path") || !strcasecmp(prop, "marker-start") || !strcasecmp(prop, "marker-mid") ||
+        !strcasecmp(prop, "marker-end") || !strcasecmp(prop, "mask") || !strcasecmp(prop, "mask-image") || !strcasecmp(prop, "marker"))) {
+        char cu[2048];
+        bool as_image = !strcasecmp(prop, "mask-image");
+        for (const char *v = value; (v = strcasestr_(v, "url(")) != NULL; v += 4) {
+            if (v > value && (isalnum((unsigned char)v[-1]) || v[-1] == '-')) continue;
+            if (!css_parse_url_value(v, cu, sizeof cu) || !cu[0] || cu[0] == '#') continue;
+            char *abs = layout_resolve_url(base_url, cu);
+            if (!abs) continue;
+            extern void http_note_style_subresource(const char *url, const char *pol);
+            extern const char *css_doc_meta_refpol(void);
+            ImageCache *cic = display_list_get_image_cache();
+            if (as_image) {
+                if (cic) { http_note_style_subresource(abs, css_doc_meta_refpol()); image_cache_request(cic, abs, 0, 0); }
+            } else if (!strncmp(abs, "http", 4)) {
+                static __thread char *seen_[64];
+                static __thread int nseen_;
+                bool dup = false;
+                for (int k = 0; k < nseen_ && !dup; k++) dup = !strcmp(seen_[k], abs);
+                if (!dup) {
+                    if (nseen_ == 64) { free(seen_[0]); memmove(seen_, seen_ + 1, 63 * sizeof seen_[0]); nseen_--; }
+                    seen_[nseen_++] = strdup(abs);
+                    extern void dom_fetch_prefetch(const char *url);
+                    http_note_style_subresource(abs, css_doc_meta_refpol());
+                    dom_fetch_prefetch(abs);
+                }
+            }
+            free(abs);
+        }
+    }
     if ((prop[0] == 'c' || prop[0] == 'C') && !strcasecmp(prop, "content")) {
         /* (one image and nothing else replaces the element; anything else leaves it be) */
         const char *v = value;
@@ -40204,6 +40237,8 @@ static void layout_flex_container(LayoutContext *ctx, int idx)
         bool mmkw_auto_ = !is_row && (child->s->mm_kw_h & 1) && child->s->writing_mode == ct->s->writing_mode;
         if (mmkw_auto_ && (child->s->mm_kw_h & 4)) it->min_main = -1.0;
         if (it->min_main < 0.0 && (child->s->min_size_set & (is_row ? 1 : 2)) && !mmkw_auto_) it->min_main = 0.0;
+        /* (a legacy -webkit-box: its items have no automatic minimum, Compat 3.1) */
+        if (it->min_main < 0.0 && ct->s->webkit_box) it->min_main = 0.0;
         it->ratio_min = -1.0;
         /* (an inline svg: overflow hidden by the UA, svg:not(:root), so no content minimum) */
         if (it->min_main < 0.0 && dom && dom->tag_name && !strcasecmp(dom->tag_name, "svg") && (child->s->overflow == 0 || child->s->overflow_clip)) it->min_main = 0.0;

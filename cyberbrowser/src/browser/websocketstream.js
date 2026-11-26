@@ -119,7 +119,7 @@ function WebSocketStream(url, options) {
             s.pending++;
             return new Promise(function (res, rej) {
                 var check = function () {
-                    if (s.ise) { s.pending--; rej(s.ise); }
+                    if (s.ise && (ws.bufferedAmount > 0 || ws.readyState === WS.CLOSED)) { s.pending--; rej(s.ise); }
                     else if (ws.bufferedAmount === 0) { s.pending--; res(); }
                     else global.setTimeout(check, 1);
                 };
@@ -157,7 +157,9 @@ function WebSocketStream(url, options) {
         } else {
             s.closed.reject(err);
             try { s.rc.error(err); } catch (x) { }
-            try { s.wc.error(s.ise); } catch (x) { }
+            /* (a write in flight rejects with the InvalidStateError, which errors the stream with it; else the
+             * stream errors with the close's error) */
+            if (!s.pending) { try { s.wc.error(err); } catch (x) { } }
         }
         void first;
     });

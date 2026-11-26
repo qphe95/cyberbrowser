@@ -397,7 +397,10 @@ static void iter_pre_remove(NodeId node) {
 }
 
 /* document.createTreeWalker (magic 0) / createNodeIterator (magic 1) */
+extern JSContextHandle dom_realm_of_node(NodeId id);
 static GCValue js_create(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv, int magic) {
+    /* (made in the realm of the document it is called on, Web IDL's "current realm" as browsers have it) */
+    if (SAFE_VALID(dom_realm_of_node(dom_node_of(this_val)))) ctx = dom_realm_of_node(dom_node_of(this_val));
     (void)this_val;
     NodeId root = argc && JS_IsObject(argv[0]) ? dom_node_of(argv[0]) : DOM_NULL;
     if (!root) return JS_ThrowTypeError(ctx, "Failed to execute '%s' on 'Document': parameter 1 is not of type 'Node'.",

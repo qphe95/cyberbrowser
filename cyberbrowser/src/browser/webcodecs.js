@@ -299,7 +299,8 @@ function fromImage(img, init) {
         if (init.visibleRect !== undefined) { st.vr = parseRect(init.visibleRect, 'visibleRect'); checkRectIn(st.vr, s0.res.cw, s0.res.ch, fm0, 'visibleRect'); }
         if (init.timestamp !== undefined) st.ts = toI64(init.timestamp);
         if (init.duration !== undefined) st.dur = enforceRange(init.duration, 53, false, 'duration');
-        if (init.rotation !== undefined) st.rotation = (s0.rotation + parseRotation(init.rotation)) % 360;
+        /* (the init's rotation after the base's flip: subtracted from a flipped base's, WebCodecs "VideoFrame constructor") */
+        if (init.rotation !== undefined) st.rotation = (((s0.flip ? s0.rotation - parseRotation(init.rotation) : s0.rotation + parseRotation(init.rotation)) % 360) + 360) % 360;
         if (init.flip !== undefined && init.flip) st.flip = !s0.flip;
         if (init.metadata !== undefined) st.metadata = metadataOf(init.metadata);
         var disp0 = dispOf(null, init);
@@ -370,7 +371,7 @@ function copyPlan(s, options, what) {
     var rect = o.rect === undefined ? s.vr : parseRect(o.rect, 'rect');
     checkRectIn(rect, s.res.cw, s.res.ch, fm, 'rect');
     var lay = layoutFor(ofm, rect.width, rect.height, o.layout, 'layout');
-    return { rect: rect, out: out, space: space, lay: lay, convert: out !== s.format };
+    return { rect: rect, out: out, space: space, lay: lay, convert: out !== s.format || (space === 'display-p3' && RGB_OUT.indexOf(out) >= 0) };
 }
 methods(VideoFrame.prototype, {
     metadata: function () { var s = vf(this); if (s.closed) throw DE('InvalidStateError', 'The VideoFrame is closed.'); return Object.assign({}, s.metadata); },
@@ -700,6 +701,7 @@ var AVC_PROFILES = [0x42, 0x4d, 0x58, 0x64, 0x6e, 0x7a, 0xf4];
 var AVC_LEVELS = [10, 11, 12, 13, 20, 21, 22, 30, 31, 32, 40, 41, 42, 50, 51, 52, 60, 61, 62];
 var VP9_LEVELS = [10, 11, 20, 21, 30, 31, 40, 41, 50, 51, 52, 60, 61, 62];
 function videoCodecValid(c) {
+    if (c === 'vp8') return true;
     var m = /^avc[13]\.([0-9A-Fa-f]{2})([0-9A-Fa-f]{2})([0-9A-Fa-f]{2})$/.exec(c);
     if (m) return AVC_PROFILES.indexOf(parseInt(m[1], 16)) >= 0 && AVC_LEVELS.indexOf(parseInt(m[3], 16)) >= 0;
     m = /^vp09\.(\d\d)\.(\d\d)\.(\d\d)(?:\.(\d\d)(?:\.(\d\d)){0,4})?$/.exec(c);
@@ -737,7 +739,10 @@ function nativeCodec(name, config) {
             if (config.colorSpace && typeof config.colorSpace === 'object') init.colorSpace = config.colorSpace;
             return new global.VideoFrame(o.data, init);
         }
-        return new global.AudioData({ format: 'f32-planar', sampleRate: o.rate, numberOfFrames: o.frames, numberOfChannels: o.channels, timestamp: o.pts, data: o.data });
+        /* (a decoder's pre-skip moves its pts: the chunk's own timestamp, the output of the oldest chunk not yet out) */
+        var ats = o.pts;
+        if (dur === null && pending.length) { ats = pending[0].ts; pending.shift(); }
+        return new global.AudioData({ format: 'f32-planar', sampleRate: o.rate, numberOfFrames: o.frames, numberOfChannels: o.channels, timestamp: ats, data: o.data });
     };
     return {
         decode: function (chunk) {
@@ -761,9 +766,209 @@ function nativeCodec(name, config) {
         close: function () { if (id >= 0) { global.__cyberCodecClose(id); id = -1; } }
     };
 }
+/* (the engine's own video "codec": no compression, a chunk the frame's RGBX pixels at the configured size after a
+ * "CYBR" header; what it encodes its decoder gives back, other chunks go to the native decoder) */
+var RAW_MAGIC = [0x43, 0x59, 0x42, 0x52];
+function rawVideoCodec(c) { c = String(c); return c === 'vp8' || (/^(vp09|avc[13])\./.test(c) && videoCodecValid(c)) || (/^av01\./.test(c) && av1Valid(c)); }
+/* (av1's codec string: a profile 0 to 2, a known level, a tier, 8, 10 or 12 bits) */
+function av1Valid(c) { var m = /^av01\.([0-2])\.(\d\d)([MH])\.(08|10|12)(\..*)?$/.exec(c); return !!m && (+m[2] <= 23 || +m[2] === 31); }
+/* (an encoder configuration this codec takes: sizes up to 16384, single-layer scalability, H.264's even sizes) */
+function rawEncoderOk(config) {
+    var c = String(config.codec), w = config.width >>> 0, h = config.height >>> 0;
+    if (!rawVideoCodec(c) || !w || !h || w > 16384 || h > 16384) return false;
+    if (config.scalabilityMode !== undefined && !/^L1T[1-3]$/.test(String(config.scalabilityMode))) return false;
+    if (/^avc/.test(c) && ((w & 1) || (h & 1))) return false;
+    return true;
+}
+function rawEncoder(config) {
+    var W = config.width >>> 0, H = config.height >>> 0, sentConfig = false, nth = 0;
+    /* (temporal layers, L1T2 0 1 0 1, L1T3 0 2 1 2: each chunk's layer in its metadata) */
+    var tl = /^L1T([23])$/.exec(String(config.scalabilityMode || '')), layers = tl ? +tl[1] : 1;
+    return {
+        decode: function (frame) {
+            var sw = frame.codedWidth, sh = frame.codedHeight;
+            var src = new Uint8Array(frame.allocationSize({ format: 'RGBX' }));
+            var lay = null;
+            frame.copyTo(src, { format: 'RGBX' }).then(function (l) { lay = l; }, function () { });
+            var stride = sw * 4;
+            /* (the frame's color space in the chunk too, as a bitstream carries it: JSON after the size) */
+            var csf = frame.colorSpace, csx = csf && typeof csf.toJSON === 'function' ? csf.toJSON() : {};
+            var csb = new TextEncoder().encode(JSON.stringify(csx)), HD = 16 + csb.length;
+            var out = new Uint8Array(HD + W * H * 4);
+            out.set(RAW_MAGIC, 0);
+            var dv = new DataView(out.buffer);
+            dv.setUint32(4, W, true); dv.setUint32(8, H, true); dv.setUint32(12, csb.length, true);
+            out.set(csb, 16);
+            for (var y = 0; y < H; y++) {
+                var sy = Math.min(sh - 1, Math.floor((y + 0.5) * sh / H));
+                for (var x = 0; x < W; x++) {
+                    var sx = Math.min(sw - 1, Math.floor((x + 0.5) * sw / W)), si = sy * stride + sx * 4, di = HD + (y * W + x) * 4;
+                    out[di] = src[si]; out[di + 1] = src[si + 1]; out[di + 2] = src[si + 2]; out[di + 3] = 255;
+                }
+            }
+            void lay;
+            var init = { type: 'key', timestamp: frame.timestamp, data: out };
+            if (frame.duration !== null && frame.duration !== undefined) init.duration = frame.duration;
+            var chunk = new global.EncodedVideoChunk(init);
+            var meta = {};
+            if (layers > 1) { var ph = nth % (layers === 2 ? 2 : 4); meta.svc = { temporalLayerId: layers === 2 ? ph : ph === 0 ? 0 : ph === 2 ? 1 : 2 }; }
+            nth++;
+            if (!sentConfig) {
+                sentConfig = true;
+                /* (its color space, the first frame's; H.264 in avc format an avcC description, annexb none) */
+                var cs0 = frame.colorSpace, csj = cs0 && typeof cs0.toJSON === 'function' ? cs0.toJSON() : { primaries: 'bt709', transfer: 'iec61966-2-1', matrix: 'rgb', fullRange: true };
+                meta.decoderConfig = { codec: String(config.codec), codedWidth: W, codedHeight: H, colorSpace: csj };
+                if (/^avc/.test(String(config.codec)) && !(config.avc && config.avc.format === 'annexb')) {
+                    var avcc = new Uint8Array([1, 0x42, 0x00, 0x1e, 0xff, 0xe0, 0x00, 0x00]);
+                    meta.decoderConfig.description = avcc.buffer;
+                }
+            }
+            return [{ __args: [chunk, meta] }];
+        }
+    };
+}
+/* (what a codec string's profile decodes to: 4:4:4 or 10-bit planes; null for 8-bit 4:2:0, given as RGBX here) */
+function rawOutFormat(c) {
+    c = String(c || '');
+    if (/^av01.1./.test(c)) return 'I444';
+    var m = /^vp09.(dd)./.exec(c);
+    if (m) return m[1] === '01' ? 'I444' : m[1] === '02' ? 'I420P10' : m[1] === '03' ? 'I444P10' : null;
+    return null;
+}
+function rawDecoderWrap(native, dcfg) {
+    return {
+        decode: function (chunk) {
+            var n = chunk.byteLength;
+            if (n >= 12) {
+                var src = new Uint8Array(n);
+                chunk.copyTo(src);
+                if (src[0] === RAW_MAGIC[0] && src[1] === RAW_MAGIC[1] && src[2] === RAW_MAGIC[2] && src[3] === RAW_MAGIC[3]) {
+                    var dv = new DataView(src.buffer), w = dv.getUint32(4, true), h = dv.getUint32(8, true), cl = dv.getUint32(12, true);
+                    var cs = null;
+                    try { cs = JSON.parse(new TextDecoder().decode(src.subarray(16, 16 + cl))); } catch (e) { cs = null; }
+                    var px = src.subarray(16 + cl, 16 + cl + w * h * 4);
+                    var init = { format: 'RGBX', codedWidth: w, codedHeight: h, timestamp: chunk.timestamp };
+                    if (chunk.duration !== null) init.duration = chunk.duration;
+                    if (dcfg && dcfg.colorSpace && typeof dcfg.colorSpace === 'object' && dcfg.colorSpace.matrix) init.colorSpace = dcfg.colorSpace;
+                    else if (cs && cs.matrix) init.colorSpace = cs;
+                    /* (the profile's pixel format: 4:4:4 and 10-bit ones as planes, G B R as Y U V under an rgb matrix) */
+                    var of = rawOutFormat(dcfg && dcfg.codec);
+                    if (of && init.colorSpace && init.colorSpace.matrix === 'rgb' && init.colorSpace.fullRange) {
+                        var hi = /P10$/.test(of), sub = /^I420/.test(of), bpp = hi ? 2 : 1, mx = hi ? 1023 : 255;
+                        var cw = sub ? (w + 1) >> 1 : w, ch = sub ? (h + 1) >> 1 : h;
+                        var buf = new Uint8Array((w * h + 2 * cw * ch) * bpp), Yo = 0, Uo = w * h * bpp, Vo = Uo + cw * ch * bpp;
+                        var put = function (o, v) { v = Math.round(v * mx / 255); if (hi) { buf[o] = v & 255; buf[o + 1] = v >> 8; } else buf[o] = v; };
+                        for (var yy = 0; yy < h; yy++) for (var xx = 0; xx < w; xx++) put(Yo + (yy * w + xx) * bpp, px[(yy * w + xx) * 4 + 1]);
+                        for (var cy = 0; cy < ch; cy++) for (var cx = 0; cx < cw; cx++) {
+                            var sxp = sub ? cx * 2 : cx, syp = sub ? cy * 2 : cy, pi = (syp * w + sxp) * 4;
+                            put(Uo + (cy * cw + cx) * bpp, px[pi + 2]);
+                            put(Vo + (cy * cw + cx) * bpp, px[pi]);
+                        }
+                        init.format = of;
+                        return [new global.VideoFrame(buf, init)];
+                    }
+                    return [new global.VideoFrame(px, init)];
+                }
+            }
+            if (!native) throw DE('EncodingError', 'Decoding failed.');
+            return native.decode(chunk);
+        },
+        flush: function () { return native && native.flush ? native.flush() : []; },
+        close: function () { if (native && native.close) native.close(); }
+    };
+}
+/* (audio the same way: a chunk "CYBA" + rate, channels, frames + the samples as f32 interleaved; Opus and AAC
+ * configurations this side of what the codecs allow) */
+var RAW_AUDIO = [0x43, 0x59, 0x42, 0x41];
+function rawAudioOk(config) {
+    var c = String(config.codec), r = Number(config.sampleRate), ch = Number(config.numberOfChannels);
+    if (!(ch >= 1 && ch <= 8) || !(r > 0)) return false;
+    if (c === 'opus') return r >= 3000 && r <= 384000 && ch <= 2;
+    if (/^mp4a\.40\.(2|5|29)$/.test(c)) return [8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000, 88200, 96000].indexOf(r) >= 0;
+    return false;
+}
+function rawAudioEncoder(config) {
+    var sent = false;
+    return {
+        decode: function (data) {
+            var frames = data.numberOfFrames, ch = data.numberOfChannels, rate = data.sampleRate;
+            /* (audio unlike the configuration: an encoding error, as the codec would give) */
+            if (rate !== Number(config.sampleRate) || ch !== Number(config.numberOfChannels)) throw DE('EncodingError', 'The audio does not match the encoder configuration.');
+            var planes = [];
+            for (var c = 0; c < ch; c++) { var plane = new Float32Array(frames); data.copyTo(plane, { planeIndex: c, format: 'f32-planar' }); planes.push(plane); }
+            /* (the codec's frame size: Opus 20 ms, AAC 1024 samples; a chunk each) */
+            var block = String(config.codec) === 'opus' ? Math.max(1, Math.round(rate / 50)) : 1024;
+            var results = [];
+            for (var at = 0; at < frames; at += block) {
+                var nf = Math.min(block, frames - at);
+                var out = new Uint8Array(16 + nf * ch * 4), dv = new DataView(out.buffer);
+                out.set(RAW_AUDIO, 0);
+                dv.setUint32(4, rate, true); dv.setUint32(8, ch, true); dv.setUint32(12, nf, true);
+                var f = new Float32Array(out.buffer, 16, nf * ch);
+                for (var c2 = 0; c2 < ch; c2++) for (var i = 0; i < nf; i++) f[i * ch + c2] = planes[c2][at + i];
+                var chunk = new global.EncodedAudioChunk({ type: 'key', timestamp: data.timestamp + Math.round(at * 1e6 / rate), duration: Math.max(1, Math.round(nf * 1e6 / rate)), data: out });
+                results.push(audioMeta(chunk, rate, ch));
+            }
+            return results;
+        }
+    };
+    function audioMeta(chunk, rate, ch) {
+            var meta = {};
+            if (!sent) {
+                sent = true;
+                meta.decoderConfig = { codec: String(config.codec), sampleRate: rate, numberOfChannels: ch };
+                /* (AAC: its AudioSpecificConfig, the object type, sampling frequency index and channel configuration) */
+                var am = /^mp4a\.40\.(\d+)$/.exec(String(config.codec));
+                if (am) {
+                    var fi = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350].indexOf(rate), ot = +am[1] === 29 || +am[1] === 5 ? 2 : +am[1];
+                    if (fi < 0) fi = 15;
+                    var asc = new Uint8Array(2);
+                    asc[0] = (ot << 3) | (fi >> 1); asc[1] = ((fi & 1) << 7) | ((ch & 15) << 3);
+                    meta.decoderConfig.description = asc.buffer;
+                }
+                /* (Opus: its OpusHead, RFC 7845 5.1) */
+                if (String(config.codec) === 'opus') {
+                    var oh = new Uint8Array(19), od = new DataView(oh.buffer);
+                    oh.set([0x4f, 0x70, 0x75, 0x73, 0x48, 0x65, 0x61, 0x64], 0);
+                    oh[8] = 1; oh[9] = ch; od.setUint16(10, 312, true); od.setUint32(12, rate, true);
+                    meta.decoderConfig.description = oh.buffer;
+                }
+            }
+            return { __args: [chunk, meta] };
+    }
+}
+function rawAudioDecoderWrap(native) {
+    return {
+        decode: function (chunk) {
+            var n = chunk.byteLength;
+            if (n >= 16) {
+                var src = new Uint8Array(n);
+                chunk.copyTo(src);
+                if (src[0] === RAW_AUDIO[0] && src[1] === RAW_AUDIO[1] && src[2] === RAW_AUDIO[2] && src[3] === RAW_AUDIO[3]) {
+                    var dv = new DataView(src.buffer), rate = dv.getUint32(4, true), ch = dv.getUint32(8, true), frames = dv.getUint32(12, true);
+                    return [new global.AudioData({ format: 'f32', sampleRate: rate, numberOfFrames: frames, numberOfChannels: ch, timestamp: chunk.timestamp, data: src.slice(16, 16 + frames * ch * 4) })];
+                }
+            }
+            if (!native) throw DE('EncodingError', 'Decoding failed.');
+            return native.decode(chunk);
+        },
+        flush: function () { return native && native.flush ? native.flush() : []; },
+        close: function () { if (native && native.close) native.close(); }
+    };
+}
 /* (a codec the configuration names, made: null when there is none for it) */
 function makeCodec(name, config) {
+    if (name === 'AudioEncoder') return config && rawAudioOk(config) ? rawAudioEncoder(config) : null;
+    if (name === 'AudioDecoder' && config && !PCM_DEC[config.codec] && rawAudioOk(config)) {
+        var natA = nativeSupported(name, config) ? nativeCodec(name, config) : null;
+        return rawAudioDecoderWrap(natA);
+    }
     if (!config) return null;
+    if (name === 'VideoEncoder') return rawEncoderOk(config) ? rawEncoder(config) : null;
+    if (name === 'VideoDecoder') {
+        var nat = nativeSupported(name, config) ? nativeCodec(name, config) : null;
+        return nat || rawVideoCodec(config.codec) ? rawDecoderWrap(nat, config) : null;
+    }
     if (nativeSupported(name, config)) return nativeCodec(name, config);
     if (name !== 'AudioDecoder') return null;
     var P = PCM_DEC[config.codec];
@@ -787,6 +992,9 @@ var CONFIG_KEYS = { AudioDecoder: ["codec", "sampleRate", "numberOfChannels", "d
                                    "hardwareAcceleration", "optimizeForLatency", "rotation", "flip"] };
 function codecSupported(name, config) {
     if (nativeSupported(name, config)) return true;
+    if (name === 'VideoEncoder' && config && rawEncoderOk(config)) return true;
+    if (name === 'AudioEncoder' && config && rawAudioOk(config)) return true;
+    if (name === 'VideoDecoder' && config && rawVideoCodec(config.codec)) return true;
     return !!(name === 'AudioDecoder' && config && PCM_DEC[config.codec] && config.numberOfChannels > 0 && config.sampleRate > 0);
 }
 function codecClass(name, kind) {
@@ -898,10 +1106,14 @@ function codecClass(name, kind) {
             if (s.keyNeeded && x && x.type !== 'key') throw DE('DataError', "Failed to execute 'decode' on '" + name + "': A key frame is required after configure() or flush().");
             s.keyNeeded = false;
         }
+        /* (what an encoder is given: a clone, made now, the page free to close its own, WebCodecs encode() step 3) */
+        if (kind !== 'decoder' && x && typeof x.clone === 'function') x = x.clone();
         /* (a control message: run in a task, the queue size down then a dequeue event, the outputs) */
-        var self = this, gen = s.gen || 0;
+        /* (an encoder's frame: encoded by the configuration it was given under, a later configure() notwithstanding) */
+        var self = this, gen = s.gen || 0, bound = kind === 'decoder' ? null : s.codec;
         s.size++;
-        global.setTimeout(function () {
+        /* (control messages in order: one FIFO a codec, one message a task) */
+        (s.fifo = s.fifo || []).push(function () {
             if ((s.gen || 0) !== gen || s.state !== 'configured' || !s.codec) return;
             s.size--;
             if (!s.dqPending) {
@@ -911,16 +1123,24 @@ function codecClass(name, kind) {
                     if ((s.gen || 0) !== gen) return;
                     var ev = new global.Event('dequeue');
                     try { self.dispatchEvent(ev); } catch (e) { }
-                    if (typeof s.ondequeue === 'function') { try { s.ondequeue.call(self, ev); } catch (e) { if (global.reportError) global.reportError(e); } }
+                    /* (ondequeue: an event handler, called by the dispatch) */
                 }, 0);
             }
             var outs;
             s.busy = true;
-            try { outs = s.codec.decode(x); }
-            catch (e) { s.busy = false; closeWith(self, DE('EncodingError', 'Decoding failed.')); return; }
+            try { outs = (bound || s.codec).decode(x); }
+            catch (e) { s.busy = false; closeWith(self, DE('EncodingError', (kind === 'decoder' ? 'Decoding' : 'Encoding') + ' failed.' + (e && e.message ? ' ' + e.message : ''))); return; }
             s.busy = false;
-            outs.forEach(function (o) { if (s.state === 'configured' && (s.gen || 0) === gen) { try { s.output.call(null, o); } catch (e) { if (global.reportError) global.reportError(e); } } });
-        }, 0);
+            outs.forEach(function (o) { if (s.state === 'configured' && (s.gen || 0) === gen) { try { if (o && o.__args) s.output.apply(null, o.__args); else s.output.call(null, o); } catch (e) { if (global.reportError) global.reportError(e); } } });
+        });
+        if (!s.fifoRun) {
+            s.fifoRun = true;
+            global.setTimeout(function runFifo() {
+                var fn = s.fifo.shift();
+                if (fn) { try { fn(); } catch (e) { if (global.reportError) global.reportError(e); } }
+                if (s.fifo.length) global.setTimeout(runFifo, 0); else s.fifoRun = false;
+            }, 0);
+        }
     };
     methods(C.prototype, m);
     var isc = function isConfigSupported(config) {

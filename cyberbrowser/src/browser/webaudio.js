@@ -144,7 +144,7 @@ function __cyberIdlInstall(global, impl, only) {
         S.set(o, slots || {});
         return o;
     },
-             slots: function (o) { return S.get(o); }, has: function (o) { return S.has(o); } };
+             slots: function (o) { return S.get(o); }, has: function (o) { return S.has(o); }, adopt: function (o, slots) { S.set(o, slots || {}); } };
 }
 
 /*
@@ -158,6 +158,7 @@ var DE = function (name, m) { return new global.DOMException(m, name); };
 var isObj = function (x) { return x !== null && (typeof x === 'object' || typeof x === 'function'); };
 var R = null;
 var Q = 128;                      /* (the render quantum) */
+var FEED_N = 1 << 16;             /* (a MediaStream's audio kept for the contexts it feeds, samples: a power of two) */
 var FLT_MAX = 3.4028234663852886e38;
 
 /* ---- conversions ---- */
@@ -264,6 +265,12 @@ function pTime(v, what) {
     if (t < 0) throw new RangeError("Failed to execute '" + what + "' on 'AudioParam': The time " + t + ' is negative.');
     return t;
 }
+/* (a time before the context's current time: that time, as the automation methods clamp it) */
+function nowClamp(s, t) {
+    var now = 0;
+    try { now = +s.ctx.currentTime || 0; } catch (e) { now = 0; }
+    return t < now ? now : t;
+}
 function insertEvent(s, e) {
     /* (a curve overlapping an event, or an event inside a curve: NotSupportedError) */
     for (var i = 0; i < s.events.length; i++) {
@@ -341,25 +348,25 @@ impl.AudioParam = {
     },
     setValueAtTime: function (self, a, s) {
         var v = fl(a[0], 'value'), t = pTime(a[1], 'setValueAtTime');
-        insertEvent(s, { type: 'set', time: Math.max(t, 0), value: v });
+        insertEvent(s, { type: 'set', time: nowClamp(s, Math.max(t, 0)), value: v });
         return self;
     },
     linearRampToValueAtTime: function (self, a, s) {
         var v = fl(a[0], 'value'), t = pTime(a[1], 'linearRampToValueAtTime');
-        insertEvent(s, { type: 'linear', time: t, value: v });
+        insertEvent(s, { type: 'linear', time: nowClamp(s, t), value: v });
         return self;
     },
     exponentialRampToValueAtTime: function (self, a, s) {
         var v = fl(a[0], 'value');
         if (v === 0) throw new RangeError("Failed to execute 'exponentialRampToValueAtTime' on 'AudioParam': The float target value provided (0) should not be in the range (-1.40130e-45, 1.40130e-45).");
         var t = pTime(a[1], 'exponentialRampToValueAtTime');
-        insertEvent(s, { type: 'exp', time: t, value: v });
+        insertEvent(s, { type: 'exp', time: nowClamp(s, t), value: v });
         return self;
     },
     setTargetAtTime: function (self, a, s) {
         var v = fl(a[0], 'target'), t = pTime(a[1], 'setTargetAtTime'), tau = fl(a[2], 'timeConstant');
         if (tau < 0) throw new RangeError("Failed to execute 'setTargetAtTime' on 'AudioParam': The timeConstant is negative.");
-        insertEvent(s, { type: 'target', time: t, value: v, tau: tau });
+        insertEvent(s, { type: 'target', time: nowClamp(s, t), value: v, tau: tau });
         return self;
     },
     setValueCurveAtTime: function (self, a, s) {
@@ -369,7 +376,7 @@ impl.AudioParam = {
         var t = pTime(a[1], 'setValueCurveAtTime'), d = dbl(a[2], 'duration');
         if (!(d > 0)) throw new RangeError("Failed to execute 'setValueCurveAtTime' on 'AudioParam': The duration is not positive.");
         if (curve.length < 2) throw DE('InvalidStateError', 'The curve has fewer than 2 values.');
-        insertEvent(s, { type: 'curve', time: t, duration: d, curve: curve });
+        insertEvent(s, { type: 'curve', time: nowClamp(s, t), duration: d, curve: curve });
         return self;
     },
     cancelScheduledValues: function (self, a, s) {
@@ -399,25 +406,34 @@ impl.AudioParam = {
         return self;
     }
 };
+impl.AudioPlaybackStats = {
+    get_totalDuration: function (self, s) { return s.ctx.frame / s.ctx.sampleRate; },
+    get_underrunDuration: function () { return 0; }, get_underrunEvents: function () { return 0; },
+    get_averageLatency: function () { return 0; }, get_minimumLatency: function () { return 0; }, get_maximumLatency: function () { return 0; },
+    resetLatency: function () { return undefined; },
+    toJSON: function (self, a, s) { return { underrunDuration: 0, underrunEvents: 0, totalDuration: s.ctx.frame / s.ctx.sampleRate, averageLatency: 0, minimumLatency: 0, maximumLatency: 0 }; }
+};
 /* this quantum's values of a param: an array (a-rate) or its one value (k-rate) */
 function paramValues(ps, n) {
     var ctx = ps.ctx, sr = ctx.sampleRate, f0 = ctx.frame;
     var inputs = ps.inputs.length ? mixInputs(ps.inputs, 1, 'speakers', 'max', 1)[0] : null;
     var simple = !ps.events.length && !inputs;
+    /* (ps.v: the intrinsic value, the timeline's; an input adds to the computed value only, Web Audio "computedValue") */
     if (ps.automationRate === 'k-rate' || simple) {
-        var v = timelineValue(ps, f0 / sr);
+        var tv = timelineValue(ps, f0 / sr), v = tv;
         if (inputs) v += inputs[0];
         v = clampP(ps, Math.fround(v));
-        ps.v = v;
+        ps.v = inputs ? clampP(ps, Math.fround(tv)) : v;
         if (ps.automationRate === 'k-rate' || simple) return v;
     }
-    var out = new Float32Array(n);
+    var out = new Float32Array(n), t0v = null;
     for (var i = 0; i < n; i++) {
         var x = timelineValue(ps, (f0 + i) / sr);
+        if (i === 0) t0v = x;
         if (inputs) x += inputs[i];
         out[i] = clampP(ps, x);
     }
-    ps.v = out[0];
+    ps.v = inputs ? clampP(ps, t0v) : out[0];
     return out;
 }
 function pv(vals, i) { return typeof vals === 'number' ? vals : vals[i]; }
@@ -549,6 +565,8 @@ mergeImpl('AudioContext', {
         global.setTimeout(function () { if (s.state === 'suspended' && !s.userSuspended && !s.closed) { setState(s, 'running'); startRealtime(s); } }, 0);
     },
     get_baseLatency: function (self, s) { return s.baseLatency; },
+    /* (its playback statistics: how much it has played, in seconds; no underruns, no latency measured here) */
+    get_playbackStats: function (self, s) { return s.pbStats || (s.pbStats = R.create('AudioPlaybackStats', { ctx: s })); },
     get_outputLatency: function (self, s) { return s.outputLatency; },
     get_sinkId: function (self, s) { return s.sinkId; },
     getOutputTimestamp: function (self, a, s) { return { contextTime: s.frame / s.sampleRate, performanceTime: global.performance ? global.performance.now() : 0 }; },
@@ -657,7 +675,7 @@ function startRealtime(s) {
         last += want * Q / s.sampleRate * 1000;
         if (want > 400) want = 400;
         /* (nothing that needs samples: only time passes, and sources end when they would) */
-        if (!s.nodes.some(function (n) { return n.kind === 'script' || n.kind === 'analyser' || n.kind === 'worklet'; })) {
+        if (!s.nodes.some(function (n) { return n.kind === 'script' || n.kind === 'analyser' || n.kind === 'worklet' || n.kind === 'msdest'; })) {
             s.frame += want * Q;
             var now = s.frame / s.sampleRate;
             s.nodes.forEach(function (n) {
@@ -1795,7 +1813,21 @@ impl.MediaStreamAudioDestinationNode = {
         applyNodeOptions(s, o, 'MediaStreamAudioDestinationNode');
         s.stream = typeof global.MediaStream === 'function' ? (function () { try { var MS = global.MediaStream; return new MS(typeof global.__cyberNewTrack === 'function' ? [global.__cyberNewTrack('audio', 'MediaStreamAudioDestinationNode')] : []); } catch (e) { return null; } })() : null;
         s.alwaysRun = true;
-        s.process = function () { inputBus(s, 0); return []; };
+        /* (what it renders: its track's audio, mixed to one channel, for the contexts its stream feeds; webrtc_impl3.js
+         * keeps the feed on the track and its clones) */
+        var feed = { rate: c.sampleRate, ring: new Float32Array(FEED_N), w: 0, wall: 0 };
+        s.feed = feed;
+        if (s.stream && typeof global.__cyberTrackFeed === 'function') s.stream.getAudioTracks().forEach(function (t) { global.__cyberTrackFeed(t, feed); });
+        s.process = function () {
+            var b = inputBus(s, 0), n = b.length;
+            for (var i = 0; i < Q; i++) {
+                var v = 0;
+                for (var ch = 0; ch < n; ch++) v += b[ch][i];
+                feed.ring[(feed.w + i) & (FEED_N - 1)] = n ? v / n : 0;
+            }
+            feed.w += Q; feed.wall = Date.now();
+            return [];
+        };
     },
     get_stream: function (self, s) { return s.stream; }
 };
@@ -1809,7 +1841,28 @@ impl.MediaStreamAudioDestinationNode = {
             if (c.offline) throw TE("Failed to construct '" + n + "': the context is not an AudioContext.");
             initNode(self, c, { inputs: 0, outputs: 1, channelCount: 2, mode: 'max', interp: 'speakers', kind: 'mediastream' });
             s.mediaStream = st;
-            s.process = function () { return [silence(1)]; };
+            /* (its track: a MediaStream's first audio track by id, Web Audio 1.21) */
+            var tr = st;
+            if (n === 'MediaStreamAudioSourceNode') {
+                var at = typeof st.getAudioTracks === 'function' ? st.getAudioTracks().slice() : [];
+                if (!at.length) throw DE('InvalidStateError', "Failed to construct 'MediaStreamAudioSourceNode': MediaStream has no audio track");
+                at.sort(function (x, y) { return x.id < y.id ? -1 : x.id > y.id ? 1 : 0; });
+                tr = at[0];
+            } else if (st.kind !== 'audio') throw DE('InvalidStateError', "Failed to construct 'MediaStreamTrackAudioSourceNode': the track is not an audio track");
+            s.track = tr;
+            /* (the track's audio, resampled to this context's rate; silence when the track is disabled or ended, or what
+             * feeds it has stopped rendering) */
+            s.process = function () {
+                var out = new Float32Array(Q);
+                var info = typeof global.__cyberTrackFeed === 'function' ? global.__cyberTrackFeed(s.track) : null;
+                var f = info && info.feed;
+                if (!f || !info.live || !info.enabled || !f.w || Date.now() - f.wall > 250) { s.rpos = undefined; return [[out]]; }
+                var ratio = f.rate / c.sampleRate, need = Q * ratio;
+                if (s.rpos === undefined || s.rpos + need > f.w || f.w - s.rpos > FEED_N / 2) s.rpos = Math.max(0, f.w - need);
+                for (var i = 0; i < Q; i++) out[i] = f.ring[Math.floor(s.rpos + i * ratio) & (FEED_N - 1)];
+                s.rpos += need;
+                return [[out]];
+            };
         },
         get_mediaStream: function (self, s) { return s.mediaStream; }
     };
@@ -1845,12 +1898,23 @@ impl.AudioWorklet = {
                 return p.then(function () { if (seen[d]) return; seen[d] = true; return get(d).then(function (t) { return graph(d, t); }, function (e) { if (!(e && e.__httpStatus)) throw e; }); });
             }, Promise.resolve()).then(function () { order.push([u, text]); });
         };
-        return get(url).then(function (text) { return graph(url, text); }).then(function () {
-            order.forEach(function (m) { runWorkletModule(ctx, m[1], m[0]); });
+        /* (the worklet's module map: a module fetched and run once, a later addModule of it waits for that one) */
+        var mm = ctx.moduleMap || (ctx.moduleMap = Object.create(null));
+        if (mm[url]) return mm[url].then(function () { return undefined; });
+        var run = get(url).then(function (text) { return graph(url, text); }).then(function () {
+            order.forEach(function (m) { if (!mm['ran:' + m[0]]) { mm['ran:' + m[0]] = true; runWorkletModule(ctx, m[1], m[0]); } });
         });
+        mm[url] = run;
+        run.then(null, function () { if (mm[url] === run) delete mm[url]; });
+        return run;
     }
 };
-impl.AudioWorklet.get_port = function () { return null; };
+/* (the worklet's own port, the global scope's port its other end: AudioWorklet.port) */
+function workletChannel(ctx) {
+    if (!ctx.wchan && global.MessageChannel) ctx.wchan = new global.MessageChannel();
+    return ctx.wchan || null;
+}
+impl.AudioWorklet.get_port = function (self, s) { var ch = workletChannel(s.ctx); return ch ? ch.port1 : null; };
 var AudioWorkletProcessorBase = null;
 function workletScope(ctx) {
     if (ctx.wscope) return ctx.wscope;
@@ -1859,7 +1923,6 @@ function workletScope(ctx) {
         if (!name) throw DE('NotSupportedError', 'The processor name is empty.');
         if (ctx.processors[name]) throw DE('NotSupportedError', "A processor named '" + name + "' is already registered.");
         if (typeof C !== 'function' || !C.prototype) throw TE('The processor constructor is not a constructor.');
-        if (typeof C.prototype.process !== 'function') throw TE("The processor's prototype has no process().");
         var desc = C.parameterDescriptors, list = [];
         if (desc !== undefined) {
             Array.from(desc).forEach(function (d) {
@@ -1880,6 +1943,7 @@ function workletScope(ctx) {
     };
     var scope = {
         registerProcessor: registerProcessor, AudioWorkletProcessor: Base,
+        get port() { var ch = workletChannel(ctx); return ch ? ch.port2 : null; },
         get sampleRate() { return ctx.sampleRate; }, get currentFrame() { return ctx.frame; }, get currentTime() { return ctx.frame / ctx.sampleRate; },
         console: global.console, Math: Math
     };
@@ -1895,6 +1959,15 @@ function runWorkletModule(ctx, text, url) {
     var f = typeof global.__cyberTrustedEval === 'function' ? global.__cyberTrustedEval(code) : (0, eval)(code);
     f(scope).call(scope);
     void url;
+}
+/* (a processor's error: its message, the error, and where it was, from its stack) */
+function procErrInit(e) {
+    var o = { message: e && e.message !== undefined ? String(e.message) : String(e), error: e, filename: '', lineno: 1, colno: 1 };
+    try {
+        var m = /([a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\s()]*?):(\d+):(\d+)/.exec(String(e && e.stack || ''));
+        if (m) { o.filename = m[1]; o.lineno = +m[2]; o.colno = +m[3]; }
+    } catch (x) { }
+    return o;
 }
 impl.AudioWorkletNode = {
     construct: function (self, a, s) {
@@ -1926,7 +1999,7 @@ impl.AudioWorkletNode = {
             proc = new def.C(o.processorOptions === undefined ? {} : o.processorOptions);
         } catch (e) {
             c.pendingInit = null;
-            global.setTimeout(function () { try { self.dispatchEvent(new global.ErrorEvent('processorerror', { message: String(e) })); } catch (x) { } }, 0);
+            global.setTimeout(function () { try { self.dispatchEvent(new global.ErrorEvent('processorerror', procErrInit(e))); } catch (x) { } }, 0);
             proc = null;
         }
         c.pendingInit = null;
@@ -1951,7 +2024,7 @@ impl.AudioWorkletNode = {
                     if (!keep && !s.ins.some(function (x) { return x.length; })) s.alive = false;
                 } catch (e) {
                     s.alive = false;
-                    global.setTimeout(function () { try { self.dispatchEvent(new global.ErrorEvent('processorerror', { message: String(e) })); } catch (x) { } }, 0);
+                    global.setTimeout(function () { try { self.dispatchEvent(new global.ErrorEvent('processorerror', procErrInit(e))); } catch (x) { } }, 0);
                 }
             }
             return outs;

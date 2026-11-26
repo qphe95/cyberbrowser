@@ -100,8 +100,39 @@
         var s = st(this);
         if (!s.dispatching) return [];
         /* the path the current target sees: without the shadow trees closed to it */
-        if (s.flat) { var out = []; for (var i = 0; i < s.flat.length; i += 4) out.push(s.flat[i]); return out; }
-        return s.path.map(function (p) { return p.item; });
+        var items;
+        if (s.flat) { items = []; for (var i = 0; i < s.flat.length; i += 4) items.push(s.flat[i]); }
+        else items = s.path.map(function (p) { return p.item; });
+        /* (DOM "composedPath()": the nodes of closed shadow trees the current target cannot see left out) */
+        var closedRoot = function (n) { try { return !!n && n.nodeType === 11 && !!n.host && n.mode === 'closed'; } catch (e) { return false; } };
+        var anyClosed = false;
+        for (var k = 0; k < items.length && !anyClosed; k++) if (closedRoot(items[k])) anyClosed = true;
+        if (!anyClosed) return items;
+        var root = items.map(closedRoot);
+        var slotIn = items.map(function (n) {
+            try { if (!n || n.nodeType !== 1 || n.localName !== 'slot') return false; var r = n.getRootNode(); return closedRoot(r); } catch (e) { return false; }
+        });
+        var cur = s.currentTarget, out = [], ci = -1, lvl = 0;
+        for (var x = items.length - 1; x >= 0; x--) {
+            if (root[x]) lvl++;
+            if (items[x] === cur) { ci = x; break; }
+            if (slotIn[x]) lvl--;
+        }
+        if (ci < 0) return items;
+        out.push(cur);
+        var ch = lvl, mx = lvl;
+        for (var y = ci - 1; y >= 0; y--) {
+            if (root[y]) ch++;
+            if (ch <= mx) out.unshift(items[y]);
+            if (slotIn[y]) { ch--; if (ch < mx) mx = ch; }
+        }
+        ch = lvl; mx = lvl;
+        for (var z = ci + 1; z < items.length; z++) {
+            if (slotIn[z]) ch++;
+            if (ch <= mx) out.push(items[z]);
+            if (root[z]) { ch--; if (ch < mx) mx = ch; }
+        }
+        return out;
     });
     define(EP, 'initEvent', function initEvent(type, bubbles, cancelable) {
         var s = st(this);
@@ -176,10 +207,13 @@
     var FocusEvent = eventClass('FocusEvent', UIEvent, { relatedTarget: nul() });
     var modifiers = { ctrlKey: bool(false), shiftKey: bool(false), altKey: bool(false), metaKey: bool(false) };
     function withModifiers(o) { for (var k in modifiers) o[k] = modifiers[k]; return o; }
+    /* (EventModifierInit's other members: init-only, getModifierState reports them) */
+    var EXTRA_MODS = ['AltGraph', 'CapsLock', 'Fn', 'FnLock', 'Hyper', 'NumLock', 'ScrollLock', 'Super', 'Symbol', 'SymbolLock'];
+    function extraMods(s, init) { if (!init) return; var m = null; EXTRA_MODS.forEach(function (k) { if (init['modifier' + k]) (m || (m = {}))[k] = true; }); s.mods = m; }
     var MouseEvent = eventClass('MouseEvent', UIEvent, withModifiers({
         screenX: num(0), screenY: num(0), clientX: num(0), clientY: num(0),
         button: int(0), buttons: int(0), relatedTarget: nul(), movementX: num(0), movementY: num(0)
-    }), function (s) { if (!s.which) s.which = s.button + 1 > 0 && s.type.indexOf('mouse') === 0 ? s.button + 1 : 0; });
+    }), function (s, init) { if (!s.which) s.which = s.button + 1 > 0 && s.type.indexOf('mouse') === 0 ? s.button + 1 : 0; extraMods(s, init); });
     var MEP = MouseEvent.prototype;
     getter(MEP, 'x', function () { return st(this).clientX; });
     getter(MEP, 'y', function () { return st(this).clientY; });
@@ -203,7 +237,7 @@
         case 'Shift': return !!s.shiftKey;
         case 'Alt': return !!s.altKey;
         case 'Meta': return !!s.metaKey;
-        default: return false;
+        default: return !!(s.mods && s.mods[String(key)]);
         }
     }
     define(MEP, 'getModifierState', getModifierState);
@@ -262,7 +296,28 @@
         if (hasTilt && !hasSph) { var sp = tiltToSpherical(s.tiltX, s.tiltY); s.azimuthAngle = sp[0]; s.altitudeAngle = sp[1]; }
         else if (hasSph && !hasTilt) { var t = sphericalToTilt(s.azimuthAngle, s.altitudeAngle); s.tiltX = t[0]; s.tiltY = t[1]; }
     });
-    define(global.PointerEvent.prototype, 'getCoalescedEvents', function getCoalescedEvents() { st(this); return this.isTrusted && this.type === 'pointermove' ? [this] : []; });
+    /* (a trusted pointermove's or pointerrawupdate's coalesced list: the one move it is, as an event of its own that
+     * doesn't bubble and can't be canceled, at its target, Pointer Events 3 "coalesced events") */
+    var COAL = Symbol('cyber.coalesced');
+    define(global.PointerEvent.prototype, 'getCoalescedEvents', function getCoalescedEvents() {
+        var s0 = st(this);
+        if (this[COAL]) return this[COAL].slice();
+        if (!this.isTrusted || (this.type !== 'pointermove' && this.type !== 'pointerrawupdate') || this[COAL] === null) return [];
+        if (!this[COAL]) {
+            var me = this, init = { bubbles: false, cancelable: false, composed: false, view: this.view, detail: this.detail };
+            ['screenX', 'screenY', 'clientX', 'clientY', 'ctrlKey', 'shiftKey', 'altKey', 'metaKey', 'button', 'buttons', 'relatedTarget',
+             'pointerId', 'width', 'height', 'pressure', 'tangentialPressure', 'tiltX', 'tiltY', 'twist', 'pointerType', 'isPrimary',
+             'azimuthAngle', 'altitudeAngle', 'movementX', 'movementY'].forEach(function (k) { try { if (me[k] !== undefined) init[k] = me[k]; } catch (e) { } });
+            var ce = new global.PointerEvent(this.type, init);
+            var cs = st(ce);
+            cs.isTrusted = true;
+            cs.target = s0.target;
+            try { Object.defineProperty(ce, 'timeStamp', { value: this.timeStamp, configurable: true }); } catch (e) { }
+            Object.defineProperty(ce, COAL, { value: null });
+            Object.defineProperty(this, COAL, { value: [ce] });
+        }
+        return this[COAL].slice();
+    });
     define(global.PointerEvent.prototype, 'getPredictedEvents', function getPredictedEvents() { st(this); return []; });
     var WheelEvent = eventClass('WheelEvent', MouseEvent, { deltaX: num(0), deltaY: num(0), deltaZ: num(0), deltaMode: int(0) });
     [['DOM_DELTA_PIXEL', 0], ['DOM_DELTA_LINE', 1], ['DOM_DELTA_PAGE', 2]].forEach(function (c) {
@@ -273,7 +328,7 @@
     var KeyboardEvent = eventClass('KeyboardEvent', UIEvent, withModifiers({
         key: str(''), code: str(''), location: int(0), repeat: bool(false), isComposing: bool(false),
         charCode: int(0), keyCode: int(0)
-    }), function (s, init) { if (init.which === undefined) s.which = s.keyCode || s.charCode; });
+    }), function (s, init) { if (init.which === undefined) s.which = s.keyCode || s.charCode; extraMods(s, init); });
     [['DOM_KEY_LOCATION_STANDARD', 0], ['DOM_KEY_LOCATION_LEFT', 1], ['DOM_KEY_LOCATION_RIGHT', 2],
      ['DOM_KEY_LOCATION_NUMPAD', 3]].forEach(function (c) {
         Object.defineProperty(KeyboardEvent, c[0], { value: c[1], enumerable: true });
@@ -605,7 +660,16 @@
         return { file: file, line: line, col: col || (line ? 1 : 0) };
     }
     function reportError(err, where) {
-        if (reporting) return;
+        /* (one thrown while the error event of another is out (its handler threw): no error event again; a worker's goes
+         * to its Worker object, HTML "report an exception" in error reporting mode) */
+        if (reporting) {
+            if (typeof global.__cyberWorkerOutError !== 'function') return;
+            var m2 = 'Uncaught exception', f2 = '', l2 = 0, c2 = 0;
+            try { if (err !== null && typeof err === 'object' && typeof err.message === 'string') m2 = 'Uncaught ' + (err.name ? err.name + ': ' : '') + err.message; else if (typeof err !== 'object' || err === null) m2 = 'Uncaught ' + String(err); } catch (e) { }
+            try { if (where) { f2 = where.file; l2 = where.line; c2 = where.col; } else if (err && typeof err === 'object') { l2 = +err.lineNumber || 0; f2 = String(err.fileName || ''); } } catch (e) { }
+            try { global.__cyberWorkerOutError(m2, f2, l2, c2 || (l2 ? 1 : 0)); } catch (e) { }
+            return;
+        }
         reporting = true;
         try {
             var msg, isErr = isErrorObject(err);
@@ -1278,7 +1342,19 @@
         if (/^\s*javascript:/i.test(href)) {
             var code = href.replace(/^\s*javascript:/i, '');
             try { code = decodeURIComponent(code); } catch (e) { /* (as it is) */ }
-            global.setTimeout(function () { (0, global.eval)(code); }, 0);
+            /* (Content Security Policy: as an inline script, the URL its source, csp.js 'script-nav') */
+            if (typeof global.__cyberCspInline === 'function' && !global.__cyberCspInline(a, String(href).trim(), 'script-nav')) return;
+            /* (a target other than its own: the script runs in that browsing context, a new one's opener this window) */
+            var jt = a.getAttribute('target') || '';
+            if (jt && !/^_self$/i.test(jt) && typeof view.open === 'function') {
+                var jw = null;
+                try { jw = view.open('', jt); } catch (e) { jw = null; }
+                if (jw && jw !== view) {
+                    global.setTimeout(function () { try { (jw.__cyberTrustedEval || jw.eval)(code); } catch (e) { if (typeof jw.reportError === 'function') jw.reportError(e); } }, 0);
+                    return;
+                }
+            }
+            global.setTimeout(function () { (global.__cyberTrustedEval || (0, global.eval))(code); }, 0);
             return;
         }
         var loc = view.location;
@@ -1909,12 +1985,21 @@
         /* (the frame's other documents' entries (frame_api.c __cyberFrameHist), around this document's, once something
          * asks: { foreign: how many documents away, xo: of another origin }; this document's current entry told back) */
         var seeded = false, histKeys = 0, histPfx = Math.random().toString(36).slice(2, 8);
+        /* (a history entry's key and id: UUIDs, HTML "session history entry") */
+        var newUUID = function () {
+            try { if (global.crypto && typeof global.crypto.randomUUID === 'function') return global.crypto.randomUUID(); } catch (e) { }
+            var h = '0123456789abcdef', o = '';
+            for (var i = 0; i < 36; i++) o += i === 8 || i === 13 || i === 18 || i === 23 ? '-' : i === 14 ? '4' : i === 19 ? h[8 + ((Math.random() * 4) | 0)] : h[(Math.random() * 16) | 0];
+            return o;
+        };
+        /* (the entry this document was loaded into: navigation.activation's) */
+        var loadRec = null, actObj = null;
         var seed = function () {
             if (seeded) return;
             seeded = true;
             var h = null;
             try { h = typeof global.__cyberFrameHist === 'function' ? global.__cyberFrameHist() : null; } catch (e) { h = null; }
-            if (!h || !h.list || !h.list.length) return;
+            if (!h || !h.list || !h.list.length) { loadRec = entries[index]; return; }
             var me = h.list[h.index];
             if (me && me.key && !entries[0].key) entries[0].key = me.key;
             if (me && me.id && !entries[0].id) entries[0].id = me.id;
@@ -1926,14 +2011,15 @@
                 (i < h.index ? before : after).push(fe);
             }
             if (before.length || after.length) { entries = before.concat(entries, after); index += before.length; }
+            loadRec = entries[index];
             publish();
         };
         var publish = function () {
             if (typeof global.__cyberFrameHistSet !== 'function') return;
             var e = entries[index];
             if (!e || e.foreign) return;
-            if (!e.key) e.key = histPfx + 'p' + (++histKeys);
-            if (!e.id) e.id = histPfx + 'q' + (++histKeys);
+            if (!e.key) { ++histKeys; e.key = newUUID(); }
+            if (!e.id) { ++histKeys; e.id = newUUID(); }
             var fwd = false;
             for (var i = index + 1; i < entries.length; i++) if (entries[i].foreign) { fwd = true; break; }
             try { global.__cyberFrameHistSet(e.url, e.key, e.id, !fwd); } catch (x) { }
@@ -2102,6 +2188,8 @@
             var abs;
             try { abs = new global.URL(String(v), getHref()).href; } catch (e) { go(); return; }
             if (!navHook || navInternal || global.__cyberLocationInit) { go(); return; }
+            /* (to the URL the document has: a replace, HTML "navigate" step historyHandling) */
+            if (type === 'push' && abs === getHref()) type = 'replace';
             navHook(type, abs, null, { hashChange: false, sameDocument: false, away: go });
         };
         var fragmentOnly = function (u) {
@@ -2139,8 +2227,8 @@
          * this document's entries are known ---- */
         var navKeys = 0;
         var entryIds = function (e) {
-            if (!e.key) e.key = histPfx + 'k' + (++navKeys);
-            if (!e.id) e.id = histPfx + 'i' + (++navKeys);
+            if (!e.key) { ++navKeys; e.key = newUUID(); }
+            if (!e.id) { ++navKeys; e.id = newUUID(); }
             return e;
         };
         function NavigationHistoryEntry() { throw new TypeError('Illegal constructor'); }
@@ -2212,13 +2300,22 @@
                         if (fr_ !== 'after-transition' && fr_ !== 'manual')
                             throw new TypeError("Failed to execute 'intercept' on 'NavigateEvent': Failed to read the 'focusReset' property from 'NavigationInterceptOptions': The provided value '" + fr_ + "' is not a valid enum value of type NavigationFocusReset.");
                     }
+                    if (options !== undefined && options !== null && typeof options === 'object' && options.scroll !== undefined) {
+                        var sc_ = String(options.scroll);
+                        if (sc_ !== 'after-transition' && sc_ !== 'manual')
+                            throw new TypeError("Failed to execute 'intercept' on 'NavigateEvent': Failed to read the 'scroll' property from 'NavigationInterceptOptions': The provided value '" + sc_ + "' is not a valid enum value of type NavigationScrollBehavior.");
+                    }
                     if (this.eventPhase === 0) throw IE('intercept() may only be called while the navigate event is being dispatched.', 'InvalidStateError');
                     if (!this.canIntercept) throw IE('A navigation with URL cannot be intercepted.', 'SecurityError');
                     if (this.defaultPrevented) throw IE('intercept() may not be called on a canceled event.', 'InvalidStateError');
                     s.intercept(options);
                 }
             });
-            define(global.NavigateEvent.prototype, 'scroll', function scroll() { if (!(this instanceof global.NavigateEvent)) throw new TypeError('Illegal invocation'); });
+            define(global.NavigateEvent.prototype, 'scroll', function scroll() {
+                if (!(this instanceof global.NavigateEvent)) throw new TypeError('Illegal invocation');
+                var s2 = this[NAVEV];
+                if (s2 && s2.scroll) s2.scroll();
+            });
         }
         var settled = function (d) {
             d.promise.catch(function () {});
@@ -2238,6 +2335,7 @@
         /* (the Navigation API's events: the user agent's, trusted) */
         var navDispatch = function (t, ev) { try { st(ev).isTrusted = true; } catch (e) { } return dispatch(t, ev); };
         var navAbort = function () { return new (global.DOMException)('The navigation was aborted', 'AbortError'); };
+        var navUnloading = false;
         var nav = Object.create(Navigation.prototype), navTransition = null, ongoingNav = null, navTransitionMake = function (st) { return st; }, navPrecommitMake = null;
         /* One navigation: its event, then what it does. commit(): the URL and
          * entry change, in this document; away(): it leaves the document. */
@@ -2266,6 +2364,25 @@
             if (opts && opts.key) tEntry = { key: opts.key, id: opts.id || '' };
             Object.defineProperty(dest, DEST, { value: { url: url, key: tEntry ? tEntry.key : '', id: tEntry ? tEntry.id : '', index: opts && opts.index !== undefined ? opts.index : tEntry ? navList().indexOf(tEntry) : -1, sameDocument: dsame, state: state } });
             var handlers = null, precommits = null, controller = new global.AbortController(), focusReset = null, focusAt = null, focusMovesAt = 0;
+            /* (HTML "process scroll behavior": after the transition, or by scroll(), once; a traversal restores where its
+             * entry was scrolled, a push or replace scrolls to the fragment, else the top) */
+            var scrollMode = null, scrolled = false, committedYet = false, finishedYet = false, scrollAtCommit = null;
+            var processScroll = function () {
+                scrolled = true;
+                try {
+                    if (type === 'traverse') {
+                        var sp = entries[index] && entries[index].scrollPos;
+                        global.scrollTo(sp ? sp.x : 0, sp ? sp.y : 0);
+                    } else {
+                        var h_ = new global.URL(url).hash;
+                        var nm = h_.slice(1), el_ = null;
+                        try { nm = decodeURIComponent(nm); } catch (y) { }
+                        if (nm) el_ = global.document.getElementById(nm);
+                        if (el_) scrollToFragment(global, h_);
+                        else global.scrollTo(0, 0);
+                    }
+                } catch (y) { }
+            };
             var ev = new global.NavigateEvent('navigate', { cancelable: !(opts && opts.cancelable === false), navigationType: type, destination: dest,
                 canIntercept: sameOrigin(url, getHref()), userInitiated: false, hashChange: hashChange,
                 signal: controller.signal, formData: formData || null, downloadRequest: null, sourceElement: source || null, info: info, hasUAVisualTransition: false });
@@ -2275,7 +2392,15 @@
                 if (options && options.handler) handlers.push(options.handler);
                 if (options && options.precommitHandler) precommits.push(options.precommitHandler);
                 if (options && options.focusReset !== undefined) focusReset = String(options.focusReset);
+                if (options && options.scroll !== undefined) scrollMode = String(options.scroll);
                 if (focusAt === null) { try { focusAt = global.document.activeElement; } catch (y) { focusAt = undefined; } focusMovesAt = navFocusMoves(); }
+            }, scroll: function () {
+                var bad = function (m) { return new global.DOMException("Failed to execute 'scroll' on 'NavigateEvent': " + m, 'InvalidStateError'); };
+                if (!handlers) throw bad('scroll() may only be called on an intercepted navigation.');
+                if (!committedYet) throw bad('scroll() may not be called before the navigation has committed.');
+                if (scrolled) throw bad('scroll() may not be called more than once.');
+                if (finishedYet) throw bad('scroll() may not be called after the navigation has finished.');
+                processScroll();
             } } });
             var go = navDispatch(nav, ev);
             /* (the window detached by a listener: the navigation goes no further, its signal aborted, both rejected) */
@@ -2342,6 +2467,7 @@
                 var failed = function (x) {
                     if (ongoingNav !== me) return;
                     ongoingNav = null;
+                    finishedYet = true;
                     resetFocus();
                     try { controller.abort(x); } catch (y) { }
                     /* (an ErrorEvent: the error, its message, where it was thrown from its stack) */
@@ -2363,13 +2489,22 @@
                     if (ongoingNav !== me) return;
                     ongoingNav = null;
                     resetFocus();
+                    if (scrollMode !== 'manual' && !scrolled) {
+                        var moved = false;
+                        try { moved = type === 'traverse' && scrollAtCommit && (global.scrollX !== scrollAtCommit.x || global.scrollY !== scrollAtCommit.y); } catch (y) { }
+                        if (!moved) processScroll();
+                    }
+                    finishedYet = true;
                     navDispatch(nav, new Event('navigatesuccess'));
                     finished.resolve(nav.currentEntry);
                     if (navTransition === mine) navTransition = null;
                 };
                 var doCommit = function (redirected) {
+                    try { if (entries[index]) entries[index].scrollPos = { x: global.scrollX, y: global.scrollY }; } catch (y) { }
                     navInternal++;
                     try { commit(redirected); } finally { navInternal--; }
+                    committedYet = true;
+                    try { scrollAtCommit = { x: global.scrollX, y: global.scrollY }; } catch (y) { }
                     committed.resolve(nav.currentEntry);
                 };
                 /* (the entry changes once the precommit handlers are through; with none, at once) */
@@ -2389,8 +2524,11 @@
             } else if (dsame || hashChange || (type === 'traverse' && !(opts && opts.sameDocument === false)) || url === getHref() && type === 'replace') {
                 /* (not intercepted: committed now, finished with navigatesuccess once its (no) handlers have settled) */
                 ongoingNav = me;
+                try { if (entries[index]) entries[index].scrollPos = { x: global.scrollX, y: global.scrollY }; } catch (y) { }
+                var fragNav = type !== 'traverse' && hashChange;
                 navInternal++;
                 try { commit(); } finally { navInternal--; }
+                if (fragNav) { try { scrollToFragment(global, new global.URL(url).hash); } catch (y) { } }
                 committed.resolve(nav.currentEntry);
                 Promise.resolve().then(function () {
                     if (ongoingNav !== me) return;
@@ -2408,6 +2546,13 @@
         };
         /* (the document unloading: a navigation away from it is no longer ongoing, a restored page's later ones abort nothing) */
         if (typeof global.addEventListener === 'function') global.addEventListener('pagehide', function () { if (ongoingNav && ongoingNav.crossDoc) ongoingNav = null; }, true);
+        /* (beforeunload, pagehide and unload being dispatched: the document unloading till the task's microtasks) */
+        if (typeof global.addEventListener === 'function') ['beforeunload', 'pagehide', 'unload'].forEach(function (t) {
+            global.addEventListener(t, function () {
+                navUnloading = true;
+                Promise.resolve().then(function () { navUnloading = false; });
+            }, true);
+        });
         var entryChanged = function (type, from) {
             publish();
             var e;
@@ -2432,7 +2577,22 @@
         Object.defineProperty(Navigation.prototype.entries, 'name', { value: 'entries' });
         Object.defineProperty(Navigation.prototype, 'currentEntry', { configurable: true, enumerable: true, get: function () { if (navDisabled()) return null; seed(); return entryObject(entries[index]); } });
         Object.defineProperty(Navigation.prototype, 'transition', { configurable: true, enumerable: true, get: function () { return navTransition; } });
-        Object.defineProperty(Navigation.prototype, 'activation', { configurable: true, enumerable: true, get: function () { return null; } });
+        Object.defineProperty(Navigation.prototype, 'activation', { configurable: true, enumerable: true, get: function () {
+            if (navDisabled()) return null;
+            seed();
+            var NA = global.NavigationActivation;
+            if (!actObj && NA && NA.__slot) {
+                var load = loadRec || entries[index], li = entries.indexOf(load), ty = 'push';
+                try {
+                    var ne = global.performance.getEntriesByType('navigation')[0];
+                    ty = ne && ne.type === 'reload' ? 'reload' : ne && ne.type === 'back_forward' ? 'traverse' : 'push';
+                } catch (e) { }
+                var prev = li > 0 && !entries[li - 1].xo ? entries[li - 1] : null;
+                actObj = Object.create(NA.prototype);
+                Object.defineProperty(actObj, NA.__slot, { value: { entry: entryObject(load), from: ty === 'reload' ? entryObject(load) : prev ? entryObject(prev) : null, navigationType: ty } });
+            }
+            return actObj;
+        } });
         Object.defineProperty(Navigation.prototype, 'canGoBack', { configurable: true, enumerable: true, get: function () { var l = navList(); return l.indexOf(entries[index]) > 0; } });
         Object.defineProperty(Navigation.prototype, 'canGoForward', { configurable: true, enumerable: true, get: function () { var l = navList(); return l.indexOf(entries[index]) + 1 < l.length; } });
         var navigateTo = function (type, url, state, info, source, formData) {
@@ -2468,7 +2628,7 @@
             var o = options || {}, url;
             try { url = new global.URL(String(u), getHref()).href; }
             catch (e) { var d = deferred(), x = new (global.DOMException)('Invalid URL', 'SyntaxError'); d.reject(x); return rejectedPair(d); }
-            var type = o.history === 'replace' ? 'replace' : 'push', state = o.state === undefined ? undefined : clone(o.state);
+            var type = o.history === 'replace' || (o.history !== 'push' && url === getHref()) ? 'replace' : 'push', state = o.state === undefined ? undefined : clone(o.state);
             /* (a javascript: URL: not through navigate(), both promises rejected) */
             if (/^javascript:/i.test(url)) {
                 var jd = deferred(), jx = new (global.DOMException)('A javascript: URL cannot be navigated to with navigate().', 'NotSupportedError');
@@ -2480,7 +2640,9 @@
         /* A link followed or a form submitted, from its element. (A POST the
          * page doesn't take over has nowhere to go: loading is by URL here.) */
         Object.defineProperty(global, '__cyberNavigate', { configurable: true, value: function (url, source, formData) {
-            navigateTo('push', url, undefined, undefined, source, formData);
+            var ab_ = url;
+            try { ab_ = new global.URL(String(url), getHref()).href; } catch (e) { }
+            navigateTo(ab_ === getHref() ? 'replace' : 'push', url, undefined, undefined, source, formData);
         } });
         define(Navigation.prototype, 'reload', function reload(options) {
             var o = options || {}, url = getHref();
@@ -2534,14 +2696,15 @@
             var w = { [k]: function () {
                 if (!(this instanceof Navigation)) throw new TypeError('Illegal invocation');
                 /* (a document not fully active: both promises rejected, InvalidStateError) */
-                if (promising) { var dd = global.document; if (!dd || !dd.defaultView || global[Symbol.for('cyber.inactive')]) {
+                /* (or unloading: in its beforeunload, pagehide or unload, HTML "unload counter") */
+                if (promising) { var dd = global.document; if (!dd || !dd.defaultView || global[Symbol.for('cyber.inactive')] || navUnloading) {
                     /* (an invalid URL, a state that can't be serialized: those errors first) */
                     var ix = null, a0 = arguments[0];
                     if (k === 'navigate') {
                         try { new global.URL(String(a0), getHref()); } catch (e) { ix = new (global.DOMException)('Invalid URL', 'SyntaxError'); }
                         if (!ix && arguments[1] && arguments[1].state !== undefined) { try { clone(arguments[1].state); } catch (e) { ix = e; } }
                     } else if (k === 'reload' && a0 && a0.state !== undefined) { try { clone(a0.state); } catch (e) { ix = e; } }
-                    if (!ix) ix = new (global.DOMException)('The document is not fully active.', 'InvalidStateError');
+                    if (!ix) ix = new (global.DOMException)(navUnloading ? 'The document is unloading.' : 'The document is not fully active.', 'InvalidStateError');
                     var rd = deferred(); rd.reject(ix);
                     return rejectedPair(rd);
                 } }
@@ -2930,12 +3093,34 @@
         for (var a = t; a; a = flatParent(a)) {
             /* (a click focuses tabindex=-1 too: only Tab skips it) */
             if (a.nodeType === 1 && (a.tabIndex >= 0 || a.hasAttribute('tabindex') || a.isContentEditable)) {
+                /* (editable content: its editing host is what gets the focus) */
+                if (a.isContentEditable && !a.hasAttribute('tabindex')) a = editHostOf(a) || a;
                 if (!controlDisabled(a) && typeof a.focus === 'function') a.focus();
                 return;
             }
         }
         var ae = global.document && global.document.activeElement;
         if (ae && typeof ae.blur === 'function') ae.blur();
+    }
+    function editHostOf(n) {
+        var host = null;
+        for (var a = n; a && a.nodeType === 1; a = a.parentElement) if (a.isContentEditable) host = a; else break;
+        return host;
+    }
+    function caretAtPress(t, x, y) {
+        var host = t && t.nodeType === 1 ? editHostOf(t) : null;
+        if (!host || !global.document || typeof global.document.caretPositionFromPoint !== 'function') return;
+        var cp = null;
+        try { cp = global.document.caretPositionFromPoint(x, y); } catch (e) { cp = null; }
+        if (!cp || !cp.offsetNode || !host.contains(cp.offsetNode)) return;
+        /* (in white space alone, nothing visible there: the focus's own caret placement stands) */
+        if (cp.offsetNode.nodeType === 3 && !/[^ \t\n\r]/.test(cp.offsetNode.data)) return;
+        var sel = global.getSelection && global.getSelection();
+        if (!sel) return;
+        try {
+            if (held.Shift && sel.rangeCount && typeof sel.extend === 'function') sel.extend(cp.offsetNode, cp.offset);
+            else sel.collapse(cp.offsetNode, cp.offset);
+        } catch (e) { }
     }
     function commonAncestor(a, b) {
         for (var x = a; x; x = flatParent(x)) {
@@ -3328,7 +3513,8 @@
     function keyDefault(key, el) {
         var d = global.document, h = global.innerHeight, dx = 0, dy = 0;
         /* (in editable content: the edit the key makes there, editing.js) */
-        if (!held.Control && !held.Meta && typeof global.__cyberEditKey === 'function' && global.__cyberEditKey(key, !!held.Shift, el)) return;
+        if (!held.Meta && (!held.Control || key === 'Backspace' || key === 'Delete') && typeof global.__cyberEditKey === 'function'
+            && global.__cyberEditKey(key, !!held.Shift, el, !!held.Control)) return;
         /* (in a focusgroup: its navigation, not scrolling) */
         if (/^(Arrow(Up|Down|Left|Right)|Home|End)$/.test(key) && focusgroupMove(key, el)) return;
         switch (key) {
@@ -3346,6 +3532,8 @@
             if (key.length === 1 && el && /^(input|textarea)$/.test(el.localName) && !el.disabled && !el.readOnly) {
                 /* (beforeinput first, which can stop it; then the edit and input; change when it loses focus) */
                 if (!trusted(el, global.InputEvent || Event, 'beforeinput', { cancelable: true, data: key, inputType: 'insertText' })) return;
+                /* (the legacy textInput, between beforeinput and the edit, UI Events 'textInput' draft) */
+                if (global.TextEvent && !trusted(el, global.TextEvent, 'textInput', { bubbles: true, cancelable: true, view: global, data: key })) return;
                 el.value += key;
                 trusted(el, global.InputEvent || Event, 'input', { cancelable: false, data: key, inputType: 'insertText' });
                 if (!el.__cyberTypedChange) {
@@ -3522,6 +3710,19 @@
             }
             overTo(t, x, y);
             bothEvents(t, x, y, 0, 'pointermove', 'mousemove');
+            /* (where the pointer rests: a frame finding another element under it (the one it was over removed, or one
+             * put there) sends the boundary events, UI Events "mouse event order" on layout changes; set up at the
+             * first move, the frame step (anim_api.c) calls it) */
+            pointer.x = x; pointer.y = y;
+            if (!pointer.recheck) {
+                pointer.recheck = true;
+                Object.defineProperty(global, '__cyberPointerRecheck', { configurable: true, value: function () {
+                    if (pointer.drag || pointer.touch || pointer.x === undefined) return;
+                    var t2 = null;
+                    try { t2 = hitAt(pointer.x, pointer.y); } catch (e) { return; }
+                    if (t2 && t2 !== pointer.over && !frameInput(t2)) overTo(t2, pointer.x, pointer.y);
+                } });
+            }
         },
         down: function (x, y, button) {
             var t = hitAt(x, y);
@@ -3539,6 +3740,9 @@
             pointer.dragFrom = button === 0 && !canceled ? { el: dragSource(t), x: x, y: y } : null;
             global.__cyberFocusByMouse = true;
             try { focusTarget(t, canceled); } finally { global.__cyberFocusByMouse = false; }
+            /* (in editable content, mousedown's default: its editing host focused, the caret where it was pressed, the
+             * selection extended there with Shift, as browsers do for any button) */
+            if (!canceled) caretAtPress(t, x, y);
             var bar = button === 0 ? scrollbarAt(t, x, y) : null;
             if (bar) barPress(bar);
         },
@@ -3615,6 +3819,35 @@
             if (c.scrolling) { global.__cyberScrollHold(false); return; }
             trusted(c.target, global.PointerEvent, 'pointerup', touchInit(x, y, 0));
             if (!go || c.canceled) return;
+            /* (a tap's compatibility mouse events: the mouse moved over the target (:hover), then pressed and released
+             * there, before the click, Touch Events 8 / Pointer Events 11) */
+            var tt = c.target;
+            if (!controlDisabled(tt)) {
+                var was = pointer.over;
+                if (was !== tt) {
+                    chainState(was, 1, false);
+                    chainState(tt, 1, true);
+                    var cm = was && was.isConnected ? commonAncestor(was, tt) : null;
+                    if (was && was.isConnected) {
+                        var oi = mouseInit(x, y, 0); oi.relatedTarget = tt;
+                        trusted(was, MouseEvent, 'mouseout', oi);
+                        for (var lv = was; lv && lv !== cm; lv = flatParent(lv)) { var li = mouseInit(x, y, 0); li.bubbles = false; li.cancelable = false; li.relatedTarget = tt; trusted(lv, MouseEvent, 'mouseleave', li); }
+                    }
+                    pointer.over = tt;
+                    var vi = mouseInit(x, y, 0); vi.relatedTarget = was || null;
+                    trusted(tt, MouseEvent, 'mouseover', vi);
+                    var ent = [];
+                    for (var en = tt; en && en !== cm; en = flatParent(en)) ent.push(en);
+                    for (var ei = ent.length - 1; ei >= 0; ei--) { var ni = mouseInit(x, y, 0); ni.bubbles = false; ni.cancelable = false; ni.relatedTarget = was || null; trusted(ent[ei], MouseEvent, 'mouseenter', ni); }
+                }
+                var mi = mouseInit(x, y, 0); mi.detail = 0;
+                trusted(tt, MouseEvent, 'mousemove', mi);
+                var di = mouseInit(x, y, 0); di.detail = 1; di.buttons = 1;
+                var downOk = trusted(tt, MouseEvent, 'mousedown', di);
+                focusTarget(tt, !downOk);
+                var ui = mouseInit(x, y, 0); ui.detail = 1; ui.buttons = 0;
+                trusted(tt, MouseEvent, 'mouseup', ui);
+            }
             var i = mouseInit(x, y, 0);
             i.detail = 1;
             i.pointerId = 2; i.pointerType = 'touch'; i.isPrimary = true;

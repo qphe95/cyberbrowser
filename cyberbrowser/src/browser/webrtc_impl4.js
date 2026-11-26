@@ -15,6 +15,9 @@ function recTypeSupported(t) {
     if (!codecs.length) return false;
     var audioOnly = c.indexOf('audio/') === 0;
     return codecs.every(function (k) {
+        /* (a profile after vp8, vp9 or av1: ignored, the codec alone decides) */
+        var base = k.split('.')[0];
+        if (/^(vp8|vp9|av1)$/i.test(base)) k = base;
         if (!REC_CODECS.test(k)) return false;
         if (audioOnly && !/^(opus|vorbis|pcm|mp4a|aac|flac)/i.test(k)) return false;
         if (c === 'audio/ogg' && !/^(opus|vorbis|flac)$/i.test(k)) return false;
@@ -40,7 +43,15 @@ function recChosenType(s) {
 }
 function recBlob(s, first) {
     var head = first ? (/mp4/.test(s.chosen) ? [0, 0, 0, 0x18, 0x66, 0x74, 0x79, 0x70] : [0x1A, 0x45, 0xDF, 0xA3]) : [0x1F, 0x43, 0xB6, 0x75];
-    return new global.Blob([new Uint8Array(head)], { type: s.chosen });
+    /* (as much as the tracks' bitrates give for the time since the last chunk, a container's header first) */
+    var now = Date.now(), since = s.lastData ? now - s.lastData : 0;
+    s.lastData = now;
+    var tr = typeof recTracks === 'function' ? recTracks(s) : [], bps = 0;
+    tr.forEach(function (t) { var ts = slots(t); if (ts && ts.readyState === 'live' && ts.enabled !== false) bps += ts.kind === 'video' ? (s.videoBitsPerSecond || 2500000) : (s.audioBitsPerSecond || 128000); });
+    var n = Math.min(262144, Math.round(since / 1000 * bps / 8));
+    var b = new Uint8Array(head.length + n);
+    b.set(head);
+    return new global.Blob([b], { type: s.chosen });
 }
 function recData(s) {
     var first = !s.sentHeader;
@@ -115,12 +126,16 @@ impl.MediaRecorder = {
         s.state = 'recording';
         s.trackSet = tr;
         s.sentHeader = false;
+        s.lastData = Date.now();
         s.chosen = recChosenType(s);
         s.mimeType = s.chosen;
         var slice = a[0] === undefined ? 0 : Math.max(Number(a[0]) >>> 0, 0);
+        /* (a timeslice of 0: as soon as there is data, once; then at stop or requestData) */
+        var zero = a[0] !== undefined && !slice;
         task(function () {
             recFire(s.self, 'start');
             if (slice && s.state !== 'inactive') s.slice = global.setInterval(function () { if (s.state === 'recording') recData(s); }, Math.max(slice, 10));
+            if (zero && s.state !== 'inactive') global.setTimeout(function () { if (s.state === 'recording') recData(s); }, 100);
         });
         recWatch(s);
     },

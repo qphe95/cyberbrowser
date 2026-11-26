@@ -55,7 +55,9 @@ var CSPViolationReportBody = bodyClass('CSPViolationReportBody', ['documentURL',
 var TestReportBody = bodyClass('TestReportBody', ['message']);
 var DeprecationReportBody = bodyClass('DeprecationReportBody', ['id', 'anticipatedRemoval', 'message', 'sourceFile', 'lineNumber', 'columnNumber']);
 var InterventionReportBody = bodyClass('InterventionReportBody', ['id', 'message', 'sourceFile', 'lineNumber', 'columnNumber']);
-var BODIES = { 'csp-violation': CSPViolationReportBody, test: TestReportBody, deprecation: DeprecationReportBody, intervention: InterventionReportBody };
+var PermissionsPolicyViolationReportBody = bodyClass('PermissionsPolicyViolationReportBody', ['featureId', 'sourceFile', 'lineNumber', 'columnNumber',
+    'disposition', 'allowAttribute', 'srcAttribute']);
+var BODIES = { 'permissions-policy-violation': PermissionsPolicyViolationReportBody, 'csp-violation': CSPViolationReportBody, test: TestReportBody, deprecation: DeprecationReportBody, intervention: InterventionReportBody };
 var Report = illegal('Report');
 iface('Report', Report, null);
 attrs(Report, ['type', 'url', 'body']);
@@ -74,7 +76,52 @@ var deliver = function () {
 };
 var schedule = function () { if (!deliverQueued) { deliverQueued = true; global.setTimeout(deliver, 0); } };
 var wants = function (s, type) { return !s.types || s.types.indexOf(type) >= 0; };
-var queueReport = function (type, body, url) {
+/* (Reporting API 3: the document's Reporting-Endpoints, name="URL" pairs of a structured dictionary; a report for one
+ * of them goes there as application/reports+json, a task later) */
+var endpointsOf = function () {
+    var h = '';
+    try { h = typeof global.__cyberREHeader === 'function' ? String(global.__cyberREHeader() || '') : ''; } catch (e) { h = ''; }
+    var m = {}, re = /([a-z*][a-z0-9_.*-]*)\s*=\s*"((?:[^"\\]|\\.)*)"/g, x;
+    var base = '';
+    try { base = String(global.location.href); } catch (e) { }
+    while ((x = re.exec(h))) {
+        var u;
+        try { u = new global.URL(x[2].replace(/\\(.)/g, '$1'), base); } catch (e) { continue; }
+        /* (a potentially trustworthy URL only) */
+        if (u.protocol !== 'https:' && !/^(localhost|127\.0\.0\.1|\[::1\])$/.test(u.hostname)) continue;
+        if (!(x[1] in m)) m[x[1]] = u.href;
+    }
+    return m;
+};
+var outbox = [], outboxQueued = false;
+var flushOutbox = function () {
+    outboxQueued = false;
+    var byUrl = {};
+    outbox.splice(0).forEach(function (o) { (byUrl[o.url] = byUrl[o.url] || []).push(o.report); });
+    Object.keys(byUrl).forEach(function (u) {
+        if (typeof global.fetch !== 'function') return;
+        try {
+            global.fetch(u, { method: 'POST', body: JSON.stringify(byUrl[u]), headers: { 'Content-Type': 'application/reports+json' },
+                              mode: 'cors', credentials: 'same-origin', keepalive: true }).catch(function () { });
+        } catch (e) { }
+    });
+};
+var sendToEndpoint = function (group, type, url, body) {
+    var ep = endpointsOf()[group];
+    if (!ep) return;
+    var plain = {};
+    if (body) for (var k in body) plain[k] = body[k];
+    var ua = '';
+    try { ua = String(global.navigator.userAgent); } catch (e) { }
+    outbox.push({ url: ep, report: { age: 0, body: plain, type: String(type), url: url, user_agent: ua } });
+    if (!outboxQueued) { outboxQueued = true; global.setTimeout(flushOutbox, 0); }
+};
+Object.defineProperty(global, '__cyberReportEndpoint', { configurable: true, value: sendToEndpoint });
+var queueReport = function (type, body, url, group) {
+    if (group && body) {
+        var u0 = url === undefined ? (function () { try { return String(global.location.href); } catch (e) { return ''; } })() : String(url);
+        try { sendToEndpoint(String(group), type, u0, body); } catch (e) { }
+    }
     var C = BODIES[type], b = null;
     if (body && C) b = make(C, body);
     else if (body && isObj(body) && D.has(body)) b = body;

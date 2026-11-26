@@ -87,7 +87,7 @@ var S = {};
  'cancelAlgorithm', 'byobRequest', 'pendingPullIntos', 'autoAllocateChunkSize', 'view', 'writer', 'writeRequests', 'inFlightWriteRequest',
  'closeRequest', 'inFlightCloseRequest', 'pendingAbortRequest', 'backpressure', 'readyPromise', 'writeAlgorithm', 'closeAlgorithm',
  'abortAlgorithm', 'abortController', 'backpressureChangePromise', 'transformAlgorithm', 'flushAlgorithm', 'readable', 'writable',
- 'finishPromise', 'hwm', 'size', 'preventCancel', 'detached'].forEach(function (k) { S[k] = Symbol(k); });
+ 'finishPromise', 'hwm', 'size', 'preventCancel', 'detached', 'owning'].forEach(function (k) { S[k] = Symbol(k); });
 function slot(o, k) { return o[S[k]]; }
 function hasSlot(o, k) { return isObject(o) && Object.prototype.hasOwnProperty.call(o, S[k]); }
 function mk(o, k, v) { Object.defineProperty(o, S[k], { value: v, writable: true, configurable: true }); }
@@ -163,7 +163,8 @@ function ReadableStream(underlyingSource, strategy) {
     if (!isObject(src)) throw TE('underlyingSource must be an object');
     var st = convertStrategy(strategy);
     var cancel = callbackFn(src.cancel, 'cancel'), pull = callbackFn(src.pull, 'pull'), start = callbackFn(src.start, 'start'), type = src.type;
-    if (type !== undefined) { type = String(type); if (type !== 'bytes') throw TE("type must be 'bytes'"); }
+    /* (an "owning" stream, the owning-streams proposal: a default one whose chunks it holds, enqueued with a transfer list) */
+    if (type !== undefined) { type = String(type); if (type !== 'bytes' && type !== 'owning') throw TE("type must be 'bytes' or 'owning'"); }
     var autoAllocate = src.autoAllocateChunkSize;
     if (autoAllocate !== undefined) autoAllocate = enforceRangeULL(autoAllocate, 'autoAllocateChunkSize');
     initializeReadableStream(this);
@@ -173,6 +174,7 @@ function ReadableStream(underlyingSource, strategy) {
         setUpReadableByteStreamControllerFromUnderlyingSource(this, src, { start: start, pull: pull, cancel: cancel, autoAllocateChunkSize: autoAllocate }, hwm);
     } else {
         var size = extractSizeAlgorithm(st), hwm2 = extractHighWaterMark(st, 1);
+        if (type === 'owning') mk(this, 'owning', true);
         setUpReadableStreamDefaultControllerFromUnderlyingSource(this, src, { start: start, pull: pull, cancel: cancel }, hwm2, size);
     }
 }
@@ -240,7 +242,7 @@ defineMethods(ReadableStream.prototype, {
     },
     tee: function tee() {
         if (!isReadableStream(this)) throw TE('Illegal invocation');
-        return readableStreamTee(this, false);
+        return readableStreamTee(this, !!slot(this, 'owning'));
     },
     values: function values(options) {
         if (!isReadableStream(this)) throw TE('Illegal invocation');
@@ -603,7 +605,20 @@ defineMethods(ReadableStreamDefaultController.prototype, {
     },
     enqueue: function enqueue(chunk) {
         if (!isDefaultController(this)) throw TE('Illegal invocation');
+        /* (options.transfer: an owning stream's chunk serialized with it, transferred; any other stream takes none) */
+        var opts = arguments[1], tl;
+        if (opts !== undefined && opts !== null) {
+            if (!isObject(opts)) throw TE("Failed to execute 'enqueue': the options are not an object");
+            tl = opts.transfer;
+            if (tl !== undefined) {
+                if (!isObject(tl) || typeof tl[Symbol.iterator] !== 'function') throw TE("Failed to execute 'enqueue': transfer is not a sequence");
+                tl = Array.from(tl);
+            }
+        }
         if (!readableStreamDefaultControllerCanCloseOrEnqueue(this)) throw TE('The stream is not in a state that permits enqueue');
+        var stream = slot(this, 'stream');
+        if (stream && slot(stream, 'owning')) chunk = structuredClone(chunk, { transfer: tl || [] });
+        else if (tl && tl.length) throw TE("Failed to execute 'enqueue': only an owning stream's chunks can be transferred");
         readableStreamDefaultControllerEnqueue(this, chunk);
     },
     error: function error(e) {

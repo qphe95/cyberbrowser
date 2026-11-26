@@ -243,8 +243,18 @@ static GCValue js_event_path(JSContextHandle ctx, GCValue this_val, int argc, GC
              * dispatched outside it */
             if (composed || first_root != item) next = g_dom.host[item];
         } else {
-            GCValue slot = g_dom.kind[item] == DOM_K_ELEMENT || g_dom.kind[item] == DOM_K_TEXT
-                           ? JS_GetProperty(ctx, item_v, g_slot_atom) : JS_UNDEFINED;
+            GCValue slot = JS_UNDEFINED;
+            uint32_t par_ = g_dom.parent[item];
+            bool slottable_ = g_dom.kind[item] == DOM_K_ELEMENT || g_dom.kind[item] == DOM_K_TEXT;
+            /* (a native shadow host's child: the slot it is assigned to, a closed shadow tree's too, misc_apis.js) */
+            if (slottable_ && par_ && g_dom.kind[par_] == DOM_K_ELEMENT && g_dom.shadow[par_]) {
+                GCValue sf = JS_GetPropertyStr(ctx, JS_GetGlobalObject(ctx), "__cyberSlotFor");
+                if (JS_IsFunction(ctx, sf)) {
+                    slot = JS_Call(ctx, sf, JS_UNDEFINED, 1, &item_v);
+                    if (JS_IsException(slot)) { JS_GetException(ctx); slot = JS_UNDEFINED; }
+                }
+            }
+            if (!JS_IsObject(slot) && slottable_) slot = JS_GetProperty(ctx, item_v, g_slot_atom);
             if (JS_IsObject(slot)) {
                 next = slot_of(slot);
                 if (next) next_v = slot;

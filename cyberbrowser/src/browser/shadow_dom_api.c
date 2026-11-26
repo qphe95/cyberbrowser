@@ -60,6 +60,13 @@ GCValue js_shadow_root_get_innerHTML(JSContextHandle ctx, GCValue this_val) {
 GCValue js_shadow_root_set_innerHTML(JSContextHandle ctx, GCValue this_val, GCValue val) {
     ShadowRootDataHandle sr = JS_GetOpaqueHandle2(ctx, this_val, js_shadow_root_class_id);
     if (SAFE_IS_NULL(sr)) return JS_ThrowTypeError(ctx, "Invalid ShadowRoot");
+    /* (Trusted Types: a TrustedHTML, or the default policy's say, as Element innerHTML) */
+    {
+        extern GCValue dom_tt_compliant(JSContextHandle ctx, const char *expected, GCValue v, const char *sink, GCValue el, const char *attr);
+        GCValue cv = dom_tt_compliant(ctx, "TrustedHTML", val, "ShadowRoot innerHTML", this_val, NULL);
+        if (JS_IsException(cv)) return cv;
+        val = cv;
+    }
 
     // Keep the raw string property available for code that reads it, and also
     // parse the markup into real shadow DOM nodes so layout/rendering can see
@@ -298,6 +305,7 @@ static GCValue js_shadow_root_get_flag(JSContextHandle ctx, GCValue this_val, in
     if (SAFE_IS_NULL(sr)) return JS_ThrowTypeError(ctx, "Invalid ShadowRoot");
     /* (the fragment's: attachShadow's init, a declarative one's attributes, a clone's) */
     NodeId fr = dom_node_of(this_val);
+    if (magic == 2) return JS_NewBool(ctx, dom_valid(fr) && (dom_flags(fr) & DOMF_SHADOW_REG_NULL) != 0);
     if (dom_valid(fr)) return JS_NewBool(ctx, (dom_flags(fr) & (magic ? DOMF_SHADOW_SERIALIZABLE : DOMF_SHADOW_CLONABLE)) != 0);
     return JS_NewBool(ctx, JS_ToBool(ctx, JS_GetPropertyStr(ctx, this_val, magic ? "__cyber_serializable" : "__cyber_clonable")));
 }
@@ -308,6 +316,8 @@ const JSCFunctionListEntry js_shadow_root_native_funcs[] = {
     JS_CGETSET_DEF("host", js_shadow_root_get_host, NULL),
     JS_CGETSET_MAGIC_DEF("clonable", js_shadow_root_get_flag, NULL, 0),
     JS_CGETSET_MAGIC_DEF("serializable", js_shadow_root_get_flag, NULL, 1),
+    /* (keep custom element registry null: a declarative one's, platform_api.js reads it and removes it) */
+    JS_CGETSET_MAGIC_DEF("__cyberKeepNull", js_shadow_root_get_flag, NULL, 2),
     JS_CGETSET_DEF("mode", js_shadow_root_get_mode, NULL),
     JS_CGETSET_DEF("delegatesFocus", js_shadow_root_get_delegates_focus, NULL),
     JS_CGETSET_DEF("slotAssignment", js_shadow_root_get_slot_assignment, NULL),
@@ -369,7 +379,10 @@ static GCValue shadow_root_wrap(JSContextHandle ctx, GCValue this_val, ShadowRoo
 }
 
 // Element.prototype.attachShadow()
+extern bool cyber_scoped_ce_redirect(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv, int idx, const char *method, GCValue *out);
 GCValue js_element_attach_shadow(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    GCValue redo_;
+    if (cyber_scoped_ce_redirect(ctx, this_val, argc, argv, 0, "attachShadow", &redo_)) return redo_;
     if (argc < 1 || !JS_IsObject(argv[0])) {
         return JS_ThrowTypeError(ctx, "attachShadow requires an init object");
     }

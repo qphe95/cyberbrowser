@@ -1615,7 +1615,7 @@
         return lpText(x) + ' ' + lpText(y) + z;
     }
     /* (these change all at once) */
-    var DISCRETE = /^(overflow-clip-margin|mask-border-source|border-image-source|list-style-image|background-image|mask-image|counter-increment|counter-reset|counter-set)$/;
+    var DISCRETE = /^(overflow-clip-margin|mask-border-source|border-image-source|list-style-image|background-image|mask-image|counter-increment|counter-reset|counter-set|grid-(area|row|column)(-start|-end)?|grid-auto-(rows|columns)|initial-letter|list-style)$/;
     /* (stroke-dasharray's lengths: each with its unit; null: none, or not a list of them) */
     function dashList(v) {
         v = String(v).trim();
@@ -1624,7 +1624,8 @@
         v.split(/[\s,]+/).forEach(function (w) {
             var m = /^([-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?)([a-z%]*)$/i.exec(w);
             if (!m) { ok = false; return; }
-            out.push({ n: +m[1], u: m[2].toLowerCase() === 'px' ? '' : m[2].toLowerCase(), raw: m[2] });
+            /* (a zero's px says nothing: a 0 is serialized 0px whatever it was) */
+            out.push({ n: +m[1], u: m[2].toLowerCase() === 'px' ? '' : m[2].toLowerCase(), raw: +m[1] === 0 && m[2].toLowerCase() === 'px' ? '' : m[2] });
         });
         return ok && out.length ? out : null;
     }
@@ -1641,7 +1642,9 @@
                 var x = da[di % da.length], y = db[di % db.length];
                 if (x.u !== y.u) return t < 0.5 ? a : b;
                 var nv = Math.max(0, x.n + (y.n - x.n) * t);
-                parts.push(fmt(+nv.toFixed(6)) + (y.raw || x.raw));
+                var un = y.raw || x.raw;
+                if (!un && nv === 0) un = 'px';
+                parts.push(fmt(+nv.toFixed(6)) + un);
             }
             return parts.join(' ');
         }
@@ -1808,6 +1811,12 @@
             if (rl !== null) return rl;
         }
         if (a === b) return a;
+        /* (scrollbar-color: its thumb and track colors, each as a color is) */
+        if (prop === 'scrollbar-color') {
+            var CP_ = /rgba?\([^)]*\)/g, pa = String(a).match(CP_), pb = String(b).match(CP_);
+            if (pa && pb && pa.length === 2 && pb.length === 2) return interpolate('color', pa[0], pb[0], t) + ' ' + interpolate('color', pa[1], pb[1], t);
+            return t < 0.5 ? a : b;
+        }
         /* (one color and another, premultiplied; alpha then kept to what alpha can be; a custom property registered as a color too) */
         var regColor = prop.indexOf('--') === 0 && typeof global.__cyberRegisteredSyntax === 'function' && /<color>/.test(global.__cyberRegisteredSyntax(prop) || '');
         if (/(^|-)color$/.test(prop) || regColor) {
@@ -1953,8 +1962,8 @@
     Object.defineProperty(global, '__cyberWAOps', { configurable: true, value: { interpolate: function (p, a, b, t) { return interpolate(p, a, b, t); },
                                                                                add: function (p, u, v, how) { return addValues(p, u, v, how); } } });
     function addValues(prop, under, value, how) {
-        /* (stroke-dasharray is not additive: add and accumulate are replace) */
-        if (prop === 'stroke-dasharray') return value;
+        /* (stroke-dasharray and what steps are not additive: add and accumulate are replace) */
+        if (prop === 'stroke-dasharray' || DISCRETE.test(prop)) return value;
         /* (a size keyword and a length: the keyword's size with the length added; two keywords
          * don't add, the one added is what there is) */
         if (SIZE_PROP.test(prop) && typeof under === 'string' && typeof value === 'string') {
@@ -2807,7 +2816,9 @@
         var dir = t.direction, forwards = dir === 'normal' || (dir === 'alternate' && iter % 2 === 0) || (dir === 'alternate-reverse' && iter % 2 !== 0);
         if (dir === 'alternate' && iter === Infinity) forwards = true;
         var directed = forwards ? simple : 1 - simple;
-        var before = (phase === 'before') !== !forwards && false;
+        /* (the step easings' before flag: before the effect going forwards, or after it going backwards, Web Animations
+         * "calculating the transformed progress") */
+        var before = (phase === 'before' && forwards) || (phase === 'after' && !forwards);
         c.currentIteration = iter;
         c.progress = t.fn(directed, before);
         return c;
@@ -2930,6 +2941,9 @@
         v = String(v);
         if (!/^::?(before|after|marker|first-line|first-letter|selection|view-transition|checkmark|picker-icon|placeholder|file-selector-button|backdrop|target-text|spelling-error|grammar-error|details-content|highlight\(|part\()/i.test(v))
             throw new global.DOMException('Invalid pseudo-element: ' + v, 'SyntaxError');
+        /* (a name ASCII-lowercased, a functional one's argument as given; :before and :after the legacy spellings) */
+        var m = /^(::?)([a-zA-Z-]+)(\(.*)?$/.exec(v);
+        if (m) v = m[1] + m[2].toLowerCase() + (m[3] || '');
         return v === ':before' ? '::before' : v === ':after' ? '::after' : v;
     }
 
@@ -2955,6 +2969,8 @@
             var c = computedTiming(this);
             delete c.phase;
             if (c.fill === 'auto') c.fill = 'none';
+            /* (its start within its parent group: none here, 0; Web Animations 2's ComputedEffectTiming.startTime) */
+            if (c.startTime === undefined) c.startTime = 0;
             /* (a progress-based animation's times: percentages; its delays as specified) */
             if (progressOf(this._anim)) {
                 c.delay = this._t.delay; c.endDelay = this._t.endDelay;
@@ -2966,7 +2982,8 @@
             if (progressOf(this._anim) && input && typeof input === 'object' && input.iterations === Infinity)
                 throw new TypeError('Effect iterations cannot be Infinity when used with a progress-based timeline');
             this._t = updateTiming(this._t, input);
-            if (this._anim) changed(this._anim);
+            /* (the animation's finished state updated now, did seek false: a shortened one finishes in a microtask) */
+            if (this._anim) { updateFinished(this._anim, false); changed(this._anim); }
         }
     });
     function KeyframeEffect(target, keyframes, options) {
@@ -3086,7 +3103,7 @@
                 if (p.value !== null && (p.composite === 'add' || p.composite === 'accumulate')) u = addValues(prop, under(), u, p.composite);
                 return u;
             };
-            var ends = /color/.test(prop) && !!wideColorPairs(a.value === null ? under() : resolve(a), b.value === null ? under() : resolve(b)) || (prop === 'transform' && a.value !== b.value) || prop === 'translate' || prop === 'rotate' || prop === 'scale' || prop === 'offset-rotate' || prop === 'aspect-ratio' || prop === 'border-spacing' || (RULE_LIST.test(prop) && /,/.test(String(a.value) + String(b.value))) || prop === 'border-shape' || /^(border-image|mask-border)-(slice|width|outset)$/.test(prop) || prop === 'filter' || prop === 'backdrop-filter' || REPEATABLE.test(prop) || prop === 'box-shadow' || prop === 'text-shadow' || SHAPE_PROP.test(prop) || prop === 'vertical-align' ||
+            var ends = /color/.test(prop) && !!wideColorPairs(a.value === null ? under() : resolve(a), b.value === null ? under() : resolve(b)) || (prop === 'transform' && a.value !== b.value) || prop === 'translate' || prop === 'rotate' || prop === 'scale' || prop === 'offset-rotate' || prop === 'aspect-ratio' || prop === 'border-spacing' || (RULE_LIST.test(prop) && /,/.test(String(a.value) + String(b.value))) || prop === 'border-shape' || /^(border-image|mask-border)-(slice|width|outset)$/.test(prop) || prop === 'filter' || prop === 'backdrop-filter' || REPEATABLE.test(prop) || prop === 'box-shadow' || prop === 'text-shadow' || SHAPE_PROP.test(prop) || prop === 'vertical-align' || prop === 'stroke-dasharray' ||
                        (SIZE_PROP.test(prop) && (/calc-size\(|^\s*(auto|min-content|max-content|fit-content|stretch|initial|unset)\s*$/i.test(String(a.value)) || /calc-size\(|^\s*(auto|min-content|max-content|fit-content|stretch|initial|unset)\s*$/i.test(String(b.value))) && !/^\s*none\s*$/i.test(String(a.value)) && !/^\s*none\s*$/i.test(String(b.value)));
             /* (an inset that's auto doesn't go between) */
             var autoish = function (v) { return v !== null && /^\s*(auto|initial|unset|revert|revert-layer)\s*$/i.test(v); };
@@ -3132,6 +3149,12 @@
         if (/\d(r?em|ex|ch|r?lh|cap|ic)\b|%/.test(String(value))) {
             var cs_ = global.getComputedStyle(el);
             key += '|' + cs_.fontSize + '|' + cs_.lineHeight + '|' + el.offsetWidth + 'x' + el.offsetHeight;
+        }
+        /* (currentcolor: the element's color now; inherit: the parent's value now) */
+        if (/currentcolor/i.test(String(value))) key += '|c:' + global.__cyberComputedValue(el, 'color', false, true);
+        if (/^\s*inherit\s*$/i.test(String(value)) || (/^\s*unset\s*$/i.test(String(value)))) {
+            var pe = el.parentElement;
+            if (pe) { try { key += '|p:' + global.getComputedStyle(pe).getPropertyValue(prop); } catch (e) { } }
         }
         if (!(key in read)) {
             var v = readWith(el, prop, value);
@@ -3497,7 +3520,7 @@
         if (anim._ready.settled) anim._ready = deferred();
     }
     /* "update the finished state" */
-    function updateFinished(anim, didSeek) {
+    function updateFinished(anim, didSeek, syncNotify) {
         var cur = currentOf(anim), now = timelineTime(anim);
         if (cur !== null && anim._start !== null && !pending(anim)) {
             var end = endOf(anim);
@@ -3514,16 +3537,19 @@
         }
         anim._prevTime = currentOf(anim);
         if (anim.playState === 'finished') {
-            if (!anim._finishedSeen && !pending(anim)) {
+            if (!anim._finishedSeen && (!pending(anim) || syncNotify)) {
                 anim._finishedSeen = true;
                 var d = anim._finished;
+                /* (synchronously notified, finish(): the promise resolved now, Web Animations "update an animation's finished
+                 * state" step 6) */
+                if (syncNotify && !d.settled) resolveWith(anim, '_finished', anim);
                 /* (the finish notification steps: the promise in a microtask, the finish event with the update's
                  * events, after replaced animations are removed) */
                 global.queueMicrotask(function () {
                     if (anim._finished === d && !d.settled && anim.playState === 'finished') resolveWith(anim, '_finished', anim);
                 });
                 events.push(function () {
-                    if (anim._finished !== d) return;
+                    if (anim._finished !== d && !syncNotify) return;
                     if (!d.settled) resolveWith(anim, '_finished', anim);
                     fire(anim, 'finish', anim.currentTime);
                 });
@@ -3594,9 +3620,29 @@
             updateFinished(this, false);
         }],
         timeline: [function () { return this._timeline; }, function (t) {
-            var wasTime = currentOf(this);
+            if (t === this._timeline) return;
+            /* (Web Animations 2 "set the timeline of an animation": to or from a progress-based timeline, the progress
+             * carried across, a running one played again on the new one) */
+            var prevState = this.playState, wasTime = currentOf(this), oldEnd = endOf(this);
+            var prevProgress = wasTime !== null && oldEnd > 0 && isFinite(oldEnd) ? wasTime / oldEnd : null;
+            var fromFinite = progressOf(this);
             this._timeline = t;
-            if (wasTime !== null && this._start !== null) silentlySetTime(this, wasTime);
+            var toFinite = progressOf(this), newEnd = endOf(this);
+            if (toFinite) {
+                this._autoAlign = true;
+                this._start = null;
+                this._hold = null;
+                if (prevState === 'running' || prevState === 'finished') {
+                    if (!this._pendingPlay) newReady(this);
+                    this._pendingPlay = true;
+                } else if (prevState === 'paused' && prevProgress !== null) this._hold = prevProgress * newEnd;
+            } else if (fromFinite) {
+                if (prevProgress !== null) {
+                    if (this._start === null && this._hold === null) this._hold = 0;
+                    silentlySetTime(this, prevProgress * newEnd);
+                }
+            } else if (wasTime !== null && this._start !== null) silentlySetTime(this, wasTime);
+            updateFinished(this, false);
             changed(this);
         }],
         startTime: [function () { return timeOut(this, this._start); }, function (v) {
@@ -3633,12 +3679,12 @@
             var was = currentOf(this);
             this._rate = Number(v);
             if (was !== null) silentlySetTime(this, was);
-            updateFinished(this, false);
+            updateFinished(this, was !== null);
             changed(this);
         }],
         playState: [function () {
             var cur = currentOf(this);
-            if (cur === null && !pending(this)) return 'idle';
+            if (cur === null && this._start === null && !pending(this)) return 'idle';
             if (this._pendingPause || (this._start === null && !this._pendingPlay)) return 'paused';
             var rate = this._pendingRate !== null ? this._pendingRate : this._rate;
             if (cur !== null && ((rate > 0 && cur >= endOf(this)) || (rate < 0 && cur <= 0))) return 'finished';
@@ -3719,7 +3765,7 @@
             if (this._pendingPlay && this._start !== null) this._pendingPlay = false;
             if (hadPending && !pending(this) && !this._ready.settled) resolveWith(this, '_ready', this);
             /* (sync: the promise and event don't wait for a turn's check) */
-            updateFinished(this, true);
+            updateFinished(this, true, true);
             changed(this);
         },
         cancel: function () {
@@ -4064,7 +4110,10 @@
             }
             var a = rangeEdge(tl, rs, false), b = rangeEdge(tl, re, true);
             if (a === null || b === null || !(b > a)) return null;
-            return (pos - a) / (b - a);
+            /* (a range's ends exactly: floating point's last bits left out) */
+            var prog_ = (pos - a) / (b - a);
+            if (Math.abs(prog_ - Math.round(prog_)) < 1e-7) prog_ = Math.round(prog_);
+            return prog_;
         };
         var drive = function () {
             if (!global.__cyberCssSawTimeline()) return;
@@ -4286,6 +4335,28 @@
         return events.length > 0;
     } });
 
+    /* (animation-range values: a timeline range name (not none) and a length-percentage without font-relative units,
+     * as a string, a TimelineRangeOffset or a CSSNumericValue; anything else a TypeError, Scroll-driven Animations 4.1) */
+    var FONT_REL = /[\d.](r?em|r?ex|r?cap|r?ch|r?ic|r?lh)(?![a-z])/i;
+    function checkRange(v) {
+        if (v === undefined || v === null) return;
+        var bad = function () { throw new TypeError('Invalid animation range'); };
+        var offStr = function (o) { if (o === undefined || o === null) return; if (FONT_REL.test(String(o))) bad(); };
+        if (typeof v === 'string') {
+            var t = v.trim();
+            if (/^none(\s|$)/i.test(t)) bad();
+            if (FONT_REL.test(t)) bad();
+            return;
+        }
+        if (typeof v === 'object') {
+            if (global.CSSNumericValue && v instanceof global.CSSNumericValue) { offStr(v); return; }
+            if (v.rangeName !== undefined) {
+                var n = String(v.rangeName);
+                if (!/^(cover|contain|entry|exit|entry-crossing|exit-crossing|scroll)$/.test(n)) bad();
+            }
+            offStr(v.offset);
+        }
+    }
     /* ---- Element.animate, getAnimations ---- */
     Object.defineProperty(ELP, 'animate', { configurable: true, enumerable: true, writable: true, value: function animate(keyframes, options) {
         /* (a view transition's pseudo-element: the element painting it, while there is one) */
@@ -4299,6 +4370,7 @@
                 return va;
             }
         }
+        if (options && typeof options === 'object') { checkRange(options.rangeStart); checkRange(options.rangeEnd); }
         var effect = new KeyframeEffect(this, keyframes, options);
         var anim = new Animation(effect, options && options.timeline !== undefined ? options.timeline : undefined);
         if (options && typeof options === 'object' && options.id !== undefined) anim.id = String(options.id);
@@ -4452,6 +4524,69 @@
             Object.defineProperty(P, k, { get: g, set: s, enumerable: true, configurable: true });
         };
         var AP = Animation.prototype, EP = AnimationEffect.prototype, KP = KeyframeEffect.prototype;
+        /* (TimelineTrigger(ranges): one range of a timeline (the document's by default), its activation and active
+         * ranges, each copied from the other when only one is given; more than one timeline not supported) */
+        if (typeof global.TimelineTrigger !== 'function') {
+            var TTR = new WeakMap();
+            var TT = function TimelineTrigger(list) {
+                if (!new.target) throw new TypeError("Failed to construct 'TimelineTrigger': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
+                var arr = [];
+                if (list !== undefined && list !== null) {
+                    if (typeof list !== 'object' || typeof list[Symbol.iterator] !== 'function') throw new TypeError("Failed to construct 'TimelineTrigger': The provided value cannot be converted to a sequence.");
+                    arr = Array.from(list);
+                }
+                if (arr.length > 1) throw new TypeError("Failed to construct 'TimelineTrigger': More than one timeline is not supported.");
+                var txt = function (v) { return v === undefined ? undefined : String(v); };
+                var ranges = arr.map(function (o) {
+                    o = o === undefined || o === null ? {} : o;
+                    var tl = o.timeline === undefined || o.timeline === null ? global.document.timeline : o.timeline;
+                    var as = txt(o.activationRangeStart), ae = txt(o.activationRangeEnd), xs = txt(o.activeRangeStart), xe = txt(o.activeRangeEnd);
+                    var r = {
+                        timeline: tl,
+                        activationRangeStart: as !== undefined ? as : xs !== undefined ? xs : 'normal',
+                        activationRangeEnd: ae !== undefined ? ae : xe !== undefined ? xe : 'normal',
+                        activeRangeStart: xs !== undefined ? xs : as !== undefined ? as : 'auto',
+                        activeRangeEnd: xe !== undefined ? xe : ae !== undefined ? ae : 'auto'
+                    };
+                    return Object.freeze(r);
+                });
+                var self = Object.create(new.target.prototype);
+                TTR.set(self, Object.freeze(ranges));
+                return self;
+            };
+            var ATp = global.AnimationTrigger && global.AnimationTrigger.prototype;
+            TT.prototype = Object.create(ATp || Object.prototype, { constructor: { value: TT, writable: true, configurable: true } });
+            if (global.AnimationTrigger) Object.setPrototypeOf(TT, global.AnimationTrigger);
+            Object.defineProperty(TT.prototype, Symbol.toStringTag, { value: 'TimelineTrigger', configurable: true });
+            defG(TT.prototype, 'ranges', function () { if (!TTR.has(this)) throw bad(); return TTR.get(this); });
+            Object.defineProperty(global, 'TimelineTrigger', { value: TT, writable: true, configurable: true });
+        }
+        /* (SVG 2's ShadowAnimation: an animation of the source's effect on another target (a <use> instance's), on the
+         * same timeline) */
+        if (typeof global.ShadowAnimation !== 'function' && typeof global.Element === 'function') {
+            var SHSRC = new WeakMap();
+            var ShA = function ShadowAnimation(source, newTarget) {
+                if (!new.target) throw new TypeError("Failed to construct 'ShadowAnimation': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
+                if (arguments.length < 2) throw new TypeError("Failed to construct 'ShadowAnimation': 2 arguments required, but only " + arguments.length + ' present.');
+                if (!(source instanceof Animation)) throw new TypeError("Failed to construct 'ShadowAnimation': parameter 1 is not of type 'Animation'.");
+                var PE = global.CSSPseudoElement;
+                if (!(newTarget instanceof global.Element) && !(typeof PE === 'function' && newTarget instanceof PE)) throw new TypeError("Failed to construct 'ShadowAnimation': parameter 2 is not of type '(Element or CSSPseudoElement)'.");
+                var eff = null;
+                if (source.effect instanceof KeyframeEffect) {
+                    eff = new KeyframeEffect(source.effect);
+                    if (newTarget instanceof global.Element) eff.target = newTarget;
+                }
+                var self = Reflect.construct(Animation, [eff, source.timeline], new.target);
+                SHSRC.set(self, source);
+                return self;
+            };
+            ShA.prototype = Object.create(Animation.prototype, { constructor: { value: ShA, writable: true, configurable: true } });
+            Object.setPrototypeOf(ShA, Animation);
+            Object.defineProperty(ShA, 'length', { value: 2 });
+            Object.defineProperty(ShA.prototype, Symbol.toStringTag, { value: 'ShadowAnimation', configurable: true });
+            defG(ShA.prototype, 'sourceAnimation', function () { if (!SHSRC.has(this)) throw bad(); return SHSRC.get(this); });
+            Object.defineProperty(global, 'ShadowAnimation', { value: ShA, writable: true, configurable: true });
+        }
         if (!('play' in AnimationTimeline.prototype)) defM(AnimationTimeline.prototype, 'play', function (effect) {
             if (!(this instanceof AnimationTimeline)) throw bad();
             var a = new Animation(effect === undefined ? null : effect, this);

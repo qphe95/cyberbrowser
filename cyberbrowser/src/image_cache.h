@@ -57,6 +57,7 @@ void image_cache_pending_counts(ImageCache *cache, int *working, int *undelivere
  * decode targets the largest size requested (JPEG/WebP decode scaled down,
  * SVG rasterizes at that size).  Thread-safe. */
 int image_cache_request(ImageCache *cache, const char *url_or_path, int want_w, int want_h);
+void image_cache_retry_failed(ImageCache *cache, const char *url_or_path);
 
 /* Natural (intrinsic) size of an image, available as soon as its header has
  * been fetched — before any pixels are decoded.  Starts the fetch when
@@ -76,6 +77,7 @@ bool image_cache_intrinsic(ImageCache *cache, const char *url_or_path, unsigned 
 /* Load status (starts the fetch when needed): 1 = fetched and sized (decode
  * may still be running), 0 = in flight, -1 = failed.  Thread-safe. */
 int image_cache_status(ImageCache *cache, const char *url_or_path);
+bool image_cache_known(ImageCache *cache, const char *url_or_path);
 
 /* Called (on the image_cache_process_pending thread) whenever any image
  * becomes sized, decoded or fails, in addition to per-load callbacks. */

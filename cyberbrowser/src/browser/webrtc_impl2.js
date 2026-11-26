@@ -192,7 +192,9 @@ function newSender(pc, kind, track) {
 }
 function newReceiver(pc, kind) {
     var track = newTrack(kind, { remote: true, muted: true });
-    return R.create('RTCRtpReceiver', { pc: pc, kind: kind, track: track, transport: null, jitterBufferTarget: null });
+    var r = R.create('RTCRtpReceiver', { pc: pc, kind: kind, track: track, transport: null, jitterBufferTarget: null });
+    slots(track).recv = slots(r);
+    return r;
 }
 function newTransceiver(pc, kind, track, init) {
     var tr = R.create('RTCRtpTransceiver', { pc: pc, kind: kind, mid: null, direction: init && init.direction ? init.direction : 'sendrecv', currentDirection: null, stopped: false, stopping: false });
@@ -271,6 +273,15 @@ function encodingCheck(list, kind) {
         void i;
     });
 }
+/* (an encoding's codec: one of list, by MIME type (any case), clock rate, channels and fmtp line where it says them) */
+function codecIn(c, list) {
+    if (!c || typeof c !== 'object') return false;
+    var mt = String(c.mimeType || '').toLowerCase();
+    return (list || []).some(function (x) {
+        return String(x.mimeType).toLowerCase() === mt && (c.clockRate === undefined || Number(c.clockRate) === x.clockRate) &&
+               (c.channels === undefined || Number(c.channels) === (x.channels || 1)) && (c.sdpFmtpLine === undefined || String(c.sdpFmtpLine) === (x.sdpFmtpLine || ''));
+    });
+}
 function normEncodings(list, kind) {
     var out = Array.from(list).map(function (e) {
         var o = {};
@@ -280,6 +291,7 @@ function normEncodings(list, kind) {
         return o;
     });
     encodingCheck(out, kind);
+    out.forEach(function (o) { if (o.codec !== undefined && !codecIn(o.codec, codecCaps(kind))) throw DE('OperationError', 'The codec of an encoding is not supported.'); });
     if (kind === 'video' && out.length > 1) {
         /* (simulcast: each layer half the one after it, by default) */
         var n = out.length;
@@ -298,8 +310,12 @@ impl.RTCRtpSender = {
         var p = { transactionId: tid, encodings: s.encodings.map(function (e) { var o = {}; Object.keys(e).forEach(function (k) { o[k] = e[k]; }); return o; }),
                   headerExtensions: [], rtcp: { cname: s.pc.cname, reducedSize: true }, codecs: codecs.map(function (c) { return Object.assign({}, c); }) };
         if (s.kind === 'audio') p.encodings.forEach(function (e) { delete e.scaleResolutionDownBy; });
-        s.lastParams = p;
-        task(function () { if (s.lastParams === p) s.lastParams = null; });
+        /* (a codec negotiated away: no longer the encoding's) */
+        if (codecs.length) p.encodings.forEach(function (e) { if (e.codec !== undefined && !codecIn(e.codec, codecs)) delete e.codec; });
+        /* (what setParameters compares with: a copy, the page free to change the one it got) */
+        var kept = JSON.parse(JSON.stringify(p));
+        s.lastParams = kept;
+        task(function () { if (s.lastParams === kept) s.lastParams = null; });
         return p;
     },
     setParameters: function (self, a, s) {
@@ -319,6 +335,10 @@ impl.RTCRtpSender = {
         if (p.headerExtensions !== undefined && JSON.stringify(p.headerExtensions) !== JSON.stringify(last.headerExtensions)) return Promise.reject(DE('InvalidModificationError', 'headerExtensions changed.'));
         try { encodingCheck(p.encodings.map(function (e) { return Object.assign({}, e); }), s.kind); }
         catch (e) { return Promise.reject(e); }
+        /* (a codec chosen: one negotiated, or before negotiation one of those it may use) */
+        var cl = s.transceiver && s.transceiver.negotiatedCodecs && s.transceiver.negotiatedCodecs.length ? s.transceiver.negotiatedCodecs : codecCaps(s.kind);
+        if (s.transceiver && s.transceiver.codecPrefs && s.transceiver.codecPrefs.length && !(s.transceiver.negotiatedCodecs && s.transceiver.negotiatedCodecs.length)) cl = s.transceiver.codecPrefs;
+        for (var ci = 0; ci < p.encodings.length; ci++) if (p.encodings[ci].codec !== undefined && !codecIn(p.encodings[ci].codec, cl)) return Promise.reject(DE('InvalidModificationError', 'The codec is not one that can be used.'));
         s.encodings = p.encodings.map(function (e) { var o = Object.assign({}, e); if (s.kind === 'video' && o.scaleResolutionDownBy === undefined) o.scaleResolutionDownBy = 1; return o; });
         s.lastParams = null;
         return Promise.resolve(undefined);
@@ -388,8 +408,9 @@ impl.RTCDTMFSender = {
 /* ================================================================ data channels */
 function byteLen(d) {
     if (typeof d === 'string') return new global.TextEncoder().encode(d).length;
-    if (global.Blob && d instanceof global.Blob) return d.size;
-    if (d instanceof ArrayBuffer) return d.byteLength;
+    var tg = d !== null && typeof d === 'object' ? Object.prototype.toString.call(d) : '';
+    if (tg === '[object Blob]' || tg === '[object File]') return d.size;
+    if (tg === '[object ArrayBuffer]') return d.byteLength;
     if (ArrayBuffer.isView(d)) return d.byteLength;
     return -1;
 }
@@ -409,7 +430,7 @@ impl.RTCDataChannel = {
     get_binaryType: function (self, s) { return s.binaryType; },
     set_binaryType: function (self, v, s) {
         var t = String(v);
-        if (t !== 'blob' && t !== 'arraybuffer') throw DE('SyntaxError', "The binaryType '" + t + "' is not 'blob' or 'arraybuffer'.");
+        if (t !== 'blob' && t !== 'arraybuffer') return;   /* (an enumerated attribute: a value of none of its keywords ignored) */
         s.binaryType = t;
     },
     set_bufferedAmountLowThreshold: function (self, v, s) { s.bufferedAmountLowThreshold = Number(v) >>> 0; },
@@ -422,25 +443,37 @@ impl.RTCDataChannel = {
         if (n > max) throw TE('The message is larger than the maximum message size.');
         s.bufferedAmount += n;
         var peerCh = s.remote;
-        var payload;
+        var payload, dtag = Object.prototype.toString.call(d);
+        /* (by brand: a worker it was transferred to sends its own realm's) */
         if (typeof d === 'string') payload = d;
-        else if (global.Blob && d instanceof global.Blob) payload = d;
-        else if (d instanceof ArrayBuffer) payload = d.slice(0);
+        else if (dtag === '[object Blob]' || dtag === '[object File]') payload = d;
+        else if (dtag === '[object ArrayBuffer]') payload = new Uint8Array(d).slice().buffer;
         else payload = new Uint8Array(d.buffer, d.byteOffset, d.byteLength).slice().buffer;
         var before = s.bufferedAmount;
         task(function () {
             var deliver = function (data) {
-                var rs = peerCh ? slots(peerCh) : null;
-                if (rs && rs.readyState === 'open') {
-                    var v = data;
-                    if (typeof v !== 'string' && rs.binaryType === 'blob' && !(global.Blob && v instanceof global.Blob)) v = new global.Blob([v]);
-                    fire(peerCh, 'message', global.MessageEvent, { data: v });
-                }
+                /* (sent: off the sender's buffer before the other end has it) */
                 var old = s.bufferedAmount;
                 s.bufferedAmount = Math.max(0, s.bufferedAmount - n);
                 if (old > s.bufferedAmountLowThreshold && s.bufferedAmount <= s.bufferedAmountLowThreshold) fire(self, 'bufferedamountlow');
+                var rs = peerCh ? slots(peerCh) : null;
+                if (rs && rs.readyState === 'open') {
+                    /* (in the realm the channel was transferred to, if it was: that realm's Blob, ArrayBuffer, event) */
+                    var RG = peerCh[Symbol.for('cyber.dcRealm')] || global;
+                    var v = data;
+                    if (typeof v !== 'string') {
+                        var isBlob = /^\[object (Blob|File)\]$/.test(Object.prototype.toString.call(v));
+                        if (rs.binaryType === 'blob') {
+                            /* (another realm's Blob: its bytes first, that realm's Blob of them then) */
+                            if (isBlob && !(v instanceof RG.Blob)) { v.arrayBuffer().then(function (b) { if (rs.readyState === 'open') fire(peerCh, 'message', RG.MessageEvent || global.MessageEvent, { data: new RG.Blob([b], { type: data.type }) }); }); return; }
+                            if (!isBlob) v = new RG.Blob([v]);
+                        }
+                        else if (!(v instanceof RG.ArrayBuffer)) { var ab = new RG.ArrayBuffer(v.byteLength); new RG.Uint8Array(ab).set(new Uint8Array(v)); v = ab; }
+                    }
+                    fire(peerCh, 'message', RG.MessageEvent || global.MessageEvent, { data: v });
+                }
             };
-            if (global.Blob && payload instanceof global.Blob && peerCh && slots(peerCh).binaryType === 'arraybuffer') payload.arrayBuffer().then(deliver);
+            if (typeof payload !== 'string' && /^\[object (Blob|File)\]$/.test(Object.prototype.toString.call(payload)) && peerCh && slots(peerCh).binaryType === 'arraybuffer') payload.arrayBuffer().then(deliver);
             else deliver(payload);
         });
         void before;
@@ -461,11 +494,18 @@ function closeChannel(s, both) {
         });
     });
 }
+/* (a channel transferable only until the task that gave it out ends: webrtc-extensions [[IsTransferable]]) */
+function noTransferSoon(c) { global.queueMicrotask(function () { try { c[Symbol.for('cyber.dcNoTransfer')] = true; } catch (e) { } }); }
+/* (a channel being transferred to a worker: its open event waits until the worker has it, platform_api.js) */
+function fireOpen(c) {
+    if (c[Symbol.for('cyber.dcHold')]) { c[Symbol.for('cyber.dcOpenPending')] = true; return; }
+    fire(c, 'open');
+}
 function openChannel(cs) {
     if (cs.readyState !== 'connecting') return;
     cs.readyState = 'open';
     cs.pc.openedChannels = (cs.pc.openedChannels || 0) + 1;
-    fire(cs.self, 'open');
+    fireOpen(cs.self);
 }
 function allocId(pc, cs) {
     if (cs.id !== null) return;
@@ -501,7 +541,8 @@ function sctpUp(pc) {
             rs.readyState = 'open';
             peer.openedChannels = (peer.openedChannels || 0) + 1;
             fire(peer.self, 'datachannel', global.RTCDataChannelEvent, { channel: rc });
-            fire(rc, 'open');
+            noTransferSoon(rc);
+            fireOpen(rc);
         });
     });
 }

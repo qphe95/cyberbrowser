@@ -1609,6 +1609,30 @@ bool layout_query_pseudo_cascade(JSContextHandle ctx, GCValue element, int ps, L
             }
         }
     }
+    /* (its Web Animations' values, web_animations.js applyPseudoBox via __cyberAnimStyle: over its rules, whether or not
+     * it has a box) */
+    if (ps >= 1 && ps <= 3) {
+        extern const char *anim_api_web_style(uint32_t el);
+        const char *wa = anim_api_web_style(id | (ps == 1 ? 0x40000000u : ps == 2 ? 0x20000000u : 0x10000000u));
+        if (wa && wa[0]) {
+            char *copy = strdup(wa), *next = copy;
+            while (next && *next) {
+                char *decl = next, *semi = strchr(next, ';');
+                if (semi) { *semi = 0; next = semi + 1; } else next = NULL;
+                char *colon = strchr(decl, ':');
+                if (!colon) continue;
+                *colon = 0;
+                char *name = decl, *val = colon + 1;
+                while (*name == ' ') name++;
+                while (*val == ' ') val++;
+                size_t nl = strlen(name), vl = strlen(val);
+                while (nl && name[nl - 1] == ' ') name[--nl] = 0;
+                while (vl && val[vl - 1] == ' ') val[--vl] = 0;
+                if (nl && vl) fn(ud, name, val, false);
+            }
+            free(copy);
+        }
+    }
     return true;
 }
 

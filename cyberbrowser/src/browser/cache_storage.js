@@ -160,7 +160,7 @@ methods(Cache.prototype, {
         if (arguments.length < 2) throw TE("Failed to execute 'put' on 'Cache': 2 arguments required, but only " + arguments.length + ' present.');
         var data = cacheData(this);
         var r = toRequest(request);
-        if (!(response instanceof global.Response)) throw TE("Failed to execute 'put' on 'Cache': parameter 2 is not of type 'Response'.");
+        if (!(response instanceof global.Response) && Object.prototype.toString.call(response) !== '[object Response]') throw TE("Failed to execute 'put' on 'Cache': parameter 2 is not of type 'Response'.");
         if (!httpURL(r.url)) throw TE("Failed to execute 'put' on 'Cache': Request scheme '" + new global.URL(r.url).protocol.slice(0, -1) + "' is unsupported");
         if (r.method !== 'GET') throw TE("Failed to execute 'put' on 'Cache': Request method '" + r.method + "' is unsupported");
         if (r.signal && r.signal.aborted) return P.reject(r.signal.reason !== undefined ? r.signal.reason : DE('AbortError', 'The operation was aborted.'));

@@ -288,11 +288,20 @@ GCValue js_console_groupEnd(JSContextHandle ctx, GCValue this_val, int argc, GCV
 }
 
 // console.time(label)
+/* (a label: undefined the default one, anything else as a DOMString (its toString, which may throw), Console 1.2) */
+static bool console_label(JSContextHandle ctx, GCValue v, char *out, size_t cap) {
+    if (JS_IsUndefined(v)) { snprintf(out, cap, "default"); return true; }
+    const char *str = JS_ToCString(ctx, v);
+    if (!str) return false;
+    snprintf(out, cap, "%s", str);
+    JS_FreeCString(ctx, str);
+    return true;
+}
 GCValue js_console_time(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
     (void)this_val;
     char label[CONSOLE_MAX_LABEL_LEN] = "default";
     if (argc > 0) {
-        console_format_value(ctx, argv[0], label, sizeof(label));
+        if (!console_label(ctx, argv[0], label, sizeof(label))) return JS_EXCEPTION;
     }
     
     // Find existing timer or create new one
@@ -324,7 +333,7 @@ GCValue js_console_timeEnd(JSContextHandle ctx, GCValue this_val, int argc, GCVa
     (void)this_val;
     char label[CONSOLE_MAX_LABEL_LEN] = "default";
     if (argc > 0) {
-        console_format_value(ctx, argv[0], label, sizeof(label));
+        if (!console_label(ctx, argv[0], label, sizeof(label))) return JS_EXCEPTION;
     }
     
     for (int i = 0; i < CONSOLE_MAX_TIMERS; i++) {
@@ -346,7 +355,7 @@ GCValue js_console_timeLog(JSContextHandle ctx, GCValue this_val, int argc, GCVa
     (void)this_val;
     char label[CONSOLE_MAX_LABEL_LEN] = "default";
     if (argc > 0) {
-        console_format_value(ctx, argv[0], label, sizeof(label));
+        if (!console_label(ctx, argv[0], label, sizeof(label))) return JS_EXCEPTION;
     }
     
     for (int i = 0; i < CONSOLE_MAX_TIMERS; i++) {
@@ -366,7 +375,7 @@ GCValue js_console_count(JSContextHandle ctx, GCValue this_val, int argc, GCValu
     (void)this_val;
     char label[CONSOLE_MAX_LABEL_LEN] = "default";
     if (argc > 0) {
-        console_format_value(ctx, argv[0], label, sizeof(label));
+        if (!console_label(ctx, argv[0], label, sizeof(label))) return JS_EXCEPTION;
     }
     
     // Find existing counter or create new one
@@ -399,7 +408,7 @@ GCValue js_console_countReset(JSContextHandle ctx, GCValue this_val, int argc, G
     (void)this_val;
     char label[CONSOLE_MAX_LABEL_LEN] = "default";
     if (argc > 0) {
-        console_format_value(ctx, argv[0], label, sizeof(label));
+        if (!console_label(ctx, argv[0], label, sizeof(label))) return JS_EXCEPTION;
     }
     
     for (int i = 0; i < CONSOLE_MAX_COUNTERS; i++) {

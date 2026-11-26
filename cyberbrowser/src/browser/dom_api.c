@@ -1530,10 +1530,13 @@ static void dom_execute_external_script(JSContextHandle ctx, GCValue script, con
     {
         extern bool http_take_preload(const char *url, const char *integ);
         extern bool dom_fetch_ready(const char *url);
-        if (dom_fetch_ready(url) && http_take_preload(url, dom_get_attr_str(dom_node_of(script), "integrity"))) {
+        extern int http_take_preload_state(const char *url, const char *integ, bool take);
+        int pst_ = dom_fetch_ready(url) ? http_take_preload_state(url, dom_get_attr_str(dom_node_of(script), "integrity"), true) : 0;
+        if (pst_) {
             HttpBuffer pb = {0};
             char perr[256] = {0};
-            bool pok = dom_fetch_script(url, &pb, perr, sizeof perr);
+            bool pok = pst_ == 2 ? false : dom_fetch_script(url, &pb, perr, sizeof perr);
+            if (pst_ == 2) snprintf(perr, sizeof perr, "the preload of it failed");
             if (pb.headers) { free(pb.headers); pb.headers = NULL; }
             dom_queue_fetched_script(ctx, script, url, pok, pb.data, pb.size, perr);
             free(url);
@@ -1567,6 +1570,30 @@ static void dom_run_fetched_script(JSContextHandle ctx, GCValue script, const ch
         if (in_ && in_[0] && !dom_sri_match(in_, data ? data : "", data ? size : 0)) ok = false;
         if (pin_) JS_FreeCString(ctx, pin_);
     }
+    /* (CSP report-hash: the script's digests, for csp.js's csp-hash reports) */
+    if (ok) {
+        GCValue fa = JS_GetPropertyStr(ctx, global, "__cyberCspHashAlgs");
+        GCValue algs = JS_IsFunction(ctx, fa) ? JS_Call(ctx, fa, JS_UNDEFINED, 0, NULL) : JS_UNDEFINED;
+        if (JS_IsException(algs)) { JS_GetException(ctx); algs = JS_UNDEFINED; }
+        const char *as = JS_IsString(algs) ? JS_ToCString(ctx, algs) : NULL;
+        if (as && as[0]) {
+            extern bool dom_digest_b64(const char *alg, const void *data, size_t n, char *out);
+            GCValue dg = JS_NewObject(ctx);
+            static const char *names[] = { "sha256", "sha384", "sha512" };
+            for (int k = 0; k < 3; k++) {
+                char b[100];
+                if (strstr(as, names[k]) && dom_digest_b64(names[k], data ? data : "", data ? size : 0, b))
+                    JS_SetPropertyStr(ctx, dg, names[k], JS_NewString(ctx, b));
+            }
+            GCValue fr = JS_GetPropertyStr(ctx, global, "__cyberCspHashReport");
+            if (JS_IsFunction(ctx, fr)) {
+                GCValue args[3] = { JS_NewString(ctx, url), script, dg };
+                GCValue r = JS_Call(ctx, fr, JS_UNDEFINED, 3, args);
+                if (JS_IsException(r)) JS_GetException(ctx);
+            }
+        }
+        if (as) JS_FreeCString(ctx, as);
+    }
     if (ok) {
         HttpBuffer buffer = { (char *)(data ? data : ""), data ? size : 0, NULL, 0 };
         if (CYBER_ENV(CYBER_T_DUMP_SCRIPTS)) {
@@ -1589,12 +1616,20 @@ static void dom_run_fetched_script(JSContextHandle ctx, GCValue script, const ch
         bool module = dom_script_kind(ctx, script) == DOM_SCRIPT_MODULE;
         if (module) dom_doc_set(ctx, doc, "currentScript", JS_NULL);
         cp_profile_begin("eval-dynamic-script", "js");
+        extern double timer_loaf_now(void);
+        extern void timer_loaf_note(JSContextHandle ctx, GCValue fn, const char *invoker, const char *type, double start, double end);
+        double lf0_ = timer_loaf_now();
         /* (A classic script compiled before runs from its bytecode: code_cache.h.) */
         GCValue cached = module ? JS_UNDEFINED : code_cache_lookup(ctx, buffer.data, buffer.size);
         GCValue result = module ? js_quickjs_eval_module(ctx, buffer.data, buffer.size, url, 0)
                          : !JS_IsUndefined(cached) ? JS_EvalFunction(ctx, cached)
                                                    : JS_Eval(ctx, buffer.data, buffer.size, url, JS_EVAL_TYPE_GLOBAL);
         cp_profile_end("eval-dynamic-script");
+        {
+            /* (Long Animation Frames: a script block that ran 5 ms or more, its URL its invoker) */
+            double lf1_ = timer_loaf_now();
+            if (lf1_ - lf0_ >= 5.0) timer_loaf_note(ctx, JS_UNDEFINED, url, module ? "module-script" : "classic-script", lf0_, lf1_);
+        }
 
         JS_SetPropertyStr(ctx, script, "readyState", JS_NewString(ctx, "complete"));
         dom_doc_set(ctx, doc, "currentScript", prev_current);
@@ -1603,7 +1638,14 @@ static void dom_run_fetched_script(JSContextHandle ctx, GCValue script, const ch
             const char *estr = JS_ToCString(ctx, exc);
             platform_log(LOG_LEVEL_WARN, "dom_api", "Dynamic script eval error: %s", estr ? estr : "?");
             if (estr) JS_FreeCString(ctx, estr);
-            dom_dispatch_script_event(ctx, script, "error");
+            /* (a script that threw, or didn't parse: its exception reported, and still load, HTML "execute the script
+             * element" fires error only for a script that failed to fetch) */
+            GCValue report = module ? JS_UNDEFINED : JS_GetPropertyStr(ctx, global, "reportError");
+            if (JS_IsFunction(ctx, report)) {
+                GCValue rr = JS_Call(ctx, report, global, 1, &exc);
+                if (JS_IsException(rr)) JS_GetException(ctx);
+            }
+            dom_dispatch_script_event(ctx, script, module ? "error" : "load");
         } else {
             dom_dispatch_script_event(ctx, script, "load");
         }
@@ -1616,14 +1658,15 @@ static void dom_run_fetched_script(JSContextHandle ctx, GCValue script, const ch
 
 /* Script-inserted scripts load on network threads (js_quickjs_net_get) so
  * their downloads overlap each other and the page's scripts, as in browsers
- * where they are async. They run from the event loop in insertion order
- * (one valid order for async scripts, and the one the spec requires for
- * async = false). */
+ * where they are async. They run from the event loop: an async one as soon
+ * as it is fetched, the async = false ones in insertion order (HTML "list of
+ * scripts that will execute in order as soon as possible"). */
 typedef struct DynScript {
     struct DynScript *next;
     GCValue script;             /* rooted while queued */
     char *url;
     bool done, ok;
+    bool inorder;               /* (async = false: run after the in-order ones before it; else as soon as it is fetched) */
     char *data;
     size_t size;
     char err[256];
@@ -1639,11 +1682,30 @@ static void dyn_root(GCValue v, bool add) {
 }
 
 bool frame_document_discarded(NodeId doc);
+/* (the next to run: a fetched async one, or a fetched in-order one with no unfinished in-order one before it) */
+static DynScript *dyn_next_ready(void) {
+    bool order_blocked = false;
+    for (DynScript *d = g_dyn_head; d; d = d->next) {
+        if (d->inorder) {
+            if (d->done && !order_blocked) return d;
+            order_blocked = true;
+        } else if (d->done) return d;
+    }
+    return NULL;
+}
+static void dyn_unlink(DynScript *d) {
+    DynScript *prev = NULL;
+    for (DynScript *x = g_dyn_head; x; prev = x, x = x->next) {
+        if (x != d) continue;
+        if (prev) prev->next = d->next; else g_dyn_head = d->next;
+        if (g_dyn_tail == d) g_dyn_tail = prev;
+        return;
+    }
+}
 static void dyn_drain(JSContextHandle ctx) {
-    while (g_dyn_head && g_dyn_head->done) {
-        DynScript *d = g_dyn_head;
-        g_dyn_head = d->next;
-        if (!g_dyn_head) g_dyn_tail = NULL;
+    DynScript *d;
+    while ((d = dyn_next_ready())) {
+        dyn_unlink(d);
         /* (a script of a document whose frame was removed meanwhile: not run, HTML 4.12.1.1 "prepare the script element"'s
          * node document has no browsing context) */
         NodeId odn = dom_owner(dom_node_of(d->script));
@@ -1761,6 +1823,10 @@ static void dom_queue_fetched_script(JSContextHandle ctx, GCValue script, const 
         return;
     }
     d->script = script;
+    {
+        GCValue av = JS_GetPropertyStr(ctx, script, "async");
+        d->inorder = JS_IsBool(av) && !JS_ToBool(ctx, av);
+    }
     dyn_root(script, true);
     d->done = true;
     d->ok = ok;
@@ -1786,16 +1852,16 @@ static bool dom_queue_dynamic_script(JSContextHandle ctx, GCValue script, const 
     d->url = strdup(url);
     if (!d->url) { free(d); return false; }
     d->script = script;
+    {
+        GCValue av = JS_GetPropertyStr(ctx, script, "async");
+        d->inorder = JS_IsBool(av) && !JS_ToBool(ctx, av);
+    }
     dyn_root(script, true);
     if (g_dyn_tail) g_dyn_tail->next = d; else g_dyn_head = d;
     g_dyn_tail = d;
     if (!js_quickjs_net_get(url, dyn_done, d)) {
-        /* Could not start: unqueue (it is the tail) and load inline. */
-        DynScript **pp = &g_dyn_head;
-        DynScript *prev = NULL;
-        while (*pp != d) { prev = *pp; pp = &(*pp)->next; }
-        *pp = NULL;
-        g_dyn_tail = prev;
+        /* Could not start: unqueue and load inline. */
+        dyn_unlink(d);
         dyn_root(script, false);
         free(d->url);
         free(d);
@@ -1940,6 +2006,25 @@ static void dom_maybe_load_script(JSContextHandle ctx, GCValue node) {
     if (!dom_tag_is(dom_node_of(node), "script")) return;
     /* (scripting is disabled in a document with no browsing context) */
     if (dom_owner(dom_node_of(node)) != dom_node_of(JS_GetPropertyStr(ctx, JS_GetGlobalObject(ctx), "document"))) return;
+    /* (a src attribute that is empty: no fetch, an error event in a task, HTML "prepare the script element" step 31) */
+    {
+        const char *raw = dom_get_attr_str(dom_node_of(node), "src");
+        if (raw) {
+            const char *p = raw;
+            while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == '\f') p++;
+            /* (or one that is no URL: the same) */
+            static const char q[] = "(function (s, empty) { if (!empty) { try { new URL(s.getAttribute('src'), document.baseURI); return false; } catch (e) { } }"
+                                    " setTimeout(function () { s.dispatchEvent(new Event('error')); }, 0); return true; })";
+            GCValue fn = JS_Eval(ctx, q, sizeof q - 1, "<script_src_bad>", JS_EVAL_TYPE_GLOBAL);
+            bool queued = false;
+            if (JS_IsFunction(ctx, fn)) {
+                GCValue args[2] = { node, JS_NewBool(ctx, !*p) };
+                GCValue r = JS_Call(ctx, fn, JS_UNDEFINED, 2, args);
+                if (JS_IsException(r)) JS_GetException(ctx); else queued = JS_ToBool(ctx, r) > 0;
+            } else JS_GetException(ctx);
+            if (queued) return;
+        }
+    }
     GCValue srcv = JS_GetPropertyStr(ctx, node, "src");
     const char *src = JS_IsString(srcv) ? JS_ToCString(ctx, srcv) : NULL;
     if (src && src[0]) {
@@ -2019,6 +2104,15 @@ static void post_insert_collect(NodeId parent, NodeId child) {
     post_insert_subtree(dom_slot(child));
 }
 
+/* (two URLs' origins the same: scheme, host and port, the text up to the path) */
+static bool url_origin_prefix_eq(const char *a, const char *b) {
+    const char *ea = strstr(a, "://"), *eb = strstr(b, "://");
+    if (!ea || !eb) return false;
+    ea += 3; eb += 3;
+    size_t la = strcspn(ea, "/?#"), lb = strcspn(eb, "/?#");
+    size_t pa = (size_t)(ea - a) + la, pb = (size_t)(eb - b) + lb;
+    return pa == pb && !strncasecmp(a, b, pa);
+}
 /* The parser's <link rel=preload>s (not inserted by script, so not seen by
  * dom_maybe_load_stylesheet): their load, before the document's (a preload
  * delays it).  page_engine.c, before the load event. */
@@ -2150,7 +2244,23 @@ int dom_poll_stylesheet_loads(JSContextHandle ctx) {
             extern bool dom_fetch_sri_ok(const char *url, const char *meta);
             const char *as_ = dom_get_attr_str(dom_node_of(s->link), "as");
             const char *in_ = dom_get_attr_str(dom_node_of(s->link), "integrity");
-            if (in_ && in_[0] && as_ && (!strcasecmp(as_, "script") || !strcasecmp(as_, "style") || !strcasecmp(as_, "fetch")) && !dom_fetch_sri_ok(s->url, in_)) ok = false;
+            /* (fonts as before: their kept body is not what was sent) */
+            bool font_ = as_ && !strcasecmp(as_, "font");
+            if (in_ && in_[0] && !font_ && !dom_fetch_sri_ok(s->url, in_)) ok = false;
+            /* (integrity on a cross-origin response: a CORS one only (an opaque one fails it), and that CORS check passed) */
+            if (ok && in_ && in_[0] && !font_) {
+                GCValue od_ = JS_GetPropertyStr(ctx, s->link, "ownerDocument");
+                GCValue du_ = JS_IsObject(od_) ? JS_GetPropertyStr(ctx, od_, "URL") : JS_UNDEFINED;
+                const char *dus_ = JS_IsString(du_) ? JS_ToCString(ctx, du_) : NULL;
+                if (dus_ && !url_origin_prefix_eq(dus_, s->url)) {
+                    bool cors_ = dom_get_attr_str(dom_node_of(s->link), "crossorigin") || (as_ && (!strcasecmp(as_, "fetch") || !strcasecmp(as_, "font")));
+                    char acao_[256] = "";
+                    if (!cors_) ok = false;
+                    else if (!dom_fetch_response_header(s->url, "Access-Control-Allow-Origin", acao_, sizeof acao_) || !acao_[0]) ok = false;
+                }
+                if (dus_) JS_FreeCString(ctx, dus_);
+            }
+            if (!ok) { extern void http_mark_preload_failed(const char *url); http_mark_preload_failed(s->url); }
         }
         if (ok) dom_request_relayout();
         dom_dispatch_script_event(ctx, s->link, ok ? "load" : "error");
@@ -2169,6 +2279,33 @@ int dom_poll_stylesheet_loads(JSContextHandle ctx) {
  * goes on, and load fires from the event loop once it is in. */
 static bool csp_style_on(JSContextHandle ctx);
 static char *style_text_dup(NodeId n, size_t *out_len);
+/* (a preload's type attribute: absent, any; else a MIME type its destination supports, HTML "link type preload") */
+static bool preload_type_ok(const char *as, const char *type) {
+    if (!type || !as) return true;
+    char ess[128];
+    size_t k = 0;
+    const char *p = type;
+    while (*p == ' ' || *p == '\t') p++;
+    for (; *p && *p != ';' && *p != ' ' && k + 1 < sizeof ess; p++) ess[k++] = (char)tolower((unsigned char)*p);
+    ess[k] = 0;
+    if (!ess[0]) return true;
+    const char *sl = strchr(ess, '/');
+    if (!sl || sl == ess || !sl[1]) return false;
+    static const char *const images[] = { "image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp", "image/svg+xml", "image/avif",
+        "image/bmp", "image/x-icon", "image/vnd.microsoft.icon", "image/apng", NULL };
+    static const char *const fonts[] = { "font/ttf", "font/otf", "font/woff", "font/woff2", "font/collection", "font/sfnt",
+        "application/font-woff", "application/x-font-ttf", "application/font-sfnt", NULL };
+    static const char *const scripts[] = { "text/javascript", "application/javascript", "application/ecmascript", "application/x-ecmascript",
+        "application/x-javascript", "text/ecmascript", "text/javascript1.0", "text/javascript1.1", "text/javascript1.2", "text/javascript1.3",
+        "text/javascript1.4", "text/javascript1.5", "text/jscript", "text/livescript", "text/x-ecmascript", "text/x-javascript", NULL };
+    static const char *const styles[] = { "text/css", NULL };
+    static const char *const tracks[] = { "text/vtt", NULL };
+    const char *const *list = !strcasecmp(as, "image") ? images : !strcasecmp(as, "font") ? fonts : !strcasecmp(as, "script") ? scripts :
+                              !strcasecmp(as, "style") ? styles : !strcasecmp(as, "track") ? tracks : NULL;
+    if (!list) return true;
+    for (int i = 0; list[i]; i++) if (!strcmp(list[i], ess)) return true;
+    return false;
+}
 static void dom_maybe_load_stylesheet(JSContextHandle ctx, GCValue node) {
     NodeId n = dom_node_of(node);
     /* (a <style>: its sheet is there; load comes in a task) */
@@ -2248,7 +2385,8 @@ static void dom_maybe_load_stylesheet(JSContextHandle ctx, GCValue node) {
         if (iurl && url_is_network_url(iurl)) {
             bool ic = dom_get_attr_str(n, "crossorigin") != NULL;
             /* (a prefetch's destination its as, where that names one: Fetch Metadata) */
-            const char *pas_ = prefetch && !modpre && !icon ? dom_get_attr_str(n, "as") : NULL;
+            /* (a prefetch: an empty destination whatever its as, HTML "link type prefetch"; the optional Fetch Metadata tests had as's) */
+            const char *pas_ = NULL;
             static const char *const pdests_[] = { "audio", "document", "embed", "fetch", "font", "image", "object", "script", "style",
                                                    "track", "video", "worker" };
             char pdn_[40] = "";
@@ -2295,6 +2433,8 @@ static void dom_maybe_load_stylesheet(JSContextHandle ctx, GCValue node) {
         if (purl && url_is_network_url(purl)) {
             /* (its request's destination and mode, HTML "match preload type": as=fetch and font always CORS) */
             bool sup_ = false;
+            /* (a type its destination doesn't support: nothing fetched, no event, HTML "link type preload" step 4) */
+            if (!preload_type_ok(dom_get_attr_str(n, "as"), dom_get_attr_str(n, "type"))) { free(purl); free(isrc); return; }
             {
                 const char *pas = dom_get_attr_str(n, "as");
                 static const char *const dests[][2] = { { "fetch", "empty" }, { "font", "font" }, { "image", "image" }, { "script", "script" },
@@ -2311,6 +2451,18 @@ static void dom_maybe_load_stylesheet(JSContextHandle ctx, GCValue node) {
             }
             /* (an as that is no preload destination: nothing fetched, no event) */
             if (!sup_) { free(purl); free(isrc); return; }
+            /* (its document's policy for that destination: blocked, an error event, nothing fetched) */
+            {
+                const char *pas2 = dom_get_attr_str(n, "as");
+                const char *ck = !pas2 ? NULL : !strcasecmp(pas2, "image") ? "img" : !strcasecmp(pas2, "style") ? "style" :
+                                 !strcasecmp(pas2, "script") ? "script" : !strcasecmp(pas2, "font") ? "font" : !strcasecmp(pas2, "fetch") ? "connect" :
+                                 !strcasecmp(pas2, "track") ? "media" : NULL;
+                if (ck && !dom_csp_check(ctx, ck, purl, node, 0)) {
+                    free(purl); free(isrc);
+                    dom_dispatch_script_event(ctx, node, "error");
+                    return;
+                }
+            }
             http_mark_preload(purl);
             { extern void http_mark_preload_integrity(const char *url, const char *integ); http_mark_preload_integrity(purl, dom_get_attr_str(n, "integrity")); }
             dom_fetch_prefetch_first(purl);
@@ -2347,6 +2499,11 @@ static void dom_maybe_load_stylesheet(JSContextHandle ctx, GCValue node) {
     if (url && url_is_network_url(url) && !dom_csp_check(ctx, "cal", url, node, 0)) { free(url); return; }
     /* (its request a style one, Fetch Metadata; cors with a crossorigin attribute) */
     if (url && url_is_network_url(url)) dom_note_request(ctx, node, url, dom_get_attr_str(n, "crossorigin") ? "style:cors" : "style");
+    /* (a preload of it that failed, its integrity or CORS check, and this sheet takes it: an error too) */
+    if (url && url_is_network_url(url)) {
+        extern int http_take_preload_state(const char *url, const char *integ, bool take);
+        if (http_take_preload_state(url, dom_get_attr_str(n, "integrity"), false) == 2) { free(url); dom_dispatch_script_event(ctx, node, "error"); return; }
+    }
     if (url && url_is_network_url(url) && (g_sheet_async || !css_layout_stylesheet_cached(url)) &&
         !cyber_getenv("CYBER_SYNC_SHEETS")) {
         SheetLoad *s = (SheetLoad *)calloc(1, sizeof(*s));
@@ -3256,7 +3413,7 @@ static NodeId clone_node(NodeId src, bool deep, NodeId owner) {
             NodeId frag = dom_create_fragment(owner);
             for (NodeId c = dom_first_child(sr); c; c = dom_next_sibling(c)) dom_attach(frag, clone_node(c, true, owner), DOM_NULL);
             dom_attach_shadow(root, frag);
-            g_dom.flags[dom_slot(frag)] |= (uint16_t)(sf & (DOMF_SHADOW_CLOSED | DOMF_SHADOW_CLONABLE | DOMF_SHADOW_SERIALIZABLE));
+            g_dom.flags[dom_slot(frag)] |= (uint16_t)(sf & (DOMF_SHADOW_CLOSED | DOMF_SHADOW_CLONABLE | DOMF_SHADOW_SERIALIZABLE | DOMF_SHADOW_REG_NULL));
         }
     }
     if (!deep) return root;
@@ -3774,6 +3931,13 @@ void dom_note_request(JSContextHandle ctx, GCValue el, const char *url, const ch
     if (s && s[0] && strlen(s) + strlen(dest) + 2 < sizeof note) snprintf(note, sizeof note, "%s|%s", dest, s);
     if (s) JS_FreeCString(ctx, s);
     http_note_url_destination(url, note);
+    /* (the script that asked for it, Resource Timing's initiatorUrl) */
+    GCValue ni = JS_GetPropertyStr(ctx, JS_GetGlobalObject(ctx), "__cyberNoteInitiator");
+    if (JS_IsFunction(ctx, ni)) {
+        GCValue u = JS_NewString(ctx, url);
+        GCValue rr = JS_Call(ctx, ni, JS_UNDEFINED, 1, &u);
+        if (JS_IsException(rr)) JS_GetException(ctx);
+    }
 }
 
 /* (ns: the attribute's namespace; an on* one in a namespace is no handler) */
@@ -4441,6 +4605,8 @@ GCValue js_document_querySelector(JSContextHandle ctx, GCValue this_val, int arg
 
 // Document.querySelectorAll
 GCValue js_document_querySelectorAll(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    /* (made in the realm of the document it is called on, Web IDL's "current realm" as browsers have it) */
+    if (SAFE_VALID(dom_realm_of_node(dom_node_of(this_val)))) ctx = dom_realm_of_node(dom_node_of(this_val));
     if (argc < 1) return JS_ThrowTypeError(ctx, "Failed to execute 'querySelectorAll': 1 argument required.");
     GCValue doc_elem = JS_GetPropertyStr(ctx, this_val, "documentElement");
     if (JS_IsNull(doc_elem) || JS_IsUndefined(doc_elem)) return JS_NewArray(ctx);
@@ -5239,6 +5405,8 @@ GCValue js_event_init_custom_event(JSContextHandle ctx, GCValue this_val, int ar
 
 // document.createEvent()
 GCValue js_document_create_event(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    /* (made in the realm of the document it is called on, Web IDL's "current realm" as browsers have it) */
+    if (SAFE_VALID(dom_realm_of_node(dom_node_of(this_val)))) ctx = dom_realm_of_node(dom_node_of(this_val));
     GCValue event = JS_NewObject(ctx);
     JS_SetPropertyStr(ctx, event, "bubbles", JS_FALSE);
     JS_SetPropertyStr(ctx, event, "cancelable", JS_FALSE);
@@ -5620,6 +5788,8 @@ static bool valid_ns_prefix(const char *s, size_t n);
 
 /* document.createAttributeNS(namespace, qualifiedName) */
 GCValue js_document_create_attribute_ns(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    /* (made in the realm of the document it is called on, Web IDL's "current realm" as browsers have it) */
+    if (SAFE_VALID(dom_realm_of_node(dom_node_of(this_val)))) ctx = dom_realm_of_node(dom_node_of(this_val));
     (void)this_val;
     if (argc < 2) return JS_ThrowTypeError(ctx, "Failed to execute 'createAttributeNS' on 'Document': 2 arguments required.");
     size_t n = 0;
@@ -6317,7 +6487,10 @@ GCValue js_document_fragment_constructor(JSContextHandle ctx, GCValue new_target
 }
 
 // document.importNode()
+extern bool cyber_scoped_ce_redirect(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv, int idx, const char *method, GCValue *out);
 GCValue js_document_import_node(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    GCValue redo_;
+    if (cyber_scoped_ce_redirect(ctx, this_val, argc, argv, 1, "importNode", &redo_)) return redo_;
     if (argc < 1 || JS_IsNull(argv[0]) || JS_IsUndefined(argv[0]))
         return JS_ThrowTypeError(ctx, "importNode requires a node");
     bool deep = argc > 1 && JS_ToBool(ctx, argv[1]);

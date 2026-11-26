@@ -161,12 +161,18 @@ function fetchScript(scriptURL, scopeURL, opts, imported) {
         var maxScope = allowed !== null ? new global.URL(allowed, su).pathname : dirOf(su.pathname);
         if (sc.pathname.indexOf(maxScope) !== 0)
             throw DE('SecurityError', "Failed to register a ServiceWorker for scope ('" + scopeURL + "') with script ('" + scriptURL + "'): The path of the provided scope ('" + sc.pathname + "') is not under the max scope allowed ('" + maxScope + "'). Adjust the scope, move the Service Worker script, or use the Service-Worker-Allowed HTTP header to allow the scope.");
+        /* (its Content-Security-Policy headers: the worker's own policy, CSP 4.2.1) */
+        var cspE = res.headers.get('content-security-policy'), cspR = res.headers.get('content-security-policy-report-only');
+        var org = new global.URL(scriptURL).origin, pl = [];
+        [[cspE, 'enforce'], [cspR, 'report']].forEach(function (x) { if (x[0]) String(x[0]).split(',').forEach(function (raw) { if (raw.trim()) pl.push({ raw: raw, disposition: x[1], source: 'header', self: org }); }); });
+        SCRIPT_CSP[String(scriptURL)] = pl.length ? JSON.stringify(pl) : undefined;
         return res.text();
     }, function (e) {
         if (e && e.name === 'SecurityError') throw e;
         throw TE("Failed to register a ServiceWorker for scope ('" + scopeURL + "') with script ('" + scriptURL + "'): An unknown error occurred when fetching the script.");
     });
 }
+var SCRIPT_CSP = {};
 /* (a worker started: its realm runs the script; resolves with the worker record once it has run, rejects if it threw) */
 function startWorker(w, text) {
     return new P(function (resolve, reject) {
@@ -178,7 +184,8 @@ function startWorker(w, text) {
         };
         h.starting.push(w.id);
         t.addEventListener('error', function () { if (w.onEvaluated) w.onEvaluated(false); });
-        try { global.__cyberWorkerStart(t, w.scriptURL, 2, text, w.type === 'module', undefined); }
+        if (w.csp === undefined) w.csp = SCRIPT_CSP[String(w.scriptURL)];
+        try { global.__cyberWorkerStart(t, w.scriptURL, 2, text, w.type === 'module', w.csp); }
         catch (e) { reject(TE('ServiceWorker script evaluation failed')); }
     });
 }
@@ -330,8 +337,24 @@ getters(ServiceWorkerRegistration.prototype, {
     active: function () { return REG_ID.get(this).active; },
     scope: function () { return REG_ID.get(this).scope; },
     updateViaCache: function () { var r = hub().regs[REG_ID.get(this).id]; return r ? r.updateViaCache : REG_ID.get(this).uvc; },
-    navigationPreload: function () { var d = REG_ID.get(this); return d.np || (d.np = navPreload(d.id)); }
+    navigationPreload: function () { var d = REG_ID.get(this); return d.np || (d.np = navPreload(d.id)); },
+    /* (Background Fetch's manager, idl_apis2_impl.js: keyed by the registration's scope) */
+    backgroundFetch: function () {
+        var d = REG_ID.get(this);
+        if (d.bgf) return d.bgf;
+        try { void global.BackgroundFetchManager; } catch (e) { }
+        return (d.bgf = typeof global.__cyberBgFetchManager === 'function' ? global.__cyberBgFetchManager(d.scope) : null);
+    }
 }, isReg);
+/* (Background Fetch, the registration's side: whether it has an active worker, and its fetch run there) */
+Object.defineProperty(global, '__cyberSwBgFetch', { configurable: true, value: {
+    regFor: function (scope) { var h = hub(); for (var id in h.regs) { var r = h.regs[id]; if (r && r.scope === scope && !r.gone) return r; } return null; },
+    active: function (scope) { var r = this.regFor(scope); return !!(r && r.active); },
+    run: function (scope, rec, kind) {
+        var r = this.regFor(scope), w = r && workerRec(r.active);
+        if (w && w.agent && typeof w.agent.bgfetch === 'function') w.agent.bgfetch(rec, kind);
+    }
+} });
 handlerAttr(ServiceWorkerRegistration.prototype, 'updatefound');
 method(ServiceWorkerRegistration.prototype, 'update', 0, function () {
     if (!isReg(this)) return P.reject(TE('Illegal invocation'));
@@ -632,7 +655,7 @@ if (KIND === 0) {
     } });
     /* (frame_api.c: a frame's navigation to url, a service worker's to answer when one is active for it: true, and
      * __cyberSwNavDone(frameId, ...) once it has) */
-    Object.defineProperty(global, '__cyberSwNavigate', { configurable: true, value: function (url, fid, ref, pol, method, body, ctype, origin) {
+    Object.defineProperty(global, '__cyberSwNavigate', { configurable: true, value: function (url, fid, ref, pol, method, body, ctype, origin, initOrigin) {
         if (!SH.sw || !Object.keys(SH.sw.regs).length) return false;
         var r = matchReg(String(url));
         if (!r || !r.active || r.uninstalling) return false;
@@ -646,7 +669,8 @@ if (KIND === 0) {
                                                    : new global.Request(String(url)));
         } catch (e) { return false; }
         rec.mode = 'navigate'; rec.destination = 'iframe'; rec.credentials = 'include'; rec.redirect = 'manual';
-        if (method === 'POST' && origin) rec.origin = origin;
+        if (origin) rec.origin = origin;
+        else if (initOrigin) rec.origin = initOrigin;
         if (typeof ref === 'string') {
             try { rec.referrer = ref ? new global.URL(ref) : 'no-referrer'; } catch (e) { rec.referrer = 'no-referrer'; }
             rec.referrerPolicy = pol || 'strict-origin-when-cross-origin';
@@ -946,6 +970,43 @@ if (KIND === 3) (function () {
                 var d = dispatchExtendable(global, ev);
                 return settled(d);
             },
+            /* (a background fetch: its requests fetched by this worker, then backgroundfetchsuccess, -fail or -abort with
+             * the registration, its records unavailable once the event's lifetime promises settle) */
+            bgfetch: function (rec, kind) {
+                var fireIt = function (type) {
+                    var ev = new ExtendableEvent(type);
+                    var reg = typeof global.__cyberBgFetchReg === 'function' ? global.__cyberBgFetchReg(rec) : null;
+                    Object.defineProperty(ev, 'registration', { value: reg, enumerable: true, configurable: true });
+                    if (type !== 'backgroundfetchabort') {
+                        var uiDone = false;
+                        Object.defineProperty(ev, 'updateUI', { configurable: true, writable: true, value: function updateUI() {
+                            if (!ev.isTrusted) return P.reject(DE('InvalidStateError', 'The event is not trusted.'));
+                            if (uiDone) return P.reject(DE('InvalidStateError', 'updateUI may only be called once.'));
+                            var dd = EXT.get(ev);
+                            if (!dd || !dd.active) return P.reject(DE('InvalidStateError', 'The event is no longer active.'));
+                            uiDone = true;
+                            return P.resolve(undefined);
+                        } });
+                    }
+                    var d = dispatchExtendable(global, ev);
+                    settled(d).then(function () { rec.recordsAvailable = false; rec.done = true; });
+                };
+                if (kind === 'abort') { fireIt('backgroundfetchabort'); return; }
+                P.all(rec.requests.map(function (q) {
+                    return global.fetch(q.url, { method: q.method, headers: q.headers, mode: q.mode, credentials: q.credentials, body: q.body })
+                        .then(function (res) { return res; }, function () { return null; });
+                })).then(function (resps) {
+                    rec.responses = resps;
+                    if (rec.aborted) return;
+                    var reason = resps.some(function (x) { return !x; }) ? 'fetch-error' : resps.some(function (x) { return !x.ok; }) ? 'bad-status' : '';
+                    var sizes = resps.map(function (x) { return x ? +(x.headers.get('content-length') || 0) : 0; });
+                    rec.downloaded = sizes.reduce(function (a, b) { return a + b; }, 0);
+                    if (!reason && rec.downloadTotal && rec.downloaded > rec.downloadTotal) reason = 'download-total-exceeded';
+                    rec.result = reason ? 'failure' : 'success';
+                    rec.failureReason = reason;
+                    fireIt(reason ? 'backgroundfetchfail' : 'backgroundfetchsuccess');
+                });
+            },
             message: function (data, src, ports) {
                 var source = null;
                 if (src && src.client) { liveClients().forEach(function (a) { if (a.id === src.client) source = clientObj(a); }); }
@@ -962,8 +1023,11 @@ if (KIND === 3) (function () {
                     var u0 = rec.urlList[rec.urlList.length - 1], rf = rec.referrer;
                     var rfs = rf && typeof rf === 'object' && rf.href ? rf.href : '';
                     try { if (rfs && new global.URL(rfs).origin !== global.location.origin) rfs = ''; } catch (e) { rfs = ''; }
-                    pre = global.fetch(String(u0 && u0.href || u0), { headers: { 'Service-Worker-Navigation-Preload': preloadHeader, 'Upgrade-Insecure-Requests': '1' }, credentials: 'include',
-                                                         redirect: 'manual', referrer: rfs, referrerPolicy: 'unsafe-url' });
+                    var npi = { headers: { 'Service-Worker-Navigation-Preload': preloadHeader, 'Upgrade-Insecure-Requests': '1' }, credentials: 'include',
+                                redirect: 'manual', referrer: rfs, referrerPolicy: 'unsafe-url' };
+                    npi[Symbol.for('cyber.navpreload')] = { destination: rec.destination, origin: rec.origin && rec.origin !== 'client' ? rec.origin : null,
+                                                            referrer: rf && typeof rf === 'object' ? rf : null, referrerPolicy: rec.referrerPolicy || '' };
+                    pre = global.fetch(String(u0 && u0.href || u0), npi);
                     pre.catch(function () { });
                 }
                 var ev = new FetchEvent('fetch', { request: req, clientId: clientId, resultingClientId: resultingId, cancelable: true, preloadResponse: pre });

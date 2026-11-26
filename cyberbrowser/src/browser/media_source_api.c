@@ -202,6 +202,58 @@ static GCValue make_time_ranges(JSContextHandle ctx, const MediaRange *r, int n)
 
 #define MAX_RANGES 64
 
+/* (MSE: a SourceBuffer no longer in its MediaSource's sourceBuffers, "removed from the parent media source") */
+static bool sb_removed(JSContextHandle ctx, GCValue sb_obj) {
+    GCValue ms_obj = JS_GetPropertyStr(ctx, sb_obj, "__mediaSource");
+    if (!JS_IsObject(ms_obj)) return true;
+    GCValue arr = JS_GetPropertyStr(ctx, ms_obj, "__sourceBuffers");
+    int32_t len = 0;
+    JS_ToInt32(ctx, &len, JS_GetPropertyStr(ctx, arr, "length"));
+    for (int32_t i = 0; i < len; i++)
+        if (JS_VALUE_GET_HANDLE(JS_GetPropertyUint32(ctx, arr, (uint32_t)i)) == JS_VALUE_GET_HANDLE(sb_obj)) return false;
+    return true;
+}
+static int ms_state(GCValue ms_obj) {
+    MediaSourceDataHandle ms = JS_GetOpaqueHandle(ms_obj, js_media_source_class_id);
+    return SAFE_IS_NULL(ms) ? 0 : SAFE_GET_OR(ms, MediaSourceDataHandle, ready_state, 0);
+}
+/* (an ended MediaSource an append, a remove or a change of its buffers' state reopens: sourceopen) */
+static void ms_reopen(JSContextHandle ctx, GCValue sb_obj) {
+    GCValue ms_obj = JS_GetPropertyStr(ctx, sb_obj, "__mediaSource");
+    if (!JS_IsObject(ms_obj)) return;
+    MediaSourceDataHandle ms = JS_GetOpaqueHandle(ms_obj, js_media_source_class_id);
+    if (SAFE_IS_NULL(ms) || SAFE_GET_OR(ms, MediaSourceDataHandle, ready_state, 0) != 2) return;
+    SAFE_SET(ms, MediaSourceDataHandle, ready_state, 1);
+    media_queue_event(ms_obj, "sourceopen", false);
+}
+/* (whether any of a MediaSource's SourceBuffers is updating) */
+static bool ms_any_updating(JSContextHandle ctx, GCValue ms_obj) {
+    GCValue arr = JS_GetPropertyStr(ctx, ms_obj, "__sourceBuffers");
+    int32_t len = 0;
+    JS_ToInt32(ctx, &len, JS_GetPropertyStr(ctx, arr, "length"));
+    for (int32_t i = 0; i < len; i++) {
+        SourceBufferDataHandle sb = JS_GetOpaqueHandle(JS_GetPropertyUint32(ctx, arr, (uint32_t)i), js_source_buffer_class_id);
+        if (!SAFE_IS_NULL(sb) && SAFE_GET_OR(sb, SourceBufferDataHandle, updating, 0)) return true;
+    }
+    return false;
+}
+/* (an update cut short, abort() or removeSourceBuffer(): its update and updateend not to come; abort, then updateend) */
+static void sb_abort_update(GCValue sb_obj) {
+    SourceBufferDataHandle sb = JS_GetOpaqueHandle(sb_obj, js_source_buffer_class_id);
+    if (SAFE_IS_NULL(sb) || !SAFE_GET_OR(sb, SourceBufferDataHandle, updating, 0)) return;
+    int k = 0;
+    for (int i = 0; i < g_ntasks; i++) {
+        MediaTask *t = &g_tasks[i];
+        if (JS_VALUE_GET_HANDLE(t->target) == JS_VALUE_GET_HANDLE(sb_obj) && t->settle == SETTLE_NONE &&
+            (!strcmp(t->type, "update") || !strcmp(t->type, "updateend"))) { root_value(t->target, false); continue; }
+        g_tasks[k++] = *t;
+    }
+    g_ntasks = k;
+    SAFE_SET(sb, SourceBufferDataHandle, updating, 0);
+    media_queue_event(sb_obj, "abort", false);
+    media_queue_event(sb_obj, "updateend", false);
+}
+
 // ============================================================================
 // MediaSource
 // ============================================================================
@@ -269,10 +321,13 @@ GCValue js_media_source_add_source_buffer(JSContextHandle ctx, GCValue this_val,
     if (SAFE_IS_NULL(ms)) return JS_ThrowTypeError(ctx, "Invalid MediaSource");
     if (argc < 1) return JS_ThrowTypeError(ctx, "requires at least 1 argument(s)");
     const char *mime_type = JS_ToCString(ctx, argv[0]);
-    if (!mime_type) return JS_ThrowTypeError(ctx, "Invalid MIME type");
+    if (!mime_type) return JS_EXCEPTION;
+    if (!mime_type[0]) return JS_ThrowTypeError(ctx, "Failed to execute 'addSourceBuffer' on 'MediaSource': The type provided is empty.");
     MEDIA_LOG("addSourceBuffer(%s) supported=%d", mime_type, media_type_supported(mime_type));
     if (!media_type_supported(mime_type))
-        return JS_ThrowTypeError(ctx, "NotSupportedError: unsupported type %s", mime_type);
+        return throw_dom_exception(ctx, "NotSupportedError", "Failed to execute 'addSourceBuffer' on 'MediaSource': The type provided is unsupported.");
+    if (SAFE_GET_OR(ms, MediaSourceDataHandle, ready_state, 0) != 1)
+        return throw_dom_exception(ctx, "InvalidStateError", "Failed to execute 'addSourceBuffer' on 'MediaSource': The MediaSource's readyState is not 'open'.");
 
     GCValue sb_args[1] = { JS_NewString(ctx, mime_type) };
     GCValue sb = js_source_buffer_constructor(ctx, JS_UNDEFINED, 1, sb_args);
@@ -287,7 +342,15 @@ GCValue js_media_source_add_source_buffer(JSContextHandle ctx, GCValue this_val,
 
 // MediaSource.prototype.removeSourceBuffer
 GCValue js_media_source_remove_source_buffer(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
-    if (argc < 1) return JS_UNDEFINED;
+    if (argc < 1) return JS_ThrowTypeError(ctx, "Failed to execute 'removeSourceBuffer' on 'MediaSource': 1 argument required, but only 0 present.");
+    if (SAFE_IS_NULL(JS_GetOpaqueHandle(argv[0], js_source_buffer_class_id)))
+        return JS_ThrowTypeError(ctx, "Failed to execute 'removeSourceBuffer' on 'MediaSource': parameter 1 is not of type 'SourceBuffer'.");
+    {
+        GCValue own = JS_GetPropertyStr(ctx, argv[0], "__mediaSource");
+        if (JS_VALUE_GET_HANDLE(own) != JS_VALUE_GET_HANDLE(this_val) || sb_removed(ctx, argv[0]))
+            return throw_dom_exception(ctx, "NotFoundError", "Failed to execute 'removeSourceBuffer' on 'MediaSource': The SourceBuffer provided is not contained in this MediaSource.");
+    }
+    sb_abort_update(argv[0]);
     static const char *const lists[] = { "__sourceBuffers", "__activeSourceBuffers" };
     for (int l = 0; l < 2; l++) {
         GCValue arr = JS_GetPropertyStr(ctx, this_val, lists[l]);
@@ -306,10 +369,19 @@ GCValue js_media_source_remove_source_buffer(JSContextHandle ctx, GCValue this_v
 
 // MediaSource.prototype.endOfStream
 GCValue js_media_source_end_of_stream(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
-    (void)argc; (void)argv;
     MediaSourceDataHandle ms = JS_GetOpaqueHandle2(ctx, this_val, js_media_source_class_id);
     if (SAFE_IS_NULL(ms)) return JS_ThrowTypeError(ctx, "Invalid MediaSource");
-    if (SAFE_GET_OR(ms, MediaSourceDataHandle, ready_state, 0) != 1) return JS_UNDEFINED;
+    if (argc > 0 && !JS_IsUndefined(argv[0])) {
+        const char *e = JS_ToCString(ctx, argv[0]);
+        if (!e) return JS_EXCEPTION;
+        bool ok = !strcmp(e, "network") || !strcmp(e, "decode");
+        JS_FreeCString(ctx, e);
+        if (!ok) return JS_ThrowTypeError(ctx, "Failed to execute 'endOfStream' on 'MediaSource': The provided value is not a valid enum value of type EndOfStreamError.");
+    }
+    if (SAFE_GET_OR(ms, MediaSourceDataHandle, ready_state, 0) != 1)
+        return throw_dom_exception(ctx, "InvalidStateError", "Failed to execute 'endOfStream' on 'MediaSource': The MediaSource's readyState is not 'open'.");
+    if (ms_any_updating(ctx, this_val))
+        return throw_dom_exception(ctx, "InvalidStateError", "Failed to execute 'endOfStream' on 'MediaSource': The 'updating' attribute is true on one or more of this MediaSource's SourceBuffers.");
     SAFE_SET(ms, MediaSourceDataHandle, ready_state, 2); // ended
     /* The duration becomes the end of what is buffered. */
     double end = 0.0;
@@ -347,7 +419,12 @@ GCValue js_media_source_set_duration(JSContextHandle ctx, GCValue this_val, GCVa
     MediaSourceDataHandle ms = JS_GetOpaqueHandle2(ctx, this_val, js_media_source_class_id);
     if (SAFE_IS_NULL(ms)) return JS_ThrowTypeError(ctx, "Invalid MediaSource");
     double duration;
-    JS_ToFloat64(ctx, &duration, val);
+    if (JS_ToFloat64(ctx, &duration, val)) return JS_EXCEPTION;
+    if (isnan(duration) || duration < 0) return JS_ThrowTypeError(ctx, "Failed to set the 'duration' property on 'MediaSource': The value provided is negative or NaN.");
+    if (SAFE_GET_OR(ms, MediaSourceDataHandle, ready_state, 0) != 1)
+        return throw_dom_exception(ctx, "InvalidStateError", "Failed to set the 'duration' property on 'MediaSource': The MediaSource's readyState is not 'open'.");
+    if (ms_any_updating(ctx, this_val))
+        return throw_dom_exception(ctx, "InvalidStateError", "Failed to set the 'duration' property on 'MediaSource': The 'updating' attribute is true on one or more of this MediaSource's SourceBuffers.");
     SAFE_SET(ms, MediaSourceDataHandle, duration, duration);
     GCValue video = JS_GetPropertyStr(ctx, this_val, "__mediaElement");
     if (JS_IsObject(video)) media_queue_event(video, "durationchange", false);
@@ -392,7 +469,7 @@ const size_t js_media_source_proto_funcs_count = sizeof(js_media_source_proto_fu
 /* Start an update (appendBuffer / remove): updating until its events fire. */
 static bool sb_begin_update(JSContextHandle ctx, GCValue this_val, SourceBufferDataHandle sb) {
     if (SAFE_GET_OR(sb, SourceBufferDataHandle, updating, 0)) {
-        JS_ThrowTypeError(ctx, "InvalidStateError: the SourceBuffer is updating");
+        throw_dom_exception(ctx, "InvalidStateError", "This SourceBuffer is still processing an 'appendBuffer' or 'remove' operation.");
         return false;
     }
     SAFE_SET(sb, SourceBufferDataHandle, updating, 1);
@@ -429,6 +506,9 @@ GCValue js_source_buffer_append_buffer(JSContextHandle ctx, GCValue this_val, in
         }
     }
     if (!data) return JS_ThrowTypeError(ctx, "appendBuffer: not an ArrayBuffer or view");
+    if (sb_removed(ctx, this_val))
+        return throw_dom_exception(ctx, "InvalidStateError", "Failed to execute 'appendBuffer' on 'SourceBuffer': This SourceBuffer has been removed from the parent media source.");
+    if (!SAFE_GET_OR(sb, SourceBufferDataHandle, updating, 0)) ms_reopen(ctx, this_val);
     if (!sb_begin_update(ctx, this_val, sb)) return JS_EXCEPTION;
 
     SourceBufferData *d = (SourceBufferData *)gc_deref(sb);
@@ -458,6 +538,11 @@ GCValue js_source_buffer_abort(JSContextHandle ctx, GCValue this_val, int argc, 
     (void)argc; (void)argv;
     SourceBufferDataHandle sb = JS_GetOpaqueHandle2(ctx, this_val, js_source_buffer_class_id);
     if (SAFE_IS_NULL(sb)) return JS_ThrowTypeError(ctx, "Invalid SourceBuffer");
+    if (sb_removed(ctx, this_val))
+        return throw_dom_exception(ctx, "InvalidStateError", "Failed to execute 'abort' on 'SourceBuffer': This SourceBuffer has been removed from the parent media source.");
+    if (ms_state(JS_GetPropertyStr(ctx, this_val, "__mediaSource")) != 1)
+        return throw_dom_exception(ctx, "InvalidStateError", "Failed to execute 'abort' on 'SourceBuffer': The parent media source's readyState is not 'open'.");
+    sb_abort_update(this_val);
     SourceBufferData *d = (SourceBufferData *)gc_deref(sb);
     if (d && d->mb) media_buffer_reset_parser(d->mb);
     return JS_UNDEFINED;
@@ -487,8 +572,24 @@ GCValue js_source_buffer_remove(JSContextHandle ctx, GCValue this_val, int argc,
     SourceBufferDataHandle sb = JS_GetOpaqueHandle2(ctx, this_val, js_source_buffer_class_id);
     if (SAFE_IS_NULL(sb)) return JS_ThrowTypeError(ctx, "Invalid SourceBuffer");
     double start = 0.0, end = 0.0;
-    if (argc > 0) JS_ToFloat64(ctx, &start, argv[0]);
-    if (argc > 1) JS_ToFloat64(ctx, &end, argv[1]);
+    if (argc < 2) return JS_ThrowTypeError(ctx, "Failed to execute 'remove' on 'SourceBuffer': 2 arguments required, but only %d present.", argc);
+    if (JS_ToFloat64(ctx, &start, argv[0])) return JS_EXCEPTION;
+    if (!isfinite(start)) return JS_ThrowTypeError(ctx, "Failed to execute 'remove' on 'SourceBuffer': The provided double value is non-finite.");
+    if (JS_ToFloat64(ctx, &end, argv[1])) return JS_EXCEPTION;
+    if (sb_removed(ctx, this_val))
+        return throw_dom_exception(ctx, "InvalidStateError", "Failed to execute 'remove' on 'SourceBuffer': This SourceBuffer has been removed from the parent media source.");
+    if (SAFE_GET_OR(sb, SourceBufferDataHandle, updating, 0))
+        return throw_dom_exception(ctx, "InvalidStateError", "Failed to execute 'remove' on 'SourceBuffer': This SourceBuffer is still processing an 'appendBuffer' or 'remove' operation.");
+    {
+        GCValue ms_obj = JS_GetPropertyStr(ctx, this_val, "__mediaSource");
+        MediaSourceDataHandle ms = JS_GetOpaqueHandle(ms_obj, js_media_source_class_id);
+        double dur = SAFE_IS_NULL(ms) ? NAN : SAFE_GET_OR(ms, MediaSourceDataHandle, duration, NAN);
+        /* (a duration not known here, its init segment not parsed: no limit) */
+        if (isnan(dur)) dur = INFINITY;
+        if (start < 0 || start > dur) return JS_ThrowTypeError(ctx, "Failed to execute 'remove' on 'SourceBuffer': The start provided is outside the range.");
+        if (!(end > start)) return JS_ThrowTypeError(ctx, "Failed to execute 'remove' on 'SourceBuffer': The end value provided must be greater than the start.");
+    }
+    ms_reopen(ctx, this_val);
     if (!sb_begin_update(ctx, this_val, sb)) return JS_EXCEPTION;
     SourceBufferData *d = (SourceBufferData *)gc_deref(sb);
     if (d && d->mb) media_buffer_remove(d->mb, start, end);
@@ -521,7 +622,13 @@ GCValue js_source_buffer_set_timestamp_offset(JSContextHandle ctx, GCValue this_
     SourceBufferDataHandle sb = JS_GetOpaqueHandle2(ctx, this_val, js_source_buffer_class_id);
     if (SAFE_IS_NULL(sb)) return JS_ThrowTypeError(ctx, "Invalid SourceBuffer");
     double offset;
-    JS_ToFloat64(ctx, &offset, val);
+    if (JS_ToFloat64(ctx, &offset, val)) return JS_EXCEPTION;
+    if (!isfinite(offset)) return JS_ThrowTypeError(ctx, "Failed to set the 'timestampOffset' property on 'SourceBuffer': The provided double value is non-finite.");
+    if (sb_removed(ctx, this_val))
+        return throw_dom_exception(ctx, "InvalidStateError", "Failed to set the 'timestampOffset' property on 'SourceBuffer': This SourceBuffer has been removed from the parent media source.");
+    if (SAFE_GET_OR(sb, SourceBufferDataHandle, updating, 0))
+        return throw_dom_exception(ctx, "InvalidStateError", "Failed to set the 'timestampOffset' property on 'SourceBuffer': This SourceBuffer is still processing an 'appendBuffer' or 'remove' operation.");
+    ms_reopen(ctx, this_val);
     SAFE_SET(sb, SourceBufferDataHandle, timestamp_offset, offset);
     return JS_UNDEFINED;
 }
@@ -537,7 +644,15 @@ GCValue js_source_buffer_set_mode(JSContextHandle ctx, GCValue this_val, GCValue
     SourceBufferDataHandle sb = JS_GetOpaqueHandle2(ctx, this_val, js_source_buffer_class_id);
     if (SAFE_IS_NULL(sb)) return JS_ThrowTypeError(ctx, "Invalid SourceBuffer");
     const char *mode = JS_ToCString(ctx, val);
-    if (mode) SAFE_SET_STR(sb, SourceBufferDataHandle, mode, mode);
+    if (!mode) return JS_EXCEPTION;
+    /* (an enumeration's: another value ignored) */
+    if (strcmp(mode, "segments") && strcmp(mode, "sequence")) { JS_FreeCString(ctx, mode); return JS_UNDEFINED; }
+    if (sb_removed(ctx, this_val))
+        return throw_dom_exception(ctx, "InvalidStateError", "Failed to set the 'mode' property on 'SourceBuffer': This SourceBuffer has been removed from the parent media source.");
+    if (SAFE_GET_OR(sb, SourceBufferDataHandle, updating, 0))
+        return throw_dom_exception(ctx, "InvalidStateError", "Failed to set the 'mode' property on 'SourceBuffer': This SourceBuffer is still processing an 'appendBuffer' or 'remove' operation.");
+    ms_reopen(ctx, this_val);
+    SAFE_SET_STR(sb, SourceBufferDataHandle, mode, mode);
     return JS_UNDEFINED;
 }
 

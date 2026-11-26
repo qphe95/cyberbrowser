@@ -44,6 +44,9 @@ var defaultSingleLineContainerName = "div";
 
 // This is bad :(
 var globalRange = null;
+// (cyber) a delete typed with a key (__cyberEditKey), not execCommand: joins as browsers do it (Input Events
+// tests): list items without an added <br>, and only the first line of the block that follows
+var cyKeyEdit = false, cyKeyBack = false;
 
 // Commands are stored in a dictionary where we call their actions and such
 var commands = Object.create(null);   /* (no inherited names: "constructor" is no command) */
@@ -4712,6 +4715,24 @@ function deleteSelection(flags) {
         endBlock = null;
     }
 
+    // (cyber) typed: a selection from the start of one list item to the start of another's content: the deeper
+    // item stays (a dd deeper than a dt), the start one on a tie, with the other's content, as browsers do
+    var cyItemToItem = false;
+    if (cyKeyEdit && startBlock && endBlock && startBlock != endBlock
+    && isHtmlElement(startBlock, ["li", "dt", "dd"]) && isHtmlElement(endBlock, ["li", "dt", "dd"])
+    && !isAncestor(startBlock, endBlock) && !isAncestor(endBlock, startBlock)) {
+        var cyNothingBefore = function (block, c, o) {
+            var rr = document.createRange();
+            rr.setStart(block, 0);
+            rr.setEnd(c, o);
+            var fr = rr.cloneContents();
+            return !/[^ \t\n\r]/.test(fr.textContent) && !fr.querySelector("img, br, hr, input, video, iframe, object, embed, canvas, svg");
+        };
+        var ar0 = getActiveRange();
+        cyItemToItem = cyNothingBefore(startBlock, ar0.startContainer, ar0.startOffset)
+            && cyNothingBefore(endBlock, ar0.endContainer, ar0.endOffset);
+    }
+
     // "Record current states and values, and let overrides be the result."
     var overrides = recordCurrentStatesAndValues();
 
@@ -4846,6 +4867,43 @@ function deleteSelection(flags) {
         restoreStatesAndValues(overrides);
 
         // "Abort these steps."
+        return;
+    }
+
+    // (cyber) typed, item start to item start: the first item goes, with lists it leaves empty
+    if (cyItemToItem && startBlock.isConnected && endBlock.isConnected
+    && !/[^ \t\n\r]/.test(startBlock.textContent) && !startBlock.querySelector("img, hr, input, video, iframe, object, embed, canvas, svg")) {
+        var cyDepth = function (b) {
+            var d = isHtmlElement(b, ["dd", "li"]) ? 1 : 0;
+            for (var a = b.parentNode; a && !isEditingHost(a); a = a.parentNode) if (isHtmlElement(a, ["ul", "ol", "dl"])) d += 2;
+            return d;
+        };
+        if (cyDepth(endBlock) <= cyDepth(startBlock)) {
+            while (startBlock.firstChild) startBlock.removeChild(startBlock.firstChild);
+            while (endBlock.firstChild) startBlock.appendChild(endBlock.firstChild);
+            var gone2 = endBlock;
+            while (gone2.parentNode && isEditable(gone2.parentNode) && !isAncestor(gone2.parentNode, startBlock)
+            && [].every.call(gone2.parentNode.childNodes, function (n) { return n == gone2 || n.nodeType == Node.TEXT_NODE && !/[^ \t\n\r]/.test(n.data); })) {
+                gone2 = gone2.parentNode;
+            }
+            gone2.parentNode.removeChild(gone2);
+            if (!startBlock.firstChild) startBlock.appendChild(document.createElement("br"));
+            getSelection().collapse(startBlock, 0);
+            getActiveRange().setStart(startBlock, 0);
+            getActiveRange().collapse(true);
+            restoreStatesAndValues(overrides);
+            return;
+        }
+        var gone = startBlock;
+        while (gone.parentNode && isEditable(gone.parentNode) && !isAncestor(gone.parentNode, endBlock)
+        && [].every.call(gone.parentNode.childNodes, function (n) { return n == gone || n.nodeType == Node.TEXT_NODE && !/[^ \t\n\r]/.test(n.data); })) {
+            gone = gone.parentNode;
+        }
+        gone.parentNode.removeChild(gone);
+        getSelection().collapse(endBlock, 0);
+        getActiveRange().setStart(endBlock, 0);
+        getActiveRange().collapse(true);
+        restoreStatesAndValues(overrides);
         return;
     }
 
@@ -5020,9 +5078,22 @@ function deleteSelection(flags) {
         // result."
         var values = recordValues([].slice.call(endBlock.childNodes));
 
+        // (cyber) typed: the first line only, the rest stays in end block
+        var lineEnd = null;
+        if (cyKeyEdit) {
+            for (var ln = endBlock.firstChild; ln; ln = ln.nextSibling) {
+                if (isBlockNode(ln)) { if (ln != endBlock.firstChild) lineEnd = ln; break; }
+                if (isHtmlElement(ln, "br")) { if (ln.nextSibling) lineEnd = ln; break; }
+            }
+        }
+        if (lineEnd) {
+            while (endBlock.firstChild != lineEnd) movePreservingRanges(endBlock.firstChild, startBlock, -1);
+            if (isHtmlElement(lineEnd, "br")) endBlock.removeChild(lineEnd);
+        }
+
         // "While end block has children, append the first child of end block
         // to start block, preserving ranges."
-        while (endBlock.hasChildNodes()) {
+        while (!lineEnd && endBlock.hasChildNodes()) {
             movePreservingRanges(endBlock.firstChild, startBlock, -1);
         }
 
@@ -5043,7 +5114,8 @@ function deleteSelection(flags) {
     // whose nextSibling is also an ol in the same editing host, or an
     // inclusive ancestor ul in the same editing host whose nextSibling is also
     // a ul in the same editing host:"
-    while (getInclusiveAncestors(ancestor).some(function(node) {
+    // (cyber) typed: lists that end up next to each other stay apart, as browsers leave them
+    while (!cyKeyEdit && getInclusiveAncestors(ancestor).some(function(node) {
         return inSameEditingHost(ancestor, node)
             && (
                 (isHtmlElement(node, "ol") && isHtmlElement(node.nextSibling, "ol"))
@@ -6702,6 +6774,21 @@ commands["delete"] = {
         if (isHtmlElement(node, ["li", "dt", "dd"])
         && node == node.parentNode.firstChild
         && offset == 0) {
+            // (cyber) typed, and the list follows another list: the item's first line joins that list's last item,
+            // as browsers do, instead of an outdent
+            var prevList = node.parentNode.previousSibling;
+            while (prevList && prevList.nodeType == Node.TEXT_NODE && !/[^ \t\n\r]/.test(prevList.data)) prevList = prevList.previousSibling;
+            var prevLast = prevList && isHtmlElement(prevList, ["ul", "ol", "dl"]) && isEditable(prevList) ? prevList.lastElementChild : null;
+            if (cyKeyEdit && isHtmlElement(prevLast, ["li", "dt", "dd"]) && isEditable(prevLast)) {
+                var lastLen = getNodeLength(prevLast);
+                while (lastLen > 0 && isHtmlElement(prevLast.childNodes[lastLen - 1], "br")) lastLen--;
+                getSelection().collapse(prevLast, lastLen);
+                getActiveRange().setStart(prevLast, lastLen);
+                getSelection().extend(node, 0);
+                getActiveRange().setEnd(node, 0);
+                deleteSelection();
+                return true;
+            }
             // "Let items be a list of all lis that are ancestors of node."
             //
             // Remember, must be in tree order.
@@ -6881,7 +6968,7 @@ commands["delete"] = {
             // "If previous item's lastChild is an inline node other than a br,
             // call createElement("br") on the context object and append the
             // result as the last child of previous item."
-            if (isInlineNode(previousItem.lastChild)
+            if (!cyKeyEdit && isInlineNode(previousItem.lastChild)
             && !isHtmlElement(previousItem.lastChild, "br")) {
                 previousItem.appendChild(document.createElement("br"));
             }
@@ -6889,7 +6976,7 @@ commands["delete"] = {
             // "If previous item's lastChild is an inline node, call
             // createElement("br") on the context object and append the result
             // as the last child of previous item."
-            if (isInlineNode(previousItem.lastChild)) {
+            if (!cyKeyEdit && isInlineNode(previousItem.lastChild)) {
                 previousItem.appendChild(document.createElement("br"));
             }
         }
@@ -8965,10 +9052,189 @@ function cyLeafText(node, offset, back) {
     while (n && n.nodeType != Node.TEXT_NODE) n = back ? n.lastChild : n.firstChild;
     return n || null;
 }
+/* (a forward delete whose next thing is an element, or the block's end: an <img>, <hr> or <br> (the next line's
+ * leading collapsible white space with it), a trailing <br> or the end joining the next block; null for text) */
+function cyFwdAtom(host, c, o) {
+    var ATOM = /^(IMG|HR|BR|INPUT|VIDEO|AUDIO|CANVAS|IFRAME|EMBED|OBJECT|svg)$/;
+    var collapsesAt = function (n) {
+        var b = cyBlockOf(n, host) || n.parentNode, ws = '';
+        try { ws = String(getComputedStyle(b).whiteSpace || ''); } catch (e) { }
+        return !/^(pre|pre-wrap|break-spaces)$/.test(ws);
+    };
+    var idx = function (n) { return Array.prototype.indexOf.call(n.parentNode.childNodes, n); };
+    var isWsText = function (n) { return n.nodeType == Node.TEXT_NODE && /^[ \t\n\r]*$/.test(n.data) && collapsesAt(n); };
+    var isBlock = function (n) { return n.nodeType == Node.ELEMENT_NODE && cyBlockOf(n, host) == n && n.nodeName != 'BR'; };
+    var P, i;
+    if (c.nodeType == Node.TEXT_NODE) {
+        var rest = c.data.slice(o);
+        if (/[^ \t\n\r]/.test(rest) || (rest.length && !collapsesAt(c))) return null;
+        P = c.parentNode; i = idx(c) + 1;
+    } else { P = c; i = o; }
+    /* (out of an empty inline element the caret is in) */
+    while (P != host && P.nodeType == Node.ELEMENT_NODE && !isBlock(P) && !/[^ \t\n\r]/.test(P.textContent) && !P.querySelector('img,br,hr,input')) { i = idx(P); P = P.parentNode; }
+    if (!isEditable(P) && P != host) return null;
+    var start = { n: P, o: i };
+    var n = P.childNodes[i];
+    while (n && (isWsText(n) || (n.nodeType == Node.ELEMENT_NODE && !isBlock(n) && !ATOM.test(n.nodeName) && !/[^ \t\n\r]/.test(n.textContent) && !n.querySelector('img,br,hr,input')))) n = n.nextSibling;
+    var nextText = function (after) {
+        var w = document.createTreeWalker(host, NodeFilter.SHOW_TEXT), t;
+        while ((t = w.nextNode())) if ((after.compareDocumentPosition(t) & Node.DOCUMENT_POSITION_FOLLOWING) && !after.contains(t) && /[^ \t\n\r]/.test(t.data)) return t;
+        return null;
+    };
+    var joinTo = function (after) {
+        var t = nextText(after);
+        if (!t) return null;
+        for (var a = t.parentNode; a && a != host; a = a.parentNode) {
+            if (a.nodeType == Node.ELEMENT_NODE && a.getAttribute('contenteditable') == 'false') return null;
+            /* (into a table's cell, from outside it: nothing joins) */
+            if (/^(TABLE|TD|TH|CAPTION|TR|TBODY|THEAD|TFOOT)$/.test(a.nodeName) && !a.contains(start.n)) return cyStatic(start.n, start.o, start.n, start.o);
+        }
+        var lv = collapsesAt(t) ? t.data.search(/[^ \t\n\r]/) : 0;
+        /* (into another block: from the caret's text; into inline content of the block it is in: from before the <br>) */
+        var tb = cyBlockOf(t, host);
+        if (c.nodeType == Node.TEXT_NODE && !(tb && tb.contains(c))) return cyStatic(c, o, t, lv > 0 ? lv : 0);
+        return cyStatic(start.n, start.o, t, lv > 0 ? lv : 0);
+    };
+    if (!n) {
+        /* (the block's end) */
+        if (!isBlock(P)) return null;
+        if (c.nodeType == Node.TEXT_NODE) return null;
+        return joinTo(P);
+    }
+    if (n.nodeType != Node.ELEMENT_NODE || !ATOM.test(n.nodeName)) return null;
+    if (n.getAttribute('contenteditable') == 'false') return null;
+    if (n.nodeName != 'BR') return cyStatic(start.n, start.o, P, idx(n) + 1);
+    /* (a <br>: what follows it) */
+    var m = n.nextSibling;
+    while (m && (isWsText(m) || (m.nodeType == Node.ELEMENT_NODE && !isBlock(m) && !ATOM.test(m.nodeName) && !/[^ \t\n\r]/.test(m.textContent)))) m = m.nextSibling;
+    /* (nothing but more <br>s to the block's end: trailing too) */
+    var onlyBr = !!m;
+    for (var q = m; q; q = q.nextSibling) if (!(isWsText(q) || (q.nodeType == Node.ELEMENT_NODE && q.nodeName == 'BR'))) { onlyBr = false; break; }
+    if (!m || onlyBr) return isBlock(P) ? joinTo(n) : null;
+    if (m.nodeType == Node.ELEMENT_NODE && m.nodeName == 'HR') return cyStatic(start.n, start.o, P, idx(m) + 1);
+    if (isBlock(m)) return joinTo(n);
+    var nx = n.nextSibling;
+    if (nx && nx.nodeType == Node.TEXT_NODE && collapsesAt(nx)) {
+        var lv2 = nx.data.search(/[^ \t\n\r]/);
+        if (lv2 > 0) return cyStatic(start.n, start.o, nx, lv2);
+    }
+    return cyStatic(start.n, start.o, P, idx(n) + 1);
+}
+/* (a backspace whose previous thing is an element, or the block's start: an <img>, <br> or <hr> (the invisible white
+ * space before an <hr>, a <br> before it), or joining the block before; null for text) */
+function cyBackAtom(host, c, o) {
+    var ATOM = /^(IMG|HR|BR|INPUT|VIDEO|AUDIO|CANVAS|IFRAME|EMBED|OBJECT|svg)$/;
+    var collapsesAt = function (n) {
+        var b = cyBlockOf(n, host) || n.parentNode, ws = '';
+        try { ws = String(getComputedStyle(b).whiteSpace || ''); } catch (e) { }
+        return !/^(pre|pre-wrap|break-spaces)$/.test(ws);
+    };
+    var idx = function (n) { return Array.prototype.indexOf.call(n.parentNode.childNodes, n); };
+    var isWsText = function (n) { return n.nodeType == Node.TEXT_NODE && /^[ \t\n\r]*$/.test(n.data) && collapsesAt(n); };
+    var isBlock = function (n) { return n.nodeType == Node.ELEMENT_NODE && cyBlockOf(n, host) == n && n.nodeName != 'BR'; };
+    var emptyInline = function (n) { return n.nodeType == Node.ELEMENT_NODE && !isBlock(n) && !ATOM.test(n.nodeName) && !/[^ \t\n\r]/.test(n.textContent) && !n.querySelector('img,br,hr,input'); };
+    var P, i, end;
+    if (c.nodeType == Node.TEXT_NODE) {
+        var before = c.data.slice(0, o);
+        if (/[^ \t\n\r]/.test(before) || (before.length && !collapsesAt(c))) return null;
+        P = c.parentNode; i = idx(c);
+        end = o > 0 ? { n: c, o: o } : { n: P, o: i };
+    } else { P = c; i = o; end = { n: P, o: i }; }
+    while (P != host && P.nodeType == Node.ELEMENT_NODE && emptyInline(P)) { i = idx(P); P = P.parentNode; if (end.n.nodeType != Node.TEXT_NODE) end = { n: P, o: i + 1 }; }
+    if (!isEditable(P) && P != host) return null;
+    var n = P.childNodes[i - 1];
+    while (n && (isWsText(n) || emptyInline(n))) n = n.previousSibling;
+    if (!n) {
+        if (!isBlock(P) || P == host) return null;
+        /* (the block's start: joining the block before) */
+        var pb = P.previousElementSibling;
+        if (!pb || !isBlock(pb) || pb.getAttribute('contenteditable') == 'false' || /^(TABLE|UL|OL|DL|LI|DT|DD)$/.test(pb.nodeName) || /^(LI|DT|DD)$/.test(P.nodeName)) return null;
+        if (c.nodeType == Node.TEXT_NODE) end = { n: c, o: o };
+        var lc = pb.lastChild;
+        while (lc && isWsText(lc)) lc = lc.previousSibling;
+        if (!lc || (lc.nodeType == Node.ELEMENT_NODE && lc.getAttribute('contenteditable') == 'false')) return null;
+        var st;
+        if (lc.nodeType == Node.ELEMENT_NODE && lc.nodeName == 'BR') st = { n: pb, o: idx(lc) };
+        else if (lc.nodeType == Node.TEXT_NODE && collapsesAt(lc)) st = { n: lc, o: lc.data.replace(/[ \t\n\r]+$/, '').length };
+        else if (lc.nodeType == Node.TEXT_NODE) st = { n: lc, o: lc.length };
+        else return null;
+        /* (a block of nothing but <br>s: all of it) */
+        var onlyBr = true;
+        for (var q = P.firstChild; q; q = q.nextSibling) if (!(isWsText(q) || emptyInline(q) || (q.nodeType == Node.ELEMENT_NODE && q.nodeName == 'BR'))) { onlyBr = false; break; }
+        if (onlyBr && P.querySelector('br')) end = { n: P, o: P.childNodes.length };
+        return cyStatic(st.n, st.o, end.n, end.o);
+    }
+    if (n.nodeType != Node.ELEMENT_NODE || !ATOM.test(n.nodeName) || n.getAttribute('contenteditable') == 'false') return null;
+    var s0 = { n: P, o: idx(n) };
+    if (n.nodeName == 'HR') {
+        var pv = n.previousSibling;
+        if (pv && pv.nodeType == Node.ELEMENT_NODE && pv.nodeName == 'BR') s0 = { n: P, o: idx(pv) };
+        else if (pv && pv.nodeType == Node.TEXT_NODE && collapsesAt(pv) && /[ \t\n\r]$/.test(pv.data) && /[^ \t\n\r]/.test(pv.data)) s0 = { n: pv, o: pv.data.replace(/[ \t\n\r]+$/, '').length };
+    }
+    return cyStatic(s0.n, s0.o, end.n, end.o);
+}
+/* (a selection's edges at a line's edge: its invisible collapsible white space (trailing before the line's end, a
+ * block, <hr> or <br>; leading after a block or <hr>) in what is deleted, an end before a block's sole <br> after it,
+ * as browsers report them) */
+var cyTrimWs = null;
+function cyMakeTrimWs(host0) {
+    return function (sc, so, ec, eo) {
+        var host = cyHostOf(sc) || host0;
+        var collapses = function (t) {
+            var ws = '';
+            try { ws = String(getComputedStyle(t.parentNode).whiteSpace || ''); } catch (e) { }
+            return !/^(pre|pre-wrap|break-spaces|pre-line)$/.test(ws);
+        };
+        var isWs = function (n) { return n.nodeType == Node.TEXT_NODE && !/[^ \t\n\r]/.test(n.data); };
+        var isEdge = function (n) { return n.nodeType == Node.ELEMENT_NODE && (n.nodeName == 'HR' || n.nodeName == 'BR' || cyBlockOf(n, host) == n); };
+        var lineEndAfter = function (n) {
+            for (;;) {
+                var x = n.nextSibling;
+                while (x && isWs(x)) x = x.nextSibling;
+                if (x) return isEdge(x);
+                n = n.parentNode;
+                if (!n || n == host || cyBlockOf(n, host) == n) return true;
+            }
+        };
+        var lineStartBefore = function (n) {
+            for (;;) {
+                var x = n.previousSibling;
+                while (x && isWs(x)) x = x.previousSibling;
+                if (x) return isEdge(x) && x.nodeName != 'BR';
+                n = n.parentNode;
+                if (!n || n == host || cyBlockOf(n, host) == n) return true;
+            }
+        };
+        /* (an element boundary at an <hr>: the text beside it) */
+        if (sc.nodeType == Node.ELEMENT_NODE && sc.childNodes[so] && sc.childNodes[so].nodeName == 'HR' && sc.childNodes[so - 1] && sc.childNodes[so - 1].nodeType == Node.TEXT_NODE) {
+            sc = sc.childNodes[so - 1]; so = sc.length;
+        }
+        if (ec.nodeType == Node.ELEMENT_NODE && ec.childNodes[eo - 1] && ec.childNodes[eo - 1].nodeName == 'HR' && ec.childNodes[eo] && ec.childNodes[eo].nodeType == Node.TEXT_NODE) {
+            ec = ec.childNodes[eo]; eo = 0;
+        }
+        if (sc.nodeType == Node.TEXT_NODE && collapses(sc) && !/[^ \t\n\r]/.test(sc.data.slice(so)) && /[ \t\n\r]$/.test(sc.data.slice(0, so))
+            && /[^ \t\n\r]/.test(sc.data) && lineEndAfter(sc)) {
+            so = sc.data.slice(0, so).replace(/[ \t\n\r]+$/, '').length;
+        }
+        if (ec.nodeType == Node.TEXT_NODE && ec != sc && collapses(ec) && !/[^ \t\n\r]/.test(ec.data.slice(0, eo)) && /[^ \t\n\r]/.test(ec.data)
+            && lineStartBefore(ec)) {
+            eo = Math.max(eo, ec.data.search(/[^ \t\n\r]/));
+        }
+        /* (the end at the start of a block holding only a <br>: after it) */
+        if (ec.nodeType == Node.ELEMENT_NODE && eo == 0 && ec != sc && cyBlockOf(ec, host) == ec && ec.childNodes.length == 1 && ec.firstChild.nodeName == 'BR'
+            && !(sc.nodeType == Node.ELEMENT_NODE && sc.contains(ec))) {
+            eo = 1;
+        }
+        return [sc, so, ec, eo];
+    };
+}
 function cyTargetRanges(host, inputType) {
     var sel = global.getSelection();
     if (!sel || !sel.rangeCount) return null;
     var r = sel.getRangeAt(0);
+    /* (an empty sole list item: its list goes, cyDeleteEmptyItem) */
+    var eL = /^delete/.test(inputType) ? cyEmptyItemList(r) : null;
+    if (eL) { var eI = [].indexOf.call(eL.parentNode.childNodes, eL); return [cyStatic(eL.parentNode, eI, eL.parentNode, eI + 1)]; }
     if (!r.collapsed) {
         /* (a range's element boundaries: into the editable content they're next to, as browsers report them: the start
          * at its first text (or into a childless element: (<br>, 0)), the end after its last text (or after a childless
@@ -9029,7 +9295,9 @@ function cyTargetRanges(host, inputType) {
             for (var lb = sc.parentNode; lb && lb != host; lb = lb.parentNode) if (/^(UL|OL|DL)$/.test(lb.nodeName)) depthL++;
             if (!shared && depthL >= 2) { ec = ec.firstChild; eo = 0; }
         }
-        return [cyStatic(sc, so, ec, eo)];
+        cyTrimWs = cyTrimWs || cyMakeTrimWs(host);
+        var tw = cyTrimWs(sc, so, ec, eo);
+        return [cyStatic(tw[0], tw[1], tw[2], tw[3])];
     }
     if (!/^delete(Content(Backward|Forward)|WordBackward|WordForward)$/.test(inputType))
         return [cyStatic(r.startContainer, r.startOffset, r.endContainer, r.endOffset)];
@@ -9047,6 +9315,8 @@ function cyTargetRanges(host, inputType) {
             }
         }
     }
+    if (!back) { var fa = cyFwdAtom(host, c, o); if (fa) return [fa]; }
+    else if (inputType == 'deleteContentBackward') { var ba = cyBackAtom(host, c, o); if (ba) return [ba]; }
     if (c.nodeType != Node.TEXT_NODE) {
         var t = cyLeafText(c, o, back);
         if (t) { c = t; o = back ? t.length : 0; }
@@ -9076,14 +9346,44 @@ function cyTargetRanges(host, inputType) {
             if (b0 > 0 && lead(c, b0)) b0 = 0;
             return [cyStatic(c, b0, c, o)];
         }
+        /* (white space its block's style collapses; the rest of a text node all such, and nothing visible after it in its
+         * block: invisible at the block's end) */
+        var collapses = function (t) {
+            var b = cyBlockOf(t, host) || t.parentNode, ws = '';
+            try { ws = String(getComputedStyle(b).whiteSpace || ''); } catch (e) { }
+            return !/^(pre|pre-wrap|break-spaces)$/.test(ws);
+        };
+        var trailFrom = function (t) {
+            if (!collapses(t)) return -1;
+            var nx = cyTextIn(host, t, false);
+            if (nx && cyBlockOf(nx, host) == cyBlockOf(t, host)) return -1;
+            return t.data.replace(/[ \t\n\r]+$/, '').length;
+        };
         if (!back && o < c.length) {
-            var e0 = o + 1;
-            if (/[\uD800-\uDBFF]/.test(c.data.charAt(o)) && /[\uDC00-\uDFFF]/.test(c.data.charAt(o + 1))) e0++;
-            return [cyStatic(c, o, c, e0)];
+            var tf = trailFrom(c);
+            if (!(tf >= 0 && o >= tf && tf < c.length)) {
+                var w3 = whole(c, c, o);
+                if (w3) return [w3];
+                var e0 = o + 1;
+                if (/[\uD800-\uDBFF]/.test(c.data.charAt(o)) && /[\uDC00-\uDFFF]/.test(c.data.charAt(o + 1))) e0++;
+                /* (what is left of the block after it only collapsible white space: that goes with it) */
+                if (tf >= 0 && e0 >= tf) e0 = c.length;
+                return [cyStatic(c, o, c, e0)];
+            }
+            /* (in the block's trailing white space: at the block's end, joining with what follows) */
+            o = tf;
         }
         var other = cyTextIn(host, c, back);
         if (!other) return [cyStatic(c, o, c, o)];
         var sameBlock = cyBlockOf(other, host) == cyBlockOf(c, host);
+        if (!back && !sameBlock) {
+            var tf2 = trailFrom(c);
+            if (tf2 >= 0 && o > tf2) o = tf2;
+            /* (the next block's leading collapsible white space: skipped) */
+            var lv = collapses(other) ? other.data.search(/[^ \t\n\r]/) : 0;
+            return [cyStatic(c, o, other, lv > 0 ? lv : 0)];
+        }
+        if (!back && sameBlock) { var w4 = whole(other, c, o); if (w4) return [w4]; }
         if (back) {
             if (sameBlock) { var w1 = whole(other, c, o); if (w1) return [w1]; }
             /* (joining a list item to the one before: from the end of that one's content, before its trailing <br>s) */
@@ -9118,13 +9418,183 @@ function fireInput(target, type, inputType, data, cancelable) {
     }
     return typeof global.__cyberDispatchTrusted === 'function' ? global.__cyberDispatchTrusted(target, ev) : target.dispatchEvent(ev);
 }
-Object.defineProperty(global, '__cyberEditKey', { configurable: true, value: function (key, shift, focused) {
+/* (cyber) an li with nothing visible in it: only <br>s and white space */
+function cyEmptyItem(li) {
+    for (var c = li.firstChild; c; c = c.nextSibling) {
+        if (c.nodeType == Node.TEXT_NODE) { if (/[^ \t\n\r]/.test(c.data)) return false; continue; }
+        if (!isHtmlElement(c, "br")) return false;
+    }
+    return true;
+}
+/* (cyber) where an emptied list was, before `at` in C: an empty item in a list, a <br> elsewhere when C has nothing
+ * visible left; the caret there */
+function cyEmptyLineIn(C, at, sel) {
+    if (isHtmlElement(C, ["ul", "ol"])) {
+        var li = document.createElement("li");
+        li.appendChild(document.createElement("br"));
+        C.insertBefore(li, at);
+        sel.collapse(li, 0);
+        return;
+    }
+    var visible = [].some.call(C.childNodes, function (n) { return n.nodeType != Node.TEXT_NODE || /[^ \t\n\r]/.test(n.data); });
+    if (!visible) {
+        while (C.firstChild) C.removeChild(C.firstChild);
+        C.appendChild(document.createElement("br"));
+        sel.collapse(C, 0);
+        return;
+    }
+    var idx = at ? [].indexOf.call(C.childNodes, at) : C.childNodes.length;
+    sel.collapse(C, idx);
+}
+/* (cyber) a typed Backspace/Delete in an empty li that is its list's only item: the list goes (a nested one: its
+ * parent item keeps an empty line), as browsers do */
+function cyEmptyItemList(r) {
+    if (!r.collapsed) return null;
+    var li = r.startContainer;
+    while (li && !isHtmlElement(li, "li")) { if (isHtmlElement(li, ["ul", "ol"]) || isEditingHost(li)) return null; li = li.parentNode; }
+    if (!li || !cyEmptyItem(li) || !isEditable(li)) return null;
+    var L = li.parentNode;
+    if (!isHtmlElement(L, ["ul", "ol"]) || !isEditable(L)) return null;
+    if ([].some.call(L.childNodes, function (n) { return n != li && (n.nodeType != Node.TEXT_NODE || /[^ \t\n\r]/.test(n.data)); })) return null;
+    var C = L.parentNode;
+    if (!C || !(isEditable(C) || isEditingHost(C))) return null;
+    return L;
+}
+function cyDeleteEmptyItem(sel) {
+    var L = cyEmptyItemList(sel.getRangeAt(0));
+    if (!L) return false;
+    var C = L.parentNode;
+    var at = L.nextSibling;
+    C.removeChild(L);
+    cyEmptyLineIn(C, at, sel);
+    return true;
+}
+
+/* (cyber) a typed delete of whole list items (or whole lists) selected in their parent: an empty item is left
+ * where they were, in the first one's list structure, as browsers do */
+function cyDeleteWholeItems(sel) {
+    var r = sel.getRangeAt(0);
+    var C = r.startContainer;
+    if (r.collapsed || C != r.endContainer || C.nodeType != Node.ELEMENT_NODE || !isEditable(C) && !isEditingHost(C)) return false;
+    var s = r.startOffset, e = r.endOffset, F = C.childNodes[s];
+    if (!F || e <= s || !isHtmlElement(F, ["li", "ul", "ol"])) return false;
+    for (var i = s; i < e; i++) {
+        var k = C.childNodes[i];
+        if (k.nodeType == Node.TEXT_NODE && !/[^ \t\n\r]/.test(k.data)) continue;
+        if (!isHtmlElement(k, ["li", "ul", "ol"])) return false;
+    }
+    if (isHtmlElement(F, "li") && !isHtmlElement(C, ["ul", "ol"])) return false;
+    /* (items left in the list besides: the selected ones just go) */
+    var others = false;
+    for (var o = 0; o < C.childNodes.length; o++)
+        if ((o < s || o >= e) && isHtmlElement(C.childNodes[o], ["li", "ul", "ol"])) others = true;
+    if (others && isHtmlElement(C, ["ul", "ol"])) {
+        for (var j1 = e - 1; j1 >= s; j1--) C.removeChild(C.childNodes[j1]);
+        var nx = C.childNodes[s] || null, pv = C.childNodes[s - 1] || null;
+        if (nx && isHtmlElement(nx, "li")) sel.collapse(nx, 0);
+        else if (pv && isHtmlElement(pv, "li")) sel.collapse(pv, pv.childNodes.length);
+        else sel.collapse(C, Math.min(s, C.childNodes.length));
+        return true;
+    }
+    var build = function (n) {
+        var x = document.createElement(n.localName);
+        if (isHtmlElement(n, "li")) { x.appendChild(document.createElement("br")); return [x, x]; }
+        var f = n.firstElementChild;
+        if (!isHtmlElement(f, ["li", "ul", "ol"])) { var li0 = document.createElement("li"); li0.appendChild(document.createElement("br")); x.appendChild(li0); return [x, li0]; }
+        var b = build(f);
+        x.appendChild(b[0]);
+        return [x, b[1]];
+    };
+    /* (every selected item empty already: the lists go, an empty line in their place) */
+    var allEmpty = true;
+    for (var q = s; q < e && allEmpty; q++) {
+        var kq = C.childNodes[q];
+        if (kq.nodeType == Node.ELEMENT_NODE && [].some.call(kq.querySelectorAll("li"), function (li) { return !cyEmptyItem(li); })) allEmpty = false;
+        if (kq.nodeType == Node.ELEMENT_NODE && isHtmlElement(kq, "li") && !cyEmptyItem(kq)) allEmpty = false;
+    }
+    if (allEmpty) {
+        var at = C.childNodes[e] || null;
+        for (var j0 = e - 1; j0 >= s; j0--) C.removeChild(C.childNodes[j0]);
+        cyEmptyLineIn(C, at, sel);
+        return true;
+    }
+    var made = build(F);
+    var after = C.childNodes[e] || null;
+    for (var j = e - 1; j >= s; j--) C.removeChild(C.childNodes[j]);
+    C.insertBefore(made[0], after);
+    sel.collapse(made[1], 0);
+    return true;
+}
+
+/* (cyber) a typed Delete with only its block's trailing <br> after the caret, in a cell or the host's last block:
+ * nothing to delete, as browsers do (the <br> stays, it holds the line) */
+function cyFwdAtEnd(sel, host) {
+    var r = sel.getRangeAt(0);
+    if (!r.collapsed) return false;
+    var c = r.startContainer;
+    if (c.nodeType == Node.TEXT_NODE && r.startOffset < c.length) return false;
+    var B = cyBlockOf(c, host);
+    if (!B) return false;
+    var tail = document.createRange();
+    tail.setStart(c, r.startOffset);
+    tail.setEnd(B, B.childNodes.length);
+    if (/[^ \t\n\r]/.test(tail.toString())) return false;
+    var frag = tail.cloneContents();
+    var els = frag.querySelectorAll("*");
+    var brs = 0;
+    for (var i = 0; i < els.length; i++) {
+        if (isHtmlElement(els[i], "br")) brs++;
+        else if (!isInlineNode(els[i]) || isHtmlElement(els[i], ["img", "input", "hr"]) || els[i].children.length) return false;
+    }
+    if (brs != 1) return false;
+    var last = B.lastChild;
+    while (last && last.nodeType == Node.TEXT_NODE && !/[^ \t\n\r]/.test(last.data)) last = last.previousSibling;
+    if (!isHtmlElement(last, "br")) return false;
+    if (isHtmlElement(B, ["td", "th"])) return true;
+    for (var n = B; n && n != host; n = n.parentNode)
+        for (var s = n.nextSibling; s; s = s.nextSibling)
+            if (!(s.nodeType == Node.TEXT_NODE && !/[^ \t\n\r]/.test(s.data))) return false;
+    return true;
+}
+
+Object.defineProperty(global, '__cyberEditKey', { configurable: true, value: function (key, shift, focused, ctrl) {
     var d = global.document, sel = d && global.getSelection();
     if (!sel || !sel.rangeCount) return false;
     var r = sel.getRangeAt(0);
     var host = editingHostOf(r.startContainer);
     if (!host || !(isEditable(r.endContainer) || isEditingHost(r.endContainer))) return false;
     var cmd, inputType, data = null;
+    /* (Control with Backspace or Delete: the word before or after a caret, else the selection) */
+    if (ctrl) {
+        if (key !== 'Backspace' && key !== 'Delete') return false;
+        var bk = key === 'Backspace';
+        if (!r.collapsed) {
+            if (!fireInput(host, 'beforeinput', bk ? 'deleteContentBackward' : 'deleteContentForward', null, true)) return true;
+            cyKeyEdit = true; cyKeyBack = bk;
+            try { editCommandMethod(bk ? 'delete' : 'forwarddelete', undefined, function () { return commands[bk ? 'delete' : 'forwarddelete'].action(''); }); }
+            finally { cyKeyEdit = false; }
+            fireInput(host, 'input', bk ? 'deleteContentBackward' : 'deleteContentForward', null, false);
+            return true;
+        }
+        if (typeof sel.modify !== 'function') return false;
+        var c0 = r.startContainer, o0 = r.startOffset;
+        try { sel.modify('extend', bk ? 'backward' : 'forward', 'word'); } catch (e_) { }
+        if (!sel.rangeCount || sel.getRangeAt(0).collapsed) return true;
+        var wType = bk ? 'deleteWordBackward' : 'deleteWordForward';
+        if (!fireInput(host, 'beforeinput', wType, null, true)) { try { sel.collapse(c0, o0); } catch (e_) { } return true; }
+        cyKeyEdit = true; cyKeyBack = bk;
+        try { editCommandMethod('delete', undefined, function () { return commands['delete'].action(''); }); }
+        finally { cyKeyEdit = false; }
+        fireInput(host, 'input', wType, null, false);
+        return true;
+    }
+    /* (the caret, a character in logical order; the host's direction for which way) */
+    if ((key === 'ArrowLeft' || key === 'ArrowRight') && !shift && typeof sel.modify === 'function') {
+        var rtl_ = false;
+        try { rtl_ = getComputedStyle(host).direction === 'rtl'; } catch (e_) { }
+        try { sel.modify(shift ? 'extend' : 'move', (key === 'ArrowLeft') !== rtl_ ? 'backward' : 'forward', 'character'); } catch (e_) { }
+        return true;
+    }
     if (key === 'Backspace') { cmd = 'delete'; inputType = 'deleteContentBackward'; }
     else if (key === 'Delete') { cmd = 'forwarddelete'; inputType = 'deleteContentForward'; }
     else if (key === 'Enter') {
@@ -9135,8 +9605,21 @@ Object.defineProperty(global, '__cyberEditKey', { configurable: true, value: fun
     else return false;
     if (!fireInput(host, 'beforeinput', inputType, data, true)) return true;
     if (!host.isConnected) return true;
+    /* (typed text or a line break: the legacy textInput after beforeinput, canceling it the edit) */
+    if ((cmd === 'inserttext' || cmd === 'insertparagraph' || cmd === 'insertlinebreak') && typeof global.TextEvent === 'function') {
+        var tev = new global.TextEvent('textInput', { bubbles: true, cancelable: true, view: global, data: cmd === 'inserttext' ? data : '\n' });
+        var tok = typeof global.__cyberDispatchTrusted === 'function' ? global.__cyberDispatchTrusted(host, tev) : host.dispatchEvent(tev);
+        if (!tok || !host.isConnected) return true;
+    }
     var before_ = host.innerHTML;
-    editCommandMethod(cmd, undefined, function () { return commands[cmd].action(data === null ? '' : data); });
+    if ((cmd === 'delete' || cmd === 'forwarddelete') && (cyDeleteWholeItems(sel) || cyDeleteEmptyItem(sel))) {
+        fireInput(host, 'input', inputType, data, false);
+        return true;
+    }
+    if (cmd === 'forwarddelete' && cyFwdAtEnd(sel, host)) return true;
+    cyKeyEdit = true; cyKeyBack = cmd === "delete";
+    try { editCommandMethod(cmd, undefined, function () { return commands[cmd].action(data === null ? '' : data); }); }
+    finally { cyKeyEdit = false; }
     /* (nothing changed, a delete at an edge: no input event, Input Events 1 "if the DOM isn't modified") */
     if (cmd !== 'inserttext' && host.innerHTML === before_) return true;
     fireInput(host, 'input', inputType, data, false);

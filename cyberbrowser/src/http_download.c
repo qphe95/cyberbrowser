@@ -32,6 +32,15 @@
 #define LOGW(...) platform_log(LOG_LEVEL_WARN, LOG_TAG, __VA_ARGS__)
 #define LOGE(...) platform_log(LOG_LEVEL_ERROR, LOG_TAG, __VA_ARGS__)
 
+/* (HTTP/2, proc/ws_h2.inc: a request on a connection whose server chose h2) */
+#ifdef _WIN32
+#include <windows.h>
+#endif
+#include <ctype.h>
+void tls_next_alpn(const char **list);
+const char *tls_client_alpn(TlsClient *client);
+#include "proc/ws_h2.inc"
+
 #ifdef _MSC_VER
 #include <windows.h>
 static inline void atomic_store_size(size_t *ptr, size_t val) {
@@ -674,6 +683,7 @@ static __thread char t_hop_ref[2100];       /* (the referrer as the last hop lef
 static int fetch_site_rank(const char *origin, const char *url);
 static bool url_trustworthy(const char *url);
 static __thread int t_fetch_rank;
+static __thread int t_err_status;      /* (an error response's status, its headers gone: Resource Timing's) */
 static __thread char t_err_acao[320];   /* (an error response's Access-Control-Allow-Origin: its headers go, Resource Timing's status needs it) */           /* (Fetch Metadata: the worst site of the hops so far) */
 static __thread HttpRedirectFilter t_redirect_filter;
 static __thread void *t_redirect_filter_user;
@@ -1761,14 +1771,14 @@ static bool http_request_with_method_internal0(const char *url, const char *meth
         return false;
     }
     /* (Mixed Content 2: each hop of a request an https document makes; an http one: an image's, audio's or video's
-     * (no-cors) upgraded to https, anything else's blocked.  X-Cyber-Fetch says what it is and whose: "dest mode origin ...") */
+     * upgraded to https, anything else's blocked.  X-Cyber-Fetch says what it is and whose: "dest mode origin ...") */
     if (url && !strncmp(url, "http://", 7) && !url_trustworthy(url)) {
         for (size_t i = 0; i < custom_header_count; i++) {
             if (!custom_headers[i] || strncasecmp(custom_headers[i], "X-Cyber-Fetch:", 14)) continue;
             char fd[24] = "", fm[24] = "", fo[520] = "";
             sscanf(custom_headers[i] + 14, " %23s %23s %519s", fd, fm, fo);
             if (strncmp(fo, "https://", 8) || !strcmp(fd, "document")) break;
-            bool upgradeable = (!strcmp(fd, "image") || !strcmp(fd, "audio") || !strcmp(fd, "video")) && strcmp(fm, "cors");
+            bool upgradeable = !strcmp(fd, "image") || !strcmp(fd, "audio") || !strcmp(fd, "video");   /* (whatever its mode) */
             if (!upgradeable) {
                 if (err && errLen) snprintf(err, errLen, "blocked: mixed content (%s)", url);
                 if (outStatus) *outStatus = 0;
@@ -2040,8 +2050,36 @@ static bool http_request_net(const char *url, const char *method,
     bool conn_reused = false;
     TlsClient *client = NULL;
 retry_connection:
+    /* (HTTP/2 offered on a TLS connection to a port other than 443: a test server's; the web's own stays HTTP/1.1) */
+    static const char *alpn_h2_[] = { "h2", "http/1.1", NULL };
+    if (is_tls && strcmp(port, "443")) tls_next_alpn(alpn_h2_);
     client = conn_pool_acquire(is_tls, host, port, conn_attempt > 0, &conn_reused, err, errLen);
+    tls_next_alpn(NULL);
     if (!client) return false;
+    {
+        const char *al_ = is_tls ? tls_client_alpn(client) : NULL;
+        if (al_ && !strcmp(al_, "h2")) {
+            char *h2out = NULL;
+            size_t h2n = 0;
+            tls_client_set_timeouts(client, 60000, 10000);
+            bool h2ok = h2_http_exchange(client, request, (const uint8_t *)postData, postData ? postDataLen : 0, &h2out, &h2n, err, errLen);
+            conn_pool_release(client, false);
+            client = NULL;
+            if (!h2ok) return false;
+            outBuffer->data = h2out;
+            outBuffer->size = h2n;
+            if (bodyStream) {
+                char *he_ = strstr(h2out, "\r\n\r\n");
+                if (he_) {
+                    size_t hl_ = (size_t)(he_ - h2out) + 4;
+                    if (h2n > hl_ && fwrite(h2out + hl_, 1, h2n - hl_, bodyStream) != h2n - hl_) { snprintf(err, errLen, "Failed to write to file"); free(h2out); outBuffer->data = NULL; return false; }
+                    outBuffer->size = hl_;
+                    h2out[hl_] = 0;
+                }
+            }
+            goto h2_received;
+        }
+    }
 
     ssize_t sent = tls_client_write(client, (unsigned char *)request, strlen(request));
     if (sent < 0) {
@@ -2289,6 +2327,7 @@ retry_connection:
         outBuffer->data[outBuffer->size] = '\0';
     }
     
+h2_received:
     LOGI("Received %zu bytes response", outBuffer->size);
     if (outBuffer->size > 0) {
         char debug_buf[256];
@@ -2326,6 +2365,8 @@ retry_connection:
     /* (a NUL in the header block: no response, Fetch's "header value" has none) */
     if (header_end && memchr(outBuffer->data, 0, (size_t)(header_end - outBuffer->data))) header_end = NULL;
     /* (a header section that isn't HTTP/1's: a network error) */
+    /* (no status line first: no HTTP/1 response, a network error; a byte before it too, RFC 9112 2.2 as browsers apply it) */
+    if (header_end && strncmp(outBuffer->data, "HTTP/", 5)) header_end = NULL;
     if (header_end && !strncmp(outBuffer->data, "HTTP/1", 6) && !h1_header_valid(outBuffer->data, (size_t)(header_end - outBuffer->data) + 4 <= outBuffer->size ? (size_t)(header_end - outBuffer->data) + 4 : outBuffer->size)) header_end = NULL;
     if (!header_end) {
         snprintf(err, errLen, "Invalid HTTP response (received %zu bytes)", outBuffer->size);
@@ -2404,6 +2445,13 @@ retry_connection:
                 http_uir_upgrade_redirect(redirect_url, sizeof redirect_url, custom_headers, custom_header_count);
             }
 
+            /* (a Location without a fragment keeps the current URL's, hop by hop, Fetch "HTTP-redirect fetch" step 11;
+             * the request lines leave it out) */
+            {
+                const char *cf = strchr(url, '#');
+                if (cf && !strchr(redirect_url, '#') && strlen(redirect_url) + strlen(cf) < sizeof redirect_url)
+                    strcat(redirect_url, cf);
+            }
             LOGI("Redirect to: %s", redirect_url);
             /* A loop, or the thread's filter (the network process: a page's
              * document doesn't follow a redirect to another site), stops it. */
@@ -2452,6 +2500,26 @@ retry_connection:
                     kept_h[nk_h++] = h;
                 }
             }
+            /* (a redirect to another origin than the current URL's, of a request whose origin isn't the current URL's
+             * either: its origin tainted, Origin: null from then on, Fetch "HTTP-redirect fetch" step 13) */
+            char null_or_[] = "Origin: null";
+            const char *tainted_h[64];
+            if (!to_get && custom_header_count <= 64) {
+                char cur_o[512], loc_o[512];
+                url_origin_of(url, cur_o, sizeof cur_o);
+                url_origin_of(redirect_url, loc_o, sizeof loc_o);
+                bool repl = false;
+                for (size_t q = 0; q < custom_header_count; q++) {
+                    const char *h = custom_headers[q];
+                    tainted_h[q] = h;
+                    if (h && !strncasecmp(h, "Origin:", 7)) {
+                        const char *v = h + 7;
+                        while (*v == ' ') v++;
+                        if (strcmp(v, "null") && strcasecmp(cur_o, loc_o) && strcasecmp(v, cur_o)) { tainted_h[q] = null_or_; repl = true; }
+                    }
+                }
+                if (repl) custom_headers = tainted_h;
+            }
             bool ok = to_get ? http_request_with_method(redirect_url, "GET", NULL, 0, kept_h, nk_h,
                                                         outBuffer, outStatus, err, errLen, cookies, state, bodyStream)
                              : http_request_with_method(redirect_url, method, postData, postDataLen,
@@ -2477,6 +2545,9 @@ retry_connection:
             size_t k = 0;
             if (ac) { while (*ac == ' ' || *ac == '\t') ac++; while (ac[k] && ac[k] != '\r' && ac[k] != '\n' && k + 1 < sizeof t_err_acao) { t_err_acao[k] = ac[k]; k++; } }
             t_err_acao[k] = 0;
+            t_err_status = status;
+            /* (and in the message, for the tab process this answer goes back to: its Resource Timing status) */
+            if (k) { size_t el = strlen(err); snprintf(err + el, errLen > el ? errLen - el : 0, " [acao %s]", t_err_acao); }
         }
         free(outBuffer->data);
         free(outBuffer->headers);
@@ -2860,7 +2931,7 @@ static bool http_request_with_method(const char *url, const char *method,
                  !hdr_has(custom_headers, custom_header_count, "X-Cyber-Flags:") && t_req_ctx.mode != HTTP_MODE_NAVIGATE;
     double t0 = outer ? wall_ms() : 0;
     int st_ = 0;
-    if (outer) { t_res_dest[0] = 0; t_rt_crossed = false; t_err_acao[0] = 0; }
+    if (outer) { t_res_dest[0] = 0; t_rt_crossed = false; t_err_acao[0] = 0; t_err_status = 0; }
     t_res_depth++;
     bool ok = http_request_with_method0(url, method, postData, postDataLen, custom_headers, custom_header_count, outBuffer,
                                         outStatus ? outStatus : &st_, err, errLen, cookies, state, bodyStream);
@@ -2869,6 +2940,14 @@ static bool http_request_with_method(const char *url, const char *method,
         int status = outStatus ? *outStatus : st_;
         const char *h = outBuffer ? outBuffer->headers : NULL;
         if (!status && h && !strncmp(h, "HTTP/", 5)) { const char *sp = strchr(h, ' '); if (sp) status = atoi(sp + 1); }
+        if (!status && !h) status = t_err_status;
+        /* (an error from the network process: its status and ACAO in the message) */
+        if (!h && !ok && err) {
+            const char *he = strstr(err, "HTTP error ");
+            if (!status && he) status = atoi(he + 11);
+            const char *ae = strstr(err, "[acao ");
+            if (!t_err_acao[0] && ae) { size_t k = 0; ae += 6; while (ae[k] && ae[k] != ']' && k + 1 < sizeof t_err_acao) { t_err_acao[k] = ae[k]; k++; } t_err_acao[k] = 0; }
+        }
         char mime[64] = "", tao_v[320] = "";
         if (h && raw_header(h, "Content-Type", mime, sizeof mime)) { char *semi = strchr(mime, ';'); if (semi) *semi = 0; for (char *q = mime; *q; q++) *q = (char)tolower((unsigned char)*q); }
         size_t olen = strlen(g_http_page_origin);
@@ -3048,7 +3127,7 @@ bool http_resource_log_read2(size_t index, char *url, size_t url_cap, double *st
  * destination (or the initiator, "fetch"), and whether its timing is the page's to see) */
 /* (preloads: a URL <link rel=preload> fetched; its consumer's fetch of it is the same one for Resource Timing, one entry) */
 #define HTTP_PRELOAD_MAX 1024
-static struct { char *url; int logged; char *integ; } g_preloads[HTTP_PRELOAD_MAX];
+static struct { char *url; int logged; char *integ; bool failed; } g_preloads[HTTP_PRELOAD_MAX];
 void http_mark_preload(const char *url)
 {
     if (!url) return;
@@ -3058,6 +3137,7 @@ void http_mark_preload(const char *url)
     if (k < 0) { k = 0; free(g_preloads[0].url); memmove(&g_preloads[0], &g_preloads[1], sizeof g_preloads[0] * (HTTP_PRELOAD_MAX - 1)); k = HTTP_PRELOAD_MAX - 1; }
     g_preloads[k].url = strdup(url);
     g_preloads[k].logged = 0;
+    g_preloads[k].failed = false;
     free(g_preloads[k].integ);
     g_preloads[k].integ = NULL;
     res_unlock();
@@ -3070,6 +3150,35 @@ void http_mark_preload_integrity(const char *url, const char *integ)
     for (int i = HTTP_PRELOAD_MAX - 1; i >= 0; i--)
         if (g_preloads[i].url && !strcmp(g_preloads[i].url, url)) { free(g_preloads[i].integ); g_preloads[i].integ = integ && integ[0] ? strdup(integ) : NULL; break; }
     res_unlock();
+}
+/* (a preload that came to nothing (its integrity check, its CORS check): a consumer that takes it fails too) */
+void http_mark_preload_failed(const char *url)
+{
+    if (!url) return;
+    res_lock();
+    for (int i = HTTP_PRELOAD_MAX - 1; i >= 0; i--)
+        if (g_preloads[i].url && !strcmp(g_preloads[i].url, url)) { g_preloads[i].failed = true; break; }
+    res_unlock();
+}
+/* (a consumer of url with integrity metadata integ: 0 no preload for it, 1 one to use, 2 one that failed; taken
+ * when take, or when it failed) */
+int http_take_preload_state(const char *url, const char *integ, bool take)
+{
+    if (!url) return 0;
+    int got = 0;
+    if (integ && !integ[0]) integ = NULL;
+    res_lock();
+    for (int i = 0; i < HTTP_PRELOAD_MAX && !got; i++)
+        if (g_preloads[i].url && !strcmp(g_preloads[i].url, url)) {
+            const char *pi = g_preloads[i].integ;
+            /* (HTML "consume a preloaded resource": a consumer's own integrity metadata, if any, must be the preload's) */
+            if (integ && (!pi || strcmp(pi, integ))) break;
+            got = g_preloads[i].failed ? 2 : 1;
+            if (got == 1 && !take) break;
+            free(g_preloads[i].url); g_preloads[i].url = NULL; free(g_preloads[i].integ); g_preloads[i].integ = NULL;
+        }
+    res_unlock();
+    return got;
 }
 void http_preloads_reset(void)
 {

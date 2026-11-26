@@ -509,6 +509,11 @@ void anim_api_update_before_raf(JSContextHandle ctx)
 {
     g_web_ticked = false;
     if (g_web_realm_n) { web_animations_tick(ctx); g_web_ticked = true; }
+    /* (the element under a resting pointer, once one has moved in this realm: dom_events.js) */
+    {
+        GCValue fn = JS_GetPropertyStr(ctx, JS_GetGlobalObject(ctx), "__cyberPointerRecheck");
+        if (JS_IsFunction(ctx, fn)) { GCValue r = JS_Call(ctx, fn, JS_UNDEFINED, 0, NULL); if (JS_IsException(r)) JS_GetException(ctx); }
+    }
 }
 int anim_api_tick(JSContextHandle ctx)
 {

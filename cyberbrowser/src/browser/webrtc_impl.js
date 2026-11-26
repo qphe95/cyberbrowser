@@ -50,14 +50,63 @@ function newTrack(kind, opts) {
         : { sampleRate: 48000, sampleSize: 16, echoCancellation: true, autoGainControl: true, noiseSuppression: true, latency: 0.01, channelCount: 1, deviceId: DEVICES.audio.id, groupId: DEVICES.audio.group };
     if (s.remote) { s.settings = {}; s.label = 'remote ' + kind; }
     s.self = t;
+    s.acc = 0; s.since = frameTick; s.captureFps = s.settings.frameRate || 30;
     return t;
+}
+/* (track.stats, mediacapture-extensions: the fake source's frames counted on a clock that moves once per run of
+ * script that looks at them (a microtask checkpoint after) -- none move within one; a track counts while enabled and
+ * live, a clone from zero; frames its frame rate leaves out of the source's: discarded) */
+var frameTick = 0, tickSeen = false;
+function tickNow() {
+    if (!tickSeen) {
+        tickSeen = true;
+        frameTick++;
+        Promise.resolve().then(function () { tickSeen = false; });
+    }
+    return frameTick;
+}
+function trackFrames(s) {
+    var now = tickNow();
+    return s.acc + (s.enabled && s.readyState === 'live' ? now - s.since : 0);
+}
+function trackStats(s) {
+    if (s.remote || s.canvas || s.display === undefined && !s.settings.deviceId) return null;
+    if (s.statsObj) return s.statsObj;
+    var o = Object.create(Object.prototype), video = s.kind === 'video';
+    var def = function (k, f) { Object.defineProperty(o, k, { get: f, enumerable: true, configurable: true }); };
+    if (video) {
+        var parts = function () {
+            var n = trackFrames(s), r = Math.min(1, (s.settings.frameRate || s.captureFps) / s.captureFps), d = Math.floor(n * r);
+            return { deliveredFrames: d, discardedFrames: n - d, totalFrames: n };
+        };
+        def('deliveredFrames', function () { return parts().deliveredFrames; });
+        def('discardedFrames', function () { return parts().discardedFrames; });
+        def('totalFrames', function () { return parts().totalFrames; });
+        Object.defineProperty(o, 'toJSON', { value: function () { return parts(); }, enumerable: true, configurable: true, writable: true });
+    } else {
+        var au = function () {
+            var n = trackFrames(s);
+            return { deliveredFrames: n * 480, deliveredFramesDuration: n * 10, totalFrames: n * 480, totalFramesDuration: n * 10,
+                     latency: 10, averageLatency: 10, minimumLatency: 10, maximumLatency: 10 };
+        };
+        ['deliveredFrames', 'deliveredFramesDuration', 'totalFrames', 'totalFramesDuration', 'latency', 'averageLatency', 'minimumLatency', 'maximumLatency']
+            .forEach(function (k) { def(k, function () { return au()[k]; }); });
+        Object.defineProperty(o, 'resetLatency', { value: function resetLatency() { }, enumerable: true, configurable: true, writable: true });
+        Object.defineProperty(o, 'toJSON', { value: function () { return au(); }, enumerable: true, configurable: true, writable: true });
+    }
+    s.statsObj = o;
+    return o;
 }
 impl.MediaStreamTrack = {
     get_kind: function (self, s) { return s.kind; },
     get_id: function (self, s) { return s.id; },
     get_label: function (self, s) { return s.label; },
     get_enabled: function (self, s) { return s.enabled; },
-    set_enabled: function (self, v, s) { s.enabled = !!v; },
+    set_enabled: function (self, v, s) {
+        var on = !!v;
+        if (on !== s.enabled) { var now = tickNow(); if (s.enabled) s.acc += now - s.since; s.since = now; }
+        s.enabled = on;
+    },
     get_muted: function (self, s) { return s.muted; },
     get_readyState: function (self, s) { return s.readyState; },
     get_contentHint: function (self, s) { return s.contentHint; },
@@ -71,6 +120,8 @@ impl.MediaStreamTrack = {
         var cs = slots(c);
         cs.enabled = s.enabled; cs.readyState = s.readyState; cs.contentHint = s.contentHint;
         cs.settings = JSON.parse(JSON.stringify(s.settings));
+        cs.captureFps = s.captureFps; cs.acc = 0; cs.since = tickNow();
+        if (s.feed) cs.feed = s.feed;
         return c;
     },
     getCapabilities: function (self, a, s) {
@@ -189,7 +240,10 @@ impl.MediaDevices = {
     getSupportedConstraints: function () {
         var o = {};
         ['width', 'height', 'aspectRatio', 'frameRate', 'facingMode', 'resizeMode', 'sampleRate', 'sampleSize', 'echoCancellation', 'autoGainControl',
-         'noiseSuppression', 'latency', 'channelCount', 'deviceId', 'groupId', 'backgroundBlur'].forEach(function (k) { o[k] = true; });
+         'noiseSuppression', 'latency', 'channelCount', 'deviceId', 'groupId', 'backgroundBlur',
+         /* (Image Capture's, webrtc_impl5.js) */
+         'whiteBalanceMode', 'exposureMode', 'focusMode', 'pointsOfInterest', 'exposureCompensation', 'exposureTime', 'colorTemperature', 'iso',
+         'brightness', 'contrast', 'saturation', 'sharpness', 'focusDistance', 'pan', 'tilt', 'zoom', 'torch'].forEach(function (k) { o[k] = true; });
         return o;
     },
     getUserMedia: function (self, a, s) {
@@ -207,6 +261,11 @@ impl.MediaDevices = {
             ['audio', 'video'].forEach(function (k) {
                 if (!want(c[k])) return;
                 var cc = isObj(c[k]) ? c[k] : {};
+                /* (pan, tilt and zoom asked of getUserMedia: true or a value, never a range or an exact one, Image Capture 6.2) */
+                if (k === 'video') ['pan', 'tilt', 'zoom'].forEach(function (p) {
+                    var pv = cc[p];
+                    if (isObj(pv) && (pv.min !== undefined || pv.max !== undefined || pv.exact !== undefined)) throw TE("Failed to execute 'getUserMedia' on 'MediaDevices': '" + p + "' may not be a range or an exact value.");
+                });
                 var bad = overconstrained(k, cc);
                 if (bad) throw new global.OverconstrainedError(bad, 'Cannot satisfy constraints');
                 var t = newTrack(k, { constraints: JSON.parse(JSON.stringify(cc)) });

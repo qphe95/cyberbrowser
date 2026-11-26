@@ -420,10 +420,24 @@ function sanitizeCore(node, p) {
         if (ns === HTML && ln === 'template' && child.content) sanitizeCore(child.content, p);
         var csr = child.shadowRoot || child.__shadowRoot;
         if (csr) sanitizeCore(csr, p);
-        var attrs = Array.prototype.slice.call(child.attributes);
+        var attrs = Array.prototype.slice.call(child.attributes), droppedIs = false;
         for (var j = 0; j < attrs.length; j++) {
             var at = attrs[j];
-            if (!allowsAttr(p, at.localName, at.namespaceURI, at.value, ln, ns)) child.removeAttributeNode(at);
+            if (!allowsAttr(p, at.localName, at.namespaceURI, at.value, ln, ns)) {
+                if (at.localName === 'is' && !at.namespaceURI) droppedIs = true;
+                child.removeAttributeNode(at);
+            }
+        }
+        /* (its is= gone: its "is value" too, an element made afresh, so no customized built-in upgrades it) */
+        if (droppedIs) {
+            var fresh = child.ownerDocument.createElementNS(ns, child.prefix ? child.prefix + ':' + ln : ln);
+            for (var ra = 0; ra < child.attributes.length; ra++) {
+                var a2 = child.attributes[ra];
+                if (a2.namespaceURI) fresh.setAttributeNS(a2.namespaceURI, a2.name, a2.value); else fresh.setAttribute(a2.name, a2.value);
+            }
+            while (child.firstChild) fresh.appendChild(child.firstChild);
+            node.replaceChild(fresh, child);
+            child = fresh;
         }
         sanitizeCore(child, p);
     }
@@ -462,7 +476,26 @@ function parseFragment(target, ctxEl, html, noDsd, cfg) {
     var frag = doc.createDocumentFragment();
     while (src.firstChild) frag.appendChild(doc.adoptNode(src.firstChild));
     if (cfg === undefined && !noDsd) declarativeShadowRoots(frag);
+    else reAdoptDeclared(frag);
     return frag;
+}
+/* (declarative shadow roots made in the inert document with shadowrootadoptedstylesheets: their sheets now, in the
+ * document they were adopted into) */
+function reAdoptDeclared(root) {
+    if (typeof global.__cyberAdoptDeclared !== 'function') return;
+    var K = Symbol.for('cyber.declAdopted');
+    var walk = function (n) {
+        for (var c = n.firstChild; c; c = c.nextSibling) {
+            if (c.nodeType !== 1) continue;
+            var sr = c.__shadowRoot;
+            if (sr) {
+                if (typeof sr[K] === 'string' && !sr.adoptedStyleSheets.length) global.__cyberAdoptDeclared(sr, sr[K]);
+                walk(sr);
+            }
+            walk(c);
+        }
+    };
+    walk(root);
 }
 /* (declarative shadow roots, HTML 13.2.6.4.7: as the parser does when a template with shadowrootmode closes, innermost
  * first; a template whose parent cannot take one stays a template) */
@@ -492,6 +525,9 @@ function declarativeShadowRoots(root) {
         if (t.hasAttribute('shadowrootcustomelementregistry') && typeof global.__cyberShadowRegistryNull === 'function') global.__cyberShadowRegistryNull(sr);
         var c = t.content;
         while (c.firstChild) sr.appendChild(c.firstChild);
+        /* (shadowrootadoptedstylesheets: its CSS modules adopted, platform_api.js) */
+        if (t.hasAttribute('shadowrootadoptedstylesheets') && typeof global.__cyberAdoptDeclared === 'function')
+            global.__cyberAdoptDeclared(sr, t.getAttribute('shadowrootadoptedstylesheets'));
         t.parentNode.removeChild(t);
     });
 }
@@ -504,7 +540,8 @@ function runScriptsIn(nodes) {
     };
     nodes.forEach(walk);
     list.forEach(function (s) {
-        if (!s.isConnected || !s.parentNode) return;
+        /* (connected or not: a disconnected one runs once it is inserted) */
+        if (!s.parentNode) return;
         var n = s.ownerDocument.createElementNS(s.namespaceURI, s.localName);
         /* (the parser's script made again: its text trusted, Trusted Types [[ScriptText]]) */
         (globalThis.__cyberTTBypass || function (f) { return f(); })(function () {
@@ -514,6 +551,8 @@ function runScriptsIn(nodes) {
             }
             n.textContent = s.textContent;
         });
+        /* (not the parser's: an external one runs as soon as it is in, async, HTML's "force async") */
+        if (n.localName === 'script' && !n.hasAttribute('async') && n.hasAttribute('src')) { try { n.async = true; } catch (e) { } }
         s.parentNode.replaceChild(n, s);
     });
 }
@@ -546,7 +585,7 @@ function insertHTML(self, how, html, options, safe, name) {
     /* (a template: into its contents, parsed in its context) */
     if (!beside && self.nodeType === 1 && self.localName === 'template' && self.namespaceURI === HTML && self.content) {
         var c0 = configFromOptions(options, safe, name);
-        var f0 = parseFragment(self.content, self, html, false, c0);
+        var f0 = parseFragment(self.content, self, html, c0 !== undefined, c0);
         var tc = self.content;
         if (how === 'set') { while (tc.firstChild) tc.removeChild(tc.firstChild); tc.appendChild(f0); }
         else if (how === 'append') tc.appendChild(f0);
@@ -559,7 +598,9 @@ function insertHTML(self, how, html, options, safe, name) {
     var ctx = contextOf(parent);
     var c = configFromOptions(options, safe, name);
     if (safe && isScriptEl(ctx)) return;
-    var frag = parseFragment(self, ctx, html, false, c);
+    var mk_ = typeof global.__cyberRegMark === 'function' ? global.__cyberRegMark() : undefined;
+    var frag = parseFragment(self, ctx, html, c !== undefined, c);
+    if (typeof global.__cyberClaimRegistry === 'function') global.__cyberClaimRegistry(frag, parent, mk_);
     var nodes = Array.prototype.slice.call(frag.childNodes);
     if (how === 'set') { while (self.firstChild) self.removeChild(self.firstChild); self.appendChild(frag); }
     else if (how === 'append') self.appendChild(frag);
@@ -681,7 +722,9 @@ function streamHTML(self, how, options, safe, name) {
     var render = function () {
         if (!parent || (safe && isScriptEl(ctx))) return;
         /* (its declarative shadow roots after sanitizing: a template whose shadowrootmode went stays a template) */
+        var mk_ = typeof global.__cyberRegMark === 'function' ? global.__cyberRegMark() : undefined;
         var frag = parseFragment(parent, ctx, buffer, true, c);
+        if (typeof global.__cyberClaimRegistry === 'function') global.__cyberClaimRegistry(frag, parent, mk_);
         placed = merge(parent, placed, Array.prototype.slice.call(frag.childNodes), ref);
     };
     return new global.WritableStream({
@@ -724,7 +767,7 @@ function putStream(protos, name, how, safe) {
 /* (Document.parseHTML / parseHTMLUnsafe: a new document from the markup, sanitized) */
 function parseDocument(html, options, safe, name) {
     var c = configFromOptions(options, safe, name);
-    var d = new global.DOMParser().parseFromString(html, 'text/html');
+    var d = (global.__cyberParseDoc || function (s_, t_) { return new global.DOMParser().parseFromString(s_, t_); })(html, 'text/html');
     /* (its URL about:blank, not the parser's document's) */
     try { Object.defineProperty(d, '__cyber_url', { value: 'about:blank', configurable: true }); } catch (e) { }
     sanitize(d, c);

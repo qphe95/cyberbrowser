@@ -450,6 +450,17 @@ static bool populate_from_fragment(JSContextHandle ctx, GCValue js_doc, NodeId f
     NodeId body = shallow_copy(roots.body, "body", doc);
     if (roots.head) move_children(roots.head, head, false);
     if (roots.body) move_children(roots.body, body, false);
+    /* (text the markup had before its body opened, at the top: the body's, first) */
+    if (roots.body && !has_html) {
+        NodeId first = dom_first_child(body);
+        for (NodeId c = dom_first_child(frag), nx; c; c = nx) {
+            nx = dom_next_sibling(c);
+            if (c == roots.body) break;
+            if (dom_kind(c) != DOM_K_TEXT) continue;
+            dom_detach(c, false);
+            dom_attach(body, c, first);
+        }
+    }
     dom_attach(de, head, DOM_NULL);
     dom_attach(de, body, DOM_NULL);
     if (has_html) move_children(roots.root, de, true);
@@ -621,6 +632,8 @@ GCValue html_doc_stream_step(HtmlDocStream *s, bool final) {
         }
     }
     if (n) {
+        extern int g_tomi_counter;
+        g_tomi_counter++;
         js_cyber_ce_push_stack(ctx);
         /* (an iframe parsed has its about:blank document before the next
          * script runs, as one a script inserts) */
@@ -631,6 +644,7 @@ GCValue html_doc_stream_step(HtmlDocStream *s, bool final) {
                 dom_ce_on_connect(ctx, dom_id_of(roots[i]));
         g_frame_blank_now = was_blank;
         js_cyber_ce_flush_reactions(ctx, JS_UNDEFINED, 0, NULL);
+        g_tomi_counter--;
         js_cyber_ce_pop_stack(ctx);
         dom_request_layout();
     }
@@ -868,6 +882,34 @@ void dom_set_inner_html(JSContextHandle ctx, NodeId target, const char *html, si
             while (c && c != frag && !dom_next_sibling(c)) c = dom_parent(c);
             c = c && c != frag ? dom_next_sibling(c) : DOM_NULL;
         }
+    }
+    /* (the html element's fragment: a head and a body implied, as "before head" parses them: head elements first in
+ * the head, the rest from the first other node in the body; white space before them dropped) */
+    if (frag && dom_kind(target) == DOM_K_ELEMENT && dom_ns(target) == DOM_NS_HTML && dom_tag_name(target) && !strcmp(dom_tag_name(target), "html")
+        && !first_child_tagged(frag, "body") && !first_child_tagged(frag, "frameset")) {
+        NodeId head = first_child_tagged(frag, "head"), body = shallow_copy(DOM_NULL, "body", owner);
+        bool had_head = head != DOM_NULL;
+        if (!head) head = shallow_copy(DOM_NULL, "head", owner);
+        static const char *const hk[] = { "title", "meta", "link", "style", "script", "base", "noscript", "template", "basefont", "bgsound" };
+        bool in_body = false;
+        for (NodeId c = dom_first_child(frag), nx; c; c = nx) {
+            nx = dom_next_sibling(c);
+            if (c == head) continue;
+            if (!in_body && dom_kind(c) == DOM_K_TEXT) {
+                uint32_t tl = 0; const char *tx = dom_text(c, &tl); bool ws = true;
+                for (uint32_t q = 0; tx && q < tl; q++) if (tx[q] != ' ' && tx[q] != 9 && tx[q] != 10 && tx[q] != 13 && tx[q] != 12) { ws = false; break; }
+                if (ws) { dom_detach(c, false); continue; }
+            }
+            bool headish = false;
+            if (!in_body && !had_head && dom_kind(c) == DOM_K_ELEMENT && dom_ns(c) == DOM_NS_HTML && dom_tag_name(c))
+                for (size_t q = 0; q < sizeof hk / sizeof hk[0]; q++) if (!strcmp(dom_tag_name(c), hk[q])) headish = true;
+            if (!in_body && dom_kind(c) == DOM_K_COMMENT) continue;
+            dom_detach(c, false);
+            if (headish) dom_attach(head, c, DOM_NULL);
+            else { in_body = true; dom_attach(body, c, DOM_NULL); }
+        }
+        if (!had_head) dom_attach(frag, head, DOM_NULL);
+        dom_attach(frag, body, DOM_NULL);
     }
     NodeId start = dom_parse_fragment_source(frag);
     /* (the html element: a head and a body, as its context parses them) */
@@ -1819,6 +1861,12 @@ static void ser_element_attrs(JSContextHandle ctx, SerNode n, const char *tag_lo
             sink(ud, name, value);
         }
         free(order);
+        /* (an "is value" with no is attribute: serialized all the same, HTML "serializing HTML fragments") */
+        {
+            extern const char *dom_ce_is(NodeId id);
+            const char *iv = dom_ce_is(n.id);
+            if (iv && iv[0] && !dom_get_attr_str(n.id, "is")) sink(ud, "is", iv);
+        }
     } else {
         for (int i = 0; i < loose_in->n; i++) {
             if (strcasecmp(loose_in->names[i], "style") == 0) { attr_style = loose_in->values[i]; continue; }

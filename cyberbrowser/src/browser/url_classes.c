@@ -680,8 +680,13 @@ static const WUrl *base_url(JSContextHandle ctx, NodeId el) {
 
 /* The element's href attribute parsed (false when absent or unparsable). */
 char *url_legacy_query(const char *in, const char *enc);
+static __thread uint32_t t_link_raw_len;   /* (the href's length: a NUL in it is part of it) */
 static bool link_url(JSContextHandle ctx, NodeId el, WUrl *out, const char **raw) {
-    const char *h = el ? dom_attr(el, "href") : NULL;
+    uint32_t hl = 0;
+    CssAtom ha = css_atom_find("href", 4);
+    const char *h = el && ha ? dom_get_attr(el, ha, &hl) : NULL;
+    if (h && !hl) hl = (uint32_t)strlen(h);
+    t_link_raw_len = h ? hl : 0;
     if (raw) *raw = h;
     if (!h) return false;
     const WUrl *b = base_url(ctx, el);
@@ -695,7 +700,7 @@ static bool link_url(JSContextHandle ctx, NodeId el, WUrl *out, const char **raw
         if (lq) { bool ok = !wurl_parse(lq, strlen(lq), b, out); free(lq); return ok; }
         break;
     }
-    return !wurl_parse(h, strlen(h), b, out);
+    return !wurl_parse(h, hl, b, out);
 }
 
 static GCValue js_link_get(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv, int magic) {
@@ -705,7 +710,7 @@ static GCValue js_link_get(JSContextHandle ctx, GCValue this_val, int argc, GCVa
     WUrl u;
     const char *raw = NULL;
     if (!link_url(ctx, el, &u, &raw)) {
-        if (magic == P_HREF) return JS_NewString(ctx, raw ? raw : "");
+        if (magic == P_HREF) return raw ? JS_NewStringLen(ctx, raw, t_link_raw_len) : JS_NewString(ctx, "");
         return JS_NewString(ctx, magic == P_PROTOCOL ? ":" : "");
     }
     GCValue v = url_part(ctx, &u, magic);
@@ -883,7 +888,8 @@ void url_hyperlinks_install(JSContextHandle ctx, GCValue global) {
         method(ctx, p, "toString", js_link_get, 0, P_HREF);
     }
     /* (an SVG <a>: the same, but its href is SVGURIReference's; a MathML <a>: its href too, no stringifier) */
-    for (int i = 0; i < 2; i++) {
+    /* (an SVG <a>'s are svg_dom.js's: href, else xlink:href) */
+    for (int i = 1; i < 2; i++) {
         GCValue sp = global_proto(ctx, i ? "MathMLAnchorElement" : "SVGAElement");
         if (JS_IsObject(sp))
             for (int k = i ? P_HREF : P_ORIGIN; k <= P_HASH; k++)

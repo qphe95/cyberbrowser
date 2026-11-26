@@ -126,7 +126,7 @@ function unitFactor(s, unit) {
     case 1: case 5: return 1;
     case 2: return viewportSize(s.el, s.dir) / 100;
     case 3: return fontSizeOf(s.el);
-    case 4: return fontSizeOf(s.el) / 2;
+    case 4: { var fx = unitProbe(s.el, 'ex'); return fx !== null && fx > 0 ? fx : fontSizeOf(s.el) / 2; }
     case 6: return 96 / 2.54;
     case 7: return 96 / 25.4;
     case 8: return 96;
@@ -203,6 +203,9 @@ function parseAngle(str) {
     if (u === 'turn') return { num: n * 360, unit: 2 };
     return { num: n, unit: u === '' ? 1 : ANG_UNITS.indexOf(u) };
 }
+/* (a float's range: a unit conversion that overflows it, clamped) */
+var F_MAX = 3.4028234663852886e+38;
+function clampF(v) { return v > F_MAX ? F_MAX : v < -F_MAX ? -F_MAX : v; }
 function angFactor(u) { return u === 3 ? 180 / Math.PI : u === 4 ? 0.9 : 1; }
 var SVGAngle = iface('SVGAngle', illegal('SVGAngle'));
 ['SVG_ANGLETYPE_UNKNOWN', 'SVG_ANGLETYPE_UNSPECIFIED', 'SVG_ANGLETYPE_DEG', 'SVG_ANGLETYPE_RAD', 'SVG_ANGLETYPE_GRAD'].forEach(function (k, i) {
@@ -210,12 +213,12 @@ var SVGAngle = iface('SVGAngle', illegal('SVGAngle'));
     Object.defineProperty(SVGAngle.prototype, k, { value: i, enumerable: true });
 });
 getter(SVGAngle.prototype, 'unitType', function () { var s = st(this); lenRead(s); return s.unit; });
-getter(SVGAngle.prototype, 'value', function () { var s = st(this); lenRead(s); return s.num * angFactor(s.unit); }, function (v) {
+getter(SVGAngle.prototype, 'value', function () { var s = st(this); lenRead(s); return clampF(s.num * angFactor(s.unit)); }, function (v) {
     var s = st(this);
     if (s.ro) throw noMod();
     v = finite(v, 'value');
     lenRead(s);
-    s.num = v / angFactor(s.unit);
+    s.num = clampF(v / angFactor(s.unit));
     lenWrite(s);
 });
 getter(SVGAngle.prototype, 'valueInSpecifiedUnits', function () { var s = st(this); lenRead(s); return s.num; }, function (v) {
@@ -249,7 +252,7 @@ define(SVGAngle.prototype, 'convertToSpecifiedUnits', Object.defineProperty(func
     var u = unitArg(unitType, 4);
     lenRead(s);
     var deg = s.num * angFactor(s.unit);
-    s.num = deg / angFactor(u); s.unit = u;
+    s.num = clampF(deg / angFactor(u)); s.unit = u;
     lenWrite(s);
 }, 'length', { value: 1 }));
 function newAngle() { return make(SVGAngle, { num: 0, unit: 1, ro: false }); }
@@ -329,6 +332,8 @@ function listIface(name, itemC, parseItem, serializeItem, newItem, splitter) {
         if (itemC === 'point') return pointObj(s, it, flush, sync);
         if (!it.obj) {
             it.list = s;
+            /* (a length's: the element its relative units are of) */
+            if (it.el === undefined && s.src && s.src.el) it.el = s.src.el;
             /* (a held item reads what the attribute says now: SVG 2 4.5.10 "synchronize") */
             it.read = function () { if (!it.detached) sync(s); };
             it.write = function () { if (!it.detached) flush(s); };
@@ -342,7 +347,18 @@ function listIface(name, itemC, parseItem, serializeItem, newItem, splitter) {
         if (itemC === null) return { str: String(item) };
         if (itemC === 'point') {
             if (!(global.DOMPointReadOnly && item instanceof global.DOMPointReadOnly)) throw TE("Failed to execute on '" + name + "': parameter 1 is not of type 'DOMPoint'.");
-            return { x: Number(item.x), y: Number(item.y) };
+            var pit = { x: Number(item.x), y: Number(item.y) };
+            /* (a DOMPoint of no list: that very object the list's item, its x and y the item's own from now on) */
+            if (global.DOMPoint && item instanceof global.DOMPoint && !Object.prototype.hasOwnProperty.call(item, 'x')) {
+                pit.list = s;
+                ['x', 'y'].forEach(function (k) {
+                    Object.defineProperty(item, k, { configurable: true, enumerable: true,
+                        get: function () { if (pit.list !== null) sync(s); return pit[k]; },
+                        set: function (v) { if (pit.list !== null) sync(s); if (s.ro && pit.list !== null) throw noMod(); pit[k] = Number(v); if (pit.list !== null) flush(s); } });
+                });
+                pit.obj = item;
+            }
+            return pit;
         }
         var o = S.get(item);
         if (!o || !(item instanceof itemC)) throw TE("Failed to execute on '" + name + "': parameter is not of the item type.");
@@ -483,6 +499,8 @@ function pointObj(s, it, flush, sync) {
 }
 /* (points: pairs of numbers, up to the first error; an odd one out dropped, SVG 2 10.7) */
 function splitPoints(str) {
+    /* (a separator before the first coordinate: an error there, no points) */
+    if (/^[\s]*,/.test(str)) return [];
     var toks = str.split(/[\s,]+/).filter(Boolean), out = [];
     for (var i = 0; i + 1 < toks.length; i += 2) {
         var x = Number(toks[i]), y = Number(toks[i + 1]);
@@ -737,17 +755,29 @@ function animatedRect(el, attr) {
         };
         var baseObj = null, animObj = null;
         return make(SAR, {
+            /* (one object each, live: what the attribute says now (zeros when there's none), the base one's writes the attribute) */
             base: function () {
-                var p = parse();
-                if (!p) return null;
-                if (!baseObj) baseObj = new global.DOMRect(p[0], p[1], p[2], p[3]);
-                else { baseObj.x = p[0]; baseObj.y = p[1]; baseObj.width = p[2]; baseObj.height = p[3]; }
+                if (!baseObj) {
+                    baseObj = new global.DOMRect(0, 0, 0, 0);
+                    ['x', 'y', 'width', 'height'].forEach(function (k, i) {
+                        Object.defineProperty(baseObj, k, { configurable: true, enumerable: true,
+                            get: function () { var p = parse(); return p ? p[i] : 0; },
+                            set: function (v) {
+                                var p = parse() || [0, 0, 0, 0];
+                                p = p.slice(); p[i] = Number(v);
+                                el.setAttribute(attr, p.map(fmt).join(' '));
+                            } });
+                    });
+                }
                 return baseObj;
             },
             anim: function () {
-                var p = parse(true);
-                if (!p) return null;
-                animObj = new global.DOMRectReadOnly(p[0], p[1], p[2], p[3]);
+                if (!animObj) {
+                    animObj = new global.DOMRect(0, 0, 0, 0);
+                    ['x', 'y', 'width', 'height'].forEach(function (k, i) {
+                        Object.defineProperty(animObj, k, { configurable: true, enumerable: true, get: function () { var p = parse(true); return p ? p[i] : 0; } });
+                    });
+                }
                 return animObj;
             }
         });

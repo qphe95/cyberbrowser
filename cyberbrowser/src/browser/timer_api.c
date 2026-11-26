@@ -42,6 +42,9 @@ GCValue js_navigator_send_beacon(JSContextHandle ctx, GCValue this_val, int argc
 // ============================================================================
 
 #include <pthread.h>
+/* (Long Animation Frames, below) */
+double timer_loaf_now(void);
+void timer_loaf_note(JSContextHandle ctx, GCValue fn, const char *invoker, const char *type, double start, double end);
 
 // Maximum number of concurrent timers
 #define MAX_TIMERS 8192   /* (a page with thousands pending: the harness, its tests, its frames all still get theirs) */
@@ -355,7 +358,10 @@ int find_due_timer(unsigned long long current_time) {
     
     for (int i = 0; i < g_timer_hw; i++) {
         Timer *t = &g_timer_state.timers[i];
-        if (!timer_waits(t) && t->trigger_time <= current_time && t->trigger_time < earliest_time) {
+        /* (equal times: the one set first, by id; slots are reused, so their order is not the timers', HTML "run steps
+         * after a timeout" waits for the earlier ones with the same timeout) */
+        if (!timer_waits(t) && t->trigger_time <= current_time &&
+            (t->trigger_time < earliest_time || (t->trigger_time == earliest_time && t->id < due_id))) {
             earliest_time = t->trigger_time;
             due_id = t->id;
         }
@@ -536,8 +542,16 @@ void execute_timer(JSContextHandle ctx, int id) {
         GCValue global_obj = JS_GetGlobalObject(ctx);
         TimerStat *ts = tstat_for(ctx, callback, (int)timer->type);
         double ts0 = ts ? tstat_now_ms() : 0;
+        int ttype_ = (int)timer->type;
+        double lf0_ = timer_loaf_now();
         GCValue result = JS_Call(ctx, callback, global_obj, arg_count, args);
         if (ts) { ts->calls++; ts->ms += tstat_now_ms() - ts0; }
+        {
+            double lf1_ = timer_loaf_now();
+            if (lf1_ - lf0_ >= 5.0)
+                timer_loaf_note(ctx, callback, ttype_ == TIMER_TYPE_TIMEOUT ? "TimerHandler:setTimeout" : ttype_ == TIMER_TYPE_INTERVAL ? "TimerHandler:setInterval" :
+                                ttype_ == TIMER_TYPE_RAF ? "FrameRequestCallback" : "IdleRequestCallback", "user-callback", lf0_, lf1_);
+        }
         if (JS_IsException(result)) {
             GCValue exc = JS_GetException(ctx);
             /* (HTML "report an exception": the window's error event) */
@@ -696,12 +710,88 @@ static GCValue js_notify_rejections_task(JSContextHandle ctx, GCValue this_val, 
     return JS_UNDEFINED;
 }
 
+/* (Long Tasks: a task's start, the last event-loop wait's end or the last task's checkpoint; a task of 50 ms or more
+ * to its window's __cyberLongTask, platform_api.js) */
+static double g_task_mark_ms = -1.0;
+static bool g_in_long_report;
+static double task_now_ms(void) {
+    extern double g_performance_time_origin;
+    extern double performance_get_time_ms(void);
+    return performance_get_time_ms() + (double)JS_time_offset_ms - g_performance_time_origin;
+}
+double timer_loaf_now(void) { return task_now_ms(); }
+/* (Long Animation Frames' script timing: the callbacks of the task that ran 5 ms or more, each its invoker, its kind,
+ * its times and its function's source location; given to __cyberLongTask with the task, PerformanceScriptTiming) */
+typedef struct { char invoker[200]; char type[24]; double start, end; char url[1024]; char fn[160]; int line, col, pos; } LoafScript;
+static LoafScript g_loaf[8];
+static int g_loaf_n;
+extern GCValue JS_UnwrapBoundFunction(JSContextHandle ctx, GCValue v);
+void timer_loaf_note(JSContextHandle ctx, GCValue fn, const char *invoker, const char *type, double start, double end) {
+    if (g_loaf_n >= 8 || !SAFE_VALID(ctx)) return;
+    LoafScript *l = &g_loaf[g_loaf_n++];
+    snprintf(l->invoker, sizeof l->invoker, "%s", invoker ? invoker : "");
+    snprintf(l->type, sizeof l->type, "%s", type ? type : "");
+    l->start = start; l->end = end;
+    l->url[0] = 0; l->fn[0] = 0; l->line = -1; l->col = -1; l->pos = -2;
+    /* (a script block: its URL its source, from its start) */
+    if (!JS_IsFunction(ctx, fn) && strcmp(l->type, "user-callback")) { snprintf(l->url, sizeof l->url, "%s", l->invoker); l->line = 1; l->col = 1; l->pos = 0; return; }
+    GCValue t = JS_IsFunction(ctx, fn) ? JS_UnwrapBoundFunction(ctx, fn) : JS_UNDEFINED;
+    if (!JS_IsFunction(ctx, t)) return;
+    GCValue v = JS_GetPropertyStr(ctx, t, "fileName");
+    if (JS_IsException(v)) { JS_GetException(ctx); v = JS_UNDEFINED; }
+    const char *s = JS_IsString(v) ? JS_ToCString(ctx, v) : NULL;
+    if (s) { snprintf(l->url, sizeof l->url, "%s", s); JS_FreeCString(ctx, s); }
+    v = JS_GetPropertyStr(ctx, t, "name");
+    if (JS_IsException(v)) { JS_GetException(ctx); v = JS_UNDEFINED; }
+    s = JS_IsString(v) ? JS_ToCString(ctx, v) : NULL;
+    if (s) { snprintf(l->fn, sizeof l->fn, "%s", s); JS_FreeCString(ctx, s); }
+    int32_t n = 0;
+    v = JS_GetPropertyStr(ctx, t, "lineNumber");
+    if (JS_IsException(v)) JS_GetException(ctx); else if (JS_IsNumber(v) && !JS_ToInt32(ctx, &n, v)) l->line = n;
+    v = JS_GetPropertyStr(ctx, t, "columnNumber");
+    if (JS_IsException(v)) JS_GetException(ctx); else if (JS_IsNumber(v) && !JS_ToInt32(ctx, &n, v)) l->col = n;
+}
+void timer_task_mark(void) { g_task_mark_ms = task_now_ms(); }
+static void task_end(JSContextHandle ctx) {
+    if (g_in_long_report || !SAFE_VALID(ctx)) return;
+    double now = task_now_ms();
+    if (g_task_mark_ms >= 0.0 && now - g_task_mark_ms >= 50.0) {
+        GCValue g = JS_GetGlobalObject(ctx);
+        GCValue f = JS_GetPropertyStr(ctx, g, "__cyberLongTask");
+        if (JS_IsFunction(ctx, f)) {
+            g_in_long_report = true;
+            GCValue list = JS_NewArray(ctx);
+            for (int i = 0; i < g_loaf_n; i++) {
+                LoafScript *l = &g_loaf[i];
+                if (l->end < g_task_mark_ms - 1.0) continue;
+                GCValue o = JS_NewObject(ctx);
+                JS_SetPropertyStr(ctx, o, "invoker", JS_NewString(ctx, l->invoker));
+                JS_SetPropertyStr(ctx, o, "invokerType", JS_NewString(ctx, l->type));
+                JS_SetPropertyStr(ctx, o, "start", JS_NewFloat64(ctx, l->start));
+                JS_SetPropertyStr(ctx, o, "end", JS_NewFloat64(ctx, l->end));
+                JS_SetPropertyStr(ctx, o, "sourceURL", JS_NewString(ctx, l->url));
+                JS_SetPropertyStr(ctx, o, "sourceFunctionName", JS_NewString(ctx, l->fn));
+                JS_SetPropertyStr(ctx, o, "sourceLine", JS_NewInt32(ctx, l->line));
+                JS_SetPropertyStr(ctx, o, "sourceColumn", JS_NewInt32(ctx, l->col));
+                if (l->pos > -2) JS_SetPropertyStr(ctx, o, "sourceCharPosition", JS_NewInt32(ctx, l->pos));
+                JS_SetPropertyUint32(ctx, list, (uint32_t)i, o);
+            }
+            GCValue a[3] = { JS_NewFloat64(ctx, g_task_mark_ms), JS_NewFloat64(ctx, now), list };
+            GCValue r = JS_Call(ctx, f, JS_UNDEFINED, 3, a);
+            if (JS_IsException(r)) JS_GetException(ctx);
+            g_in_long_report = false;
+        }
+    }
+    g_loaf_n = 0;
+    g_task_mark_ms = task_now_ms();
+}
 void timer_microtask_checkpoint(JSContextHandle ctx) {
     CP_ACC("microtask checkpoint");
     g_anim_task_ms = 0;
     JSRuntimeHandle rt = JS_GetRuntime(ctx);
     JSContextHandle pctx = GC_HANDLE_NULL;
     for (int guard = 0; guard < 100000 && JS_ExecutePendingJob(rt, &pctx) > 0; guard++) {}
+    task_end(ctx);
     if (g_rejection_count) {
         /* (HTML "notify about rejected promises": the ones this checkpoint finds, their events in a task queued now,
          * behind the tasks already queued; a handler attached before it runs means no event) */
@@ -819,7 +909,7 @@ int timer_has_pending(void) {
 /* (Trusted Types first, trusted_types.js __cyberTTTimer: a TrustedScript's text, or a string the default policy passes, for
  * the sink "Window setTimeout" and the like; then run without a second check) */
 static GCValue timer_string_callback(JSContextHandle ctx, GCValue v, bool interval) {
-    static const char mk[] = "(function (c) { return function () { var t = globalThis.__cyberTTTimerRun; if (t) t(c); else (0, eval)(c); }; })";
+    static const char mk[] = "(function (c) { return function () { var t = globalThis.__cyberTrustedEval || globalThis.__cyberTTTimerRun; if (t) t(c); else (0, eval)(c); }; })";
     GCValue code = GC_UNDEFINED;
     GCValue tf = JS_GetPropertyStr(ctx, JS_GetGlobalObject(ctx), "__cyberTTTimer");
     if (JS_IsFunction(ctx, tf)) {
@@ -828,6 +918,16 @@ static GCValue timer_string_callback(JSContextHandle ctx, GCValue v, bool interv
         if (JS_IsException(code)) return JS_EXCEPTION;
     } else code = JS_ToString(ctx, v);
     if (JS_IsException(code)) { JS_GetException(ctx); return JS_UNDEFINED; }
+    /* (Content Security Policy: checked now, HTML timer initialization steps: a blocked string is no timer (0), its
+     * violation reported, no exception; one allowed now runs whatever policy comes later) */
+    {
+        GCValue ce = JS_GetPropertyStr(ctx, JS_GetGlobalObject(ctx), "__cyberCspEval");
+        if (JS_IsFunction(ctx, ce)) {
+            GCValue a2[2] = { code, JS_TRUE };
+            GCValue ok = JS_Call(ctx, ce, JS_UNDEFINED, 2, a2);
+            if (JS_IsException(ok)) { JS_GetException(ctx); return JS_UNDEFINED; }
+        }
+    }
     GCValue f = JS_Eval(ctx, mk, sizeof mk - 1, "<timer-string>", JS_EVAL_TYPE_GLOBAL);
     if (!JS_IsFunction(ctx, f)) { JS_GetException(ctx); return JS_UNDEFINED; }
     GCValue r = JS_Call(ctx, f, JS_UNDEFINED, 1, &code);

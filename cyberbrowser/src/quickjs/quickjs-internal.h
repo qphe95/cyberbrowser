@@ -572,6 +572,7 @@ typedef struct JSPromiseReactionData {
     GCListHead link; /* not used in promise_reaction_job */
     GCValue resolving_funcs[2];
     GCValue handler;
+    GCValue cont;    /* (the continuation-preserved value when then() made it: its job runs with it) */
 } JSPromiseReactionData;
 
 typedef struct JSAsyncGeneratorData {

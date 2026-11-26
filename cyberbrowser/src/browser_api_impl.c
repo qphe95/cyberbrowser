@@ -16,6 +16,14 @@
 #include "browser_api_impl_types.h"
 #include "browser_api_impl_handle_helpers.h"
 #include "browser_api_impl_internal.h"
+static GCValue js_cyber_outermost_script(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    (void)this_val; (void)argc; (void)argv;
+    JSAtom a = JS_GetOutermostScriptName(ctx);
+    if (a == JS_ATOM_NULL) return JS_NULL;
+    GCValue s = JS_AtomToString(ctx, a);
+    JS_FreeAtom(ctx, a);
+    return s;
+}
 #include "html_dom.h"
 #include "dom_js.h"
 #include "dom_query.h"
@@ -3377,6 +3385,9 @@ void init_browser_api_impl(JSContextHandle ctx, GCValue global) {
     // pops the stack and returns the existing element as `this`.
     JS_SetPropertyStr(ctx, global, "__cyber_upgradeElement",
         JS_NewCFunction(ctx, js_cyber_upgrade_element, "__cyber_upgradeElement", 1));
+    /* (the page script whose task is running: its URL, "<script_N>" for an inline one, or null) */
+    JS_SetPropertyStr(ctx, global, "__cyberOutermostScript",
+        JS_NewCFunction(ctx, js_cyber_outermost_script, "__cyberOutermostScript", 0));
 
     // Reaction-queue helpers used by define() and customElements.upgrade() to
     // avoid running constructors synchronously while DOM operations are in
@@ -4024,8 +4035,7 @@ void init_browser_api_impl(JSContextHandle ctx, GCValue global) {
     JS_SetPropertyStr(ctx, window, "MessageChannel", message_channel_ctor);
     
     // document methods
-    JS_SetPropertyStr(ctx, document, "exitFullscreen",
-        JS_NewCFunction(ctx, js_undefined, "exitFullscreen", 0));
+    /* (exitFullscreen: Document.prototype's, platform_api.js) */
     JS_SetPropertyStr(ctx, document, "exitPictureInPicture",
         JS_NewCFunction(ctx, js_undefined, "exitPictureInPicture", 0));
     JS_SetPropertyStr(ctx, document, "queryCommandSupported",

@@ -252,7 +252,9 @@ static GCValue img_set_attr(JSContextHandle ctx, GCValue this_val, const char *n
         if (url) {
             int w, h;
             if (img_csp(ctx, id, url, 1)) {
-                if (image_cache_status(ic, url) == 0) dom_note_request(ctx, this_val, url, dom_get_attr_str(id, "crossorigin") ? "image:cors" : "image");
+                /* (the request noted before the cache is asked of it: asking makes the entry and starts its fetch) */
+                dom_note_request(ctx, this_val, url, dom_get_attr_str(id, "crossorigin") ? "image:cors" : "image");
+                image_cache_retry_failed(ic, url);
                 image_cache_natural_size(ic, url, &w, &h);
             }
             free(url);
@@ -330,7 +332,7 @@ void image_api_scan(JSContextHandle ctx)
         if (url) {
             int w, h;
             if (img_csp(ctx, id, url, 0)) {
-                if (image_cache_status(ic, url) == 0) dom_note_request(ctx, dom_js(ctx, id), url, dom_get_attr_str(id, "crossorigin") ? "image:cors" : "image");
+                if (!image_cache_known(ic, url)) dom_note_request(ctx, dom_js(ctx, id), url, dom_get_attr_str(id, "crossorigin") ? "image:cors" : "image");
                 image_cache_natural_size(ic, url, &w, &h);   /* starts the fetch */
             }
             free(url);
@@ -523,6 +525,9 @@ int image_api_tick(JSContextHandle ctx)
         if (!url && ic && dom_get_attr_str(id, "src")) { fire(ctx, el, "error"); fired++; continue; }
         if (!url || !ic) { free(url); continue; }
         if (!img_csp(ctx, id, url, 0)) { free(url); continue; }
+        /* (its request: an image's, cors with a crossorigin attribute, the element's referrer policy; noted before the
+         * cache is asked, which starts the fetch) */
+        if (!image_cache_known(ic, url)) dom_note_request(ctx, el, url, dom_get_attr_str(id, "crossorigin") ? "image:cors" : "image");
         int st = img_cors_status(id, url, image_cache_status(ic, url));
         if (st == 0) {
             /* (not here yet: its fetch's notify fires load; the element kept till then) */

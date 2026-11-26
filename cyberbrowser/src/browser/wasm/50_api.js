@@ -184,11 +184,18 @@ R.exnRef = function (e) {
     return new JSExn(e);
 };
 
+/* (Content Security Policy: compiling WebAssembly needs 'wasm-unsafe-eval' or 'unsafe-eval', csp.js) */
+function cspWasm() {
+    if (typeof global.__cyberCspWasm === 'function' && !global.__cyberCspWasm())
+        throw new CompileError("Refused to compile or instantiate WebAssembly module because neither 'wasm-unsafe-eval' nor 'unsafe-eval' is an allowed source of script in the Content Security Policy.");
+}
 /* ---- WebAssembly.Module ---- */
 function Module(bytes) {
     if (!new.target) throw new TypeError("Constructor WebAssembly.Module requires 'new'");
     if (arguments.length < 1) throw new TypeError('WebAssembly.Module requires 1 argument');
-    var M = decodeModule(bufferBytes(bytes));
+    var bb = bufferBytes(bytes);
+    cspWasm();
+    var M = decodeModule(bb);
     hide(this, S_MOD, M);
 }
 function moduleOf(m) { return slot(m, S_MOD, 'WebAssembly.Module'); }
@@ -282,7 +289,8 @@ function instantiateModule(M, importObject) {
         }
     }
     /* (the module's own: functions, then globals by their initializers, tables, memories, tags) */
-    var factory = M.factory || (M.factory = new Function('R', 'I', M.js));
+    /* (the module's code, compiled: allowed by cspWasm already, so no eval check of its own) */
+    var factory = M.factory || (M.factory = typeof global.__cyberFunction === 'function' ? global.__cyberFunction('R', 'I', M.js) : new Function('R', 'I', M.js));
     var made = factory(R, I);
     for (var fi = 0; fi < made.funcs.length; fi++) {
         var fx = new FuncInst(M.funcs[M.nFuncImports + fi], made.funcs[fi]);
@@ -643,6 +651,7 @@ defMethods(WA, {
         var b;
         try { b = bufferBytes(bytes); } catch (e) { return Promise.reject(e); }
         return asyncDo(function () {
+            cspWasm();
             var m = Object.create(Module.prototype);
             hide(m, S_MOD, decodeModule(b));
             return m;
@@ -660,6 +669,7 @@ defMethods(WA, {
         if (importObject !== undefined && importObject !== null && typeof importObject !== 'object' && typeof importObject !== 'function')
             return Promise.reject(new TypeError('imports argument must be an object'));
         return asyncDo(function () {
+            cspWasm();
             var M = decodeModule(b);
             var m = Object.create(Module.prototype);
             hide(m, S_MOD, M);
@@ -670,6 +680,7 @@ defMethods(WA, {
     },
     compileStreaming: function compileStreaming(source) {
         return streamBytes(source).then(function (b) {
+            cspWasm();
             var m = Object.create(Module.prototype);
             hide(m, S_MOD, decodeModule(b));
             return m;
@@ -677,6 +688,7 @@ defMethods(WA, {
     },
     instantiateStreaming: function instantiateStreaming(source, importObject) {
         return streamBytes(source).then(function (b) {
+            cspWasm();
             var M = decodeModule(b);
             var m = Object.create(Module.prototype);
             hide(m, S_MOD, M);

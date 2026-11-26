@@ -157,7 +157,29 @@ var enqueue = function (t) { t.seq = ++seq; queue.push(t); pump(); };
 var Scheduler = function () { throw TE("Failed to construct 'Scheduler': Illegal constructor"); };
 iface('Scheduler', Scheduler, null);
 var SCH = new WeakSet();
-var current = null;     /* (the task running: what a yield inherits) */
+/* (a task's scheduling state, what a yield inherits: its fixed priority or the signal its priority follows, and its
+ * abort signal.  It is the continuation-preserved value while the task's callback runs (__cyberSetCont, quickjs.c),
+ * so the promise jobs it makes carry it: a yield after an await inherits it too) */
+var STATES = new WeakSet();
+var setCont = typeof global.__cyberSetCont === 'function' ? global.__cyberSetCont : null;
+var getCont = typeof global.__cyberGetCont === 'function' ? global.__cyberGetCont : null;
+var current = null;     /* (where there is no continuation value: the task running) */
+var stateNow = function () {
+    if (getCont) { var v = getCont(); return v !== undefined && STATES.has(v) ? v : null; }
+    return current;
+};
+var runWith = function (st, f) {
+    var prev = current;
+    current = st;
+    if (setCont) setCont(st);
+    try { return f(); } finally { current = prev; if (setCont) setCont(undefined); }
+};
+/* (another task's callbacks, a requestIdleCallback one's, run with a state of their own: __cyberSchedRunWith) */
+Object.defineProperty(global, '__cyberSchedRunWith', { configurable: true, value: function (priority, f) {
+    var st = { fixed: priority, signal: null };
+    STATES.add(st);
+    return runWith(st, f);
+} });
 method(Scheduler.prototype, 'postTask', 1, function postTask(callback, options) {
     if (!SCH.has(this)) return P.reject(TE('Illegal invocation'));
     if (arguments.length < 1) return P.reject(TE("Failed to execute 'postTask' on 'Scheduler': 1 argument required, but only 0 present."));
@@ -178,34 +200,51 @@ method(Scheduler.prototype, 'postTask', 1, function postTask(callback, options) 
     if (signal && signal.aborted) return P.reject(signal.reason);
     return new P(function (res, rej) {
         var t = { fixed: priority || null, signal: signal || null, cont: false, done: false };
+        /* (aborted before it runs or while its callback runs: the result rejected) */
         var onAbort = function () {
-            if (t.done) return;
-            t.done = true;
+            if (t.done && !t.running) return;
             var i = queue.indexOf(t);
             if (i >= 0) queue.splice(i, 1);
             if (t.timer) global.clearTimeout(t.timer);
+            t.done = true;
             rej(signal.reason);
         };
         t.run = function () {
             if (t.done) return;
             t.done = true;
+            t.running = true;
+            var st = { fixed: t.fixed, signal: t.signal };
+            STATES.add(st);
+            var r, threw = false, err;
+            runWith(st, function () { try { r = callback.call(undefined); } catch (e) { threw = true; err = e; } });
+            t.running = false;
             if (signal) signal.removeEventListener('abort', onAbort);
-            var prev = current;
-            current = t;
-            try { res(callback.call(undefined)); } catch (e) { rej(e); } finally { current = prev; }
+            if (threw) rej(err); else res(r);
         };
         if (signal) signal.addEventListener('abort', onAbort);
-        if (d > 0) t.timer = global.setTimeout(function () { t.timer = 0; if (!t.done) enqueue(t); }, d);
+        /* (not before the delay has passed by performance.now(): a timer a fraction of a millisecond early is armed again) */
+        if (d > 0) {
+            var due = global.performance ? global.performance.now() + d : 0;
+            var arm = function (ms) {
+                t.timer = global.setTimeout(function () {
+                    t.timer = 0;
+                    if (t.done) return;
+                    var left = due ? due - global.performance.now() : 0;
+                    if (left > 0) arm(Math.ceil(left)); else enqueue(t);
+                }, ms);
+            };
+            arm(d);
+        }
         else enqueue(t);
     });
 });
 method(Scheduler.prototype, 'yield', 0, function () {
     if (!SCH.has(this)) return P.reject(TE('Illegal invocation'));
-    var inh = current;
-    var signal = inh && inh.signal && !inh.fixed ? inh.signal : null;
+    var inh = stateNow();
+    var signal = inh ? inh.signal : null;
     if (signal && signal.aborted) return P.reject(signal.reason);
     return new P(function (res, rej) {
-        var t = { fixed: inh ? inh.fixed || (signal ? null : 'user-visible') : 'user-visible', signal: signal, cont: true, done: false };
+        var t = { fixed: inh ? inh.fixed || (signal && SIG.has(signal) ? null : 'user-visible') : 'user-visible', signal: signal, cont: true, done: false };
         var onAbort = function () {
             if (t.done) return;
             t.done = true;
