@@ -12,6 +12,7 @@
  * UTF-16 decoder's lead byte and lead surrogate (14.2.1).
  */
 #include <stdbool.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -19,8 +20,9 @@
 #include <quickjs_gc_unified.h>
 #include "browser_api_impl.h"
 #include "browser_api_impl_internal.h"
+#include "../encoding_std.h"
 
-enum { ENC_UTF8, ENC_UTF16LE, ENC_UTF16BE, ENC_1252, ENC_USER };
+enum { ENC_UTF8, ENC_UTF16LE, ENC_UTF16BE, ENC_1252, ENC_USER, ENC_OTHER };
 
 static const char *const g_enc_names[] = { "utf-8", "utf-16le", "utf-16be", "windows-1252", "x-user-defined" };
 
@@ -101,6 +103,7 @@ static const struct { const char *label, *name; } g_labels[] = {
 };
 
 const char *encoding_name_for_label(const char *s, size_t n) {
+    if (memchr(s, 0, n)) return NULL;
     while (n && (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\f' || *s == '\r')) s++, n--;
     while (n && (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '\n' || s[n - 1] == '\f' || s[n - 1] == '\r')) n--;
     char low[32];
@@ -132,15 +135,17 @@ static int encoding_of(const char *s, size_t n) {
     if (!strcmp(name, "UTF-8")) return ENC_UTF8;
     if (!strcmp(name, "UTF-16LE")) return ENC_UTF16LE;
     if (!strcmp(name, "UTF-16BE")) return ENC_UTF16BE;
-    if (!strcmp(name, "windows-1252")) return ENC_1252;
-    if (!strcmp(name, "x-user-defined")) return ENC_USER;
-    return -1;
+    if (!strcmp(name, "replacement")) return -1;
+    /* (every other one: encoding_std.c's decoder) */
+    return ENC_OTHER;
 }
 
 /* ---- objects ---- */
 
 typedef struct Dec {
     uint8_t enc;
+    EncDecoder *ed;                         /* ENC_OTHER's */
+    char name[24];                          /* its name, lower case */
     bool fatal, ignore_bom, bom_seen, do_not_flush;
     uint8_t needed, seen, lower, upper;     /* UTF-8 */
     uint32_t cp;
@@ -156,7 +161,7 @@ static void dec_finalizer(JSRuntimeHandle rt, GCValue v) {
     (void)rt;
     GCHandle h = JS_GetOpaqueHandle(v, g_dec_class);
     Cell *c = h != GC_HANDLE_NULL ? (Cell *)gc_deref(h) : NULL;
-    if (c) { free(c->d); c->d = NULL; }
+    if (c) { if (c->d) enc_decoder_free(c->d->ed); free(c->d); c->d = NULL; }
 }
 static void dec_mark(JSRuntimeHandle rt, GCValue v, JS_MarkFunc *m) {
     GCHandle h = JS_GetOpaqueHandle(v, g_dec_class);
@@ -290,11 +295,13 @@ static GCValue js_decoder_ctor(JSContextHandle ctx, GCValue new_target, int argc
     if (JS_IsUndefined(new_target))
         return JS_ThrowTypeError(ctx, "Failed to construct 'TextDecoder': Please use the 'new' operator");
     int enc = ENC_UTF8;
+    const char *ename = "UTF-8";
     if (argc > 0 && !JS_IsUndefined(argv[0])) {
         size_t n = 0;
         const char *label = JS_ToCStringLen(ctx, &n, argv[0]);
         if (!label) return JS_EXCEPTION;
         enc = encoding_of(label, n);
+        ename = encoding_name_for_label(label, n);
         if (enc < 0)
             return JS_ThrowRangeError(ctx, "Failed to construct 'TextDecoder': The encoding label provided ('%.64s') is invalid.",
                                       label);
@@ -311,6 +318,15 @@ static GCValue js_decoder_ctor(JSContextHandle ctx, GCValue new_target, int argc
     if (h == GC_HANDLE_NULL) { free(d); return JS_ThrowOutOfMemory(ctx); }
     d->enc = (uint8_t)enc;
     d->fatal = fatal;
+    if (enc == ENC_OTHER) {
+        d->ed = enc_decoder_new(ename, fatal);
+        if (!d->ed) { free(d); return JS_ThrowRangeError(ctx, "Failed to construct 'TextDecoder': The encoding label provided is invalid."); }
+    }
+    {
+        size_t k = 0;
+        for (; ename && ename[k] && k + 1 < sizeof d->name; k++) d->name[k] = (char)(ename[k] >= 'A' && ename[k] <= 'Z' ? ename[k] + 32 : ename[k]);
+        d->name[k] = 0;
+    }
     d->ignore_bom = ignore_bom;
     dec_reset(d);
     ((Cell *)gc_deref(h))->d = d;
@@ -323,7 +339,7 @@ static GCValue js_decoder_get(JSContextHandle ctx, GCValue this_val, int argc, G
     Dec *d = dec_of(ctx, this_val);
     if (!d) return illegal(ctx);
     switch (magic) {
-    case 0: return JS_NewString(ctx, g_enc_names[d->enc]);
+    case 0: return JS_NewString(ctx, d->name[0] ? d->name : g_enc_names[d->enc]);
     case 1: return JS_NewBool(ctx, d->fatal);
     default: return JS_NewBool(ctx, d->ignore_bom);
     }
@@ -427,6 +443,20 @@ static void run_single_byte(Dec *d, const uint8_t *s, size_t n, Out *o) {
     }
 }
 
+typedef struct OtherOut { uint16_t *p; size_t n, cap; } OtherOut;
+static void other_emit(void *ud, uint32_t cp) {
+    OtherOut *o = (OtherOut *)ud;
+    if (o->n + 2 >= o->cap) {
+        size_t nc = o->cap * 2 + 256;
+        uint16_t *np = realloc(o->p, nc * sizeof(uint16_t));
+        if (!np) return;
+        o->p = np;
+        o->cap = nc;
+    }
+    if (cp > 0xFFFF) { cp -= 0x10000; o->p[o->n++] = (uint16_t)(0xD800 | (cp >> 10)); o->p[o->n++] = (uint16_t)(0xDC00 | (cp & 0x3FF)); }
+    else o->p[o->n++] = (uint16_t)cp;
+}
+
 /* decode(input, {stream}) */
 static GCValue js_decoder_decode(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
     Dec *d = dec_of(ctx, this_val);
@@ -441,6 +471,7 @@ static GCValue js_decoder_decode(JSContextHandle ctx, GCValue this_val, int argc
     if (!d->do_not_flush) {
         dec_reset(d);
         d->bom_seen = false;
+        if (d->ed) enc_decoder_reset(d->ed);
     }
     d->do_not_flush = stream;
     /* (the bytes again: reading the options ran script; nothing below does,
@@ -450,6 +481,16 @@ static GCValue js_decoder_decode(JSContextHandle ctx, GCValue this_val, int argc
     Out o = { malloc((n + 4) * sizeof(uint16_t)), 0 };
     if (!o.p) return JS_ThrowOutOfMemory(ctx);
     bool ok = true;
+    if (d->enc == ENC_OTHER) {
+        /* (a decoder's code points as UTF-16, the buffer grown as needed: one byte can give two code points) */
+        free(o.p);
+        OtherOut oo = { NULL, 0, 0 };
+        ok = enc_decode(d->ed, s, n, !stream, other_emit, &oo);
+        if (!ok) { free(oo.p); return JS_ThrowTypeError(ctx, "Failed to execute 'decode' on 'TextDecoder': The encoded data was not valid."); }
+        GCValue r2 = JS_NewStringUTF16(ctx, oo.p ? oo.p : (uint16_t *)"\0\0", oo.n);
+        free(oo.p);
+        return r2;
+    }
     if (d->enc == ENC_UTF8) ok = run_utf8(d, s, n, !stream, &o);
     else if (d->enc == ENC_UTF16LE || d->enc == ENC_UTF16BE) ok = run_utf16(d, s, n, !stream, &o);
     else run_single_byte(d, s, n, &o);
@@ -467,7 +508,9 @@ static GCValue js_decoder_decode(JSContextHandle ctx, GCValue this_val, int argc
 
 static void getter(JSContextHandle ctx, GCValue proto, const char *name, JSCFunctionMagic *fn, int magic) {
     JSAtom a = JS_NewAtom(ctx, name);
-    JS_DefinePropertyGetSet(ctx, proto, a, JS_NewCFunctionMagic(ctx, fn, name, 0, JS_CFUNC_generic_magic, magic),
+    char gname[48];
+    snprintf(gname, sizeof gname, "get %s", name);
+    JS_DefinePropertyGetSet(ctx, proto, a, JS_NewCFunctionMagic(ctx, fn, gname, 0, JS_CFUNC_generic_magic, magic),
                             JS_UNDEFINED, JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
     JS_FreeAtom(ctx, a);
 }
@@ -498,12 +541,12 @@ static GCValue js_encoder_encoding_magic(JSContextHandle ctx, GCValue this_val, 
 }
 
 /* __cyberLegacyQuery(url, encoding): the URL string with its query in that encoding (css_charset.c), or null */
-char *url_legacy_query(const char *in, const char *enc);
+char *url_legacy_query_mode(const char *in, const char *enc, bool html);
 static GCValue js_legacy_query(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
     (void)this_val;
     if (argc < 2) return JS_NULL;
     const char *u = JS_ToCString(ctx, argv[0]), *e = JS_ToCString(ctx, argv[1]);
-    char *r = u && e ? url_legacy_query(u, e) : NULL;
+    char *r = u && e ? url_legacy_query_mode(u, e, argc > 2 && JS_ToBool(ctx, argv[2])) : NULL;
     if (!r) return JS_NULL;
     GCValue v = JS_NewString(ctx, r);
     free(r);

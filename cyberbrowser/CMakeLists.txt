@@ -134,6 +134,7 @@ set(BE_SOURCES
     src/text_shaper.c
     src/glyph_atlas.c
     src/css_charset.c
+    src/encoding_std.c
     src/css_tokenizer.c
     src/bidi.c
     src/font_loader.c

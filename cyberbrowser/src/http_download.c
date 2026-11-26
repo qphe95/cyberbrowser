@@ -110,7 +110,7 @@ typedef struct HttpResponse {
     char *body;
     size_t body_len;
     size_t body_capacity;
-    char location[2048];
+    char location[8192];
     char cookies[4096];  /* Store cookies from response */
 } HttpResponse;
 
@@ -574,7 +574,7 @@ void http_set_remote(const HttpRemote *remote) {
 }
 
 static __thread HttpRequestContext t_req_ctx;
-static __thread char t_last_url[2048];
+static __thread char t_last_url[8192];
 
 void http_request_context_set(int mode, const char *initiator) {
     t_req_ctx.mode = mode;
@@ -2416,7 +2416,7 @@ h2_received:
     if (status >= 300 && status < 400 && !(t_http_flags & HTTP_FLAG_MANUAL_REDIRECT)) {
         char *location = find_response_header(outBuffer->data, outBuffer->data, header_end, "location:");
         if (location) {
-            char redirect_url[2048];
+            char redirect_url[8192];
             size_t i = 0;
             while (*location && *location != '\r' && *location != '\n' && i < sizeof(redirect_url) - 1) {
                 redirect_url[i++] = *location++;
@@ -2763,7 +2763,7 @@ static bool url_map_serve(const char *path, HttpBuffer *out, int *outStatus, cha
  * "X-Cyber-Fetch: <destination> <mode or -> <initiator origin>" (never sent); each hop writes the headers
  * (http_request_net), to a potentially trustworthy URL only, the site the worst of the hops so far. ---- */
 static char g_http_page_origin[512];
-static char g_http_page_url[2048];      /* (the document's URL, a subresource request's referrer; no fragment) */
+static char g_http_page_url[8192];      /* (the document's URL, a subresource request's referrer; no fragment) */
 static char g_http_page_refpol[40];     /* (its referrer policy, "" the default) */
 void http_set_page_referrer_policy(const char *p) { snprintf(g_http_page_refpol, sizeof g_http_page_refpol, "%s", p ? p : ""); }
 /* (upgrade-insecure-requests, CSP: the origins whose documents' policies have it; the page's set anew with each page) */

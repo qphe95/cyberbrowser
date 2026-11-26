@@ -9,7 +9,7 @@
 
 #include <stdint.h>
 
-#define PROTO_URL_MAX 4096
+#define PROTO_URL_MAX 16384
 #define PROTO_TITLE_MAX 512
 
 /* ---- UI -> coordinator ------------------------------------------------- */

@@ -2104,6 +2104,9 @@ function decodeText(bytes, label) {
         var bl = bytes.length >= 3 && bytes[0] === 0xEF && bytes[1] === 0xBB && bytes[2] === 0xBF ? 'utf-8' : bytes[0] === 0xFE && bytes[1] === 0xFF ? 'utf-16be' : bytes[0] === 0xFF && bytes[1] === 0xFE ? 'utf-16le' : null;
         if (bl) return new global.TextDecoder(bl).decode(bytes);
     }
+    /* (a label of the replacement encoding: TextDecoder has none, its decoder gives one U+FFFD for any input) */
+    if (label && /^(csiso2022kr|hz-gb-2312|iso-2022-cn|iso-2022-cn-ext|iso-2022-kr|replacement)$/i.test(String(label).trim()))
+        return bytes && bytes.length ? '�' : '';
     var d;
     try { d = new global.TextDecoder(label || 'utf-8'); } catch (e) { d = new global.TextDecoder('utf-8'); }
     return d.decode(bytes);

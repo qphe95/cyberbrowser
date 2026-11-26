@@ -11,6 +11,7 @@
 
 #include "sjis_index.h"
 #include "charset_tables.h"
+#include "encoding_std.h"
 
 const char *encoding_name_for_label(const char *s, size_t n);
 
@@ -182,10 +183,8 @@ char *css_sheet_decode(const char *bytes, size_t n, const char *headers, size_t 
     /* The referrer's. */
     if (!enc && fallback_label) enc = encoding_name_for_label(fallback_label, strlen(fallback_label));
     if (enc_out) *enc_out = enc;
-    const SingleByteTable *sb = enc ? single_byte(enc) : NULL;
-    if (!enc || !strcmp(enc, "UTF-8") || !strcmp(enc, "replacement") ||
-        (!sb && strcmp(enc, "UTF-16BE") && strcmp(enc, "UTF-16LE") && strcmp(enc, "Shift_JIS") &&
-         strcmp(enc, "Big5"))) {
+    EncDecoder *ed = enc && strcmp(enc, "UTF-8") ? enc_decoder_new(enc, false) : NULL;
+    if (!ed) {
         /* (UTF-8, and those without a decoder here, as they are) */
         char *p = (char *)malloc(n + 1);
         if (!p) return NULL;
@@ -194,18 +193,10 @@ char *css_sheet_decode(const char *bytes, size_t n, const char *headers, size_t 
         *out_len = n;
         return p;
     }
-    Out o = { NULL, 0, 0 };
-    if (!strcmp(enc, "UTF-16BE")) dec_utf16(s, n, true, &o);
-    else if (!strcmp(enc, "UTF-16LE")) dec_utf16(s, n, false, &o);
-    else if (sb) dec_single(sb, s, n, &o);
-    else if (!strcmp(enc, "Big5")) dec_big5(s, n, &o);
-    else dec_sjis(s, n, &o);
-    put(&o, 'x');   /* (room for the terminator) */
-    if (!o.p) return NULL;
-    o.n--;
-    o.p[o.n] = 0;
-    *out_len = o.n;
-    return o.p;
+    /* (every other encoding: its WHATWG decoder, encoding_std.c) */
+    char *dp = enc_decode_utf8(ed, s, n, true, false, out_len);
+    enc_decoder_free(ed);
+    return dp;
 }
 
 /* ---- a URL's query in a document's encoding (URL Standard 4.4, encoding override) ---- */
@@ -225,19 +216,25 @@ static uint32_t utf8_next(const unsigned char **p, const unsigned char *e)
 /* A URL string whose query (after its first "?", before "#") has non-ASCII code points: those percent-encoded in the
  * single-byte encoding enc, a character it lacks as "&#N;" (percent-encoded), as the URL parser does with an encoding
  * override.  NULL: nothing to do (UTF-8 or another encoding, no such query, or a scheme that is always UTF-8). */
-char *url_legacy_query(const char *in, const char *enc)
+char *url_legacy_query_mode(const char *in, const char *enc, bool html);
+char *url_legacy_query(const char *in, const char *enc) { return url_legacy_query_mode(in, enc, false); }
+/* (html: a form's encoding, an encoding error's "&#N;" through the encoder as characters; else the URL Standard's,
+ * "%26%23N%3B" as it is) */
+char *url_legacy_query_mode(const char *in, const char *enc, bool html)
 {
+    if (enc) { const char *cn = encoding_name_for_label(enc, strlen(enc)); if (cn) enc = cn; }
     if (!in || !enc || !strcmp(enc, "UTF-8")) return NULL;
-    const SingleByteTable *t = single_byte(enc);
-    if (!t) return NULL;
+    EncEncoder *ee = enc_encoder_new(enc);
+    if (!ee) return NULL;
     size_t n = strlen(in);
     const char *hash = memchr(in, '#', n);
     size_t pre = hash ? (size_t)(hash - in) : n;
     const char *q = memchr(in, '?', pre);
     if (!q) return NULL;
-    bool wide = false;
-    for (const char *c = q; c < in + pre; c++) if ((unsigned char)*c >= 0x80) { wide = true; break; }
-    if (!wide) return NULL;
+    bool wide = false, iso2022 = !strcmp(enc, "ISO-2022-JP");
+    for (const char *c = q; c < in + pre; c++)
+        if ((unsigned char)*c >= 0x80 || (iso2022 && (*c == 0x0E || *c == 0x0F || *c == 0x1B))) { wide = true; break; }
+    if (!wide) { enc_encoder_free(ee); return NULL; }
     /* (a scheme of its own: only special ones but ws/wss take the override) */
     {
         size_t k = 0;
@@ -245,23 +242,43 @@ char *url_legacy_query(const char *in, const char *enc)
         if (k < pre && in[k] == ':' && k > 0 && isalpha((unsigned char)in[0])) {
             bool special = (k == 4 && !strncasecmp(in, "http", 4)) || (k == 5 && !strncasecmp(in, "https", 5)) ||
                            (k == 3 && !strncasecmp(in, "ftp", 3)) || (k == 4 && !strncasecmp(in, "file", 4));
-            if (!special) return NULL;
+            if (!special) { enc_encoder_free(ee); return NULL; }
         }
     }
-    size_t cap = n * 12 + 16, o = 0;
+    size_t cap = n * 24 + 64, o = 0;
     char *out = (char *)malloc(cap);
-    if (!out) return NULL;
+    if (!out) { enc_encoder_free(ee); return NULL; }
     memcpy(out, in, (size_t)(q - in) + 1);
     o = (size_t)(q - in) + 1;
     const unsigned char *p = (const unsigned char *)q + 1, *e = (const unsigned char *)in + pre;
+    /* (each code point through the encoder: its bytes, those not printable ASCII percent-encoded; one it lacks as
+     * "&#N;", percent-encoded, through the encoder too, as the URL Standard's encoding errors are) */
+    uint8_t bb[24];
+    /* (an ASCII code point that is its own byte: as it was; the encoder's other bytes percent-encoded when in the query
+     * percent-encode set: C0 controls, space, ", #, <, >, ' and anything past 0x7E) */
+    #define PUT_BYTES(nb) for (int z_ = 0; z_ < (nb); z_++) { uint8_t c_ = bb[z_]; \
+        if (c_ > 0x20 && c_ < 0x7F && c_ != '"' && c_ != '#' && c_ != '<' && c_ != '>' && c_ != '\'') out[o++] = (char)c_; \
+        else o += (size_t)snprintf(out + o, cap - o, "%%%02X", c_); }
     while (p < e) {
-        if (*p < 0x80) { out[o++] = (char)*p++; continue; }
-        uint32_t cp = utf8_next(&p, e);
-        int b = -1;
-        for (int k = 0; k < 128; k++) if (t->hi[k] == cp) { b = 0x80 + k; break; }
-        if (b >= 0) o += (size_t)snprintf(out + o, cap - o, "%%%02X", b);
-        else o += (size_t)snprintf(out + o, cap - o, "%%26%%23%u%%3B", (unsigned)cp);
+        uint32_t cp = *p < 0x80 ? *p++ : utf8_next(&p, e);
+        int r = enc_encode_cp(ee, cp, bb);
+        if (r == 1 && cp < 0x80 && bb[0] == cp) { out[o++] = (char)cp; continue; }
+        if (r >= 0) { PUT_BYTES(r) continue; }
+        if (r == -103) { PUT_BYTES(3) }
+        char ref[24];
+        snprintf(ref, sizeof ref, "&#%u;", (unsigned)(r == -2 ? 0xFFFD : cp));
+        if (!html) { o += (size_t)snprintf(out + o, cap - o, "%%26%%23%u%%3B", (unsigned)(r == -2 ? 0xFFFD : cp)); continue; }
+        for (const char *q2 = ref; *q2; q2++) {
+            int r2 = enc_encode_cp(ee, (uint32_t)(unsigned char)*q2, bb);
+            for (int z = 0; z < r2; z++) o += (size_t)snprintf(out + o, cap - o, "%%%02X", bb[z]);
+        }
     }
+    {
+        int r = enc_encode_end(ee, bb);
+        PUT_BYTES(r)
+    }
+    #undef PUT_BYTES
+    enc_encoder_free(ee);
     if (hash) { memcpy(out + o, hash, n - pre); o += n - pre; }
     out[o] = 0;
     return out;
@@ -273,45 +290,23 @@ char *url_legacy_query(const char *in, const char *enc)
 bool charset_decodable(const char *enc)
 {
     if (!enc || !strcmp(enc, "UTF-8")) return false;
-    return single_byte(enc) || !strcmp(enc, "UTF-16BE") || !strcmp(enc, "UTF-16LE") || !strcmp(enc, "Shift_JIS") || !strcmp(enc, "Big5");
+    EncDecoder *d = enc_decoder_new(enc, false);
+    enc_decoder_free(d);
+    return d != NULL;
 }
 
 /* A chunk of a document in enc, as UTF-8 (malloc'd); *keep: how many bytes at its end were held back (half a character),
  * to come again before the next chunk. */
 char *charset_decode_chunk(const char *enc, const char *bytes, size_t n, bool last, size_t *out_len, size_t *keep)
 {
-    const uint8_t *s = (const uint8_t *)bytes;
+    /* (one chunk on its own: a decoder's pending bytes at its end held back, to come again with the next one; a page
+     * keeps one decoder for its whole stream instead, html_media_extract.c) */
     *keep = 0;
-    const SingleByteTable *sb = single_byte(enc);
-    bool u16 = !strcmp(enc, "UTF-16BE") || !strcmp(enc, "UTF-16LE");
-    if (!last && u16) {
-        size_t k = n & 1;
-        /* (a high surrogate at the end: with its low one, next time) */
-        if (n - k >= 2) {
-            size_t i = n - k - 2;
-            uint32_t u = !strcmp(enc, "UTF-16BE") ? (uint32_t)(s[i] << 8 | s[i + 1]) : (uint32_t)(s[i + 1] << 8 | s[i]);
-            if (u >= 0xD800 && u <= 0xDBFF) k += 2;
-        }
-        *keep = k;
-        n -= k;
-    } else if (!last && !sb && n && s[n - 1] >= 0x80) {
-        /* (Big5, Shift_JIS: a lead byte at the end waits for its trail) */
-        size_t k = 0;
-        while (k < n && k < 1 && s[n - 1 - k] >= 0x80) k++;
-        *keep = k;
-        n -= k;
-    }
-    Out o = { NULL, 0, 0 };
-    g_keep_nul = true;
-    if (!strcmp(enc, "UTF-16BE")) dec_utf16(s, n, true, &o);
-    else if (!strcmp(enc, "UTF-16LE")) dec_utf16(s, n, false, &o);
-    else if (sb) dec_single(sb, s, n, &o);
-    else if (!strcmp(enc, "Big5")) dec_big5(s, n, &o);
-    else dec_sjis(s, n, &o);
-    g_keep_nul = false;
-    if (!o.p) { o.p = (char *)malloc(1); if (!o.p) return NULL; }
-    *out_len = o.n;
-    return o.p;
+    EncDecoder *d = enc_decoder_new(enc, false);
+    if (!d) return NULL;
+    char *o = enc_decode_utf8(d, (const uint8_t *)bytes, n, last, true, out_len);
+    enc_decoder_free(d);
+    return o;
 }
 
 /* (the prescan's "get an attribute": name and value at p, past it; false at a > or the end) */

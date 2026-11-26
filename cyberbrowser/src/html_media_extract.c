@@ -1,4 +1,5 @@
 #include "cyber_env.h"
+#include "encoding_std.h"
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -1391,6 +1392,7 @@ struct HtmlPageStream {
     size_t sniff_n, sniff_cap;
     char held[4];
     size_t held_n;
+    EncDecoder *decoder;            /* (the document's encoding's decoder, for its whole stream: encoding_std.c) */
 };
 
 /* The page being parsed, which document.write writes into. */
@@ -2015,6 +2017,15 @@ static void page_stream_bytes(HtmlPageStream *ps, const char *data, size_t len, 
         return;
     }
     if (!charset_decodable(ps->enc)) { page_stream_feed_utf8(ps, data, len); return; }
+    /* (one decoder for the whole stream: what a chunk ends in the middle of, ISO-2022-JP's mode too, carried on) */
+    if (!ps->decoder) ps->decoder = enc_decoder_new(ps->enc, false);
+    if (ps->decoder) {
+        size_t dn = 0;
+        char *dout = enc_decode_utf8(ps->decoder, (const uint8_t *)data, len, last, true, &dn);
+        if (last) { enc_decoder_free(ps->decoder); ps->decoder = NULL; }
+        if (dout) { page_stream_feed_utf8(ps, dout, dn); free(dout); }
+        return;
+    }
     char *in = (char *)data;
     size_t n = len;
     bool own = false;
@@ -2063,7 +2074,8 @@ bool html_page_stream_finish(HtmlPageStream *ps, JsExecResult *out_result) {
     if (!ps) return false;
     JSContextHandle ctx = ps->ctx;
     /* (bytes waiting for their encoding, or half a character: in now) */
-    if (ps->bytes && !ps->xml && !ps->doc_ended && (!ps->enc_done || ps->held_n)) page_stream_bytes(ps, "", 0, true);
+    if (ps->bytes && !ps->xml && !ps->doc_ended && (!ps->enc_done || ps->held_n || ps->decoder)) page_stream_bytes(ps, "", 0, true);
+    if (ps->decoder) { enc_decoder_free(ps->decoder); ps->decoder = NULL; }
     free(ps->sniff);
     ps->sniff = NULL;
     if (ps->xml) {

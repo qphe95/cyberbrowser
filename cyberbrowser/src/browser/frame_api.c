@@ -56,7 +56,7 @@ typedef enum { FRAME_EMPTY, FRAME_PENDING, FRAME_LOADED } FrameState;
 /* One document of a frame's session history; a page in the back/forward
  * cache has its realm here (rooted) and its timers frozen. */
 typedef struct FrameDoc {
-    char url[2048];
+    char url[8192];
     char key[48], id[48];       /* (its current entry's Navigation API key and id: dom_events.js __cyberFrameHistSet) */
     JSContextHandle ctx;
     NodeId doc;
@@ -79,7 +79,7 @@ typedef struct Frame {
     JSContextHandle ctx;        /* the frame's realm (rooted), or null */
     NodeId doc;                 /* the frame's document */
     FrameState state;
-    char url[2048];             /* the navigation's (or the loaded page's) URL */
+    char url[8192];             /* the navigation's (or the loaded page's) URL */
     bool popup;                 /* window.open's: its element is in no document */
     bool unloaded;              /* its document unloaded as it went (frame_unload_tree) */
     bool hidden;                /* its element is not rendered, as of the parent's last layout here */
@@ -1851,7 +1851,7 @@ static bool parent_scripts_pending(const Frame *f);
 static void frame_load(Frame *f) {
     JSContextHandle first_ctx = GC_HANDLE_NULL;
     GCValue first_win = JS_UNDEFINED;
-    char url[2048];
+    char url[8192];
     snprintf(url, sizeof(url), "%s", f->url);
     int traverse = f->traverse;
     f->traverse = 0;
@@ -2243,6 +2243,12 @@ static void frame_load(Frame *f) {
                 if (pc) snprintf(inh, sizeof inh, "%s", pc);
             }
             free(po);
+        }
+        /* (a JSON document: UTF-8, whatever its parent's encoding, the JSON MIME types' own) */
+        {
+            size_t ml = strlen(mm_);
+            if (!cs[0] && (!strcasecmp(mm_, "application/json") || !strcasecmp(mm_, "text/json") || (ml > 5 && !strcasecmp(mm_ + ml - 5, "+json"))))
+                snprintf(cs, sizeof cs, "%s", "utf-8");
         }
         html_page_stream_set_bytes(ps, cs, inh);
     }

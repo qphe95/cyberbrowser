@@ -1449,7 +1449,7 @@
         var bytesOf = function (s) {
             s = usv(s);
             if (!/^utf-8$/i.test(formCs) && typeof global.__cyberLegacyQuery === 'function') {
-                var q = global.__cyberLegacyQuery('http://x/?' + s.replace(/%/g, '%25').replace(/#/g, '%23'), formCs);
+                var q = global.__cyberLegacyQuery('http://x/?' + s.replace(/%/g, '%25').replace(/#/g, '%23'), formCs, true);
                 if (q !== null && q !== undefined) {
                     q = q.slice(10);
                     var out = [];

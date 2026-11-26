@@ -1450,7 +1450,7 @@
 "        var bytesOf = function (s) {\n"
 "            s = usv(s);\n"
 "            if (!/^utf-8$/i.test(formCs) && typeof global.__cyberLegacyQuery === 'function') {\n"
-"                var q = global.__cyberLegacyQuery('http://x/?' + s.replace(/%/g, '%25').replace(/#/g, '%23'), formCs);\n"
+"                var q = global.__cyberLegacyQuery('http://x/?' + s.replace(/%/g, '%25').replace(/#/g, '%23'), formCs, true);\n"
 "                if (q !== null && q !== undefined) {\n"
 "                    q = q.slice(10);\n"
 "                    var out = [];\n"

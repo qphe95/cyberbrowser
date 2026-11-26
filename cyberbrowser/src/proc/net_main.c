@@ -707,7 +707,7 @@ static void run_request(Client *c, const uint8_t *m, uint32_t len) {
     http_cookie_jar_use(NULL);
     tls_set_space_limit(-1);
     http_set_redirect_filter(NULL, NULL);
-    char final_url[2048];
+    char final_url[8192];
     /* (From the cache: no request was made, and where it ended is url.) */
     /* (http_download reports a 304 as a failure: here it is the answer.) */
     bool from_cache = hit || (cacheable && cached.found && status == 304) || (oic && status == 504 && !cached.found);

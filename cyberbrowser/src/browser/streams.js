@@ -2192,8 +2192,10 @@ function streamTransferIn(rec) {
             transform: function (chunk, c) {
                 var isBuf = chunk instanceof ArrayBuffer || ArrayBuffer.isView(chunk) || (typeof SharedArrayBuffer === 'function' && chunk instanceof SharedArrayBuffer);
                 if (!isBuf) throw new TypeError("Failed to execute 'transform' on 'TextDecoderStream': The provided value is not of type '(ArrayBuffer or ArrayBufferView)'.");
-                var u = chunk instanceof ArrayBuffer || (typeof SharedArrayBuffer === 'function' && chunk instanceof SharedArrayBuffer) ? new Uint8Array(chunk) : new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
-                if (typeof SharedArrayBuffer === 'function' && u.buffer instanceof SharedArrayBuffer) u = u.slice();
+                /* (a detached buffer: no bytes, decode's to say, as a view over it can't be made) */
+                var det = (chunk instanceof ArrayBuffer && chunk.detached) || (ArrayBuffer.isView(chunk) && chunk.buffer && chunk.buffer.detached);
+                var u = det ? chunk : chunk instanceof ArrayBuffer || (typeof SharedArrayBuffer === 'function' && chunk instanceof SharedArrayBuffer) ? new Uint8Array(chunk) : new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+                if (!det && typeof SharedArrayBuffer === 'function' && u.buffer instanceof SharedArrayBuffer) u = u.slice();
                 var out = dec.decode(u, { stream: true });
                 if (out) c.enqueue(out);
             },
