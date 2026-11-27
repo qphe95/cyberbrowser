@@ -108,7 +108,147 @@ GCValue code_cache_lookup(JSContextHandle ctx, const char *src, size_t len) {
     return fn;
 }
 
+/* (a built-in script's key: its name, length and FNV-1a hash, through SHA-256 for the entry's 32 bytes) */
+static void builtin_sha(const char *src, size_t len, const char *name, uint8_t sha[32]) {
+    uint64_t h = 1469598103934665603ull;
+    const uint64_t *w = (const uint64_t *)(const void *)src;
+    size_t nw = len / 8;
+    for (size_t i = 0; i < nw; i++) { uint64_t v; memcpy(&v, w + i, 8); h = (h ^ v) * 1099511628211ull; }
+    for (size_t i = nw * 8; i < len; i++) h = (h ^ (uint8_t)src[i]) * 1099511628211ull;
+    char m[300];
+    int n = snprintf(m, sizeof(m), "builtin|%s|%zu|%016llx", name ? name : "", len, (unsigned long long)h);
+    mbedtls_sha256((const unsigned char *)m, (size_t)(n > 0 ? n : 0), sha, 0);
+}
+
+/* The built-in scripts' bytecode is one entry, the pack (one read at a
+ * process's start, not one each): magic, the engine build, a count, then
+ * each script's key (builtin_sha) and bytecode (a u32 length and bytes).
+ * Written again when this process compiled one it didn't have, with just
+ * the ones it ran (another build's scripts don't pile up). */
+static const char k_pack_magic[8] = "CBPACK1";
+typedef struct PackItem { uint8_t sha[32]; uint8_t *bc; uint32_t len; bool used; } PackItem;
+static PackItem *g_pack;
+static int g_pack_n, g_pack_cap;
+static bool g_pack_loaded, g_pack_dirty;
+static uint8_t *g_pack_data;            /* (the entry as read: items point into it) */
+
+static void pack_key(char key[33]) {
+    char m[200];
+    int n = snprintf(m, sizeof(m), "builtin-pack|%s", JS_GetBuildId());
+    uint8_t sha[32];
+    mbedtls_sha256((const unsigned char *)m, (size_t)(n > 0 ? n : 0), sha, 0);
+    key_of(sha, key);
+}
+
+static PackItem *pack_add(const uint8_t sha[32], uint8_t *bc, uint32_t len) {
+    if (g_pack_n == g_pack_cap) {
+        int cap = g_pack_cap ? g_pack_cap * 2 : 64;
+        PackItem *p = (PackItem *)realloc(g_pack, (size_t)cap * sizeof(PackItem));
+        if (!p) return NULL;
+        g_pack = p;
+        g_pack_cap = cap;
+    }
+    PackItem *it = &g_pack[g_pack_n++];
+    memcpy(it->sha, sha, 32);
+    it->bc = bc;
+    it->len = len;
+    it->used = false;
+    return it;
+}
+
+static void pack_load(void) {
+    if (g_pack_loaded || !g_store) return;
+    g_pack_loaded = true;
+    char key[33];
+    pack_key(key);
+    uint8_t *d = NULL;
+    size_t dl = 0;
+    if (!g_store->load(key, &d, &dl)) return;
+    const char *build = JS_GetBuildId();
+    size_t blen = strlen(build) + 1, at = sizeof(k_pack_magic) + blen + 4;
+    uint32_t count = 0;
+    if (dl < at || memcmp(d, k_pack_magic, sizeof(k_pack_magic)) || memcmp(d + sizeof(k_pack_magic), build, blen)) { free(d); return; }
+    memcpy(&count, d + at - 4, 4);
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t len;
+        if (dl - at < 36) break;
+        memcpy(&len, d + at + 32, 4);
+        if (dl - at - 36 < len) break;
+        if (!pack_add(d + at, d + at + 36, len)) break;
+        at += 36 + (size_t)len;
+    }
+    g_pack_data = d;
+}
+
+GCValue code_cache_lookup_builtin(JSContextHandle ctx, const char *src, size_t len, const char *name,
+                                  uint8_t **bc_out, size_t *bc_len) {
+    if (bc_out) *bc_out = NULL;
+    if (bc_len) *bc_len = 0;
+    if (!g_store || len > CC_MAX_SOURCE) return JS_UNDEFINED;
+    double t0 = now_ms();
+    pack_load();
+    uint8_t sha[32];
+    builtin_sha(src, len, name, sha);
+    double t1 = now_ms();
+    g_stats.hash_ms += t1 - t0;
+    PackItem *it = NULL;
+    for (int i = 0; i < g_pack_n && !it; i++)
+        if (!memcmp(g_pack[i].sha, sha, 32)) it = &g_pack[i];
+    if (!it) { g_stats.misses++; return JS_UNDEFINED; }
+    GCValue fn = JS_ReadObjectWithSource(ctx, it->bc, it->len, JS_READ_OBJ_BYTECODE, src, len);
+    if (JS_IsException(fn)) { JS_GetException(ctx); fn = JS_UNDEFINED; }
+    g_stats.read_ms += now_ms() - t1;
+    if (JS_IsUndefined(fn)) { g_stats.rejected++; return fn; }
+    it->used = true;
+    g_stats.hits++;
+    if (bc_out && (*bc_out = (uint8_t *)malloc(it->len ? it->len : 1))) { memcpy(*bc_out, it->bc, it->len); *bc_len = it->len; }
+    return fn;
+}
+
+void code_cache_note_builtin(const char *src, size_t len, const char *name, const uint8_t *bc, size_t bclen) {
+    if (!g_store || !bc || len > CC_MAX_SOURCE || bclen > 0xffffffffu) return;
+    pack_load();
+    uint8_t sha[32];
+    builtin_sha(src, len, name, sha);
+    for (int i = 0; i < g_pack_n; i++)
+        if (!memcmp(g_pack[i].sha, sha, 32)) { g_pack[i].used = true; return; }
+    uint8_t *copy = (uint8_t *)malloc(bclen ? bclen : 1);
+    if (!copy) return;
+    memcpy(copy, bc, bclen);
+    PackItem *it = pack_add(sha, copy, (uint32_t)bclen);
+    if (!it) { free(copy); return; }
+    it->used = true;
+    g_pack_dirty = true;
+}
+
+/* (the pack written, with the scripts this process ran) */
+static void pack_save(void) {
+    g_pack_dirty = false;
+    const char *build = JS_GetBuildId();
+    size_t blen = strlen(build) + 1, total = sizeof(k_pack_magic) + blen + 4;
+    uint32_t count = 0;
+    for (int i = 0; i < g_pack_n; i++) if (g_pack[i].used) { total += 36 + g_pack[i].len; count++; }
+    uint8_t *e = (uint8_t *)malloc(total), *p = e;
+    if (!e) return;
+    memcpy(p, k_pack_magic, sizeof(k_pack_magic)); p += sizeof(k_pack_magic);
+    memcpy(p, build, blen); p += blen;
+    memcpy(p, &count, 4); p += 4;
+    for (int i = 0; i < g_pack_n; i++) {
+        if (!g_pack[i].used) continue;
+        memcpy(p, g_pack[i].sha, 32);
+        memcpy(p + 32, &g_pack[i].len, 4);
+        memcpy(p + 36, g_pack[i].bc, g_pack[i].len);
+        p += 36 + g_pack[i].len;
+    }
+    char key[33];
+    pack_key(key);
+    g_store->save(key, e, total);
+    g_stats.saved++;
+    free(e);
+}
+
 bool code_cache_flush(JSContextHandle ctx, int max) {
+    if (g_store && g_pack_dirty && max-- > 0) pack_save();
     while (g_store && g_npending > 0 && max-- > 0) {
         Pending p = g_pending[--g_npending];
         GCValue fn = JS_Eval(ctx, p.src, p.len, "<cached>",
@@ -140,5 +280,5 @@ bool code_cache_flush(JSContextHandle ctx, int max) {
         }
         free(bc);
     }
-    return g_store && g_npending > 0;
+    return g_store && (g_npending > 0 || g_pack_dirty);
 }

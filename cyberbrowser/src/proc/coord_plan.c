@@ -258,7 +258,7 @@ static bool plan_start_tab(const CoordState *s, const CoordTables *t, const Coor
     CHAN(CH_UI, 1u << 18);
     CHAN(CH_NET, 1u << 20);
     CHAN(CH_DRAW, 1u << 22);
-    if (store) CHAN(CH_STORE, 1u << 18);
+    if (store) CHAN(CH_STORE, 1u << 22);     /* (4 MB: the built-in scripts' bytecode, code_cache.c, in one go) */
     OP(OP_SPAWN_TAB, i, 0, 0, 0, 0);
     int granting = store ? 6 : 5;       /* undo from here on */
     OP(OP_GRANT, 0, 0, SRV_NET, CH_NET, 0);

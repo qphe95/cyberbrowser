@@ -33,6 +33,17 @@ void code_cache_set_store(const CodeCacheStore *store);
  * is noted for code_cache_flush).  The caller runs it with JS_EvalFunction. */
 GCValue code_cache_lookup(JSContextHandle ctx, const char *src, size_t len);
 
+/* The engine's own scripts (compiled in, run in every new runtime): the
+ * bytecode an earlier process saved, for this build and this source, or
+ * JS_UNDEFINED.  Keyed by name, length and a fast hash of the source (no
+ * SHA-256 of megabytes at every start).  *bc_out (malloc'd, may be NULL)
+ * gets the entry's bytecode for the caller to keep. */
+GCValue code_cache_lookup_builtin(JSContextHandle ctx, const char *src, size_t len, const char *name,
+                                  uint8_t **bc_out, size_t *bc_len);
+/* A built-in script's bytecode, compiled by the caller: saved by the next
+ * code_cache_flush (not at once: the page is loading). */
+void code_cache_note_builtin(const char *src, size_t len, const char *name, const uint8_t *bc, size_t bclen);
+
 /* Compile and save up to max noted scripts; true if some are left. */
 bool code_cache_flush(JSContextHandle ctx, int max);
 

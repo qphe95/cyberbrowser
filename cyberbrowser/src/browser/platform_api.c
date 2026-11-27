@@ -9,6 +9,7 @@
 #include <quickjs.h>
 #include <quickjs_gc_unified.h>
 #include "browser_api_impl.h"
+#include "code_cache.h"
 #include "browser_api_impl_internal.h"
 #include "platform.h"
 
@@ -190,6 +191,28 @@ GCValue builtin_eval(JSContextHandle ctx, const char *src, const char *name)
         if (JS_IsException(fn)) break;
         return JS_EvalFunction(ctx, fn);
     }
+    /* (and the first time in this process: what an earlier one saved, the
+     * tab's code cache, rather than compiled again; CYBER_BUILTIN_CACHE=0 off) */
+    static int disk = -1;
+    if (disk < 0) { const char *e = getenv("CYBER_BUILTIN_CACHE"); disk = !(e && e[0] == '0'); }
+    bool known_ = false;
+    for (int i = 0; i < n; i++) known_ |= cache[i].src == src;
+    if (disk && !known_) {
+        uint8_t *dbc = NULL;
+        size_t dlen = 0;
+        GCValue dfn = code_cache_lookup_builtin(ctx, src, slen, name, &dbc, &dlen);
+        if (!JS_IsUndefined(dfn)) {
+            if (dbc && n < (int)(sizeof(cache) / sizeof(cache[0]))) {
+                cache[n].src = src;
+                cache[n].bc = dbc;
+                cache[n].len = dlen;
+                n++;
+            } else {
+                free(dbc);
+            }
+            return JS_EvalFunction(ctx, dfn);
+        }
+    }
     GCValue fn = JS_Eval(ctx, src, slen, name, JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY | JS_EVAL_FLAG_NO_LAZY);
     if (JS_IsException(fn)) return fn;
     bool known = false;
@@ -202,6 +225,7 @@ GCValue builtin_eval(JSContextHandle ctx, const char *src, const char *name)
             cache[n].bc = bc;
             cache[n].len = len;
             n++;
+            if (disk) code_cache_note_builtin(src, slen, name, bc, len);
         } else if (JS_HasException(ctx)) {
             JS_GetException(ctx);
         }

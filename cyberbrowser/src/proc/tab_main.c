@@ -1760,6 +1760,11 @@ static void code_cache_save(const char *key, const uint8_t *data, size_t len) {
 
 static const CodeCacheStore g_code_cache = { code_cache_load, code_cache_save };
 
+static DWORD WINAPI font_index_thread(void *fn) {
+    ((void (*)(void))fn)();
+    return 0;
+}
+
 static void save_local_storage(void) {
     static ULONGLONG last;
     if (!g_have_store || GetTickCount64() - last < 500) return;
@@ -1903,6 +1908,14 @@ int main(int argc, char **argv) {
         LeaveCriticalSection(&g_net_send);
     }
 
+    /* (the system's fonts indexed meanwhile: they open every file in the
+     * Fonts folder, which needs nothing of the engine the main thread sets
+     * up; page_engine_load_fonts then finds them done, or waits for them) */
+    {
+        extern void font_registry_init(void);
+        HANDLE fh = CreateThread(NULL, 0, font_index_thread, (void *)font_registry_init, 0, NULL);
+        if (fh) CloseHandle(fh);
+    }
     send_state(TAB_LOADING);
     /* (CYBER_SAMPLE: this load's main thread; needs CYBER_NO_SANDBOX to write it) */
     cyber_sampler_start();
