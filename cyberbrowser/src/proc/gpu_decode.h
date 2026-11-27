@@ -27,6 +27,9 @@
 #define GPU_COORD_MAX (1 << 28)     /* 2^20 px */
 #define GPU_MAX_W 4096
 #define GPU_MAX_H 4096
+/* A frame's list can reach past what is drawn of it at once (the GPU
+ * process draws a window of it as the page scrolls, gpu_main.c): its rows. */
+#define GPU_MAX_LIST_H 65536
 #define GPU_NO_IMAGE 0xffffffffu
 
 #define WIRE_FRAME_BYTES 40u
@@ -83,7 +86,7 @@ typedef struct GpuClientRes {
     requires \separated(frame, ncmds, nmasks, cmds + (0 .. cmd_cap - 1), levels + (0 .. cmd_cap - 1),
                         masks + (0 .. mask_cap - 1));
     assigns *frame, *ncmds, *nmasks, cmds[0 .. cmd_cap - 1], levels[0 .. cmd_cap - 1], masks[0 .. mask_cap - 1];
-    ensures \result ==> 1 <= frame->width <= GPU_MAX_W && 1 <= frame->height <= GPU_MAX_H;
+    ensures \result ==> 1 <= frame->width <= GPU_MAX_W && 1 <= frame->height <= GPU_MAX_LIST_H;
     ensures \result ==> *nmasks <= mask_cap && *ncmds <= cmd_cap;
     ensures \result ==> \forall integer i; 0 <= i < *nmasks ==> mask_ok(&masks[i], res);
     ensures \result ==> \forall integer i; 0 <= i < *ncmds ==> cmd_ok(&cmds[i], res, masks, *nmasks);

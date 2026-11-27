@@ -1300,12 +1300,35 @@ static __thread unsigned char *t_vfix;
  * the next frame). */
 /* Commands [from, count) of box b: the layer of the compositor's animation
  * it is in, if any (its own, or its nearest ancestor's). */
+/* (by box, this build: its layer + 1, 0 none, 0xff not yet known; each box's
+ * found once, from its parent's, not by a walk of its ancestors for each) */
+static __thread unsigned char *t_comp;
+static __thread int t_comp_n;
+static __thread const LayoutContext *t_comp_ctx;
+
+static int dl_comp_of(const LayoutContext *ctx, int b)
+{
+    if (!t_comp || ctx != t_comp_ctx || b < 0 || b >= t_comp_n) {
+        int k = 0;
+        for (int p = b, d = 0; p >= 0 && d < 512 && !k; p = ctx->tree.nodes[p].parent_idx, d++) k = css_layout_comp_of_box(ctx, p);
+        return k;
+    }
+    int chain[512], m = 0, k = 0, p;
+    for (p = b; p >= 0 && p < t_comp_n && t_comp[p] == 0xff && m < 512; p = ctx->tree.nodes[p].parent_idx) chain[m++] = p;
+    if (p >= 0 && p < t_comp_n && t_comp[p] != 0xff) k = t_comp[p];
+    while (m > 0) {
+        int q = chain[--m];
+        if (!k) k = css_layout_comp_of_box(ctx, q);
+        t_comp[q] = (unsigned char)k;
+    }
+    return k;
+}
+
 static void dl_comp_note(const LayoutContext *ctx, DisplayList *dl, int from, int b)
 {
     const LayoutCompAnim *ca;
     if (!css_layout_comp_anims(ctx, &ca)) return;
-    int k = 0;
-    for (int p = b, d = 0; p >= 0 && d < 512 && !k; p = ctx->tree.nodes[p].parent_idx, d++) k = css_layout_comp_of_box(ctx, p);
+    int k = dl_comp_of(ctx, b);
     if (!k) return;
     for (int q = from; q < dl->count; q++) dl->cmds[q].comp = (unsigned char)k;
 }
@@ -9172,6 +9195,11 @@ bool css_layout_build_display_list(LayoutContext *ctx, DisplayList *dl)
     t_flt_clip = any_flt ? (float (*)[4])calloc((size_t)n + 1, sizeof(*t_flt_clip)) : NULL;
     free(t_vfix);
     t_vfix = clip ? (unsigned char *)calloc((size_t)n + 1, 1) : NULL;
+    free(t_comp);
+    t_comp = (unsigned char *)malloc((size_t)n + 1);
+    t_comp_n = t_comp ? n : 0;
+    t_comp_ctx = ctx;
+    if (t_comp) memset(t_comp, 0xff, (size_t)n + 1);
     /* (the boxes in tree order, a parent before its children: anonymous ones come after them in the array) */
     int *cord = clip ? (int *)malloc(((size_t)n + 1) * sizeof(int)) : NULL;
     unsigned char *cdone = clip ? (unsigned char *)calloc((size_t)n + 1, 1) : NULL;

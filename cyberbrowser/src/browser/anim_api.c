@@ -557,7 +557,6 @@ int anim_api_tick(JSContextHandle ctx)
     if (live) {
         static unsigned long long dbg_at;
         if (getenv("CYBER_FRAME_LOG") && now - dbg_at > 1000) { extern void anim_debug_live(void); dbg_at = now; anim_debug_live(); }
-        g_anim_frame++;
         /* (only loops for ever, in a browser's tab: their frames as the page can afford them, page_turn) */
         extern bool g_page_anim_throttle, g_dom_anim_layout;
         extern bool anim_live_loops_only(void);
@@ -565,7 +564,12 @@ int anim_api_tick(JSContextHandle ctx)
         /* (all of it the compositor's, in the GPU process: no layout for it at all) */
         if (g_page_anim_throttle && anim_live_composited_only()) { }
         else if (g_page_anim_throttle && anim_live_loops_only()) g_dom_anim_layout = true;
-        else dom_request_layout();
+        else { g_anim_frame++; dom_request_layout(); }
+        /* (g_anim_frame: what layout queries take as their values having moved,
+         * a layout again for each; not for the compositor's, nor for throttled
+         * loops until their frame comes (page_turn): with it at every tick, a
+         * page's IntersectionObserver laid the whole page out at every check
+         * while Wikipedia's pulsing dot ran) */
         timer_anim_wake(ctx);
     }
     return fired;

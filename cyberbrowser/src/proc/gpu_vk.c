@@ -1186,9 +1186,13 @@ static bool vk_wait_presented(double timeout_ms) {
     if (!g_present_wait || !p_vkWaitForPresentKHR) return false;
     for (int i = 0; i < MAX_CHAINS; i++) {
         Chain *c = &g_chains[i];
-        if (!c->chain || c->shown_id >= c->present_id) continue;
-        VkResult r = p_vkWaitForPresentKHR(g_dev, c->chain, c->present_id, (uint64_t)(timeout_ms * 1e6));
-        if (r == VK_SUCCESS) c->shown_id = c->present_id;
+        /* (the one before the last: two in flight at most, one shown while
+         * the next waits, as a compositor's pipeline keeps them; waiting for
+         * the last itself left a frame's whole way to the screen unused) */
+        uint64_t want = c->present_id > 1 ? c->present_id - 1 : 0;
+        if (!c->chain || !want || c->shown_id >= want) continue;
+        VkResult r = p_vkWaitForPresentKHR(g_dev, c->chain, want, (uint64_t)(timeout_ms * 1e6));
+        if (r == VK_SUCCESS) c->shown_id = want;
         else if (r != VK_TIMEOUT) return false;
     }
     return true;

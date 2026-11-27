@@ -554,12 +554,16 @@ static void paint(void) {
     /* (two viewports the way the user last scrolled, one the other: a page
      * busy with its own work still has drawn where the scroll is going, as
      * Chrome's compositor draws further ahead in the scroll's direction) */
-    uint32_t ahead = 2 * g_height, behind = g_height;
+    /* (and further since the GPU process draws a window of it as it scrolls:
+     * ten viewports ahead, four behind, as Chrome's interest area reaches
+     * thousands of pixels past the viewport) */
+    uint32_t ahead = 10 * g_height, behind = 4 * g_height;
     uint32_t above = g_scroll_up ? ahead : behind, below = g_scroll_up ? behind : ahead;
     uint32_t origin = g_scroll > above ? g_scroll - above : 0;
     uint32_t layer_h = g_scroll - origin + g_height + below;
     if (g_content_height > origin && layer_h > g_content_height - origin) layer_h = g_content_height - origin;
     if (layer_h < g_height) layer_h = g_height;
+    if (layer_h > 65536) layer_h = 65536;
     /* (the last frame's layer kept while it still holds the viewport and a
      * viewport's more the way it is scrolling (or the page's end): a frame
      * then differs from the last only where the page changed, and the GPU
@@ -568,8 +572,8 @@ static void paint(void) {
      * put in the page the same way) */
     if (g_prev_ok && g_prev_w == g_width && g_shown_any) {
         uint64_t top = g_shown_origin, bottom = (uint64_t)g_shown_origin + g_shown_layer_h;
-        uint64_t need_top = g_scroll_up && g_scroll > g_height ? g_scroll - g_height : (g_scroll_up ? 0 : g_scroll);
-        uint64_t need_bottom = (uint64_t)g_scroll + g_height + (g_scroll_up ? 0 : g_height);
+        uint64_t need_top = g_scroll_up && g_scroll > 5 * g_height ? g_scroll - 5 * g_height : (g_scroll_up ? 0 : g_scroll);
+        uint64_t need_bottom = (uint64_t)g_scroll + g_height + (g_scroll_up ? 0 : 5 * g_height);
         if (need_bottom > g_content_height) need_bottom = g_content_height > (uint64_t)g_scroll + g_height ? g_content_height : (uint64_t)g_scroll + g_height;
         if (top <= need_top && bottom >= need_bottom && bottom <= (g_content_height > (uint64_t)g_scroll + g_height ? g_content_height : (uint64_t)g_scroll + g_height)) {
             origin = g_shown_origin;

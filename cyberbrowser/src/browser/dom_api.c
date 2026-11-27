@@ -4586,7 +4586,16 @@ static GCValue query_all(JSContextHandle ctx, NodeId scope, GCValue sel, bool in
     if (!s) return JS_EXCEPTION;
     if (!query_valid(ctx, s, n)) return bad_selector(ctx, s);
     query_note_target(ctx, s, n);
+    /* (CYBER_QSA_LOG=ms: the queries that took that long or more, and what they found) */
+    static double qsa_log = -1.0;
+    if (qsa_log < 0.0) { const char *e = getenv("CYBER_QSA_LOG"); qsa_log = e ? atof(e) : 0.0; }
+    extern uint64_t gc_os_now_ns(void);
+    uint64_t q0_ = qsa_log > 0.0 ? gc_os_now_ns() : 0;
     DomNodeList l = dom_query_all(scope, s, n, include_self);
+    if (qsa_log > 0.0) {
+        double ms_ = (double)(gc_os_now_ns() - q0_) / 1e6;
+        if (ms_ >= qsa_log) fprintf(stderr, "[qsa] %.2f ms, %u found, scope %u: %.*s\n", ms_, (unsigned)l.n, (unsigned)scope, (int)(n > 160 ? 160 : n), s);
+    }
     JS_FreeCString(ctx, s);
     GCValue arr = nodes_to_list(ctx, l.ids, l.n, "NodeList");
     dom_node_list_free(&l);

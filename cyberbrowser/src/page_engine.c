@@ -1317,10 +1317,18 @@ void page_frame_build(PageFrame *f, HtmlDocument *doc, ImageCache *images, int w
         CP_SCOPE("build-display-list");
         ok = css_layout_build_display_list(&f->layout, &f->dl);
     }
-    if (frame_log())
-        fprintf(stderr, "[frame] layout %.1f ms (%d boxes), display list %.1f ms (%d commands)\n",
-                (double)(t1 - t0) / 1000.0, f->layout.tree.count,
+    if (frame_log()) {
+        static uint64_t was_sub, was_box;
+        uint64_t sub = 0, box = 0;
+        unsigned rs_re = 0, rs_new = 0;
+        css_layout_flow_stats(&sub, &box);
+        css_layout_restyle_stats(&rs_re, &rs_new);
+        fprintf(stderr, "[frame] layout %.1f ms (%d boxes; styles %u kept %u new; %llu subtrees of %llu boxes reused), display list %.1f ms (%d commands)\n",
+                (double)(t1 - t0) / 1000.0, f->layout.tree.count, rs_re, rs_new,
+                (unsigned long long)(sub - was_sub), (unsigned long long)(box - was_box),
                 (double)(gc_os_now_ns() / 1000 - t1) / 1000.0, f->dl.count);
+        was_sub = sub; was_box = box;
+    }
     if (!ok) {
         printf("WARNING: css_layout_build_display_list() failed\n");
         display_list_free(&f->dl);
@@ -2160,6 +2168,7 @@ void page_turn(bool run_timers, bool wait, int width, int height, PageTurn *out)
         if (now - g_input_at >= 500 && (double)(now - g_anim_layout_at) >= gap) {
             g_dom_needs_layout = 1;
             g_anim_layout_at = now;
+            { extern uint64_t g_anim_frame; g_anim_frame++; }
         }
     }
     if (g_dom_needs_layout) g_dom_anim_layout = false;   /* (any layout samples them) */

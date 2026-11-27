@@ -3160,6 +3160,21 @@
         try { el.scrollBy({ left: dx, top: dy, behavior: 'instant' }); }
         catch (e) { if (el === global) global.scrollBy(dx, dy); else { el.scrollLeft += dx; el.scrollTop += dy; } }
     }
+    /* (an element's overflow, as a wheel's scroll chain reads it: kept while nothing in the document changes,
+     * not a style query of each ancestor at each step of a scroll, which after a change restyles the page
+     * inside the wheel event) */
+    var ovCache = { stamp: -1, map: null };
+    function overflowOf(el) {
+        var st = typeof global.__cyberDomStamp === 'function' ? global.__cyberDomStamp() : NaN;
+        if (st !== ovCache.stamp || !ovCache.map) { ovCache.stamp = st; ovCache.map = new Map(); }
+        var o = st === st ? ovCache.map.get(el) : undefined;
+        if (!o) {
+            var cs = global.getComputedStyle(el);
+            o = { x: cs.overflowX, y: cs.overflowY, bx: cs.overscrollBehaviorX, by: cs.overscrollBehaviorY };
+            if (st === st) ovCache.map.set(el, o);
+        }
+        return o;
+    }
     function wheelScrollNow(t, dx, dy, keyed) {
         var aim = function (el) {
             if (keyed && global.__cyberSnapIntent)
@@ -3168,15 +3183,15 @@
         for (var a = t; a && (dx || dy); a = flatParent(a)) {
             if (a.nodeType !== 1 || a === a.ownerDocument.documentElement) continue;
             /* (the viewport has a body's overflow when the root has none) */
-            if (a === a.ownerDocument.body && global.getComputedStyle(a.parentNode).overflowY === 'visible') continue;
-            var cs = global.getComputedStyle(a), byX = /auto|scroll/.test(cs.overflowX), byY = /auto|scroll/.test(cs.overflowY);
+            if (a === a.ownerDocument.body && overflowOf(a.parentNode).y === 'visible') continue;
+            var cs = overflowOf(a), byX = /auto|scroll/.test(cs.x), byY = /auto|scroll/.test(cs.y);
             if (dy && byY) {
                 if (dy > 0 ? a.scrollTop < a.scrollHeight - a.clientHeight : a.scrollTop > 0) { aim(a); userScroll(a, 0, dy); dy = 0; }
-                else if (/contain|none/.test(cs.overscrollBehaviorY)) dy = 0;
+                else if (/contain|none/.test(cs.by)) dy = 0;
             }
             if (dx && byX) {
                 if (dx > 0 ? a.scrollLeft < a.scrollWidth - a.clientWidth : a.scrollLeft > 0) { aim(a); userScroll(a, dx, 0); dx = 0; }
-                else if (/contain|none/.test(cs.overscrollBehaviorX)) dx = 0;
+                else if (/contain|none/.test(cs.bx)) dx = 0;
             }
         }
         if (!dx && !dy) return;
@@ -3750,6 +3765,11 @@
                 pointer.recheck = true;
                 Object.defineProperty(global, '__cyberPointerRecheck', { configurable: true, value: function () {
                     if (pointer.drag || pointer.touch || pointer.x === undefined) return;
+                    /* (not while a wheel scrolls, nor more than every 50 ms: each a hit test of the whole page,
+                     * which browsers too hold back while scrolling and update after) */
+                    var now2 = global.performance.now();
+                    if (now2 < pointer.wheelUntil || now2 - (pointer.recheckAt || 0) < 50) return;
+                    pointer.recheckAt = now2;
                     var t2 = null;
                     try { t2 = hitAt(pointer.x, pointer.y); } catch (e) { return; }
                     if (t2 && t2 !== pointer.over && !frameInput(t2)) overTo(t2, pointer.x, pointer.y);
@@ -3889,14 +3909,20 @@
         /* (a frame with nothing left to scroll hands the rest to its container) */
         chain: function (from, dx, dy) { wheelScroll(from, dx, dy); },
         wheel: function (x, y, dx, dy) {
-            var t = hitAt(x, y);
-            if (!t) return;
-            var into = frameInput(t);
-            if (into) { into.input.wheel(x - into.left, y - into.top, dx, dy); return; }
-            var now = global.performance.now();
+            /* (a wheel transaction's target kept: no hit test for its every step, each a walk of a large
+             * page's boxes, as browsers latch the target for the transaction) */
+            var now = global.performance.now(), t;
+            /* (its place looked at again only when the document changed: a moved target ends the transaction) */
+            var stamp = typeof global.__cyberDomStamp === 'function' ? global.__cyberDomStamp() : NaN;
             if (now < pointer.wheelUntil && pointer.wheelTarget && pointer.wheelTarget.isConnected &&
-                docTop(pointer.wheelTarget) === pointer.wheelAt) t = pointer.wheelTarget;
-            else { pointer.wheelTarget = t; pointer.wheelAt = docTop(t); }
+                ((stamp === stamp && stamp === pointer.wheelStamp) || docTop(pointer.wheelTarget) === pointer.wheelAt)) { t = pointer.wheelTarget; pointer.wheelStamp = stamp; }
+            else {
+                t = hitAt(x, y);
+                if (!t) return;
+                var into = frameInput(t);
+                if (into) { into.input.wheel(x - into.left, y - into.top, dx, dy); return; }
+                pointer.wheelTarget = t; pointer.wheelAt = docTop(t); pointer.wheelStamp = stamp;
+            }
             pointer.wheelUntil = now + WHEEL_TRANSACTION_MS;
             var i = mouseInit(x, y, 0);
             i.cancelable = wheelBlocked(t);

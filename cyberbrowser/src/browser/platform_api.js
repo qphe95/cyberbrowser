@@ -10418,8 +10418,23 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
         var doc = global.document;
         if (!doc || doc.nodeType !== 9 || (doc.contentType && doc.contentType !== 'text/html')) return;
         var NAMED_TAGS = { embed: 1, form: 1, iframe: 1, img: 1, object: 1 };
+        /* (by name, while nothing in the document changes: a page's script reading a property the document
+         * lacks, as feature tests do on every frame, is not a query of the whole document each time) */
+        var namedCache = { stamp: NaN, map: null };
         function namedFor(d, k) {
             if (!k) return [];
+            var st = typeof global.__cyberDomStamp === 'function' ? global.__cyberDomStamp() : NaN;
+            if (st === st) {
+                if (st !== namedCache.stamp || !namedCache.map) { namedCache.stamp = st; namedCache.map = new Map(); }
+                var hit = namedCache.map.get(k);
+                if (hit) return hit.slice();
+                var got = namedForNow(d, k);
+                namedCache.map.set(k, got.slice());
+                return got;
+            }
+            return namedForNow(d, k);
+        }
+        function namedForNow(d, k) {
             var out = [], l = d.querySelectorAll('embed[name], form[name], iframe[name], img[name], object[name]');
             for (var i = 0; i < l.length; i++) if (l[i].namespaceURI === XHTML && l[i].getAttribute('name') === k) out.push(l[i]);
             /* (an object by its id, an img by its id when it has a name too) */

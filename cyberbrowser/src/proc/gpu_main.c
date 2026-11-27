@@ -98,6 +98,20 @@ typedef struct Client {
     uint32_t anim_next_frame;
     uint32_t anim_pending;
     TgKeep keep;                        /* (TG_KEEP: the next frame's layers kept as they are) */
+    /* The last frame's list, kept (rows of the page from at.origin_y, at.height
+     * of them): what is drawn of it is a window, target's rows ras_y ..
+     * ras_y + height of it, moved as the page scrolls without the tab, a
+     * band at a time into back (Chrome's compositor rasters tiles of the
+     * display list it has, ahead of the scroll, while the page's thread
+     * lays out). */
+    DisplayList kept;
+    int kept_cap, kept_mcap;
+    bool kept_ok;
+    int32_t ras_y;
+    GpuTarget *back;
+    int32_t back_y;
+    uint32_t back_done;
+    bool back_on;
     TgDamage damage;                    /* (TG_DAMAGE: the next frame's changed part) */
     bool images_changed;                /* (an image or atlas replaced since the last frame: its pixels, not in the list, differ) */
     bool has_damage;
@@ -516,7 +530,7 @@ static Client *client_of(uint32_t tab);
 static int64_t curve_ahead(const Client *c, double t) {
     if (!c->has_curve || !c->seen_valid) return 0;
     double d = sc_at(&c->curve, t) - (double)c->seen_cum;
-    return d > GPU_MAX_H ? GPU_MAX_H : d < -GPU_MAX_H ? -GPU_MAX_H : (int64_t)llround(d);
+    return d > GPU_MAX_LIST_H ? GPU_MAX_LIST_H : d < -GPU_MAX_LIST_H ? -GPU_MAX_LIST_H : (int64_t)llround(d);
 }
 
 /* The row of c's layer at the top of its viewport at time t: where its last
@@ -531,7 +545,7 @@ static int32_t layer_row(const Client *c, double t) {
         y = y < 0 ? 0 : y > max ? max : y;
     }
     int64_t r = y - (int64_t)c->at.origin_y;
-    return r < -GPU_MAX_H ? -GPU_MAX_H : r > GPU_MAX_H ? GPU_MAX_H : (int32_t)r;
+    return r < -GPU_MAX_LIST_H ? -GPU_MAX_LIST_H : r > GPU_MAX_LIST_H ? GPU_MAX_LIST_H : (int32_t)r;
 }
 
 /* CYBER_TAB_CPU=1: where this process's time goes (wall ms, by kind of
@@ -565,13 +579,13 @@ static void stat_print(void) {
  * tab, no further than its layer goes (what it hasn't drawn yet not shown
  * blank). */
 static int32_t shown_row(const Client *c, uint32_t h, double t) {
-    int32_t row = layer_row(c, t);
-    if (c->nscrolls || curve_ahead(c, t)) {
-        int64_t most = (int64_t)c->at.height - (int64_t)h;
-        if (most < 0) most = 0;
-        if (row > most) row = (int32_t)most;
-        if (row < 0) row = 0;
-    }
+    /* (in the window of the list drawn: no further than it, what it hasn't
+     * drawn yet not shown blank) */
+    int32_t row = layer_row(c, t) - c->ras_y;
+    int64_t most = (int64_t)c->height - (int64_t)h;
+    if (most < 0) most = 0;
+    if (row > most) row = (int32_t)most;
+    if (row < 0) row = 0;
     return row;
 }
 
@@ -613,6 +627,84 @@ static uint32_t overlays(Client *c, double t, int64_t view_y, GpuOverlay *ov, ui
     return n;
 }
 
+/* While the page scrolls ahead of the tab: the window drawn moved before
+ * the viewport reaches its edge, the next one drawn into back a band at a
+ * time (a sixth of it a frame), then the two swapped; true while one is
+ * being drawn.  (As Chrome's compositor rasters the tiles a scroll is
+ * coming to from the display list it has, whatever the page's thread is
+ * doing.) */
+static GpuTexture **g_atlases, **g_images;
+static const DisplayList *window_list(const Client *c, int32_t dy, uint32_t h, uint32_t from);
+static int32_t window_top(const Client *c, int64_t y, uint32_t h, int dir);
+static bool raster_ahead(Client *c, double now) {
+    if (!c->kept_ok || !c->target || !c->height || c->height >= c->at.height) return false;
+    uint32_t wh = c->height, vh = c->at.view_h;
+    int64_t at = layer_row(c, now);
+    /* (where the scroll is going: its curve's end) */
+    int64_t to = at;
+    int dir = 0;
+    if (c->has_curve && c->seen_valid) {
+        int64_t max = c->at.content_h > c->at.view_h ? (int64_t)c->at.content_h - c->at.view_h : 0;
+        int64_t y = gpu_view_y(&c->at, c->scrolls, c->nscrolls) + llround(c->curve.to - (double)c->seen_cum);
+        y = y < 0 ? 0 : y > max ? max : y;
+        to = y - (int64_t)c->at.origin_y;
+        dir = to > at ? 1 : to < at ? -1 : 0;
+    }
+    if (!c->back_on) {
+        int64_t lo = to < at ? to : at, hi = (to > at ? to : at) + vh;
+        /* (a viewport to spare the way it is going; the other way, only what
+         * is shown now) */
+        int64_t margin = vh;
+        bool at_top = c->ras_y == 0, at_end = c->ras_y + (int64_t)wh >= (int64_t)c->at.height;
+        bool top_ok = at_top || lo >= c->ras_y + (dir < 0 ? margin : 0);
+        bool bottom_ok = at_end || hi <= c->ras_y + (int64_t)wh - (dir > 0 ? margin : 0);
+        if (top_ok && bottom_ok) return false;
+        /* (the next: what is shown now in it, as much as it holds the way it goes) */
+        int32_t ny = window_top(c, dir > 0 ? at : dir < 0 ? to : at, wh, dir);
+        if (dir > 0 && ny > at) ny = (int32_t)at;
+        if (dir < 0 && ny + (int64_t)wh < at + vh) ny = (int32_t)(at + vh - wh);
+        if (ny < 0) ny = 0;
+        if (ny == c->ras_y) return false;
+        c->back_y = ny;
+        c->back_done = 0;
+        c->back_on = true;
+    }
+    if (!g_be->set_damage) { c->back_on = false; return false; }
+    /* (about 600 rows a frame: a wide window's half was 5 ms, a frame lost each) */
+    uint32_t band = wh / 6 + 1;
+    if (band < 256) band = 256;
+    /* (the band's records alone: the rest of the window's cost as much to pass over as to draw) */
+    uint32_t bend = c->back_done + band > wh ? wh : c->back_done + band;
+    const DisplayList *wl = window_list(c, c->back_y, bend, c->back_done);
+    if (!wl) { c->back_on = false; return false; }
+    int32_t r[4] = { 0, (int32_t)c->back_done, (int32_t)c->width, (int32_t)(c->back_done + band > wh ? wh : c->back_done + band) };
+    RasterResources res = { client_atlas, client_image, c };
+    double t0 = stat_now();
+    /* (the first band makes it, the size the window is) */
+    bool ok;
+    if (c->back_done == 0) {
+        g_be->set_damage(r);
+        ok = g_be->render(&c->back, c->width, wh, wl, g_atlases, g_images, &res);
+        g_be->set_damage(NULL);
+    } else {
+        g_be->set_damage(r);
+        ok = g_be->render(&c->back, c->width, wh, wl, g_atlases, g_images, &res);
+        g_be->set_damage(NULL);
+    }
+    if (!ok) { c->back_on = false; return false; }
+    c->back_done += band;
+    if (gpu_trace()) fprintf(stderr, "[gpu] window at row %d: band to %u of %u drawn in %.1f ms\n", c->back_y, c->back_done > wh ? wh : c->back_done, wh, stat_now() - t0);
+    if (c->back_done >= wh) {
+        GpuTarget *t = c->target;
+        c->target = c->back;
+        c->back = t;
+        c->ras_y = c->back_y;
+        c->back_on = false;
+        mark_dirty(c->tab);
+    }
+    return true;
+}
+
 static bool anims_live(const Client *c) {
     for (int k = 0; k < TG_ANIM_MAX; k++) if (c->anims[c->anim_cur][k].live) return true;
     return false;
@@ -636,11 +728,11 @@ static void present_dirty(void) {
         double ts = g_show_at >= t0 ? g_show_at : t0;
         int32_t row = shown_row(c, w->h, ts);
         GpuOverlay ov[TG_ANIM_MAX + 1];
-        uint32_t nov = overlays(c, ts, (int64_t)row + c->at.origin_y, ov, TG_ANIM_MAX + 1);
+        uint32_t nov = overlays(c, ts, (int64_t)row + c->ras_y + c->at.origin_y, ov, TG_ANIM_MAX + 1);
         bool over = nov > 0;
         bool presented = g_be->present(w->hwnd, w->w, w->h, c->target, row, ov, nov);
         stat_add(ST_PRESENT, t0);
-        if (gpu_trace()) fprintf(stderr, "[gpu] %.1f present row %d (page y %d; %u scrolls ahead, curve %lld ahead [frame y %u seq %u, seen %lld, to %.0f, %u steps]%s): %.1f ms\n", t0, row, (int)(row + (int64_t)c->at.origin_y), c->nscrolls, (long long)curve_ahead(c, t0), c->at.scroll_y, c->at.scroll_seq, (long long)c->seen_cum, c->curve.to, c->nsteps, over ? ", overlays" : "", stat_now() - t0);
+        if (gpu_trace()) fprintf(stderr, "[gpu] %.1f present row %d (page y %d; %u scrolls ahead, curve %lld ahead [frame y %u seq %u, seen %lld, to %.0f, %u steps]%s): %.1f ms\n", t0, row, (int)(row + (int64_t)c->ras_y + (int64_t)c->at.origin_y), c->nscrolls, (long long)curve_ahead(c, t0), c->at.scroll_y, c->at.scroll_seq, (long long)c->seen_cum, c->curve.to, c->nsteps, over ? ", overlays" : "", stat_now() - t0);
         if (presented && !w->shown) {
             w->shown = true;
             GuShown s = { c->tab, (uint64_t)(uintptr_t)w->hwnd };
@@ -705,6 +797,7 @@ static void layer(Client *c, const uint8_t *m, uint32_t len) {
     if (!decode_list(c, m, len, &head, &f, &dl)) return;
     int nx = c->layer_shown == 1 ? 1 : 0;
     RasterResources res = { client_atlas, client_image, c };
+    if (f.height > GPU_MAX_H) return;
     c->layer_ok[nx] = g_be->render_layer(&c->layer[nx], f.width, f.height, dl, g_atlases, g_images, &res);
     c->layer_frame[nx] = f.frame;
 }
@@ -745,9 +838,130 @@ static void anim_list(Client *c, const uint8_t *m, uint32_t len) {
     DisplayList *dl;
     if (!decode_list(c, m, len, &head, &f, &dl)) return;
     struct AnimLayer *L = &c->anims[1 - c->anim_cur][id - 1];
-    if (f.width != L->a.w || f.height != L->a.h) return;
+    if (f.width != L->a.w || f.height != L->a.h || f.height > GPU_MAX_H) return;
     RasterResources res = { client_atlas, client_image, c };
     L->live = g_be->render_layer(&L->t, f.width, f.height, dl, g_atlases, g_images, &res);
+}
+
+/* (the kept list moved up by dy, without what lies wholly outside rows
+ * [0, h): what draws a window of it, as the tab's shift_frame moves its
+ * page's; one at a time, for the client and row it was last made for) */
+static DisplayList g_win;
+static int g_win_cap, g_win_mcap;
+static const Client *g_win_for;
+static int32_t g_win_y;
+static uint32_t g_win_h, g_win_from, g_win_gen, g_kept_gen;
+/* (from: rows before it left out too, a band's list) */
+static const DisplayList *window_list(const Client *c, int32_t dy, uint32_t h, uint32_t from) {
+    if (g_win_for == c && g_win_y == dy && g_win_h == h && g_win_from == from && g_win_gen == g_kept_gen) return &g_win;
+    const DisplayList *dl = &c->kept;
+    if (g_win_cap < dl->count) {
+        DisplayListCmd *n = (DisplayListCmd *)realloc(g_win.cmds, (size_t)dl->count * sizeof(*n));
+        if (!n) return NULL;
+        g_win.cmds = n;
+        g_win_cap = dl->count;
+    }
+    if (g_win_mcap < dl->mask_count) {
+        DisplayMask *n = (DisplayMask *)realloc(g_win.masks, (size_t)dl->mask_count * sizeof(*n));
+        if (!n) return NULL;
+        g_win.masks = n;
+        g_win_mcap = dl->mask_count;
+    }
+    static unsigned char *xf_keep;
+    static int xf_keep_cap;
+    if (xf_keep_cap < dl->mask_count) {
+        unsigned char *n = (unsigned char *)realloc(xf_keep, (size_t)dl->mask_count);
+        if (!n) return NULL;
+        xf_keep = n;
+        xf_keep_cap = dl->mask_count;
+    }
+    if (dl->mask_count) memset(xf_keep, 0, (size_t)dl->mask_count);
+    float fy = (float)dy;
+    bool xf_on = false;
+    int n = 0;
+    for (int i = 0; i < dl->count; i++) {
+        DisplayListCmd q = dl->cmds[i];
+        if (q.type == DL_XFORM) {
+            const float *f = q.u.xf;
+            xf_on = !(f[0] == 1.0f && f[1] == 0.0f && f[2] == 0.0f && f[3] == 1.0f && f[4] == 0.0f && f[5] == 0.0f);
+            if (xf_on) q.u.xf[5] -= fy;
+            g_win.cmds[n++] = q;
+            continue;
+        }
+        if (xf_on) {
+            if ((q.type == DL_MASK_BEGIN || q.type == DL_SHADOW) && q.u.mask_index >= 0 && q.u.mask_index < dl->mask_count) {
+                xf_keep[q.u.mask_index] = 1;
+                const DisplayMask *hm = &dl->masks[q.u.mask_index];
+                for (int k = 1; hm->kind == 12 && k <= hm->nstops && q.u.mask_index + k < dl->mask_count; k++) xf_keep[q.u.mask_index + k] = 1;
+            }
+            g_win.cmds[n++] = q;
+            continue;
+        }
+        q.y -= fy;
+        bool bracket = q.type == DL_MASK_BEGIN || q.type == DL_MASK_END;
+        if (!bracket && (q.y + q.h < (float)from - 2.0f || q.y > (float)h)) continue;
+        if (q.type == DL_BORDER) q.u.border.y -= fy;
+        g_win.cmds[n++] = q;
+    }
+    for (int i = 0; i < dl->mask_count; i++) {
+        DisplayMask mk = dl->masks[i];
+        if (!xf_keep[i]) { mk.y -= fy; mk.iy -= fy; }
+        g_win.masks[i] = mk;
+    }
+    g_win.count = n;
+    g_win.capacity = g_win_cap;
+    g_win.mask_count = dl->mask_count;
+    g_win.mask_capacity = g_win_mcap;
+    g_win_for = c;
+    g_win_y = dy;
+    g_win_h = h;
+    g_win_from = from;
+    g_win_gen = g_kept_gen;
+    return &g_win;
+}
+
+static bool keep_list(Client *c, const DisplayList *dl) {
+    if (c->kept_cap < dl->count) {
+        DisplayListCmd *n = (DisplayListCmd *)realloc(c->kept.cmds, (size_t)dl->count * sizeof(*n));
+        if (!n) return c->kept_ok = false;
+        c->kept.cmds = n;
+        c->kept_cap = dl->count;
+    }
+    if (c->kept_mcap < dl->mask_count) {
+        DisplayMask *n = (DisplayMask *)realloc(c->kept.masks, (size_t)dl->mask_count * sizeof(*n));
+        if (!n) return c->kept_ok = false;
+        c->kept.masks = n;
+        c->kept_mcap = dl->mask_count;
+    }
+    if (dl->count) memcpy(c->kept.cmds, dl->cmds, (size_t)dl->count * sizeof(*dl->cmds));
+    if (dl->mask_count) memcpy(c->kept.masks, dl->masks, (size_t)dl->mask_count * sizeof(*dl->masks));
+    c->kept.count = dl->count;
+    c->kept.capacity = c->kept_cap;
+    c->kept.mask_count = dl->mask_count;
+    c->kept.mask_capacity = c->kept_mcap;
+    g_kept_gen++;
+    return c->kept_ok = true;
+}
+
+/* How many rows of the list a window draws (three viewports, the GPU's
+ * largest image at most, the list's all if less). */
+static uint32_t window_rows(uint32_t list_h, uint32_t view_h) {
+    uint32_t h = view_h * 3;
+    if (h > GPU_MAX_H) h = GPU_MAX_H;
+    if (h < view_h) h = view_h;
+    return h > list_h ? list_h : h;
+}
+
+/* The window's top for a viewport at list row y, the way it is going:
+ * most of the rest ahead. */
+static int32_t window_top(const Client *c, int64_t y, uint32_t h, int dir) {
+    int64_t vh = c->at.view_h, spare = (int64_t)h - vh;
+    if (spare < 0) spare = 0;
+    int64_t top = dir > 0 ? y - spare / 10 : dir < 0 ? y - spare * 9 / 10 : y - spare / 2;
+    int64_t max = (int64_t)c->at.height - h;
+    if (top > max) top = max;
+    if (top < 0) top = 0;
+    return (int32_t)top;
 }
 
 /* TG_FRAME: decode against this tab's namespace, draw, present, answer. */
@@ -760,26 +974,52 @@ static void frame(Client *c, const uint8_t *m, uint32_t len) {
     double tr = stat_now();
     /* (only what changed since the last frame, when the tab says what that
      * is and the layer is where and as big as it was) */
-    bool partial = c->has_damage && c->damage.frame == f.frame && c->target && g_be->set_damage &&
-                   c->width == f.width && c->height == f.height && !c->images_changed;
+    /* (the window drawn of it: where the last was, if the list is where it
+     * was and the window still holds the viewport; else around it) */
+    uint32_t wh = window_rows(f.height, head.view_h ? head.view_h : f.height);
+    bool same_place = c->kept_ok && c->target && c->width == f.width && c->at.origin_y == head.origin_y && c->at.height == f.height && c->height == wh;
+    c->at.view_h = head.view_h;
+    c->at.height = f.height;
+    /* (around what is shown: where this frame has the viewport, moved by as
+     * much of the smooth scroll as it hasn't had yet; the tab can be far
+     * behind the screen) */
+    int64_t vrow = (int64_t)head.scroll_y - head.origin_y;
+    if (c->has_curve && c->seen_valid) {
+        int64_t seen = c->seen_cum;
+        for (uint32_t i = 0; i < c->nsteps; i++) {
+            uint32_t d = c->steps[i].seq - head.scroll_seq;
+            if (!(d != 0 && d < 0x80000000u)) seen = c->steps[i].cum;
+        }
+        vrow += llround(sc_at(&c->curve, stat_now()) - (double)seen);
+        if (vrow > (int64_t)f.height - (int64_t)head.view_h) vrow = (int64_t)f.height - (int64_t)head.view_h;
+        if (vrow < 0) vrow = 0;
+    }
+    int32_t ry = same_place ? c->ras_y : window_top(c, vrow, wh, 0);
+    if (same_place && (vrow < ry || vrow + head.view_h > (int64_t)ry + wh)) { ry = window_top(c, vrow, wh, 0); same_place = false; }
+    bool partial = c->has_damage && c->damage.frame == f.frame && same_place && g_be->set_damage && !c->images_changed;
     c->has_damage = false;
     c->images_changed = false;
+    keep_list(c, dl);
+    c->back_on = false;                 /* (a new list: the next window is drawn from it) */
+    const DisplayList *wl = c->kept_ok ? window_list(c, ry, wh, 0) : NULL;
+    if (!wl) { ry = 0; wh = f.height > GPU_MAX_H ? GPU_MAX_H : f.height; wl = dl; }
     bool drawn;
-    if (partial && (c->damage.x1 <= c->damage.x0 || c->damage.y1 <= c->damage.y0)) {
-        drawn = true;                   /* (nothing changed) */
+    if (partial && (c->damage.x1 <= c->damage.x0 || c->damage.y1 <= c->damage.y0 || c->damage.y1 <= ry || c->damage.y0 >= ry + (int32_t)wh)) {
+        drawn = true;                   /* (nothing changed in the window) */
     } else if (partial) {
-        int32_t r[4] = { c->damage.x0, c->damage.y0, c->damage.x1, c->damage.y1 };
+        int32_t r[4] = { c->damage.x0, c->damage.y0 - ry, c->damage.x1, c->damage.y1 - ry };
         g_be->set_damage(r);
-        drawn = g_be->render(&c->target, f.width, f.height, dl, g_atlases, g_images, &res);
+        drawn = g_be->render(&c->target, f.width, wh, wl, g_atlases, g_images, &res);
         g_be->set_damage(NULL);
     } else {
-        drawn = g_be->render(&c->target, f.width, f.height, dl, g_atlases, g_images, &res);
+        drawn = g_be->render(&c->target, f.width, wh, wl, g_atlases, g_images, &res);
     }
+    if (drawn) c->ras_y = ry;
     if (gpu_trace() && partial) fprintf(stderr, "[gpu] frame %u: only %d,%d - %d,%d drawn\n", f.frame, c->damage.x0, c->damage.y0, c->damage.x1, c->damage.y1);
     if (gpu_trace()) fprintf(stderr, "[gpu] frame %u: decoded %d records in %.1f ms, drawn %ux%u in %.1f ms\n", f.frame, dl->count, tr - td, f.width, f.height, stat_now() - tr);
     if (drawn) {
         c->width = f.width;
-        c->height = f.height;
+        c->height = wh;                 /* (the window's rows; the list's, at.height) */
         /* The layer's place: the header's last five numbers, which the
          * decoder leaves alone (they are only clamped where they are used,
          * gpu_layer_row). */
@@ -968,7 +1208,7 @@ static void ui_message(void) {
                 }
                 /* (what is over it, as presenting shows it) */
                 GpuOverlay ov[TG_ANIM_MAX + 1];
-                uint32_t nov = overlays(c, stat_now(), (int64_t)row + c->at.origin_y, ov, TG_ANIM_MAX + 1);
+                uint32_t nov = overlays(c, stat_now(), (int64_t)row + c->ras_y + c->at.origin_y, ov, TG_ANIM_MAX + 1);
                 for (uint32_t k = 0; k < nov; k++) {
                     uint32_t lw = 0, lh = 0;
                     if (g_be->readback(ov[k].t, px, px_cap, &lw, &lh, true)) blit_affine(out, tw, w->h, px, lw, lh, ov[k].xf, ov[k].alpha);
@@ -1019,6 +1259,10 @@ static void client_free(Client *c) {
     if (c->target) g_be->target_free(c->target);
     for (int k = 0; k < 2; k++)
         if (c->layer[k]) g_be->target_free(c->layer[k]);
+    if (c->back) g_be->target_free(c->back);
+    if (g_win_for == c) g_win_for = NULL;
+    free(c->kept.cmds);
+    free(c->kept.masks);
     for (int s = 0; s < 2; s++)
         for (int k = 0; k < TG_ANIM_MAX; k++)
             if (c->anims[s][k].t) g_be->target_free(c->anims[s][k].t);
@@ -1060,23 +1304,6 @@ static void revoke(uint32_t tab) {
         g_clients[i] = NULL;
         client_free(c);
     }
-}
-
-/* While a smooth scroll runs and the layer drawn already reaches where it
- * is going, a tab's next frame waits (its channel not read, 400 ms at most):
- * drawing it would hold up the vsyncs the scroll is shown at, as Chrome's
- * compositor keeps scrolling with the tiles it has while new ones raster. */
-static bool defer_frames(Client *c, double now) {
-    if (!c->has_curve || !c->seen_valid || !c->target || !sc_running(&c->curve, now)) {
-        c->defer_since = 0.0;
-        return false;
-    }
-    if (c->defer_since == 0.0) c->defer_since = now;
-    if (now - c->defer_since > 1500.0) return false;
-    int64_t y = gpu_view_y(&c->at, c->scrolls, c->nscrolls) + llround(c->curve.to - (double)c->seen_cum);
-    int64_t max = c->at.content_h > c->at.view_h ? (int64_t)c->at.content_h - c->at.view_h : 0;
-    y = y < 0 ? 0 : y > max ? max : y;
-    return y >= (int64_t)c->at.origin_y && y + c->at.view_h <= (int64_t)c->at.origin_y + c->at.height;
 }
 
 /* Until the next vsync: the desktop compositor's next frame (DwmFlush), as
@@ -1176,8 +1403,9 @@ static void wait_vsync(void) {
     while (stat_now() < target + 0.25) YieldProcessor();
     last_target = target;
     g_last_vsync = stat_now();
-    /* (presented now, after the vblank at target: shown at the next one) */
-    g_show_at = target + period;
+    /* (presented now, after the vblank at target: shown at the next one, or
+     * the one after with a frame ahead of it) */
+    g_show_at = target + (g_be->wait_presented ? 2.0 : 1.0) * period;
 }
 
 int main(int argc, char **argv) {
@@ -1223,7 +1451,9 @@ int main(int argc, char **argv) {
         for (int i = 0; i < MAX_CLIENTS; i++) {
             Client *c = g_clients[i];
             int got;
-            if (c && defer_frames(c, t_in)) continue;
+            /* (no tab's frames held back while scrolling: one draws only the window,
+             * mostly only what changed, and a present due goes first; held, the
+             * page's own changes, its sidebar's, waited behind the scroll) */
             /* (while something moves at vsync: a present due comes before the
              * rest of a tab's messages, each of which can take milliseconds) */
             while (c && (got = big_recv(&c->chan, &c->rx)) > 0) {
@@ -1261,6 +1491,11 @@ int main(int argc, char **argv) {
             } else {
                 c->has_curve = c->nsteps > 0;   /* (kept while the tab hasn't the last of it) */
             }
+        }
+        /* (the window the scroll is coming to, a band of it a round) */
+        for (int i = 0; i < MAX_CLIENTS; i++) {
+            Client *c = g_clients[i];
+            if (c && raster_ahead(c, now)) animating = true;
         }
         g_moving = animating;
         if (animating) {

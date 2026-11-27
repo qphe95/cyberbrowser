@@ -180,7 +180,7 @@ bool gpu_decode(const uint8_t *msg, uint32_t len, const GpuClientRes *res, GpuFr
     frame->frame = rd32(msg);
     uint32_t w = rd32(msg + 4), h = rd32(msg + 8);
     frame->width = w < 1 ? 1 : w > GPU_MAX_W ? GPU_MAX_W : w;
-    frame->height = h < 1 ? 1 : h > GPU_MAX_H ? GPU_MAX_H : h;
+    frame->height = h < 1 ? 1 : h > GPU_MAX_LIST_H ? GPU_MAX_LIST_H : h;
     frame->ncmds = in_cmds;
     frame->nmasks = in_masks;
 
