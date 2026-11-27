@@ -68,6 +68,8 @@ uint64_t image_cache_size_generation(void);
 bool image_cache_natural_size(ImageCache *cache, const char *url_or_path,
                               int *out_w, int *out_h);
 bool image_cache_get_natural(ImageCache *cache, int handle, int *out_w, int *out_h);
+/* Whether the image is a vector one (SVG). */
+bool image_cache_is_vector(ImageCache *cache, int handle);
 
 /* What of its size an image has of its own (an SVG may have none): *dims
  * bit 1 a width, 2 a height, 4 a ratio (*ratio, width / height).  False

@@ -1752,6 +1752,16 @@ bool image_cache_get(ImageCache *c, int handle,
     return true;
 }
 
+/* Whether handle's image is a vector one (SVG): rasterized for its size, its texels drawn whole. */
+bool image_cache_is_vector(ImageCache *c, int handle)
+{
+    if (!c || handle < 0) return false;
+    pthread_mutex_lock(&c->mu);
+    ImageEntry *e = handle < c->count ? c->entries[handle] : NULL;
+    pthread_mutex_unlock(&c->mu);
+    return e && atomic_load(&e->pixels) && e->fmt == FMT_SVG;
+}
+
 uint64_t image_cache_generation(ImageCache *c, int handle)
 {
     if (!c || handle < 0) return 0;

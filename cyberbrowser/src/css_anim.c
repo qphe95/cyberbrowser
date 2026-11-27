@@ -1618,3 +1618,32 @@ void anim_row_cancel(int r)
         row_free(r);
     }
 }
+
+/* (debugging: the live rows, CYBER_FRAME_LOG) */
+void anim_debug_live(void)
+{
+    for (int r = 0; r < A.n; r++) {
+        if (!bit(A.alive, r) || !dom_valid(A.el[r])) continue;
+        if (A.kind[r] == K_ANIM && bit(A.ev_end, r)) continue;
+        if (A.kind[r] != K_ANIM && A.kind[r] != K_TRANS) continue;
+        const char *c = dom_get_attr_str(A.el[r], "class"), *id = dom_get_attr_str(A.el[r], "id");
+        fprintf(stderr, "[anim] %s <%s#%s.%.50s> %s dur %.0f iters %g\n", A.kind[r] == K_ANIM ? "anim" : "trans",
+                dom_tag_name(A.el[r]), id ? id : "", c ? c : "", A.kind[r] == K_ANIM ? (A.name[r] ? A.name[r] : "?") : k_props[A.prop[r]],
+                A.dur[r], A.kind[r] == K_ANIM ? A.iters[r] : 1.0);
+    }
+}
+
+/* Whether what runs now is only animations that loop for ever (a spinner, a
+ * pulse): no transition, nothing that ends. */
+bool anim_live_loops_only(void)
+{
+    bool any = false;
+    for (int r = 0; r < A.n; r++) {
+        if (!bit(A.alive, r) || !dom_valid(A.el[r])) continue;
+        if (A.kind[r] == K_TRANS) return false;
+        if (A.kind[r] != K_ANIM || bit(A.ev_end, r)) continue;
+        if (!isinf(A.iters[r]) || bit(A.paused, r)) return false;
+        any = true;
+    }
+    return any;
+}

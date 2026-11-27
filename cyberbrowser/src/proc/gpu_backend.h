@@ -26,13 +26,19 @@ typedef struct GpuBackend {
      * slot and images[] by image id, res for what has no texture. */
     bool (*render)(GpuTarget **target, uint32_t w, uint32_t h, const DisplayList *dl,
                    GpuTexture *const *atlases, GpuTexture *const *images, const RasterResources *res);
+    /* The same over transparency (a tab's layer of what stays put): its
+     * pixels' colors premultiplied by their alpha. */
+    bool (*render_layer)(GpuTarget **target, uint32_t w, uint32_t h, const DisplayList *dl,
+                         GpuTexture *const *atlases, GpuTexture *const *images, const RasterResources *res);
     void (*target_free)(GpuTarget *t);
     /* Show target rows [src_y, src_y + h) in window hwnd (its client area:
-     * w x h), white where the target has none. */
-    bool (*present)(HWND hwnd, uint32_t w, uint32_t h, GpuTarget *t, int32_t src_y);
+     * w x h), white where the target has none; and over them, from the
+     * window's top, layer "over" if any (render_layer's: what stays put while
+     * the content scrolls). */
+    bool (*present)(HWND hwnd, uint32_t w, uint32_t h, GpuTarget *t, int32_t src_y, GpuTarget *over);
     /* The target's pixels, BGRX top-down, into out (cap bytes; false if its
-     * w * h * 4 don't fit). */
-    bool (*readback)(GpuTarget *t, uint8_t *out, size_t cap, uint32_t *w, uint32_t *h);
+     * w * h * 4 don't fit); alpha: BGRA, as a layer has them. */
+    bool (*readback)(GpuTarget *t, uint8_t *out, size_t cap, uint32_t *w, uint32_t *h, bool alpha);
     /* Window hwnd shows nothing any more: drop what presenting to it took. */
     void (*window_gone)(HWND hwnd);
 } GpuBackend;

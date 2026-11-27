@@ -555,8 +555,14 @@ int anim_api_tick(JSContextHandle ctx)
         if (n < 30) break;
     }
     if (live) {
+        static unsigned long long dbg_at;
+        if (getenv("CYBER_FRAME_LOG") && now - dbg_at > 1000) { extern void anim_debug_live(void); dbg_at = now; anim_debug_live(); }
         g_anim_frame++;
-        dom_request_layout();
+        /* (only loops for ever, in a browser's tab: their frames as the page can afford them, page_turn) */
+        extern bool g_page_anim_throttle, g_dom_anim_layout;
+        extern bool anim_live_loops_only(void);
+        if (g_page_anim_throttle && anim_live_loops_only()) g_dom_anim_layout = true;
+        else dom_request_layout();
         timer_anim_wake(ctx);
     }
     return fired;

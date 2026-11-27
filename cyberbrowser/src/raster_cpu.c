@@ -135,6 +135,50 @@ static void draw_glyph(RGB *pixels, int img_width, int img_height,
     }
 }
 
+/* An image's texel at (tx, ty), clamped to its part [lo, hi] and premultiplied. */
+static void image_texel(const uint8_t *src, int sw, int lx, int ly, int hx, int hy, int tx, int ty, float out[4])
+{
+    if (tx < lx) tx = lx;
+    if (tx > hx) tx = hx;
+    if (ty < ly) ty = ly;
+    if (ty > hy) ty = hy;
+    const uint8_t *p = src + ((size_t)ty * sw + tx) * 4;
+    float a = p[3] / 255.0f;
+    out[0] = p[0] / 255.0f * a;
+    out[1] = p[1] / 255.0f * a;
+    out[2] = p[2] / 255.0f * a;
+    out[3] = a;
+}
+
+/* Bilinear at (tx, ty) in texels, within the part lim (u0 v0 u1 v1 in texels). */
+static void image_bilinear(const uint8_t *src, int sw, int sh, const float lim[4], float tx, float ty, float out[4])
+{
+    float x0 = lim[0] + 0.5f, x1 = lim[2] - 0.5f, y0 = lim[1] + 0.5f, y1 = lim[3] - 0.5f;
+    if (x1 < x0) x1 = x0;
+    if (y1 < y0) y1 = y0;
+    tx = tx < x0 ? x0 : tx > x1 ? x1 : tx;
+    ty = ty < y0 ? y0 : ty > y1 ? y1 : ty;
+    int lx = (int)floorf(lim[0]), ly = (int)floorf(lim[1]), hx = (int)ceilf(lim[2]) - 1, hy = (int)ceilf(lim[3]) - 1;
+    if (lx < 0) lx = 0;
+    if (ly < 0) ly = 0;
+    if (hx > sw - 1) hx = sw - 1;
+    if (hy > sh - 1) hy = sh - 1;
+    if (hx < lx) hx = lx;
+    if (hy < ly) hy = ly;
+    float fx = tx - 0.5f, fy = ty - 0.5f;
+    int ix = (int)floorf(fx), iy = (int)floorf(fy);
+    float wx = fx - ix, wy = fy - iy;
+    float a[4], b[4], c[4], d[4];
+    image_texel(src, sw, lx, ly, hx, hy, ix, iy, a);
+    image_texel(src, sw, lx, ly, hx, hy, ix + 1, iy, b);
+    image_texel(src, sw, lx, ly, hx, hy, ix, iy + 1, c);
+    image_texel(src, sw, lx, ly, hx, hy, ix + 1, iy + 1, d);
+    for (int k = 0; k < 4; k++) {
+        float top = a[k] + (b[k] - a[k]) * wx, bot = c[k] + (d[k] - c[k]) * wx;
+        out[k] = top + (bot - top) * wy;
+    }
+}
+
 static void draw_image(RGB *pixels, int img_width, int img_height,
                        const RasterResources *res, const DisplayListCmd *cmd)
 {
@@ -153,6 +197,32 @@ static void draw_image(RGB *pixels, int img_width, int img_height,
     if (dx1 > img_width) dx1 = img_width;
     if (dy1 > img_height) dy1 = img_height;
     if (dx0 >= dx1 || dy0 >= dy1) return;
+
+    /* (scaled, and not pixelated: smoothly, as the GPU process draws it, gpu.frag's image_smooth) */
+    /* (the whole image, as below: this rasterizer draws no part of one) */
+    float lim[4] = { 0.0f, 0.0f, (float)src_w, (float)src_h };
+    float kx = cmd->w > 0.0f ? src_w / cmd->w : 1.0f, ky = cmd->h > 0.0f ? src_h / cmd->h : 1.0f;
+    if (cmd->r < 0.5f && (fabsf(kx - 1.0f) >= 1e-3f || fabsf(ky - 1.0f) >= 1e-3f)) {
+        int ix0 = (int)floorf(cmd->x), iy0 = (int)floorf(cmd->y);
+        int nx = (int)ceilf(kx - 1e-3f), ny = (int)ceilf(ky - 1e-3f);
+        nx = nx < 1 ? 1 : nx > 8 ? 8 : nx;
+        ny = ny < 1 ? 1 : ny > 8 ? 8 : ny;
+        for (int dy = dy0; dy < dy1; dy++) {
+            for (int dx = dx0; dx < dx1; dx++) {
+                float f0x = lim[0] + (float)(dx - ix0) * kx, f0y = lim[1] + (float)(dy - iy0) * ky;
+                float sum[4] = { 0, 0, 0, 0 }, s[4];
+                for (int j = 0; j < ny; j++)
+                    for (int i = 0; i < nx; i++) {
+                        image_bilinear(src, src_w, src_h, lim, f0x + (i + 0.5f) / nx * kx, f0y + (j + 0.5f) / ny * ky, s);
+                        for (int k = 0; k < 4; k++) sum[k] += s[k];
+                    }
+                float n = (float)(nx * ny), a = sum[3] / n;
+                if (a <= 0.0f) continue;
+                pixels[dy * img_width + dx] = blend_over(pixels[dy * img_width + dx], sum[0] / n / a, sum[1] / n / a, sum[2] / n / a, a);
+            }
+        }
+        return;
+    }
 
     for (int dy = dy0; dy < dy1; dy++) {
         float v = (cmd->h > 0.0f) ? ((float)(dy - dy0) / cmd->h) : 0.0f;
@@ -377,6 +447,9 @@ typedef struct {
     int mask;
 } MaskLayer;
 
+static uint8_t g_raster_bg = 255;
+void raster_set_background(uint8_t v) { g_raster_bg = v; }
+
 void raster_display_list_with(const DisplayList *dl, const RasterResources *res, uint8_t *rgb, int img_width,
                               int img_height) {
     MaskLayer layers[64];
@@ -384,11 +457,11 @@ void raster_display_list_with(const DisplayList *dl, const RasterResources *res,
     size_t pixel_count = (size_t)img_width * (size_t)img_height;
     RGB *pixels = (RGB *)rgb;
 
-    /* White background. */
+    /* White background (raster_set_background). */
     for (size_t i = 0; i < pixel_count; i++) {
-        pixels[i].r = 255;
-        pixels[i].g = 255;
-        pixels[i].b = 255;
+        pixels[i].r = g_raster_bg;
+        pixels[i].g = g_raster_bg;
+        pixels[i].b = g_raster_bg;
     }
 
     /* Glyph atlas pages, resolved when a glyph first references the page. */

@@ -10,6 +10,7 @@
 #include <windows.h>
 #include "display_list.h"
 #include "gpu_wire.h"
+#include "proto.h"
 
 /* Attach to the draw channel the coordinator gave the tab (side 0). */
 bool gpu_client_attach(HANDLE section, HANDLE ev0, HANDLE ev1);
@@ -20,6 +21,9 @@ void gpu_client_reset(void);
 /* Send the resources dl needs and dl itself (a layer's display list) with
  * header hdr (its counts filled in here).  False if the channel is broken. */
 bool gpu_client_send(const DisplayList *dl, const GpuFrame *hdr);
+/* Just before a frame: its layer of what stays put as the viewport scrolls
+ * (TG_LAYER), the same way. */
+bool gpu_client_send_layer(const DisplayList *dl, const GpuFrame *hdr);
 
 /* Take what the GPU process sent: 1 a frame was drawn (*frame), 0 nothing
  * (yet), -1 the channel broke. */

@@ -205,7 +205,7 @@ static bool send_image(int handle) {
     return true;
 }
 
-bool gpu_client_send(const DisplayList *dl, const GpuFrame *hdr) {
+static bool send_list(const DisplayList *dl, const GpuFrame *hdr, uint32_t type) {
     if (!g_attached) return false;
     static bool slot_used[GPU_FONT_SLOTS];
     memset(slot_used, 0, sizeof(slot_used));
@@ -223,11 +223,14 @@ bool gpu_client_send(const DisplayList *dl, const GpuFrame *hdr) {
     uint8_t *msg = NULL;
     uint32_t n = gpu_encode_frame(dl, hdr, &msg);
     if (!n) return false;
-    bool ok = big_send(&g_ch, TG_FRAME, msg, n, NULL, 0, NULL, 0, 5000);
+    bool ok = big_send(&g_ch, type, msg, n, NULL, 0, NULL, 0, 5000);
     free(msg);
     if (ok) text_shaper_frame_sent(dl);
     return ok;
 }
+
+bool gpu_client_send(const DisplayList *dl, const GpuFrame *hdr) { return send_list(dl, hdr, TG_FRAME); }
+bool gpu_client_send_layer(const DisplayList *dl, const GpuFrame *hdr) { return send_list(dl, hdr, TG_LAYER); }
 
 int gpu_client_poll(uint32_t *frame) {
     if (!g_attached) return -1;

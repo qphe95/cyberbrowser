@@ -701,11 +701,22 @@ void page_set_load_progress(void (*fn)(void)) {
     dom_fetch_set_wait_hook(fn);        /* (a script holding the parser up) */
 }
 
+/* (the hook called between the page's tasks, not from inside a script's
+ * wait: where the embedder may give the page the user's input too) */
+static bool g_load_input;
+bool page_load_input_ok(void) { return g_load_input; }
+static void load_point(void) {
+    if (!g_load_progress) return;
+    g_load_input = true;
+    g_load_progress();
+    g_load_input = false;
+}
+
 /* The page as it arrives: first what it will fetch, then parse and run. */
 /* Between tasks while the page loads (a parser script has run): the
  * embedder may render, under its own policy. */
 void page_rendering_opportunity(void) {
-    if (g_load_progress) g_load_progress();
+    load_point();
 }
 
 static void page_observe(void *user, const char *data, size_t len) {
@@ -740,7 +751,7 @@ static void page_observe(void *user, const char *data, size_t len) {
     http_request_context_set(o->outer.mode, o->outer.initiator);
     if (o->scan) html_preload_scan_feed(o->scan, data, len);
     if (o->page) html_page_stream_feed(o->page, data, len);
-    if (o->page && g_load_progress) g_load_progress();
+    if (o->page) load_point();
     http_request_context_set(nav.mode, nav.initiator);
 }
 
@@ -1040,6 +1051,7 @@ static void dispatch_page_lifecycle_events(JSContextHandle ctx) {
     while (g_loop_images && image_cache_has_pending(g_loop_images) && gc_os_now_ns() / 1000000ull < until) {
         image_cache_wait_pending_ms(g_loop_images, 5);
         pump_due_work(ctx);
+        load_point();       /* (the page shown, and the user's input taken, while its images come) */
     }
     if (g_loop_images) image_cache_process_pending(g_loop_images);
     /* (media fetching for its first frame: the load event after it) */
@@ -1048,6 +1060,7 @@ static void dispatch_page_lifecycle_events(JSContextHandle ctx) {
         while (media_delays_load() && gc_os_now_ns() / 1000000ull < until) {
             if (g_loop_images) image_cache_wait_pending_ms(g_loop_images, 5);
             pump_due_work(ctx);
+            load_point();
         }
     }
     {
@@ -2106,6 +2119,19 @@ static void page_scroll_clamp(void) {
     }
 }
 
+/* Animations that loop for ever (a spinner, a pulse) lay the page out again
+ * at every frame, which a large page can't afford (Wikipedia's article page:
+ * 130 ms a frame for a pulsing dot).  In a browser's tab their frames come as
+ * the page can afford them: spaced six times what the last layout took (16 ms
+ * to 1 s), and none while the user's input is coming in (half a second after
+ * the last), so a scroll's frame never waits behind one. */
+bool g_page_anim_throttle;
+bool g_dom_anim_layout;                 /* (such a frame wanted: anim_api_tick) */
+static double g_last_layout_ms;
+static unsigned long long g_anim_layout_at, g_input_at;
+void page_set_anim_throttle(bool on) { g_page_anim_throttle = on; }
+void page_note_input(void) { g_input_at = gc_os_now_ns() / 1000000ull; }
+
 void page_turn(bool run_timers, bool wait, int width, int height, PageTurn *out) {
     { extern void timer_task_mark(void); timer_task_mark(); }
     bool had_timers = false;
@@ -2119,6 +2145,16 @@ void page_turn(bool run_timers, bool wait, int width, int height, PageTurn *out)
         CP_SCOPE("process-images");
         had_images = image_cache_process_pending(g_loop_images);
     }
+    if (g_dom_anim_layout && !g_dom_needs_layout && g_rendering) {
+        unsigned long long now = gc_os_now_ns() / 1000000ull;
+        double gap = g_last_layout_ms * 6.0;
+        gap = gap < 16.0 ? 16.0 : gap > 1000.0 ? 1000.0 : gap;
+        if (now - g_input_at >= 500 && (double)(now - g_anim_layout_at) >= gap) {
+            g_dom_needs_layout = 1;
+            g_anim_layout_at = now;
+        }
+    }
+    if (g_dom_needs_layout) g_dom_anim_layout = false;   /* (any layout samples them) */
     if (g_dom_needs_layout && !g_rendering) {
         /* Not rendered (a hidden tab): its images load all the same, as a
          * browser's do in a background tab (laid out once it is shown). */
@@ -2196,6 +2232,7 @@ void page_turn(bool run_timers, bool wait, int width, int height, PageTurn *out)
             printf("WARNING: failed to rebuild native document from JS DOM\n");
         }
         g_frames_built++;
+        g_last_layout_ms = (double)(gc_os_now_ns() / 1000 - wall0) / 1000.0;
         g_frames_wall_us += gc_os_now_ns() / 1000 - wall0;
         g_frames_cpu_us += platform_thread_cpu_us() - cpu0;
     }

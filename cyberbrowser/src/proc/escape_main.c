@@ -782,7 +782,7 @@ static void fuzz_requests(Chan *c, const char *name, int n, uint16_t first, uint
 static void fuzz_ui(void) {
     TuFrame f = { 1, 7, SURFACE_MAX_W + 1, SURFACE_MAX_H * 4, 0xffffffffu, 0xffffffffu };
     chan_send(&g_ui, TU_FRAME, &f, sizeof(f), 100);
-    f.unused = 1; f.width = 0xffffffffu; f.height = 1;
+    f.flags = 1; f.width = 0xffffffffu; f.height = 1;
     chan_send(&g_ui, TU_FRAME, &f, sizeof(f), 100);
     chan_send(&g_ui, TU_FRAME, &f, 3, 100);
     static char title[CHAN_MSG_MAX];

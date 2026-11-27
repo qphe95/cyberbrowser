@@ -202,43 +202,55 @@ static uint32_t frame_extent(const DisplayList *dl) {
     return bottom > (float)boxes ? (uint32_t)bottom : boxes;
 }
 
+static bool keys_scroll_viewport(void);
+
 static void clamp_scroll(void) {
     uint32_t max = g_content_height > g_height ? g_content_height - g_height : 0;
     if (g_scroll > max) g_scroll = max;
 }
 
-/* The frame's display list moved up by dy, without what lies wholly
- * outside rows [0, h). */
-static DisplayList g_shifted;
-static int g_shifted_cap, g_shifted_mask_cap;
+/* A display list moved up by dy, without what lies wholly outside rows
+ * [0, h). */
+typedef struct Shifted {
+    DisplayList dl;
+    int cap, mask_cap;
+    unsigned char *xf_keep;
+    int xf_keep_cap;
+} Shifted;
+static Shifted g_main_layer, g_fixed_layer;
 
-static void shift_frame(const DisplayList *dl, float dy, uint32_t h) {
-    if (g_shifted_cap < dl->count) {
-        g_shifted_cap = dl->count;
-        g_shifted.cmds = (DisplayListCmd *)realloc(g_shifted.cmds, (size_t)g_shifted_cap * sizeof(DisplayListCmd));
+/* What goes in which layer (split_fixed): 1 the page's, 2 the fixed one's. */
+static unsigned char *g_route;
+static int g_route_cap;
+
+static void shift_frame(Shifted *o, const DisplayList *dl, float dy, uint32_t h, unsigned char want) {
+    if (o->cap < dl->count) {
+        o->cap = dl->count;
+        o->dl.cmds = (DisplayListCmd *)realloc(o->dl.cmds, (size_t)o->cap * sizeof(DisplayListCmd));
     }
-    if (g_shifted_mask_cap < dl->mask_count) {
-        g_shifted_mask_cap = dl->mask_count;
-        g_shifted.masks = (DisplayMask *)realloc(g_shifted.masks, (size_t)g_shifted_mask_cap * sizeof(DisplayMask));
+    if (o->mask_cap < dl->mask_count) {
+        o->mask_cap = dl->mask_count;
+        o->dl.masks = (DisplayMask *)realloc(o->dl.masks, (size_t)o->mask_cap * sizeof(DisplayMask));
     }
+    DisplayList *out = &o->dl;
     int n = 0;
     /* (under a transform: the transform moved instead, its commands kept as
      * they are, and their masks; xf_keep marks those masks) */
-    static unsigned char *xf_keep;
-    static int xf_keep_cap;
     bool xf_on = false;
-    if (xf_keep_cap < dl->mask_count) {
-        xf_keep_cap = dl->mask_count;
-        xf_keep = (unsigned char *)realloc(xf_keep, (size_t)xf_keep_cap);
+    if (o->xf_keep_cap < dl->mask_count) {
+        o->xf_keep_cap = dl->mask_count;
+        o->xf_keep = (unsigned char *)realloc(o->xf_keep, (size_t)o->xf_keep_cap);
     }
+    unsigned char *xf_keep = o->xf_keep;
     if (xf_keep && dl->mask_count) memset(xf_keep, 0, (size_t)dl->mask_count);
     for (int i = 0; i < dl->count; i++) {
+        if (want && !(g_route[i] & want)) continue;
         DisplayListCmd c = dl->cmds[i];
         if (c.type == DL_XFORM) {
             const float *f = c.u.xf;
             xf_on = !(f[0] == 1.0f && f[1] == 0.0f && f[2] == 0.0f && f[3] == 1.0f && f[4] == 0.0f && f[5] == 0.0f);
             if (xf_on) c.u.xf[5] -= dy;
-            g_shifted.cmds[n++] = c;
+            out->cmds[n++] = c;
             continue;
         }
         if (xf_on) {
@@ -251,14 +263,14 @@ static void shift_frame(const DisplayList *dl, float dy, uint32_t h) {
                 for (int k = 1; hm->kind == 12 && k <= hm->nstops && c.u.mask_index + k < dl->mask_count; k++)
                     xf_keep[c.u.mask_index + k] = 1;
             }
-            g_shifted.cmds[n++] = c;
+            out->cmds[n++] = c;
             continue;
         }
         c.y -= dy;
         bool bracket = c.type == DL_MASK_BEGIN || c.type == DL_MASK_END;
         if (!bracket && (c.y + c.h < 0 || c.y > (float)h)) continue;
         if (c.type == DL_BORDER) c.u.border.y -= dy;
-        g_shifted.cmds[n++] = c;
+        out->cmds[n++] = c;
     }
     for (int i = 0; i < dl->mask_count; i++) {
         DisplayMask m = dl->masks[i];
@@ -266,15 +278,74 @@ static void shift_frame(const DisplayList *dl, float dy, uint32_t h) {
             m.y -= dy;
             m.iy -= dy;
         }
-        g_shifted.masks[i] = m;
+        out->masks[i] = m;
     }
-    g_shifted.count = n;
-    g_shifted.capacity = g_shifted_cap;
-    g_shifted.mask_count = dl->mask_count;
-    g_shifted.mask_capacity = g_shifted_mask_cap;
+    out->count = n;
+    out->capacity = o->cap;
+    out->mask_count = dl->mask_count;
+    out->mask_capacity = o->mask_cap;
 }
 
-/* The frame around the viewport (a layer, half a viewport more above and
+/* In a browser's tab (not a test run's), what stays put as the viewport
+ * scrolls (fixed boxes, sticky ones stuck: DisplayListCmd.fix) is drawn as a
+ * layer of its own, as Chrome composites them: the GPU process shows it over
+ * the page's layer at the viewport's top however far it has scrolled ahead,
+ * and the page's layer has nothing of it to show moved.  Which layer each
+ * command goes to, in g_route: a mask's brackets and a transform to each
+ * layer that draws something under them.  Whether any goes to the fixed one. */
+static bool g_fixed_layers;
+static bool split_fixed(const DisplayList *dl) {
+    if (g_route_cap < dl->count) {
+        g_route_cap = dl->count;
+        g_route = (unsigned char *)realloc(g_route, (size_t)g_route_cap);
+        if (!g_route) { g_route_cap = 0; return false; }
+    }
+    enum { DEPTH = 64 };
+    int open[DEPTH], depth = 0, lost = 0;      /* (lost: brackets deeper than that, sent to both) */
+    bool any = false;
+    for (int i = 0; i < dl->count; i++) {
+        const DisplayListCmd *c = &dl->cmds[i];
+        if (c->type == DL_MASK_BEGIN) {
+            g_route[i] = 0;
+            if (depth < DEPTH) open[depth++] = i;
+            else { lost++; g_route[i] = 3; }
+            continue;
+        }
+        if (c->type == DL_MASK_END) {
+            if (lost) { lost--; g_route[i] = 3; continue; }
+            if (!depth) { g_route[i] = 1; continue; }
+            int b = open[--depth];
+            if (!g_route[b]) g_route[b] = 1;
+            g_route[i] = g_route[b];
+            continue;
+        }
+        if (c->type == DL_XFORM) { g_route[i] = 3; continue; }
+        unsigned char r = c->fix ? 2 : 1;
+        any = any || c->fix;
+        g_route[i] = r;
+        for (int k = 0; k < depth; k++) g_route[open[k]] |= r;
+    }
+    while (depth) { int b = open[--depth]; if (!g_route[b]) g_route[b] = 1; }
+    return any;
+}
+
+/* Where the last frame's layer lay in the page: the GPU process shows no
+ * further than it while scrolling ahead of the next. */
+static bool g_scroll_up;           /* (the last scroll was up: paint() draws further above) */
+static uint32_t g_shown_origin, g_shown_layer_h;
+static bool g_shown_any;
+/* How far what the screen shows now is from the viewport here: scrolled
+ * further than the last frame reaches, the screen stops at its edge until
+ * the next comes; a click goes to what is shown where it was made. */
+static int32_t shown_offset(void) {
+    if (!g_shown_any) return 0;
+    int64_t lo = g_shown_origin, hi = (int64_t)g_shown_origin + g_shown_layer_h - g_height;
+    if (hi < lo) hi = lo;
+    int64_t s = g_scroll, shown = s < lo ? lo : s > hi ? hi : s;
+    return (int32_t)(shown - s);
+}
+
+/* The frame around the viewport (a layer, a viewport more above and
  * below) to the GPU process, which draws it into this tab's content and
  * shows the viewport's part, moving it at once when the user scrolls; the
  * next goes when it has (GT_FRAME_DONE).  The UI hears the frame's size and
@@ -285,21 +356,38 @@ static void paint(void) {
     PageFrame *f = page_frame();
     if (!f->valid) return;
     clamp_scroll();
-    uint32_t margin = g_height / 2;
-    uint32_t origin = g_scroll > margin ? g_scroll - margin : 0;
-    uint32_t layer_h = g_scroll - origin + g_height + margin;
+    /* (a viewport's worth above and below: scrolling shows what is drawn
+     * already until the next frame comes, the GPU process keeping inside it) */
+    /* (two viewports the way the user last scrolled, one the other: a page
+     * busy with its own work still has drawn where the scroll is going, as
+     * Chrome's compositor draws further ahead in the scroll's direction) */
+    uint32_t ahead = 2 * g_height, behind = g_height;
+    uint32_t above = g_scroll_up ? ahead : behind, below = g_scroll_up ? behind : ahead;
+    uint32_t origin = g_scroll > above ? g_scroll - above : 0;
+    uint32_t layer_h = g_scroll - origin + g_height + below;
     if (g_content_height > origin && layer_h > g_content_height - origin) layer_h = g_content_height - origin;
     if (layer_h < g_height) layer_h = g_height;
-    shift_frame(&f->dl, (float)origin, layer_h);
+    g_shown_origin = origin;
+    g_shown_layer_h = layer_h;
+    g_shown_any = true;
+    bool layered = g_fixed_layers && split_fixed(&f->dl);
+    shift_frame(&g_main_layer, &f->dl, (float)origin, layer_h, layered ? 1 : 0);
     text_shaper_frame_uses(&f->dl);     /* (what scrolls into the layer later is on screen too) */
     GpuFrame hdr = { ++g_frame_no, g_width, layer_h, 0, 0, origin, g_height, g_scroll, g_scroll_seq, g_content_height };
-    if (!gpu_client_send(&g_shifted, &hdr)) {
+    if (layered) {
+        /* (its layer first: the GPU process takes it with the frame of its number) */
+        shift_frame(&g_fixed_layer, &f->dl, (float)g_scroll, g_height, 2);
+        GpuFrame lh = { hdr.frame, g_width, g_height, 0, 0, g_scroll, g_height, g_scroll, g_scroll_seq, g_content_height };
+        gpu_client_send_layer(&g_fixed_layer.dl, &lh);
+        trace("fixed layer", (unsigned)g_fixed_layer.dl.count);
+    }
+    if (!gpu_client_send(&g_main_layer.dl, &hdr)) {
         fprintf(stderr, "[tab %u] the GPU process isn't answering\n", g_tab);
         g_need_paint = false;
         return;
     }
     trace("frame sent", g_frame_no);
-    TuFrame fr = { g_frame_no, 0, g_width, g_height, g_scroll, g_content_height };
+    TuFrame fr = { g_frame_no, keys_scroll_viewport() ? TU_FRAME_KEYS_SCROLL : 0u, g_width, g_height, g_scroll, g_content_height, g_scroll_seq };
     chan_send(&g_chan, TU_FRAME, &fr, sizeof(fr), 1000);
     g_in_flight = true;
     g_need_paint = false;
@@ -323,9 +411,12 @@ static void send_title(void) {
 
 /* While the page loads (page_set_load_progress): every 100 ms, what is
  * parsed so far goes to the screen, as browsers paint a page before it has
- * all arrived.  Only the GPU process's "drawn" is taken meanwhile; the UI's
- * input waits for the load (no page script runs from here mid-parse). */
+ * all arrived.  The UI's input is taken too, between the page's tasks
+ * (page_load_input_ok), once something is on the screen: as browsers do, not
+ * held for the load event (a page whose images never came never took a
+ * click; Wikipedia's took 3 s). */
 static bool g_loading;
+static bool drain(void);
 
 /* While the page loads (waiting on the network, never in a script), a frame
  * of what is there so far, as a browser's rendering opportunities give one:
@@ -337,11 +428,20 @@ static void load_progress(void) {
     static ULONGLONG last, gap = 100;
     static uint64_t painted;            /* the DOM version of the last frame */
     static bool busy, any;              /* (its layout may itself wait on the network) */
+    if (!g_loading || busy || !page_first_paint_ready()) return;
+    bool input = false;
+    if (page_load_input_ok() && any) {
+        busy = true;
+        input = drain();
+        busy = false;
+        if (g_next_url[0]) return;      /* (another page asked for: the rest of this one's load is moot) */
+    }
     ULONGLONG now = GetTickCount64();
-    if (!g_loading || busy || g_hidden || now - last < gap) return;
-    if (!page_first_paint_ready()) return;
+    if (g_hidden) return;
     uint64_t version = page_dom_version();
-    if (any && version == painted) return;
+    bool changed = !any || version != painted;
+    /* (what the input moved, at once; what the page parsed, spaced) */
+    if (!(input && g_need_paint) && !(changed && now - last >= gap)) return;
     busy = true;
     uint32_t done;
     int g;
@@ -349,7 +449,7 @@ static void load_progress(void) {
         if (done == g_frame_no) g_in_flight = false;
     if (g < 0) g_in_flight = false;
     if (!g_in_flight) {
-        page_request_layout();
+        if (changed) page_request_layout();
         PageTurn t;
         page_turn(false, false, (int)g_width, (int)g_height, &t);
         if (t.new_frame) {
@@ -357,58 +457,151 @@ static void load_progress(void) {
             clamp_scroll();
             paint();
             send_title();
+        } else if (g_need_paint) {
+            paint();
         }
-        ULONGLONG end = GetTickCount64();
-        gap = 3 * (end - now) > 100 ? 3 * (end - now) : 100;
-        last = end;
-        painted = version;
-        any = true;
+        if (changed) {
+            ULONGLONG end = GetTickCount64();
+            gap = 3 * (end - now) > 100 ? 3 * (end - now) : 100;
+            last = end;
+            painted = version;
+            any = true;
+        }
     }
     busy = false;
 }
 
 /* ---- input ------------------------------------------------------------- */
 
-/* Dispatch a click at the element, as a browser does; if nothing cancels
- * it and it is on a link, return "nav:<url>" (or "new:<url>" for
- * target=_blank). */
-static const char CLICK_JS[] =
-    "globalThis.__cyber_tab_click = function(el, x, y) {"
-    "  if (!el) return '';"
-    "  var ev;"
-    "  try { ev = new MouseEvent('click', {bubbles: true, cancelable: true, clientX: x, clientY: y, button: 0}); }"
-    "  catch (e) { ev = new Event('click', {bubbles: true, cancelable: true}); }"
-    "  var go = true;"
-    "  try { go = __cyberDispatchTrusted(el, ev); } catch (e) {}"
-    "  if (!go || ev.defaultPrevented) return '';"
-    "  var a = el.closest ? el.closest('a[href]') : null;"
-    "  if (!a) return '';"
-    "  var h = a.getAttribute('href');"
-    "  if (!h || h.charAt(0) === '#' || /^\\s*javascript:/i.test(h)) return '';"
-    "  var u; try { u = new URL(h, document.baseURI).href; } catch (e) { return ''; }"
-    "  return (a.getAttribute('target') === '_blank' ? 'new:' : 'nav:') + u;"
+/* The user's input, as a browser gives it to the page: through the input
+ * layer (dom_events.js __cyberInput) that sends the events (pointer, mouse,
+ * click, keys), moves the focus and hover, and does what they do (a link
+ * followed: __cyberTabNavigate; one to a new tab: __cyberTabOpen, kept here
+ * for the UI, which allows one for a click it gave).  "new:<url>" for that. */
+static const char INPUT_JS[] =
+    "globalThis.__cyberTabOpen = function (u) { globalThis.__cyber_tab_open_url = String(u); return true; };"
+    "globalThis.__cyber_tab_input = function (kind, x, y, button) {"
+    "  var I = globalThis.__cyberInput;"
+    "  if (!I) return '';"
+    "  globalThis.__cyber_tab_open_url = '';"
+    "  if (kind === 0) I.move(x, y);"
+    "  else if (kind === 1) { I.move(x, y); I.down(x, y, button); }"
+    "  else if (kind === 2) { I.move(x, y); I.up(x, y, button); }"
+    "  else if (kind === 3) { I.move(x, y); I.down(x, y, 0); I.up(x, y, 0); }"
+    "  var u = globalThis.__cyber_tab_open_url;"
+    "  globalThis.__cyber_tab_open_url = '';"
+    "  return u ? 'new:' + u : '';"
+    "};"
+    "globalThis.__cyber_tab_key = function (kind, k, noScroll) {"
+    "  var I = globalThis.__cyberInput;"
+    "  if (!I) return '';"
+    "  globalThis.__cyber_tab_open_url = '';"
+    "  globalThis.__cyberKeyNoScroll = !!noScroll;"
+    "  try {"
+    "    if (kind === 0) I.keyDown(k);"
+    "    else if (kind === 1) I.keyUp(k);"
+    "    else { I.keyDown(k); I.keyUp(k); }"
+    "  } finally { globalThis.__cyberKeyNoScroll = false; }"
+    "  var u = globalThis.__cyber_tab_open_url;"
+    "  globalThis.__cyber_tab_open_url = '';"
+    "  return u ? 'new:' + u : '';"
     "};";
 
-static void click(int32_t x, int32_t y) {
-    JSContextHandle ctx = page_engine_context();
-    GCValue el = page_element_at((double)x, (double)y + g_scroll);
-    GCValue fn = JS_GetPropertyStr(ctx, JS_GetGlobalObject(ctx), "__cyber_tab_click");
-    GCValue args[3] = { el, JS_NewInt32(ctx, x), JS_NewInt32(ctx, y) };
-    GCValue r = JS_Call(ctx, fn, JS_UNDEFINED, 3, args);
+/* A scroll from the UI, waiting for those right behind it (drain). */
+static bool g_scroll_pending;
+static UtScroll g_scroll_pend;
+static void flush_scroll(void) {
+    if (!g_scroll_pending) return;
+    g_scroll_pending = false;
+    UtScroll sc = g_scroll_pend;
+    if (sc.dy) g_scroll_up = sc.dy < 0;
+    /* (at a place: the page's to act on, scrolling itself as it goes) */
+    if (sc.x >= 0) {
+        g_scroll_seq = sc.seq;
+        page_wheel((double)sc.x, (double)sc.y, sc.dy);
+        /* (where the page's scroll is now, in the next frame with this seq: the
+         * GPU process takes the frame as having the steps up to it) */
+        uint32_t page_y = page_viewport_scroll();
+        if (page_y != g_scroll) {
+            g_scroll = page_y;
+            clamp_scroll();
+            if (g_scroll != page_y) page_viewport_scroll_to(g_scroll);
+        }
+        g_need_paint = true;
+        return;
+    }
+    int64_t y = (int64_t)g_scroll + sc.dy;
+    g_scroll = y < 0 ? 0 : (uint32_t)(y > 100000000 ? 100000000 : y);
+    clamp_scroll();
+    page_viewport_scroll_to(g_scroll);
+    g_scroll_seq = sc.seq;
+    g_need_paint = true;
+}
+
+/* What an input call returned: a link to open in a new tab, to the UI. */
+static void input_result(JSContextHandle ctx, GCValue r) {
     if (JS_IsException(r)) {
         JS_GetException(ctx);
         return;
     }
     const char *s = JS_ToCString(ctx, r);
-    if (s && (strncmp(s, "nav:", 4) == 0 || strncmp(s, "new:", 4) == 0) && strlen(s + 4) <= PROTO_URL_MAX) {
+    if (s && strncmp(s, "new:", 4) == 0 && strlen(s + 4) >= 1 && strlen(s + 4) <= PROTO_URL_MAX) {
         static uint8_t msg[sizeof(TuNavigate) + PROTO_URL_MAX];
-        TuNavigate nav = { s[0] == 'n' && s[1] == 'e' };
+        TuNavigate nav = { 1 };
         memcpy(msg, &nav, sizeof(nav));
         size_t n = strlen(s + 4);
         memcpy(msg + sizeof(nav), s + 4, n);
         chan_send(&g_chan, TU_NAVIGATE, msg, (uint32_t)(sizeof(nav) + n), 1000);
     }
+    { extern void timer_microtask_checkpoint(JSContextHandle ctx); timer_microtask_checkpoint(ctx); }
+}
 
+/* kind: 0 move, 1 down, 2 up, 3 a click (a press and release there). */
+static void mouse_input(int kind, int32_t x, int32_t y, uint32_t button) {
+    JSContextHandle ctx = page_engine_context();
+    GCValue fn = JS_GetPropertyStr(ctx, JS_GetGlobalObject(ctx), "__cyber_tab_input");
+    if (!JS_IsFunction(ctx, fn)) return;
+    GCValue args[4] = { JS_NewInt32(ctx, kind), JS_NewInt32(ctx, x), JS_NewInt32(ctx, y), JS_NewInt32(ctx, (int32_t)button) };
+    input_result(ctx, JS_Call(ctx, fn, JS_UNDEFINED, 4, args));
+    g_need_paint = true;
+}
+
+static void click(int32_t x, int32_t y) { mouse_input(3, x, y, 0); }
+
+/* A move waits for what comes after it: the last of a run of them is the
+ * one the page sees (the UI sends one per mouse message; a busy page would
+ * get them all at once). */
+static bool g_move_pending;
+static int32_t g_move_x, g_move_y;
+static void flush_move(void) {
+    if (!g_move_pending) return;
+    g_move_pending = false;
+    mouse_input(0, g_move_x, g_move_y, 0);
+}
+
+static void key_input(const UtKey *k) {
+    JSContextHandle ctx = page_engine_context();
+    GCValue fn = JS_GetPropertyStr(ctx, JS_GetGlobalObject(ctx), "__cyber_tab_key");
+    if (!JS_IsFunction(ctx, fn)) return;
+    char key[sizeof(k->key) + 1];
+    memcpy(key, k->key, sizeof(k->key));
+    key[sizeof(k->key)] = 0;
+    if (!key[0]) return;
+    GCValue args[3] = { JS_NewInt32(ctx, (int32_t)k->kind), JS_NewString(ctx, key), JS_NewBool(ctx, (k->flags & UT_KEY_NO_SCROLL) != 0) };
+    input_result(ctx, JS_Call(ctx, fn, JS_UNDEFINED, 3, args));
+    g_need_paint = true;
+}
+
+/* Whether the keys that scroll would scroll the viewport now (nothing
+ * focused or pressed that takes them): the UI then scrolls for them. */
+static bool keys_scroll_viewport(void) {
+    JSContextHandle ctx = page_engine_context();
+    if (!SAFE_VALID(ctx)) return false;
+    GCValue fn = JS_GetPropertyStr(ctx, JS_GetGlobalObject(ctx), "__cyberKeyScrollsViewport");
+    if (!JS_IsFunction(ctx, fn)) return false;
+    GCValue r = JS_Call(ctx, fn, JS_UNDEFINED, 0, NULL);
+    if (JS_IsException(r)) { JS_GetException(ctx); return false; }
+    return JS_ToBool(ctx, r) > 0;
 }
 
 /* The page's own script sends it elsewhere (location, a form, a link clicked
@@ -426,6 +619,7 @@ static void tab_navigate(const char *s) {
 }
 
 static void handle(const ChanMsg *m) {
+    if (m->type != UT_SCROLL) flush_scroll();
     switch (m->type) {
     case UT_RESIZE: {
         if (m->len != sizeof(UtSize)) return;
@@ -442,21 +636,20 @@ static void handle(const ChanMsg *m) {
     }
     case UT_SCROLL: {
         if (m->len != sizeof(UtScroll)) return;
+        page_note_input();
         UtScroll sc;
         memcpy(&sc, m->data, sizeof(sc));
-        /* (at a place: the page's to act on, scrolling itself as it goes) */
-        if (sc.x >= 0) {
-            g_scroll_seq = sc.seq;
-            page_wheel((double)sc.x, (double)sc.y, sc.dy);
-            g_need_paint = true;
+        trace("scroll in", (unsigned)sc.dy);
+        /* (one after another at the same place, as a smooth scroll's steps come: one scroll by their sum) */
+        if (g_scroll_pending && (sc.x < 0) == (g_scroll_pend.x < 0) && (sc.x < 0 || (abs(sc.x - g_scroll_pend.x) < 8 && abs(sc.y - g_scroll_pend.y) < 8))) {
+            int64_t sum = (int64_t)g_scroll_pend.dy + sc.dy;
+            g_scroll_pend.dy = (int32_t)(sum > 100000000 ? 100000000 : sum < -100000000 ? -100000000 : sum);
+            g_scroll_pend.seq = sc.seq;
             return;
         }
-        int64_t y = (int64_t)g_scroll + sc.dy;
-        g_scroll = y < 0 ? 0 : (uint32_t)(y > 100000000 ? 100000000 : y);
-        clamp_scroll();
-        page_viewport_scroll_to(g_scroll);
-        g_scroll_seq = sc.seq;
-        g_need_paint = true;
+        flush_scroll();
+        g_scroll_pend = sc;
+        g_scroll_pending = true;
         return;
     }
     case UT_VISIBLE: {
@@ -479,7 +672,37 @@ static void handle(const ChanMsg *m) {
         UtPoint p;
         memcpy(&p, m->data, sizeof(p));
         if (p.x < 0 || p.y < 0 || p.x >= (int32_t)g_width || p.y >= (int32_t)g_height) return;
+        flush_move();
         click(p.x, p.y);
+        return;
+    }
+    case UT_MOUSE: {
+        if (m->len != sizeof(UtMouse)) return;
+        UtMouse mm;
+        memcpy(&mm, m->data, sizeof(mm));
+        if (mm.kind > UT_MOUSE_UP || mm.button > 2) return;
+        if (mm.kind != UT_MOUSE_MOVE) page_note_input();
+        /* (a press held: its moves and release can be outside the viewport) */
+        if (mm.x < -100000 || mm.y < -100000 || mm.x > 100000 || mm.y > 100000) return;
+        if (mm.kind == UT_MOUSE_MOVE) {
+            g_move_pending = true;
+            g_move_x = mm.x;
+            g_move_y = mm.y;
+            return;
+        }
+        g_move_pending = false;
+        trace(mm.kind == UT_MOUSE_DOWN ? "mouse down in" : "mouse up in", (unsigned)mm.y);
+        mouse_input((int)mm.kind, mm.x, mm.y + shown_offset(), mm.button);
+        return;
+    }
+    case UT_KEY: {
+        if (m->len != sizeof(UtKey)) return;
+        page_note_input();
+        UtKey k;
+        memcpy(&k, m->data, sizeof(k));
+        if (k.kind > UT_KEY_CHAR) return;
+        flush_move();
+        key_input(&k);
         return;
     }
     }
@@ -563,10 +786,17 @@ static bool drain(void) {
     static ChanMsg m;
     bool any = false;
     int r;
-    while ((r = chan_recv(&g_chan, &m)) > 0) {
+    /* (a bounded pass: messages coming as fast as they are handled, a smooth
+     * scroll's steps, don't keep the page from its frames) */
+    int taken = 0;
+    while (taken < 256 && (r = chan_recv(&g_chan, &m)) > 0) {
         handle(&m);
         any = true;
+        taken++;
     }
+    if (taken == 256) r = 0;
+    flush_scroll();
+    flush_move();
     if (r < 0) { fflush(stderr); ExitProcess(2); }          /* the UI broke the channel */
     while (g_have_ctl && (r = chan_recv(&g_ctl, &m)) > 0) {
         ctl_message(&m);
@@ -1244,6 +1474,9 @@ int main(int argc, char **argv) {
      * reftests: a frame waits for its images, as cb_harness's do, so the one
      * a page says it is ready after has them) */
     page_set_frame_image_wait(getenv("CYBER_FRAME_IMAGE_WAIT") != NULL);
+    /* (a browser's tab, not a test run's: CYBER_NO_ANIM_THROTTLE=1 keeps every animation frame) */
+    page_set_anim_throttle(!page_clock_virtual() && !getenv("CYBER_REFTEST_HOOKS") && !getenv("CYBER_NO_ANIM_THROTTLE"));
+    g_fixed_layers = !page_clock_virtual() && !getenv("CYBER_REFTEST_HOOKS") && !getenv("CYBER_NO_FIXED_LAYER");
     memory_report("engine ready");
     bool reused = false;
     sampler_start();
@@ -1252,7 +1485,7 @@ load:
     page_prepare(url);
     page_set_viewport((int)g_width, (int)g_height);
     JSContextHandle ctx = page_engine_context();
-    JS_Eval(ctx, CLICK_JS, sizeof(CLICK_JS) - 1, "<tab-click>", JS_EVAL_TYPE_GLOBAL);
+    JS_Eval(ctx, INPUT_JS, sizeof(INPUT_JS) - 1, "<tab-input>", JS_EVAL_TYPE_GLOBAL);
     if (getenv("CYBER_REFTEST_HOOKS"))
         JS_DefinePropertyValueStr(ctx, JS_GetGlobalObject(ctx), "__cyberFramePending",
                                   JS_NewCFunction(ctx, js_frame_pending, "__cyberFramePending", 0), JS_PROP_CONFIGURABLE);
@@ -1326,6 +1559,7 @@ load:
         timer_set_raf_paused(g_hidden || g_in_flight);
         PageTurn t;
         page_turn(true, false, (int)g_width, (int)g_height, &t);
+        if (t.new_frame) trace("turn built", 0);
         if (t.new_frame) {
             content_at = GetTickCount64();
             cpu_ms(&content_cpu, &cpu_p);

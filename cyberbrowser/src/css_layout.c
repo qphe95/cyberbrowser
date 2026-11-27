@@ -534,6 +534,7 @@ static const LayoutBox *layout_box_template(void)
         box->s->height_set = 0;
         box->s->visibility_set = 0;
         box->s->pe_none = box->s->pe_set = 0;
+        box->s->img_px = box->s->img_px_set = 0;
         box->s->text_align = CSS_TEXT_ALIGN_LEFT;
         box->s->text_align_set = 0;
         box->s->ta_match = 0;
@@ -6994,6 +6995,9 @@ static void layout_apply_declaration_in(LayoutBox *box, const CssDeclaration *de
         layout_apply_grid_declaration(box, prop, value, parent_width, viewport_width);
     } else if (PK(5)) {
         box->s->caption_side = !strcasecmp(value, "bottom") ? 2 : !strcasecmp(value, "top") ? 1 : 0;
+    } else if (prop[0] == 'i' && !strcasecmp(prop, "image-rendering")) {
+        if (!strcasecmp(value, "inherit")) box->s->img_px_set = 0;
+        else { box->s->img_px = !strcasecmp(value, "pixelated") || !strcasecmp(value, "crisp-edges"); box->s->img_px_set = 1; }
     } else if (prop[0] == 'p' && !strcasecmp(prop, "pointer-events")) {
         if (!strcasecmp(value, "inherit")) box->s->pe_set = 0;
         else { box->s->pe_none = !strcasecmp(value, "none"); box->s->pe_set = 1; }
@@ -16836,6 +16840,7 @@ static void layout_unset_property(LayoutBox *box, const char *prop)
     else if (strcasecmp(prop, "white-space") == 0) box->s->white_space_set = 0;
     else if (strcasecmp(prop, "visibility") == 0) box->s->visibility_set = 0;
     else if (strcasecmp(prop, "pointer-events") == 0) { box->s->pe_none = 0; box->s->pe_set = 1; }
+    else if (strcasecmp(prop, "image-rendering") == 0) { box->s->img_px = 0; box->s->img_px_set = 1; }
     else if (strcasecmp(prop, "display") == 0) { /* initial: inline */ box->s->display = CSS_DISPLAY_INLINE; box->s->inline_level = 0; box->s->table_caption = 0; }
 }
 
@@ -19471,6 +19476,7 @@ static void style_finish_box_em0(bool em_defer, LayoutBox *box, const LayoutBox 
                                                                                        : CSS_TEXT_ALIGN_LEFT;
     if (!box->s->visibility_set && parent) box->s->visibility = parent->s->visibility;
     if (!box->s->pe_set && parent) box->s->pe_none = parent->s->pe_none;
+    if (!box->s->img_px_set && parent) box->s->img_px = parent->s->img_px;
     /* Typography inheritance: font-family, weight, style, line-height and
      * list-style-type are inherited CSS properties.  text-decoration is
      * technically not inherited, but it visually propagates to inline
@@ -23013,7 +23019,7 @@ static char *layout_text_transform_case(const char *s, int t, bool *in_word)
         }
         if (t_tt_lang == 3 && t == 1 && cp >= 0x386 && cp <= 0x3CE) {
             /* (Greek all in capitals: no tonos, a diphthong's second vowel with a
-             * dialytika where the first had the tonos; ® alone keeps its tonos) */
+             * dialytika where the first had the tonos; ï¿½ alone keeps its tonos) */
             static const struct { uint16_t from, to; } g[] = {
                 { 0x386, 0x391 }, { 0x388, 0x395 }, { 0x389, 0x397 }, { 0x38A, 0x399 }, { 0x38C, 0x39F }, { 0x38E, 0x3A5 },
                 { 0x38F, 0x3A9 }, { 0x390, 0x3AA }, { 0x3AC, 0x391 }, { 0x3AD, 0x395 }, { 0x3AE, 0x397 }, { 0x3AF, 0x399 },
@@ -24611,7 +24617,7 @@ static void layout_apply_stylesheet(LayoutContext *ctx, CssStylesheet *sheet)
     STAGE("blockify");
     {
         /* (the body's overflow is the viewport's when the root's is visible, CSS
-         * Overflow 3 §3.3: the root takes it, the body is left visible) */
+         * Overflow 3 ï¿½3.3: the root takes it, the body is left visible) */
         int r = ctx->tree.root_idx;
         HtmlNode *rn = r >= 0 ? css_layout_box_node(ctx, r) : NULL;
         if (rn && rn->type == HTML_NODE_ELEMENT && rn->tag_name && !strcasecmp(rn->tag_name, "html")) {
@@ -41650,7 +41656,7 @@ static int grid_look_ahead(const GridDefs *D, bool rows, const char *nm, size_t 
 static int grid_look_back0(const GridDefs *D, bool rows, const char *nm, size_t len, int from, int n, int last)
 {
     /* (from may be past the explicit grid; searching back, only the implicit
-     * lines before it carry every name, §8.3.1) */
+     * lines before it carry every name, ï¿½8.3.1) */
     int s = from;
     if (!grid_name_any(D, rows, nm, len, last)) {
         if (s > -1) s = -1;

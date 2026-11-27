@@ -26,6 +26,7 @@
  *
  * CYBER_UI_SCRIPT=<file>: run commands from a file, one per line, for tests:
  *   open URL | go URL | waitload [MS [QUIET]] (logs the load's timing) | wait MS | click X Y | scroll DY |
+ *   smoothwheel X Y DY (a wheel notch's scroll, spread out as the mouse wheel's is) |
  *   select I | close | resize W H | shot FILE.bmp | log TEXT | quit |
  *   detach (the active tab into a new window) | attach W (into window W) |
  *   dragout | dragto W (the same, dragged with the mouse handlers) |
@@ -36,6 +37,8 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <mmsystem.h>
+#include <math.h>
+#include "scroll_curve.h"
 
 #include "chan.h"
 #include "bigmsg.h"
@@ -78,6 +81,19 @@ typedef struct Tab {
     bool vis_told, visible;     /* what its process was last told (UT_VISIBLE) */
     UiGesture gesture;          /* its process's last click, for opening a tab */
     int reuses;   /* (pages its process has loaded since it started) */
+    /* Smooth scrolling (scroll_curve.h): the curve it is on, in the running sum
+     * of its smooth scrolls (sc_sent: how much of that the tab has been sent);
+     * a box's (sc_box: over a scroller of the page's, the tab's alone to move)
+     * or the viewport's, which the GPU process follows; where the wheel was.
+     * sc_ring: the sum after each step, by its scroll_seq, for where a frame
+     * was along it. */
+    ScrollCurve sc;
+    bool sc_on, sc_box;
+    int sc_x, sc_y;
+    int64_t sc_sent;
+    double sc_step_at;
+    struct { uint32_t seq; int64_t cum; } sc_ring[64];
+    uint32_t sc_rn;
 } Tab;
 
 typedef struct Win {
@@ -88,6 +104,8 @@ typedef struct Win {
     int n, active;              /* active: index into order, -1 none */
     UgWindow told;              /* what the GPU process was last told */
     uint64_t chrome;            /* what its strip, title and address bar last showed (chrome_key) */
+    bool pressed;               /* a button went down on the content: its moves and release are the page's */
+    int last_mx, last_my;       /* (the last move sent) */
 } Win;
 
 static Chan g_coord;            /* side 1: the UI */
@@ -944,7 +962,10 @@ static bool save_shot(const Win *w, const char *path) {
 
 static void send_active(Win *w, uint16_t type, const void *p, uint32_t n) {
     Tab *t = active_tab(w);
-    if (t && t->started && chan_send(&t->chan, type, p, n, 100) && type == UT_CLICK)
+    bool gesture = type == UT_CLICK;
+    if (type == UT_MOUSE) gesture = ((const UtMouse *)p)->kind != UT_MOUSE_MOVE;
+    if (type == UT_KEY) gesture = ((const UtKey *)p)->kind == UT_KEY_DOWN && !strcmp(((const UtKey *)p)->key, "Enter");
+    if (t && t->started && chan_send(&t->chan, type, p, n, 100) && gesture)
         ui_gesture(&t->gesture, GetTickCount());    /* lets it open one tab */
 }
 
@@ -968,6 +989,209 @@ static void scroll_at(Win *w, int dy, int x, int y) {
 }
 
 static void scroll(Win *w, int dy) { scroll_at(w, dy, -1, -1); }
+
+/* Whether (x, y) of the content is over one of the page's scrollers (a
+ * wheel there is the tab's alone to act on). */
+static bool over_scroll_box(const Tab *t, int x, int y) {
+    if (x < 0) return false;
+    int64_t py = (int64_t)y + t->frame.scroll_y;
+    for (uint32_t i = 0; i < t->scroll_boxes.n; i++) {
+        const int32_t *b = t->scroll_boxes.box[i];
+        if (x >= b[0] && x < b[2] && py >= b[1] && py < b[3]) return true;
+    }
+    return false;
+}
+
+/* A step of t's smooth scroll to the tab, and (the viewport's) to the GPU
+ * process, which moves nothing for it: it follows the curve, and learns
+ * from the step how far along it the tab's frames will be. */
+static void smooth_send(Tab *t, int64_t step) {
+    if (!step) return;
+    int32_t dy = (int32_t)(step > 100000000 ? 100000000 : step < -100000000 ? -100000000 : step);
+    t->sc_sent += dy;
+    UtScroll s = { dy, ++t->scroll_seq, t->sc_x, t->sc_y };
+    chan_send(&t->chan, UT_SCROLL, &s, sizeof(s), 100);
+    t->sc_ring[t->sc_rn % 64].seq = s.seq;
+    t->sc_ring[t->sc_rn % 64].cum = t->sc_sent;
+    t->sc_rn++;
+    if (t->sc_box) return;
+    UgScroll g = { t->id, s.seq, dy, 1, t->sc_sent };
+    if (g_have_gpu) big_send(&g_gpu, UG_SCROLL, &g, sizeof(g), NULL, 0, NULL, 0, 100);
+}
+
+static void smooth_curve_to_gpu(Tab *t) {
+    if (t->sc_box || !g_have_gpu) return;
+    UgScrollCurve q = { t->id, 0, t->sc.t0, t->sc.dur, t->sc.from, t->sc.to, t->sc.x1, t->sc.y1, t->sc.x2, t->sc.y2 };
+    big_send(&g_gpu, UG_SCROLL_CURVE, &q, sizeof(q), NULL, 0, NULL, 0, 100);
+}
+
+/* Where t's last frame was along its smooth scrolls (the sum after the last
+ * step it had). */
+static int64_t smooth_seen(const Tab *t) {
+    uint32_t n = t->sc_rn < 64 ? t->sc_rn : 64;
+    for (uint32_t k = 0; k < n; k++) {
+        uint32_t i = (t->sc_rn - 1 - k) % 64;
+        if ((int32_t)(t->sc_ring[i].seq - t->frame.scroll_seq) <= 0) return t->sc_ring[i].cum;
+    }
+    return n ? t->sc_ring[(t->sc_rn - n) % 64].cum : t->sc_sent;   /* (none it had: about the oldest kept) */
+}
+
+/* Its smooth scroll ended where it was going (the tab sent the rest). */
+static void smooth_finish(Tab *t) {
+    if (!t->sc_on) return;
+    smooth_send(t, (int64_t)llround(t->sc.to) - t->sc_sent);
+    t->sc = sc_make(ui_now_ms(), (double)t->sc_sent, (double)t->sc_sent, 0.0);
+    t->sc.dur = 0.0;
+    smooth_curve_to_gpu(t);
+    t->sc_on = false;
+}
+
+/* A scroll the user asked for (a wheel notch, a key), animated as Chrome
+ * animates one (scroll_curve.h): from where the page is now to where it was
+ * going plus dy, at the speed it has.  Over a scroller of the page's the
+ * tab moves it, step by step; else the viewport, which the GPU process shows
+ * along the curve at every vsync. */
+static bool g_smooth_fine;      /* (1 ms timer resolution while one runs) */
+static void smooth_scroll(Win *w, int dy, int x, int y) {
+    Tab *t = active_tab(w);
+    if (!t || !t->started || !dy) return;
+    bool box = over_scroll_box(t, x, y);
+    if (t->sc_on && (box != t->sc_box || (box && (abs(x - t->sc_x) > 8 || abs(y - t->sc_y) > 8))))
+        smooth_finish(t);       /* (another thing to scroll: the last one where it was going) */
+    double now = ui_now_ms();
+    double pos = t->sc_on ? sc_at(&t->sc, now) : (double)t->sc_sent;
+    double v = t->sc_on ? sc_velocity(&t->sc, now) : 0.0;
+    double target = t->sc_on ? t->sc.to : (double)t->sc_sent;
+    /* (the other way: from where it is, at rest) */
+    if (t->sc_on && fabs(target - pos) >= 0.5 && (dy > 0) != (target > pos)) { target = (double)llround(pos); v = 0.0; }
+    if ((dy > 0) != (v > 0.0)) v = 0.0;
+    target += dy;
+    /* (no further than the page goes, Home and End: where its last frame
+     * was, moved as far as the curve has gone since) */
+    if (!box && t->has_frame) {
+        double max = t->frame.content_height > t->frame.height ? (double)(t->frame.content_height - t->frame.height) : 0.0;
+        double at = (double)t->frame.scroll_y + (pos - (double)smooth_seen(t));
+        double end = at + (target - pos);
+        if (end > max) target -= end - max;
+        if (end < 0.0) target -= end;
+        target = (double)llround(target);
+        if (fabs(target - pos) < 0.5 && !t->sc_on) return;
+    } else if (!t->has_frame) {
+        if (target - pos > 1e6) target = pos + 1e6;
+        if (target - pos < -1e6) target = pos - 1e6;
+        target = (double)llround(target);
+    }
+    t->sc = sc_make(now, pos, target, v);
+    t->sc_on = true;
+    t->sc_box = box;
+    t->sc_x = x;
+    t->sc_y = y;
+    t->sc_step_at = 0.0;
+    smooth_curve_to_gpu(t);
+    if (!g_smooth_fine) { timeBeginPeriod(1); g_smooth_fine = true; }
+}
+
+/* The tab's steps of the smooth scrolls running (every 8 ms or so: its
+ * frames come as they can, the screen follows the curve itself); true while
+ * any runs. */
+static bool smooth_step(void) {
+    bool any = false;
+    double now = ui_now_ms();
+    for (int i = 0; i < MAX_TABS; i++) {
+        Tab *t = &g_tabs[i];
+        if (!t->used || !t->sc_on) continue;
+        if (!t->started) { t->sc_on = false; continue; }
+        any = true;
+        bool done = !sc_running(&t->sc, now);
+        if (!done && now - t->sc_step_at < 8.0) continue;
+        t->sc_step_at = now;
+        smooth_send(t, (int64_t)llround(sc_at(&t->sc, now)) - t->sc_sent);
+        if (done) t->sc_on = false;
+    }
+    if (!any && g_smooth_fine) { timeEndPeriod(1); g_smooth_fine = false; }
+    return any;
+}
+
+/* The mouse over the content, to the page (its own events, hover, focus,
+ * what a click does). */
+static void mouse_to_page(Win *w, uint32_t kind, int x, int y, uint32_t button) {
+    if (kind == UT_MOUSE_MOVE && x == w->last_mx && y == w->last_my) return;
+    { static int tr = -1; if (tr < 0) tr = getenv("CYBER_TRACE_STEPS") ? 1 : 0;
+      if (tr && kind != UT_MOUSE_MOVE) ui_log("[input] %.1f mouse %s %d,%d button %u", ui_now_ms(), kind == UT_MOUSE_DOWN ? "down" : "up", x, y - CONTENT_Y, button); }
+    w->last_mx = x;
+    w->last_my = y;
+    UtMouse m = { kind, x, y - CONTENT_Y, button };
+    send_active(w, UT_MOUSE, &m, sizeof(m));
+}
+
+/* A key to the page: its name (KeyboardEvent.key) or a character typed. */
+static void key_to_page(Win *w, uint32_t kind, const char *key, uint32_t flags) {
+    UtKey k;
+    memset(&k, 0, sizeof(k));
+    k.kind = kind;
+    k.flags = flags;
+    snprintf(k.key, sizeof(k.key), "%s", key);
+    send_active(w, UT_KEY, &k, sizeof(k));
+}
+
+static const char *key_name(WPARAM vk) {
+    switch (vk) {
+    case VK_LEFT: return "ArrowLeft";
+    case VK_RIGHT: return "ArrowRight";
+    case VK_UP: return "ArrowUp";
+    case VK_DOWN: return "ArrowDown";
+    case VK_PRIOR: return "PageUp";
+    case VK_NEXT: return "PageDown";
+    case VK_HOME: return "Home";
+    case VK_END: return "End";
+    case VK_RETURN: return "Enter";
+    case VK_BACK: return "Backspace";
+    case VK_TAB: return "Tab";
+    case VK_ESCAPE: return "Escape";
+    case VK_DELETE: return "Delete";
+    case VK_SHIFT: return "Shift";
+    case VK_CONTROL: return "Control";
+    default: return NULL;
+    }
+}
+
+/* What a scrolling key scrolls the viewport by (0: not one). */
+static int key_scroll(Win *w, WPARAM vk) {
+    switch (vk) {
+    case VK_NEXT: return content_h(w) * 9 / 10;
+    case VK_PRIOR: return -content_h(w) * 9 / 10;
+    case VK_DOWN: return 40;
+    case VK_UP: return -40;
+    case VK_HOME: return -100000000;
+    case VK_END: return 100000000;
+    default: return 0;
+    }
+}
+
+/* A key down while the window (not its address bar) has the focus: to the
+ * page; a scrolling one scrolls here too, smoothly, when nothing on the page
+ * takes keys (the tab's last frame says). */
+static void key_down(Win *w, WPARAM vk) {
+    Tab *t = active_tab(w);
+    const char *name = key_name(vk);
+    int dy = key_scroll(w, vk);
+    bool ui_scrolls = dy && t && t->has_frame && (t->frame.flags & TU_FRAME_KEYS_SCROLL) && GetKeyState(VK_CONTROL) >= 0;
+    if (name) key_to_page(w, UT_KEY_DOWN, name, ui_scrolls ? UT_KEY_NO_SCROLL : 0);
+    if (ui_scrolls) smooth_scroll(w, dy, -1, -1);
+}
+
+/* A character typed (WM_CHAR); the space bar is a page down too when
+ * nothing takes it. */
+static void char_typed(Win *w, WPARAM ch) {
+    if (ch < 0x20 || ch == 0x7f) return;
+    Tab *t = active_tab(w);
+    bool ui_scrolls = ch == ' ' && t && t->has_frame && (t->frame.flags & TU_FRAME_KEYS_SCROLL);
+    wchar_t wc[2] = { (wchar_t)ch, 0 };
+    char u8[8];
+    if (!WideCharToMultiByte(CP_UTF8, 0, wc, -1, u8, sizeof(u8), NULL, NULL)) return;
+    key_to_page(w, UT_KEY_CHAR, u8, ui_scrolls ? UT_KEY_NO_SCROLL : 0);
+    if (ui_scrolls) smooth_scroll(w, (GetKeyState(VK_SHIFT) < 0 ? -1 : 1) * content_h(w) * 9 / 10, -1, -1);
+}
 
 static void select_tab(Win *w, int i) {
     if (i < 0 || i >= w->n) return;
@@ -1020,12 +1244,15 @@ static void mouse_down(int wi, int x, int y) {
     }
     if (y >= CONTENT_Y) {
         SetFocus(w->wnd);
-        UtPoint pt = { x, y - CONTENT_Y };
-        send_active(w, UT_CLICK, &pt, sizeof(pt));
+        w->pressed = true;
+        SetCapture(w->wnd);
+        mouse_to_page(w, UT_MOUSE_DOWN, x, y, 0);
     }
 }
 
 static void mouse_move(int wi, int x, int y) {
+    Win *mw = &g_wins[wi];
+    if (!g_drag.down && (mw->pressed || y >= CONTENT_Y)) mouse_to_page(mw, UT_MOUSE_MOVE, x, y, 0);
     if (!g_drag.down) return;
     (void)wi;
     if (!g_drag.dragging && abs(x - g_drag.at.x) + abs(y - g_drag.at.y) >= DRAG_START) {
@@ -1037,6 +1264,13 @@ static void mouse_move(int wi, int x, int y) {
 /* The drag ends where the mouse is released: along a strip, onto another
  * window's strip, or anywhere else, into a window of its own. */
 static void mouse_up(int wi, int x, int y) {
+    Win *mw = &g_wins[wi];
+    if (mw->pressed) {
+        mw->pressed = false;
+        ReleaseCapture();
+        mouse_to_page(mw, UT_MOUSE_UP, x, y, 0);
+        return;
+    }
     if (!g_drag.down) return;
     bool dragging = g_drag.dragging;
     int ti = g_drag.tab;
@@ -1149,25 +1383,37 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_CAPTURECHANGED:
         g_drag.down = g_drag.dragging = false;
+        if (w->pressed && (HWND)lp != w->wnd) {
+            /* (the press taken from us: let go where the mouse was last) */
+            w->pressed = false;
+            mouse_to_page(w, UT_MOUSE_UP, w->last_mx, w->last_my, 0);
+        }
+        return 0;
+    case WM_RBUTTONDOWN: case WM_MBUTTONDOWN:
+        if (GET_Y_LPARAM(lp) >= CONTENT_Y) mouse_to_page(w, UT_MOUSE_DOWN, GET_X_LPARAM(lp), GET_Y_LPARAM(lp), msg == WM_RBUTTONDOWN ? 2 : 1);
+        return 0;
+    case WM_RBUTTONUP: case WM_MBUTTONUP:
+        if (GET_Y_LPARAM(lp) >= CONTENT_Y) mouse_to_page(w, UT_MOUSE_UP, GET_X_LPARAM(lp), GET_Y_LPARAM(lp), msg == WM_RBUTTONUP ? 2 : 1);
         return 0;
     case WM_MOUSEWHEEL:
     {
         POINT at = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
         ScreenToClient(w->wnd, &at);
-        scroll_at(w, -GET_WHEEL_DELTA_WPARAM(wp) * 100 / WHEEL_DELTA, at.y >= CONTENT_Y ? at.x : -1, at.y - CONTENT_Y);
+        smooth_scroll(w, -GET_WHEEL_DELTA_WPARAM(wp) * 100 / WHEEL_DELTA, at.y >= CONTENT_Y ? at.x : -1, at.y - CONTENT_Y);
         return 0;
     }
     case WM_KEYDOWN:
         if (shortcut(wi, wp)) return 0;
-        switch (wp) {
-        case VK_NEXT: case VK_SPACE: scroll(w, content_h(w) * 9 / 10); return 0;
-        case VK_PRIOR: scroll(w, -content_h(w) * 9 / 10); return 0;
-        case VK_DOWN: scroll(w, 40); return 0;
-        case VK_UP: scroll(w, -40); return 0;
-        case VK_HOME: scroll(w, -100000000); return 0;
-        case VK_END: scroll(w, 100000000); return 0;
-        }
-        break;
+        key_down(w, wp);
+        return 0;
+    case WM_KEYUP: {
+        const char *name = key_name(wp);
+        if (name) key_to_page(w, UT_KEY_UP, name, 0);
+        return 0;
+    }
+    case WM_CHAR:
+        char_typed(w, wp);
+        return 0;
     case WM_CLOSE:
         close_window(wi);
         return 0;
@@ -1281,6 +1527,7 @@ static bool script_command(void) {
     }
     if (sscanf(g_cmd, "click %d %d", &a, &b) == 2) { UtPoint p = { a, b }; send_active(w, UT_CLICK, &p, sizeof(p)); return true; }
     if (sscanf(g_cmd, "scroll %d", &a) == 1) { scroll(w, a); return true; }
+    { int c_ = 0; if (sscanf(g_cmd, "smoothwheel %d %d %d", &a, &b, &c_) == 3) { smooth_scroll(w, c_, a, b); return true; } }
     { int c; if (sscanf(g_cmd, "wheel %d %d %d", &a, &b, &c) == 3) { scroll_at(w, c, a, b); return true; } }
     if (sscanf(g_cmd, "select %d", &a) == 1) { select_tab(w, a); return true; }
     if (!strncmp(g_cmd, "detach", 6)) {
@@ -1483,6 +1730,7 @@ int main(int argc, char **argv) {
         }
         /* (a script polls every millisecond, but a waitfile wakes on its folder) */
         DWORD timeout = g_script ? 1 : INFINITE;
+        if (smooth_step()) timeout = 4;
         bool note = g_script && g_in_waitfile && g_wf_note != INVALID_HANDLE_VALUE;
         if (note) { waits[n++] = g_wf_note; timeout = 20; }
         if (!ready) MsgWaitForMultipleObjectsEx((DWORD)n, waits, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);

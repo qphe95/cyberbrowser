@@ -82,6 +82,8 @@ typedef struct {
     uint8_t rot;         /* (drawn turned: 1 clockwise, its top to the right; 2 counter-clockwise) */
 } DisplayGlyph;
 
+/* (a DL_IMAGE command's r: 1 when scaled by whole texels, image-rendering:
+ * pixelated or crisp-edges; 0 smoothly, as browsers draw images by default) */
 typedef struct {
     int image_handle;
     float u0, v0, u1, v1;
@@ -98,6 +100,10 @@ typedef struct {
         int mask_index;
         float xf[6];
     } u;
+    /* (painted by a box that stays put on the screen as the viewport scrolls:
+     * a fixed one, a sticky one stuck to the viewport, their subtrees; a
+     * browser's tab draws those as a layer of their own, tab_main.c) */
+    unsigned char fix;
 } DisplayListCmd;
 
 typedef struct {

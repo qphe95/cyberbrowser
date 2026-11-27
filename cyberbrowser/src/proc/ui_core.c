@@ -17,11 +17,12 @@ uint16_t ui_tab_message(uint16_t type, const uint8_t *data, uint32_t len, UiTabM
         uint32_t w = rd32(data + 8), h = rd32(data + 12);
         if (w == 0 || h == 0 || w > SURFACE_MAX_W || h > SURFACE_MAX_H) return 0;
         out->frame.frame = rd32(data);
-        out->frame.unused = rd32(data + 4);
+        out->frame.flags = rd32(data + 4);
         out->frame.width = w;
         out->frame.height = h;
         out->frame.scroll_y = rd32(data + 16);
         out->frame.content_height = rd32(data + 20);
+        out->frame.scroll_seq = rd32(data + 24);
         return TU_FRAME;
     }
     case TU_TITLE: {

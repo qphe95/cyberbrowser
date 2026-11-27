@@ -51,7 +51,7 @@ static const uint32_t g_mask_spv[] =
     X(vkCmdPipelineBarrier) X(vkCmdCopyBufferToImage) X(vkCmdCopyImage) X(vkCmdCopyImageToBuffer) X(vkCmdClearAttachments) \
     X(vkCmdClearColorImage) X(vkCmdBeginRenderPass) X(vkCmdEndRenderPass) X(vkCmdBindPipeline) \
     X(vkCmdBindDescriptorSets) X(vkCmdPushConstants) X(vkCmdDraw) X(vkCmdSetViewport) X(vkCmdSetScissor) \
-    X(vkDeviceWaitIdle)
+    X(vkDeviceWaitIdle) X(vkCmdBlitImage)
 
 #define DECLARE(f) static PFN_##f f;
 VK_FUNCS(DECLARE)
@@ -71,6 +71,7 @@ static VkCommandBuffer g_cb;
 static VkFence g_fence;
 static VkSemaphore g_acquired;
 static VkSampler g_sampler;
+static VkSampler g_sampler_mip;     /* (an image's mipmaps: trilinear) */
 static VkDescriptorSetLayout g_l0, g_l1, g_l2, g_l3;   /* (g_l3: a layered mask's eight layers) */
 static VkPipelineLayout g_draw_layout, g_mask_layout;
 static VkRenderPass g_rp_clear, g_rp_load;
@@ -154,7 +155,11 @@ static void img_free(Img *i) {
     memset(i, 0, sizeof(*i));
 }
 
+static bool img_new_levels(Img *i, VkFormat fmt, uint32_t w, uint32_t h, VkImageUsageFlags usage, uint32_t levels);
 static bool img_new(Img *i, VkFormat fmt, uint32_t w, uint32_t h, VkImageUsageFlags usage) {
+    return img_new_levels(i, fmt, w, h, usage, 1);
+}
+static bool img_new_levels(Img *i, VkFormat fmt, uint32_t w, uint32_t h, VkImageUsageFlags usage, uint32_t levels) {
     memset(i, 0, sizeof(*i));
     VkImageCreateInfo ci = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
     ci.imageType = VK_IMAGE_TYPE_2D;
@@ -162,7 +167,7 @@ static bool img_new(Img *i, VkFormat fmt, uint32_t w, uint32_t h, VkImageUsageFl
     ci.extent.width = w;
     ci.extent.height = h;
     ci.extent.depth = 1;
-    ci.mipLevels = 1;
+    ci.mipLevels = levels;
     ci.arrayLayers = 1;
     ci.samples = VK_SAMPLE_COUNT_1_BIT;
     ci.tiling = VK_IMAGE_TILING_OPTIMAL;
@@ -185,7 +190,7 @@ static bool img_new(Img *i, VkFormat fmt, uint32_t w, uint32_t h, VkImageUsageFl
     vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
     vi.format = fmt;
     vi.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    vi.subresourceRange.levelCount = 1;
+    vi.subresourceRange.levelCount = levels;
     vi.subresourceRange.layerCount = 1;
     if (!ok(vkCreateImageView(g_dev, &vi, NULL, &i->view), "vkCreateImageView")) {
         img_free(i);
@@ -205,7 +210,7 @@ static void barrier(VkCommandBuffer cb, VkImage img, VkImageLayout *layout, VkIm
     b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     b.image = img;
     b.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    b.subresourceRange.levelCount = 1;
+    b.subresourceRange.levelCount = VK_REMAINING_MIP_LEVELS;
     b.subresourceRange.layerCount = 1;
     b.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
     b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
@@ -241,10 +246,34 @@ static bool submit(VkSemaphore wait) {
 
 /* ---- textures --------------------------------------------------------------------------- */
 
+/* An image's texture is its pixels as they came (straight alpha), which
+ * drawing it at its own size, or pixelated, reads texel for pixel; and the
+ * same premultiplied with its mipmaps (mips), which drawing it shrunk
+ * samples trilinearly, as Skia draws a scaled-down image: an average over
+ * the texels a pixel covers for the price of eight. */
 struct GpuTexture {
     Img img;
     bool rgba;
+    Img mips;
+    uint32_t levels;                /* (mips': 0 none) */
 };
+
+/* (one level's barrier: a mip chain is made a level at a time) */
+static void level_barrier(VkImage img, uint32_t level, uint32_t count, VkImageLayout from, VkImageLayout to) {
+    VkImageMemoryBarrier b = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+    b.oldLayout = from;
+    b.newLayout = to;
+    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = img;
+    b.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    b.subresourceRange.baseMipLevel = level;
+    b.subresourceRange.levelCount = count;
+    b.subresourceRange.layerCount = 1;
+    b.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    vkCmdPipelineBarrier(g_cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0,
+                         NULL, 1, &b);
+}
 
 static Buf g_staging;
 
@@ -257,6 +286,12 @@ static GpuTexture *vk_texture_new(bool rgba, uint32_t w, uint32_t h) {
         free(t);
         return NULL;
     }
+    uint32_t levels = 1;
+    for (uint32_t m = w > h ? w : h; m > 1; m >>= 1) levels++;
+    if (rgba && levels > 1 &&
+        img_new_levels(&t->mips, VK_FORMAT_R8G8B8A8_UNORM, w, h,
+                       VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, levels))
+        t->levels = levels;
     return t;
 }
 
@@ -277,6 +312,40 @@ static void vk_texture_update(GpuTexture *t, uint32_t y0, uint32_t rows, const u
     c.imageExtent.depth = 1;
     vkCmdCopyBufferToImage(g_cb, g_staging.buf, t->img.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
     barrier(g_cb, t->img.img, &t->img.layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    if (!submit(VK_NULL_HANDLE) || !t->levels) return;
+    /* The mipmaps: the rows premultiplied into level 0, each level after
+     * halved from the one before (a whole image comes at once; a part, the
+     * levels from all of level 0 as it is). */
+    if (!begin()) return;
+    uint8_t *px = (uint8_t *)g_staging.map;
+    for (VkDeviceSize i = 0; i < bytes; i += 4) {
+        unsigned a = px[i + 3];
+        if (a == 255) continue;
+        px[i] = (uint8_t)((px[i] * a + 127) / 255);
+        px[i + 1] = (uint8_t)((px[i + 1] * a + 127) / 255);
+        px[i + 2] = (uint8_t)((px[i + 2] * a + 127) / 255);
+    }
+    barrier(g_cb, t->mips.img, &t->mips.layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    vkCmdCopyBufferToImage(g_cb, g_staging.buf, t->mips.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+    int32_t mw = (int32_t)t->img.w, mh = (int32_t)t->img.h;
+    for (uint32_t l = 1; l < t->levels; l++) {
+        level_barrier(t->mips.img, l - 1, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        VkImageBlit b;
+        memset(&b, 0, sizeof(b));
+        b.srcSubresource.aspectMask = b.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        b.srcSubresource.mipLevel = l - 1;
+        b.dstSubresource.mipLevel = l;
+        b.srcSubresource.layerCount = b.dstSubresource.layerCount = 1;
+        b.srcOffsets[1].x = mw; b.srcOffsets[1].y = mh; b.srcOffsets[1].z = 1;
+        mw = mw > 1 ? mw / 2 : 1;
+        mh = mh > 1 ? mh / 2 : 1;
+        b.dstOffsets[1].x = mw; b.dstOffsets[1].y = mh; b.dstOffsets[1].z = 1;
+        vkCmdBlitImage(g_cb, t->mips.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t->mips.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                       1, &b, VK_FILTER_LINEAR);
+    }
+    level_barrier(t->mips.img, 0, t->levels - 1, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    level_barrier(t->mips.img, t->levels - 1, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    t->mips.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     submit(VK_NULL_HANDLE);
 }
 
@@ -284,6 +353,7 @@ static void vk_texture_free(GpuTexture *t) {
     if (!t) return;
     vkDeviceWaitIdle(g_dev);
     img_free(&t->img);
+    if (t->levels) img_free(&t->mips);
     free(t);
 }
 
@@ -415,12 +485,15 @@ static VkDescriptorSet tex_set(GpuTexture *t) {
     ai.pSetLayouts = &g_l1;
     VkDescriptorSet s = VK_NULL_HANDLE;
     if (vkAllocateDescriptorSets(g_dev, &ai, &s) != VK_SUCCESS) return VK_NULL_HANDLE;
-    VkDescriptorImageInfo ii = { g_sampler, t ? t->img.view : g_dummy_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+    VkDescriptorImageInfo ii[2] = {
+        { g_sampler, t ? t->img.view : g_dummy_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+        { g_sampler_mip, t && t->levels ? t->mips.view : t ? t->img.view : g_dummy_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+    };
     VkWriteDescriptorSet w = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
     w.dstSet = s;
-    w.descriptorCount = 1;
+    w.descriptorCount = 2;      /* (bindings 0 and 1: a write runs on into the next) */
     w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    w.pImageInfo = &ii;
+    w.pImageInfo = ii;
     vkUpdateDescriptorSets(g_dev, 1, &w, 0, NULL);
     return s;
 }
@@ -451,6 +524,7 @@ static VkDescriptorSet layer_set(const DisplayList *dl, int mi, GpuTexture *cons
     return s;
 }
 
+static float g_clear_alpha = 1.0f;     /* (0: a layer's, render_layer) */
 static bool vk_render(GpuTarget **tp, uint32_t w, uint32_t h, const DisplayList *dl, GpuTexture *const *atlases,
                       GpuTexture *const *images, const RasterResources *res) {
     (void)res;
@@ -486,6 +560,12 @@ static bool vk_render(GpuTarget **tp, uint32_t w, uint32_t h, const DisplayList 
     Item *it = (Item *)g_items.map;
     int level = 0;
     int32_t W = (int32_t)w, H = (int32_t)h;
+    /* By mask level: its begin's mask, its save's step (lvl_op), the items
+     * before it (lvl_items); lvl_skip: its box is off the target, so nothing
+     * is saved or blended (what it draws stays as drawn, as it would). */
+    static int lvl_mask[GPU_MAX_DEPTH + 1];
+    static uint32_t lvl_op[GPU_MAX_DEPTH + 1], lvl_items[GPU_MAX_DEPTH + 1];
+    static bool lvl_skip[GPU_MAX_DEPTH + 1];
     /* (the transform in force: its matrix and inverse; xf_on when not the identity) */
     float xfm[6] = { 1, 0, 0, 1, 0, 0 }, xfi[6] = { 1, 0, 0, 1, 0, 0 };
     bool xf_on = false, xf_flat = false;   /* (flat: a transform with no inverse, nothing drawn under it) */
@@ -518,29 +598,33 @@ static bool vk_render(GpuTarget **tp, uint32_t w, uint32_t h, const DisplayList 
             if (xf_on) xf_bounds(xfm, m->x - g, m->y - g, m->x + m->w + g, m->y + m->h + g, mb);
             Op op = { OP_SAVE, 0, 0, NULL, level,
                       { clampi(mb[0], 0, W), clampi(mb[1], 0, H), clampi(mb[2], 0, W), clampi(mb[3], 0, H) }, m->kind == 8 || m->kind == 9 || m->kind == 10 };
-            if (level >= GPU_MAX_DEPTH || !op_push(&nops, op)) return false;
+            if (level >= GPU_MAX_DEPTH) return false;
+            lvl_mask[level] = c->u.mask_index;
+            lvl_items[level] = nitems;
+            lvl_op[level] = nops;
+            lvl_skip[level] = op.box[2] <= op.box[0] || op.box[3] <= op.box[1];
+            if (!lvl_skip[level] && !op_push(&nops, op)) return false;
             level++;
             continue;
         }
         if (c->type == DL_MASK_END) {
             if (level == 0) continue;
             level--;
-            /* Its begin's op, the latest save at this level. */
-            const Op *save = NULL;
-            for (uint32_t k = nops; k-- > 0;)
-                if (g_ops[k].kind == OP_SAVE && g_ops[k].level == level) { save = &g_ops[k]; break; }
-            if (!save) continue;
+            if (lvl_skip[level]) continue;
+            /* (nothing drawn under it, and not one that works on what is behind it
+             * (a blend, a filter, a backdrop: clear): its save, and those of any empty ones
+             * in it, are dropped; a layer's list keeps the brackets of what
+             * lies outside it, a page's thousands) */
+            if (nitems == lvl_items[level] && !g_ops[lvl_op[level]].clear) { nops = lvl_op[level]; continue; }
+            /* Its begin's op: the save at this level. */
+            const Op *save = &g_ops[lvl_op[level]];
             int32_t box[4] = { save->box[0], save->box[1], save->box[2], save->box[3] };
             Item *o = &it[nitems];
             memset(o, 0, sizeof(*o));
             memcpy(o->quad, box, sizeof(box));
-            /* The mask is the one the begin named: find it the same way. */
-            int mi = -1, depth = 0;
-            for (int k = i - 1; k >= 0; k--) {
-                if (dl->cmds[k].type == DL_MASK_END) depth++;
-                else if (dl->cmds[k].type == DL_MASK_BEGIN && depth-- == 0) { mi = dl->cmds[k].u.mask_index; break; }
-            }
-            if (mi < 0) continue;
+            /* The mask is the one the begin named. */
+            int mi = lvl_mask[level];
+            if (mi < 0 || mi >= dl->mask_count) continue;
             o->info[1] = mi;
             o->info[3] = level;
             if (xf_on) {
@@ -614,9 +698,15 @@ static bool vk_render(GpuTarget **tp, uint32_t w, uint32_t h, const DisplayList 
         o->quad[0] = clampi(x0, 0, W); o->quad[1] = clampi(y0, 0, H);
         o->quad[2] = clampi(x1, 0, W); o->quad[3] = clampi(y1, 0, H);
         if (o->quad[2] <= o->quad[0] || o->quad[3] <= o->quad[1]) continue;
-        /* Into the current run if it draws with the same texture. */
+        /* Into the current run if it draws with the same texture, or with
+         * none (a rectangle, a border, a shadow: it samples nothing, so any
+         * run's texture does; a page's text and its boxes interleave, and
+         * each was a draw of its own). */
         Op *last = nops ? &g_ops[nops - 1] : NULL;
-        if (last && last->kind == OP_DRAW && last->tex == tex && last->first + last->count == nitems) {
+        bool samples = c->type == DL_GLYPH || c->type == DL_IMAGE;
+        if (last && last->kind == OP_DRAW && last->first + last->count == nitems &&
+            (!samples || !last->tex || last->tex == tex)) {
+            if (samples) last->tex = tex;
             last->count++;
         } else {
             Op op = { OP_DRAW, nitems, 1, tex, 0, { 0, 0, 0, 0 } };
@@ -648,7 +738,7 @@ static bool vk_render(GpuTarget **tp, uint32_t w, uint32_t h, const DisplayList 
     vkUpdateDescriptorSets(g_dev, 2, wr, 0, NULL);
 
     if (!begin()) return false;
-    VkClearValue white = { { { 1.0f, 1.0f, 1.0f, 1.0f } } };
+    VkClearValue white = { { { g_clear_alpha, g_clear_alpha, g_clear_alpha, g_clear_alpha } } };
     VkRenderPassBeginInfo rb = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
     rb.framebuffer = t->fb;
     rb.renderArea.extent.width = w;
@@ -761,6 +851,20 @@ static bool vk_render(GpuTarget **tp, uint32_t w, uint32_t h, const DisplayList 
         vkCmdDraw(g_cb, 6, op->count, 0, op->first);
     }
     if (in_pass) vkCmdEndRenderPass(g_cb);
+    /* (CYBER_TRACE_STEPS=1: what a frame took of the GPU, and in how many steps) */
+    static int trace = -1;
+    if (trace < 0) trace = getenv("CYBER_TRACE_STEPS") ? 1 : 0;
+    if (trace) {
+        static LARGE_INTEGER f;
+        LARGE_INTEGER a, b;
+        if (!f.QuadPart) QueryPerformanceFrequency(&f);
+        QueryPerformanceCounter(&a);
+        bool r = submit(VK_NULL_HANDLE);
+        QueryPerformanceCounter(&b);
+        fprintf(stderr, "[gpu] render: %u items, %u steps; waited %.1f ms for the GPU\n", nitems, nops,
+                (double)(b.QuadPart - a.QuadPart) * 1000.0 / (double)f.QuadPart);
+        return r;
+    }
     return submit(VK_NULL_HANDLE);
 }
 
@@ -854,9 +958,61 @@ static Chain *chain_make(HWND hwnd) {
     return c;
 }
 
-static bool vk_present(HWND hwnd, uint32_t w, uint32_t h, GpuTarget *t, int32_t src_y) {
-    (void)w;
-    (void)h;
+/* Over transparency: what blending onto it leaves is premultiplied (the
+ * pipeline's alpha: one, one minus source alpha). */
+static bool vk_render_layer(GpuTarget **tp, uint32_t w, uint32_t h, const DisplayList *dl, GpuTexture *const *atlases,
+                            GpuTexture *const *images, const RasterResources *res) {
+    g_clear_alpha = 0.0f;
+    bool r = vk_render(tp, w, h, dl, atlases, images, res);
+    g_clear_alpha = 1.0f;
+    return r;
+}
+
+static bool vk_present(HWND hwnd, uint32_t w, uint32_t h, GpuTarget *t, int32_t src_y, GpuTarget *over);
+
+/* Rows [src_y, src_y + h) of t with layer over on them, into a window-sized
+ * target of their own (drawn as two images, the shader's compositing flags),
+ * presented. */
+static bool vk_present_over(HWND hwnd, uint32_t w, uint32_t h, GpuTarget *t, int32_t src_y, GpuTarget *over) {
+    static GpuTarget *comp;
+    if (!begin()) return false;
+    barrier(g_cb, t->img.img, &t->img.layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    barrier(g_cb, over->img.img, &over->img.layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    if (!submit(VK_NULL_HANDLE)) return false;
+    GpuTexture tm, to;
+    memset(&tm, 0, sizeof(tm));
+    memset(&to, 0, sizeof(to));
+    tm.img = t->img;
+    to.img = over->img;
+    tm.rgba = to.rgba = true;
+    GpuTexture *imgs[2] = { &tm, &to };
+    DisplayListCmd cmds[2];
+    memset(cmds, 0, sizeof(cmds));
+    cmds[0].type = cmds[1].type = DL_IMAGE;
+    cmds[0].y = (float)-src_y;
+    cmds[0].w = (float)t->img.w;
+    cmds[0].h = (float)t->img.h;
+    cmds[0].r = 1.0f;           /* (texel for pixel) */
+    cmds[0].b = 1.0f;           /* (opaque) */
+    cmds[0].u.image.image_handle = 0;
+    cmds[1].w = (float)over->img.w;
+    cmds[1].h = (float)over->img.h;
+    cmds[1].r = 1.0f;
+    cmds[1].g = 1.0f;           /* (premultiplied) */
+    cmds[1].u.image.image_handle = 1;
+    for (int k = 0; k < 2; k++) { cmds[k].a = 1.0f; cmds[k].u.image.u1 = cmds[k].u.image.v1 = 1.0f; }
+    DisplayList dl;
+    memset(&dl, 0, sizeof(dl));
+    dl.cmds = cmds;
+    dl.count = dl.capacity = 2;
+    uint32_t cw = w ? w : t->img.w, ch = h ? h : t->img.h;
+    if (cw > t->img.w) cw = t->img.w;
+    if (!vk_render(&comp, cw, ch, &dl, imgs, imgs, NULL)) return false;
+    return vk_present(hwnd, w, h, comp, 0, NULL);
+}
+
+static bool vk_present(HWND hwnd, uint32_t w, uint32_t h, GpuTarget *t, int32_t src_y, GpuTarget *over) {
+    if (over) return vk_present_over(hwnd, w, h, t, src_y, over);
     for (int attempt = 0; attempt < 2; attempt++) {
         Chain *c = chain_make(hwnd);
         if (!c) return false;
@@ -904,7 +1060,7 @@ static bool vk_present(HWND hwnd, uint32_t w, uint32_t h, GpuTarget *t, int32_t 
 
 static Buf g_readback;
 
-static bool vk_readback(GpuTarget *t, uint8_t *out, size_t cap, uint32_t *w, uint32_t *h) {
+static bool vk_readback(GpuTarget *t, uint8_t *out, size_t cap, uint32_t *w, uint32_t *h, bool alpha) {
     VkDeviceSize bytes = (VkDeviceSize)t->img.w * t->img.h * 4;
     if (bytes > cap) return false;
     if (!buf_need(&g_readback, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT) || !begin()) return false;
@@ -919,7 +1075,7 @@ static bool vk_readback(GpuTarget *t, uint8_t *out, size_t cap, uint32_t *w, uin
     vkCmdCopyImageToBuffer(g_cb, t->img.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_readback.buf, 1, &c);
     if (!submit(VK_NULL_HANDLE)) return false;
     memcpy(out, g_readback.map, (size_t)bytes);
-    for (size_t i = 3; i < (size_t)bytes; i += 4) out[i] = 255;
+    for (size_t i = 3; i < (size_t)bytes && !alpha; i += 4) out[i] = 255;
     *w = t->img.w;
     *h = t->img.h;
     return true;
@@ -1134,8 +1290,12 @@ static bool pipelines(void) {
     sc.magFilter = sc.minFilter = VK_FILTER_NEAREST;
     sc.addressModeU = sc.addressModeV = sc.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     if (!ok(vkCreateSampler(g_dev, &sc, NULL, &g_sampler), "vkCreateSampler")) return false;
+    sc.magFilter = sc.minFilter = VK_FILTER_LINEAR;
+    sc.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+    sc.maxLod = VK_LOD_CLAMP_NONE;
+    if (!ok(vkCreateSampler(g_dev, &sc, NULL, &g_sampler_mip), "vkCreateSampler")) return false;
     g_l0 = set_layout(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT);
-    g_l1 = set_layout(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT);
+    g_l1 = set_layout(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2, VK_SHADER_STAGE_FRAGMENT_BIT);
     g_l2 = set_layout(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2, VK_SHADER_STAGE_FRAGMENT_BIT);
     g_l3 = set_layout(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8, VK_SHADER_STAGE_FRAGMENT_BIT);
     VkDescriptorSetLayout draw_sets[2] = { g_l0, g_l1 }, mask_sets[4] = { g_l0, g_l1, g_l2, g_l3 };
@@ -1150,7 +1310,7 @@ static bool pipelines(void) {
     g_draw_pipe = pipeline(g_draw_layout, vs, fs, true);
     g_mask_pipe = pipeline(g_mask_layout, vs, ms, false);
     VkDescriptorPoolSize sizes[2] = { { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 64 },
-                                      { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u << 17 } };
+                                      { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u << 18 } };
     VkDescriptorPoolCreateInfo dp = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
     dp.maxSets = 1u << 17;
     dp.poolSizeCount = 2;
@@ -1174,7 +1334,7 @@ static bool pipelines(void) {
 }
 
 static const GpuBackend g_vk = {
-    "Vulkan", vk_texture_new, vk_texture_update, vk_texture_free, vk_render, vk_target_free, vk_present, vk_readback,
+    "Vulkan", vk_texture_new, vk_texture_update, vk_texture_free, vk_render, vk_render_layer, vk_target_free, vk_present, vk_readback,
     vk_window_gone,
 };
 

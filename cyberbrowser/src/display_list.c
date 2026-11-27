@@ -60,11 +60,12 @@ void display_list_free(DisplayList *dl)
     dl->mask_count = dl->mask_capacity = 0;
 }
 
+static void dl_fix_clear(DisplayList *dl, int extra);
 bool display_list_reserve(DisplayList *dl, int extra)
 {
     if (!dl) return false;
     int needed = dl->count + extra;
-    if (needed <= dl->capacity) return true;
+    if (needed <= dl->capacity) { dl_fix_clear(dl, extra); return true; }
 
     int new_capacity = dl->capacity ? dl->capacity * 2 : 64;
     while (new_capacity < needed) new_capacity *= 2;
@@ -76,7 +77,14 @@ bool display_list_reserve(DisplayList *dl, int extra)
     }
     dl->cmds = new_cmds;
     dl->capacity = new_capacity;
+    dl_fix_clear(dl, extra);
     return true;
+}
+/* (what a new command doesn't set itself: not one that stays put; every list
+ * grows through display_list_reserve, which clears that for what it hands out) */
+static void dl_fix_clear(DisplayList *dl, int extra)
+{
+    for (int k = dl->count; k < dl->count + extra && k < dl->capacity; k++) dl->cmds[k].fix = 0;
 }
 
 /* (the last rectangle snapped to whole pixels: where it was put, and how far each edge moved to get there) */
@@ -1280,6 +1288,53 @@ static bool dl_box_filter_moves_gpu(const LayoutBox *box, bool any_tf)
 }
 /* (what clips a CPU filtered box's output, per box; its subtree painted free of that) */
 static __thread float (*t_flt_clip)[4];
+/* What stays put on the screen when the viewport scrolls (a fixed box, a
+ * sticky one stuck to the viewport, and their subtrees): t_vfix by box, while
+ * a list is built; their commands marked (DisplayListCmd.fix), so a browser's
+ * tab can draw them as a layer of their own that a compositor scrolling ahead
+ * of the next frame keeps in place. */
+static __thread unsigned char *t_vfix;
+
+/* Commands [from, count) of a box that stays put, marked (under a transform,
+ * its own space: not marked, the compositor moves them with the rest until
+ * the next frame). */
+static void dl_fix_note(DisplayList *dl, int from, const float *xf)
+{
+    if (xf && !(xf[0] == 1.0f && xf[1] == 0.0f && xf[2] == 0.0f && xf[3] == 1.0f && xf[4] == 0.0f && xf[5] == 0.0f)) return;
+    for (int k = from; k < dl->count; k++)
+        if (dl->cmds[k].type == DL_XFORM) return;
+    for (int k = from; k < dl->count; k++) dl->cmds[k].fix = 1;
+}
+
+/* (image-rendering: pixelated or crisp-edges: a box's images [from, count) scaled by
+ * whole texels; red, which an image doesn't use, says so to the rasterizers) */
+static void dl_mark_pixelated(DisplayList *dl, int from, bool all)
+{
+    /* (and an SVG image: rasterized for the size it is drawn at, so smoothing would only blur its edges) */
+    for (int k = from; k < dl->count; k++)
+        if (dl->cmds[k].type == DL_IMAGE && (all || image_cache_is_vector(g_image_cache, dl->cmds[k].u.image.image_handle))) dl->cmds[k].r = 1.0f;
+}
+
+static bool dl_abs_cb(const LayoutContext *ctx, int p);
+/* Whether sticky box a sticks to the viewport (no scroller nearer, and not
+ * in a fixed box), as dl_sticky_shift finds its scroller. */
+static bool dl_sticky_on_viewport(LayoutContext *ctx, int a)
+{
+    bool esc = false;
+    for (int p = ctx->tree.nodes[a].parent_idx; p >= 0; p = ctx->tree.nodes[p].parent_idx) {
+        if (ctx->boxes[p].s->position == CSS_POSITION_FIXED) return false;
+        if (esc) {
+            if (ctx->boxes[p].s->position == CSS_POSITION_STATIC && !dl_abs_cb(ctx, p)) continue;
+            esc = false;
+        }
+        bool abs_ = ctx->boxes[p].s->position == CSS_POSITION_ABSOLUTE;
+        if (!ctx->boxes[p].s->overflow || ctx->boxes[p].s->overflow_clip) { esc = abs_; continue; }
+        HtmlNode *pn = ctx->doc ? css_layout_box_node(ctx, p) : NULL;
+        return pn && pn->type == HTML_NODE_ELEMENT && pn->tag_name &&
+               (!strcasecmp(pn->tag_name, "html") || !strcasecmp(pn->tag_name, "body"));
+    }
+    return true;
+}
 typedef struct { LayoutContext *ctx; const char *want; char *buf; size_t bufn; bool got; } DlFltCasc;
 static const char *node_attribute_value(HtmlNode *node, const char *name);
 static void dl_flt_casc(void *ud, const char *prop, const char *value, bool important)
@@ -8127,9 +8182,12 @@ static bool mask_covers(const LayoutContext *ctx, int i, int start, int end)
  * none), and itself kept inside its containing block (a table part's: the
  * table).  As layout_api.c's lq_sticky_one, at paint. */
 static bool dl_abs_cb(const LayoutContext *ctx, int p);
+/* (the last dl_sticky_shift: its top edge held at the scrollport's, or exactly at the point of it) */
+static __thread bool t_sticky_held_top;
 static void dl_sticky_shift(LayoutContext *ctx, int a, float vx, float vy, float *ox, float *oy)
 {
     *ox = *oy = 0.0f;
+    t_sticky_held_top = false;
     const LayoutBox *b = &ctx->boxes[a];
     unsigned sides = b->s->positioned_sides;
     if (!sides) return;
@@ -8209,6 +8267,7 @@ static void dl_sticky_shift(LayoutContext *ctx, int a, float vx, float vy, float
     if (sides & LAYOUT_SIDE_TOP) {
         double want = vy0 + i_top - (b->y + ay);
         if (want > dy) { dy = want; if (by1 + dy > cy1) dy = cy1 - by1 > 0.0 ? cy1 - by1 : 0.0; }
+        t_sticky_held_top = want > -0.5 && by1 + (want > 0.0 ? want : 0.0) + 1.0 < cy1;
     }
     if (sides & LAYOUT_SIDE_BOTTOM) {
         double want = vy0 + vh - i_bottom - (b->y + ay + b->height);
@@ -9099,6 +9158,8 @@ bool css_layout_build_display_list(LayoutContext *ctx, DisplayList *dl)
         any_flt = any_flt || ks->filt_url || ks->filt_n;
     }
     t_flt_clip = any_flt ? (float (*)[4])calloc((size_t)n + 1, sizeof(*t_flt_clip)) : NULL;
+    free(t_vfix);
+    t_vfix = clip ? (unsigned char *)calloc((size_t)n + 1, 1) : NULL;
     /* (the boxes in tree order, a parent before its children: anonymous ones come after them in the array) */
     int *cord = clip ? (int *)malloc(((size_t)n + 1) * sizeof(int)) : NULL;
     unsigned char *cdone = clip ? (unsigned char *)calloc((size_t)n + 1, 1) : NULL;
@@ -9156,11 +9217,13 @@ bool css_layout_build_display_list(LayoutContext *ctx, DisplayList *dl)
             float c[4] = { -1e30f, -1e30f, 1e30f, 1e30f };
             if (b->s->position == CSS_POSITION_FIXED && !fixed_contained) {
                 fixed = true;
+                if (t_vfix) t_vfix[i] = 1;
                 /* (the frame scrolls as a whole with the viewport: this stays) */
                 if (off) { off[i][0] = -view_x; off[i][1] = -view_y; }
             }
             if (p >= 0 && CDONE(p) && (b->s->position != CSS_POSITION_FIXED || fixed_contained)) {
                 memcpy(c, clip[p], sizeof(c));
+                if (t_vfix) t_vfix[i] = t_vfix[p];
                 float sx, sy;
                 if (off) {
                     off[i][0] = off[p][0];
@@ -9253,6 +9316,8 @@ bool css_layout_build_display_list(LayoutContext *ctx, DisplayList *dl)
                 dl_sticky_shift(ctx, i, view_x, view_y, &dx, &dy);
                 off[i][0] -= dx;
                 off[i][1] -= dy;
+                /* (stuck to the viewport: it stays put as it scrolls on) */
+                if (t_vfix && (dy != 0.0f || t_sticky_held_top) && dl_sticky_on_viewport(ctx, i)) t_vfix[i] = 1;
             }
             /* (placed against an anchor before the scrolling: where the anchor's scrolling takes it) */
             if (off && b->s->anc_used > 0 && b->s->anc_used - 1 < n && ctx->boxes[b->s->anc_used - 1].s) {   /* (an anchor later in the tree too: its shift needs nothing of what is after) */
@@ -10744,6 +10809,8 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
         pending_hidden = false;
         if (pending_box >= 0 && off) dl_scroll_range(dl, pending_from, pending_mask, off[pending_box]);
         if (pending_box >= 0 && clip) dl_clip_range(dl, pending_from, clip[pending_box]);
+        if (pending_box >= 0 && t_vfix && t_vfix[pending_box] && !pending_hidden) dl_fix_note(dl, pending_from, range_xf);
+        if (pending_box >= 0) dl_mark_pixelated(dl, pending_from, ctx->boxes[pending_box].s->img_px != 0);
         /* (a GPU filter moving its content: what clips it, on its output) */
         if (pending_box >= 0 && t_flt_clip && t_flt_clip[pending_box][2] > t_flt_clip[pending_box][0] &&
             dl_box_filter_moves_gpu(&ctx->boxes[pending_box], any_tf))
@@ -13384,6 +13451,8 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
     if (pending_box >= 0 && pending_hidden) { dl->count = pending_from; dl->mask_count = pending_mask; }
     if (pending_box >= 0 && off) dl_scroll_range(dl, pending_from, pending_mask, off[pending_box]);
     if (pending_box >= 0 && clip) dl_clip_range(dl, pending_from, clip[pending_box]);
+    if (pending_box >= 0 && t_vfix && t_vfix[pending_box] && !pending_hidden) dl_fix_note(dl, pending_from, range_xf);
+    if (pending_box >= 0) dl_mark_pixelated(dl, pending_from, ctx->boxes[pending_box].s->img_px != 0);
     if (pending_box >= 0 && any_mc) {
         dl_bdb_clone(ctx, dl, pending_from, pending_box, 1.0f);
         if (!mc_hold) {

@@ -72,10 +72,12 @@ typedef struct TuScrollBoxes {
     int32_t box[PROTO_SCROLL_BOXES][4];         /* x0, y0, x1, y1 in the page */
 } TuScrollBoxes;
 
+#define TU_FRAME_KEYS_SCROLL 1u     /* (flags) the keys that scroll scroll the viewport: nothing focused takes them */
 typedef struct TuFrame {
-    uint32_t frame, unused;
+    uint32_t frame, flags;
     uint32_t width, height;
     uint32_t scroll_y, content_height;
+    uint32_t scroll_seq;        /* the last of the UI's scrolls it has (UtScroll.seq) */
 } TuFrame;
 
 typedef struct TuNavigate {
@@ -106,7 +108,24 @@ enum {
     UT_CLICK,           /* UtPoint */
     UT_VISIBLE,         /* UtVisible: whether the tab is shown (hidden tabs do not render) */
     UT_NAVIGATE,        /* URL: load it in this process, in place of the page (its own site only) */
+    UT_MOUSE,           /* UtMouse: the mouse moved, or a button went down or up, over the content */
+    UT_KEY,             /* UtKey: a key went down or up, or a character was typed */
 };
+
+enum { UT_MOUSE_MOVE = 0, UT_MOUSE_DOWN, UT_MOUSE_UP };
+typedef struct UtMouse {
+    uint32_t kind;      /* UT_MOUSE_* */
+    int32_t x, y;       /* in the viewport */
+    uint32_t button;    /* 0 left, 1 middle, 2 right */
+} UtMouse;
+
+enum { UT_KEY_DOWN = 0, UT_KEY_UP, UT_KEY_CHAR };
+#define UT_KEY_NO_SCROLL 1u         /* (flags) the UI scrolls for this key: the page's default scroll not done */
+typedef struct UtKey {
+    uint32_t kind;      /* UT_KEY_* */
+    uint32_t flags;
+    char key[28];       /* the key's name (KeyboardEvent.key), or the character, UTF-8, NUL-terminated */
+} UtKey;
 
 typedef struct UtVisible {
     uint32_t visible;   /* 1 shown, 0 hidden */
@@ -269,6 +288,10 @@ enum {
     TG_ATLAS,           /* TgAtlas + rows * width bytes: rows y0.. of a font slot's atlas */
     TG_IMAGE,           /* TgImage + width * height * 4 bytes (RGBA): an image, new or replaced */
     GT_FRAME_DONE,      /* GtFrameDone: drawn; the tab may send the next frame */
+    TG_LAYER,           /* as TG_FRAME: just before the frame of its number, what in it stays put as the
+                         * viewport scrolls (fixed boxes, sticky ones stuck), a viewport's size: shown over the
+                         * frame's layer at the viewport's top, however far it is scrolled ahead (Chrome's
+                         * composited fixed layers); none sent: the frame has none */
 };
 
 typedef struct TgAtlas {
@@ -361,6 +384,7 @@ enum {
     GU_SHOT,            /* GuShot + width * height * 4 bytes, BGRX, top-down (UgShot.rle: an .rle file) */
     GU_SHOWN,           /* GuShown: a frame of that tab is in that content window */
     UG_SCROLL,          /* UgScroll: the user scrolled that tab; move its content now (compositor scrolling) */
+    UG_SCROLL_CURVE,    /* UgScrollCurve: that tab's viewport is on this smooth scroll now (scroll_curve.h) */
 };
 
 /* Each of the UI's windows has a content window; the GPU process presents
@@ -381,7 +405,20 @@ typedef struct UgScroll {
     uint32_t tab;
     uint32_t seq;               /* as in the UtScroll the tab gets */
     int32_t dy;
+    uint32_t anim;              /* 1: a step of its smooth scroll (UG_SCROLL_CURVE), not moved by here: the
+                                 * curve moves the content, the step says how far along it the tab will be */
+    int64_t cum;                /* (anim) the curve's offset once the tab has it */
 } UgScroll;
+
+/* A smooth scroll of a tab's viewport: where it is at each moment (the
+ * curve's offset, in the UI's running sum of that tab's smooth scrolls;
+ * scroll_curve.h), shown at every vsync here; the tab gets there by the
+ * steps (UgScroll.anim). */
+typedef struct UgScrollCurve {
+    uint32_t tab;
+    uint32_t pad;
+    double t0, dur, from, to, x1, y1, x2, y2;
+} UgScrollCurve;
 
 typedef struct GuShot {
     uint32_t width, height;     /* 0 x 0: nothing shown */

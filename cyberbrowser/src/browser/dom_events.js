@@ -1381,6 +1381,9 @@
         }
         target = target === null ? '' : String(target).replace(/[\t\n]/g, '');
         var tl = target.toLowerCase();
+        /* (a tab's top-level page: a new browsing context is a new tab, the browser's to open) */
+        if (tl === '_blank' && view === global && global.parent === global && typeof global.__cyberTabOpen === 'function' &&
+            global.__cyberTabOpen(url.href)) return;
         if (tl && tl !== '_self') {
             if (tl === '_parent' || tl === '_top') {
                 var up = tl === '_top' ? view.top : view.parent;
@@ -3151,6 +3154,12 @@
         try { return wheelScrollNow(t, dx, dy, keyed); }
         finally { if (global.__cyberSnapHold) global.__cyberSnapHold(-1); }
     }
+    /* (the user's scroll: at once, whatever scroll-behavior says, as browsers scroll for a wheel; a page's
+     * smooth behavior made each step an animation of its own, behind what the screen showed) */
+    function userScroll(el, dx, dy) {
+        try { el.scrollBy({ left: dx, top: dy, behavior: 'instant' }); }
+        catch (e) { if (el === global) global.scrollBy(dx, dy); else { el.scrollLeft += dx; el.scrollTop += dy; } }
+    }
     function wheelScrollNow(t, dx, dy, keyed) {
         var aim = function (el) {
             if (keyed && global.__cyberSnapIntent)
@@ -3162,18 +3171,18 @@
             if (a === a.ownerDocument.body && global.getComputedStyle(a.parentNode).overflowY === 'visible') continue;
             var cs = global.getComputedStyle(a), byX = /auto|scroll/.test(cs.overflowX), byY = /auto|scroll/.test(cs.overflowY);
             if (dy && byY) {
-                if (dy > 0 ? a.scrollTop < a.scrollHeight - a.clientHeight : a.scrollTop > 0) { aim(a); a.scrollTop += dy; dy = 0; }
+                if (dy > 0 ? a.scrollTop < a.scrollHeight - a.clientHeight : a.scrollTop > 0) { aim(a); userScroll(a, 0, dy); dy = 0; }
                 else if (/contain|none/.test(cs.overscrollBehaviorY)) dy = 0;
             }
             if (dx && byX) {
-                if (dx > 0 ? a.scrollLeft < a.scrollWidth - a.clientWidth : a.scrollLeft > 0) { aim(a); a.scrollLeft += dx; dx = 0; }
+                if (dx > 0 ? a.scrollLeft < a.scrollWidth - a.clientWidth : a.scrollLeft > 0) { aim(a); userScroll(a, dx, 0); dx = 0; }
                 else if (/contain|none/.test(cs.overscrollBehaviorX)) dx = 0;
             }
         }
         if (!dx && !dy) return;
         var was = [global.scrollX, global.scrollY];
         if (global.document.documentElement) aim(global.document.documentElement);
-        global.scrollBy(dx, dy);
+        userScroll(global, dx, dy);
         /* (nothing left to scroll here: the frame's container) */
         if (global.scrollX === was[0] && global.scrollY === was[1] && global.frameElement) {
             var outer = global.parent && global.parent.__cyberInput;
@@ -3561,9 +3570,32 @@
         }
         /* (nothing focused: what was last clicked is where the keys go) */
         var from = el && el !== d.body ? el : pointer.lastDown && pointer.lastDown.isConnected ? pointer.lastDown : el;
+        /* (the browser scrolling the viewport for this key itself, smoothly: the tab process, __cyberKeyScrollsViewport) */
+        if (global.__cyberKeyNoScroll && !dx && keyScrollsViewport(from)) return;
         /* (Home and End go to their ends) */
         wheelScroll(from || d.documentElement, dx, dy, Math.abs(dy) < 1e8);
     }
+    /* (whether a vertical scrolling key from there scrolls the viewport: no scroller on the way that could take it) */
+    function keyScrollsViewport(from) {
+        var d = global.document;
+        if (!d) return false;
+        for (var e = from; e && e.nodeType === 1 && e !== d.body && e !== d.documentElement; e = flatParent(e)) {
+            if (e.scrollHeight <= e.clientHeight + 1) continue;
+            var oy = '';
+            try { oy = global.getComputedStyle(e).overflowY; } catch (x) { }
+            if (oy === 'auto' || oy === 'scroll') return false;
+        }
+        return true;
+    }
+    Object.defineProperty(global, '__cyberKeyScrollsViewport', { configurable: true, value: function () {
+        var d = global.document;
+        if (!d || d.designMode === 'on') return false;
+        var el = d.activeElement;
+        if (el && el !== d.body && el !== d.documentElement &&
+            (el.isContentEditable || /^(input|textarea|select)$/.test(el.localName) || el.localName === 'iframe')) return false;
+        var from = el && el !== d.body ? el : pointer.lastDown && pointer.lastDown.isConnected ? pointer.lastDown : el;
+        return keyScrollsViewport(from);
+    } });
     /* ---- drag and drop (HTML 6.11.5), from a press on something draggable and a move away ---- */
     var HTMLNS_D = 'http://www.w3.org/1999/xhtml';
     function dragSource(t) {

@@ -855,6 +855,7 @@ typedef struct LayoutStyle {    /* Parsed CSS width/height values before box-siz
      * attribute or 2px) and border-collapse: collapse (no spacing). */
     unsigned char table_role;
     unsigned char isolate;      /* (isolation: isolate: a stacking context) */
+    unsigned char img_px, img_px_set;   /* (image-rendering: pixelated or crisp-edges: images scaled by whole texels; inherited) */
     unsigned char border_spacing_set, border_collapse, border_collapse_set;   /* (border-collapse: inherited) */
     unsigned char empty_cells_hide, empty_cells_set;   /* (empty-cells: inherited) */
     double border_spacing_h, border_spacing_v;

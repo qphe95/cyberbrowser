@@ -25,6 +25,8 @@ typedef struct RasterResources {
 void raster_display_list(const DisplayList *dl, uint8_t *rgb, int width, int height);
 
 /* The same, with resources from `res`. */
+/* What raster_display_list_with paints first, each channel (255: white). */
+void raster_set_background(uint8_t v);
 void raster_display_list_with(const DisplayList *dl, const RasterResources *res, uint8_t *rgb, int width,
                               int height);
 

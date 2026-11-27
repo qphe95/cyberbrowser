@@ -91,6 +91,13 @@ const char *page_title(void);
 /* A wheel at (x, y) of the viewport: its event, then what it scrolls.  The
  * boxes that take a wheel: x0, y0, x1, y1 of the page, up to max. */
 void page_wheel(double x, double y, int dy);
+/* (a browser's tab: animations that loop for ever get frames as the page can afford them) */
+void page_set_anim_throttle(bool on);
+/* (in the load progress hook: called between the page's tasks, where the
+ * user's input may be given to it; false inside a script's wait) */
+bool page_load_input_ok(void);
+/* The user's input came now (no such animation frame for a while). */
+void page_note_input(void);
 uint32_t page_wheel_boxes(int32_t (*out)[4], uint32_t max);
 /* How far the page's boxes go down, painted or not. */
 uint32_t page_content_height(void);

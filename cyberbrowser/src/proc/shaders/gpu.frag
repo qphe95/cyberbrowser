@@ -7,11 +7,46 @@
 #include "common.glsl"
 
 layout(set = 1, binding = 0) uniform sampler2D tex;     // the glyph atlas or image, if the record has one
+layout(set = 1, binding = 1) uniform sampler2D tex_mips;    // (an image's: premultiplied, with its mipmaps, trilinear)
 
 layout(location = 0) flat in int v_item;
 layout(location = 0) out vec4 out_color;
 
 const int RECT = 0, BORDER = 1, GLYPH = 2, IMAGE = 3, SHADOW = 6;
+
+// The image's texel at t (in texels; clamped to its part lim and the
+// texture), premultiplied.
+vec4 image_texel(ivec2 t, vec4 lim, ivec2 ts) {
+    ivec2 lo = max(ivec2(floor(lim.xy)), ivec2(0)), hi = min(ivec2(ceil(lim.zw)) - 1, ts - 1);
+    vec4 c = texelFetch(tex, clamp(t, lo, max(lo, hi)), 0);
+    return vec4(c.rgb * c.a, c.a);
+}
+
+// Bilinear at point t (texels), premultiplied.
+vec4 image_bilinear(vec2 t, vec4 lim, ivec2 ts) {
+    t = clamp(t, lim.xy + 0.5, max(lim.xy + 0.5, lim.zw - 0.5));
+    vec2 f = t - 0.5;
+    ivec2 i = ivec2(floor(f));
+    vec2 w = f - vec2(i);
+    vec4 a = image_texel(i, lim, ts), b = image_texel(i + ivec2(1, 0), lim, ts);
+    vec4 c = image_texel(i + ivec2(0, 1), lim, ts), d = image_texel(i + ivec2(1, 1), lim, ts);
+    return mix(mix(a, b, w.x), mix(c, d, w.x), w.y);
+}
+
+// An image scaled smoothly, as browsers draw one: the pixel at offset o
+// (px) from the box's corner covers k texels each way of the part lim;
+// enlarged, bilinear at its center; shrunk, the average of up to 8 x 8
+// bilinear samples spread over it.  Straight (not premultiplied) out.
+vec4 image_smooth(vec4 lim, vec2 o, vec2 k, ivec2 ts) {
+    int nx = clamp(int(ceil(k.x - 1e-3)), 1, 8), ny = clamp(int(ceil(k.y - 1e-3)), 1, 8);
+    vec2 f0 = lim.xy + o * k;
+    vec4 sum = vec4(0.0);
+    for (int y = 0; y < ny; y++)
+        for (int x = 0; x < nx; x++)
+            sum += image_bilinear(f0 + vec2((float(x) + 0.5) / float(nx), (float(y) + 0.5) / float(ny)) * k, lim, ts);
+    sum /= float(nx * ny);
+    return sum.a > 0.0 ? vec4(sum.rgb / sum.a, sum.a) : vec4(0.0);
+}
 
 void main() {
     Item it = items[v_item];
@@ -69,15 +104,38 @@ void main() {
         ivec2 ts = textureSize(tex, 0);
         // (at the pixel's center, in the image's part uv names)
         int dx0 = int(floor(it.rect.x)), dy0 = int(floor(it.rect.y));
-        float v = it.rect.w > 0.0 ? div_(float(pix.y - dy0) + 0.5, it.rect.w) : 0.0;
-        float u = it.rect.z > 0.0 ? div_(float(pix.x - dx0) + 0.5, it.rect.z) : 0.0;
-        v = it.uv.y + v * (it.uv.w - it.uv.y);
-        u = it.uv.x + u * (it.uv.z - it.uv.x);
-        int sy = clamp(int(floor(v * float(ts.y))), 0, ts.y - 1);
-        int sx = clamp(int(floor(u * float(ts.x))), 0, ts.x - 1);
-        vec4 s = texelFetch(tex, ivec2(sx, sy), 0);
+        // (texels to a pixel, each way: drawn at its own size, or pixelated, by
+        // the texel under the pixel's center; else smoothly, image_smooth)
+        float kx = it.rect.z > 0.0 ? (it.uv.z - it.uv.x) * float(ts.x) / it.rect.z : 1.0;
+        float ky = it.rect.w > 0.0 ? (it.uv.w - it.uv.y) * float(ts.y) / it.rect.w : 1.0;
+        vec4 s;
+        if (it.color.r >= 0.5 || (abs(kx - 1.0) < 1e-3 && abs(ky - 1.0) < 1e-3)) {
+            float v = it.rect.w > 0.0 ? div_(float(pix.y - dy0) + 0.5, it.rect.w) : 0.0;
+            float u = it.rect.z > 0.0 ? div_(float(pix.x - dx0) + 0.5, it.rect.z) : 0.0;
+            v = it.uv.y + v * (it.uv.w - it.uv.y);
+            u = it.uv.x + u * (it.uv.z - it.uv.x);
+            int sy = clamp(int(floor(v * float(ts.y))), 0, ts.y - 1);
+            int sx = clamp(int(floor(u * float(ts.x))), 0, ts.x - 1);
+            s = texelFetch(tex, ivec2(sx, sy), 0);
+        } else if ((kx > 2.0 + 1e-3 || ky > 2.0 + 1e-3) && it.uv.x <= 0.0 && it.uv.y <= 0.0 && it.uv.z >= 1.0 && it.uv.w >= 1.0) {
+            // (shrunk past half: its mipmaps at the level for the texels a pixel covers, trilinear;
+            // less, or a part of it (a sprite, a border-image slice: mipmaps would take in what is
+            // around it), image_smooth's bilinear samples kept inside the part)
+            float v = it.rect.w > 0.0 ? div_(float(pix.y - dy0) + 0.5, it.rect.w) : 0.0;
+            float u = it.rect.z > 0.0 ? div_(float(pix.x - dx0) + 0.5, it.rect.z) : 0.0;
+            vec2 uv = vec2(it.uv.x + u * (it.uv.z - it.uv.x), it.uv.y + v * (it.uv.w - it.uv.y));
+            vec4 m = textureLod(tex_mips, uv, log2(max(max(kx, ky), 1.0)));
+            s = m.a > 0.0 ? vec4(m.rgb / m.a, m.a) : vec4(0.0);
+        } else {
+            // (enlarged, or shrunk to no less than half: bilinear samples)
+            vec4 lim = vec4(it.uv.x * float(ts.x), it.uv.y * float(ts.y), it.uv.z * float(ts.x), it.uv.w * float(ts.y));
+            s = image_smooth(lim, vec2(float(pix.x - dx0), float(pix.y - dy0)), vec2(kx, ky), ts);
+        }
+        // (compositing a tab's layers, gpu_vk.c: blue, the page's, opaque; green, the
+        // fixed one's, its colors premultiplied)
+        if (it.color.b >= 0.5) s.a = 1.0;
         if (s.a <= 0.0) discard;
-        rgb = s.rgb;
+        rgb = it.color.g >= 0.5 ? s.rgb / s.a : s.rgb;
         a = s.a;
     } else if (type == SHADOW) {
         Mask m = masks[it.info.y];
