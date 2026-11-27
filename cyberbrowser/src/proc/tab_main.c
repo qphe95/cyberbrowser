@@ -857,12 +857,36 @@ static bool drain(void);
  * of what is there so far, as a browser's rendering opportunities give one:
  * not before the <body> has something to show (browsers hold the first
  * paint), only when the DOM changed since the last one, and spaced so that
- * these frames take at most about a quarter of the load (the next waits
- * three times as long as the last took, 100 ms at least). */
+ * these frames take at most about two fifths of the load (the next waits
+ * one and a half times as long as the last took, 33 ms at least: a frame
+ * of what streams in every few tens of milliseconds, as Chrome paints at
+ * its rendering opportunities, now that one costs tens of milliseconds, not
+ * hundreds).  CYBER_LOAD_PAINT_GAP=min,factor for others (100,3 the old). */
+static unsigned long long load_start_tick(void);
+/* (milliseconds, finely: GetTickCount64 moves in 16 ms steps, as coarse as the gap) */
+static ULONGLONG load_ms(void) {
+    static LARGE_INTEGER f;
+    LARGE_INTEGER c;
+    if (!f.QuadPart) QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&c);
+    return (ULONGLONG)(c.QuadPart * 1000 / f.QuadPart);
+}
 static void load_progress(void) {
     static ULONGLONG last, gap = 100;
     static uint64_t painted;            /* the DOM version of the last frame */
     static bool busy, any;              /* (its layout may itself wait on the network) */
+    static int why_log = -1;
+    if (why_log < 0) why_log = getenv("CYBER_LOAD_PAINT_LOG") != NULL;
+    if (why_log) {
+        static ULONGLONG wl;
+        ULONGLONG t = GetTickCount64();
+        if (t - wl >= 100) {
+            wl = t;
+            fprintf(stderr, "[load-paint] %llu: loading %d busy %d ready %d in_flight %d hidden %d version %llu\n",
+                    t - load_start_tick(), g_loading, busy, page_first_paint_ready(), g_in_flight, g_hidden,
+                    (unsigned long long)page_dom_version());
+        }
+    }
     if (!g_loading || busy || !page_first_paint_ready()) return;
     bool input = false;
     if (page_load_input_ok() && any) {
@@ -871,7 +895,7 @@ static void load_progress(void) {
         busy = false;
         if (g_next_url[0]) return;      /* (another page asked for: the rest of this one's load is moot) */
     }
-    ULONGLONG now = GetTickCount64();
+    ULONGLONG now = load_ms();
     if (g_hidden) return;
     uint64_t version = page_dom_version();
     bool changed = !any || version != painted;
@@ -896,8 +920,15 @@ static void load_progress(void) {
             paint();
         }
         if (changed) {
-            ULONGLONG end = GetTickCount64();
-            gap = 3 * (end - now) > 100 ? 3 * (end - now) : 100;
+            ULONGLONG end = load_ms();
+            static double gmin = -1.0, gfac = 1.5;
+            if (gmin < 0.0) {
+                gmin = 33.0;
+                const char *e = getenv("CYBER_LOAD_PAINT_GAP");
+                if (e) { double a = 0, b = 0; if (sscanf(e, "%lf,%lf", &a, &b) == 2 && a >= 0 && b > 0) { gmin = a; gfac = b; } }
+            }
+            double g = gfac * (double)(end - now);
+            gap = (ULONGLONG)(g > gmin ? g : gmin);
             last = end;
             painted = version;
             any = true;
@@ -1292,6 +1323,7 @@ typedef struct Part {
 static DWORD g_main_thread;
 static unsigned long long g_net_idle_ms;    /* the main thread waiting on the network process */
 static unsigned long long g_start_tick;     /* when the process started (load timing in the log) */
+static unsigned long long load_start_tick(void) { return g_start_tick; }
 static void load_progress(void);
 
 static Chan g_net;                      /* side 0: the tab */

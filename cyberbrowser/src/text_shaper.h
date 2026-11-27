@@ -179,6 +179,11 @@ int text_shaper_wrap_lines(const TextShaper *shaper, const char *utf8,
  * text_shaper_set_spacing set included). */
 float text_shaper_span_width(const TextShaper *shaper, const char *utf8, size_t start, size_t end, float scale);
 
+/* A display list's build: the spans kept from the last one may be copied
+ * (off: not this time); end: true if the build must be done again with
+ * them off (the glyph atlas evicted some of what they copied). */
+void text_shaper_span_cache_begin(bool off);
+bool text_shaper_span_cache_end(void);
 bool text_shaper_shape_span(const TextShaper *shaper, const char *utf8, size_t start, size_t end,
                             float x, float y, float scale, bool rtl,
                             float r, float g, float b, float a, DisplayList *dl);

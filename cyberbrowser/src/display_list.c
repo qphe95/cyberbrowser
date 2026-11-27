@@ -2347,8 +2347,68 @@ static bool cell_hidden_empty(LayoutContext *ctx, int i)
     return true;
 }
 
+/* (during a build: each box's answer from its parent's, not a walk to the
+ * root for every box.  Per box: bit 1 known; bit 2 display:none or under an
+ * object showing its image (not counting itself); bits 4/8 visibility
+ * decided hidden / visible by it or the nearest ancestor that sets it) */
+static __thread const LayoutContext *t_hid_ctx;
+static __thread unsigned char *t_hid;
+static __thread int t_hid_n, t_hid_cap;
+
+static __thread const LayoutContext *t_hsvg_ctx;
+static __thread int t_hsvg_any;
+static void hid_begin(const LayoutContext *ctx)
+{
+    t_hsvg_ctx = NULL;   /* (dl_layout_has_svg: asked again in this build) */
+    t_hsvg_any = -1;
+    int n = ctx->tree.count;
+    t_hid_ctx = NULL;
+    if (n > t_hid_cap) {
+        unsigned char *nv = (unsigned char *)realloc(t_hid, (size_t)n);
+        if (!nv) return;
+        t_hid = nv;
+        t_hid_cap = n;
+    }
+    memset(t_hid, 0, (size_t)n);
+    t_hid_n = n;
+    t_hid_ctx = ctx;
+}
+
+static void hid_end(void) { t_hid_ctx = NULL; }
+
+static unsigned char hid_of(LayoutContext *ctx, int idx);
+static unsigned char hid_compute(LayoutContext *ctx, int idx)
+{
+    const LayoutBox *b = &ctx->boxes[idx];
+    int p = ctx->tree.nodes[idx].parent_idx;
+    unsigned char pv = p >= 0 ? hid_of(ctx, p) : 0;
+    unsigned char v = 1;
+    if (b->s->display == CSS_DISPLAY_NONE) v |= 2;
+    else if (p >= 0 && (pv & (2 | 16))) v |= 2;
+    /* (16: an object showing its image, its children not shown; asked once per box, not by each child) */
+    if (ctx->doc && ctx->tree.nodes[idx].first_child_idx >= 0 && display_list_object_image(css_layout_box_node(ctx, idx))) v |= 16;
+    if (b->s->visibility_set || b->s->visibility != CSS_VISIBILITY_VISIBLE) v |= b->s->visibility != CSS_VISIBILITY_VISIBLE ? 4 : 8;
+    else v |= pv & 12;
+    return v;
+}
+
+static unsigned char hid_of(LayoutContext *ctx, int idx)
+{
+    if (!t_hid[idx]) {
+        /* (the chain up to the nearest known ancestor, then down: no deep recursion) */
+        int chain[256], nc = 0;
+        for (int a = idx; a >= 0 && !t_hid[a] && nc < 256; a = ctx->tree.nodes[a].parent_idx) chain[nc++] = a;
+        for (int k = nc - 1; k >= 0; k--) t_hid[chain[k]] = hid_compute(ctx, chain[k]);
+    }
+    return t_hid[idx];
+}
+
 static bool box_or_ancestor_hidden(LayoutContext *ctx, int node_idx)
 {
+    if (t_hid_ctx == ctx && node_idx >= 0 && node_idx < t_hid_n) {
+        unsigned char v = hid_of(ctx, node_idx);
+        return (v & 2) || (v & 4);
+    }
     int idx = node_idx;
     /* (visibility inherits, and a descendant can be visible again: the
      * nearest box that sets it decides) */
@@ -4675,9 +4735,25 @@ static bool dl_fallback_text(const HtmlNode *node)
     return (pt == a_canvas && !dom_get_attr_str(pn, "content") && !dom_get_attr_str(pn, "layoutsubtree")) || pt == a_video || pt == a_audio || pt == a_iframe || pt == a_geo || pt == a_um || pt == a_perm || pt == a_inst;
 }
 /* (a text node an SVG <text> draws: inside an svg, no foreignObject between) */
+/* (whether this build's layout has an svg at all: else no text node is an
+ * SVG <text>'s, and none walks its ancestors to find out; -1 not known) */
+static bool dl_layout_has_svg(const LayoutContext *ctx)
+{
+    if (t_hsvg_ctx == ctx && t_hsvg_any >= 0) return t_hsvg_any != 0;
+    bool any = false;
+    for (int k = 0; k < ctx->tree.count && !any; k++) {
+        const HtmlNode *n = css_layout_box_node((LayoutContext *)ctx, k);
+        any = n && n->type == HTML_NODE_ELEMENT && n->tag_name && !strcasecmp(n->tag_name, "svg");
+    }
+    t_hsvg_ctx = ctx;
+    t_hsvg_any = any;
+    return any;
+}
+
 static bool dl_svg_text_node(const LayoutContext *ctx, int i)
 {
     if (!ctx->doc) return false;
+    if (!dl_layout_has_svg(ctx)) return false;
     PreOrderCompactionArray *arr = &ctx->doc->array;
     bool in_text = false;
     for (int p = po_array_parent(arr, ctx->tree.nodes[i].dom_node_idx); p >= 0; p = po_array_parent(arr, p)) {
@@ -9160,7 +9236,29 @@ static void dl_viewport_scroll(LayoutContext *ctx, float *x, float *y)
 /* (builds of a layout context, counted: an animated image not in one or more began again) */
 unsigned g_dl_build_gen;
 const void *g_dl_build_ctx;
+static bool build_display_list_once(LayoutContext *ctx, DisplayList *dl);
+static void dlt_begin(const LayoutContext *ctx);
+static void dlt_end(const LayoutContext *ctx, bool ok);
+static __thread const void *t_dl_last_ctx;   /* (the last build: its layout and how many commands it made) */
+static __thread int t_dl_last_n;
+/* (the text shaped by the last build copied where it is the same, text_shaper.c; built again without that
+ * if the glyph atlas evicted some of what was copied) */
 bool css_layout_build_display_list(LayoutContext *ctx, DisplayList *dl)
+{
+    text_shaper_span_cache_begin(false);
+    bool ok = build_display_list_once(ctx, dl);
+    if (text_shaper_span_cache_end()) {
+        display_list_free(dl);
+        text_shaper_span_cache_begin(true);
+        ok = build_display_list_once(ctx, dl);
+        text_shaper_span_cache_end();
+    }
+    t_dl_last_ctx = ctx;
+    t_dl_last_n = dl->count;
+    return ok;
+}
+
+static bool build_display_list_once(LayoutContext *ctx, DisplayList *dl)
 {
     if (!ctx || !dl) return false;
     {
@@ -9173,6 +9271,8 @@ bool css_layout_build_display_list(LayoutContext *ctx, DisplayList *dl)
         g_dl_build_ctx = ctx;
     }
     display_list_init(dl);
+    /* (room for what the last build of this layout made: grown by doubling, a page's list was copied whole a dozen times) */
+    if (t_dl_last_ctx == ctx && t_dl_last_n > 0) display_list_reserve(dl, t_dl_last_n + t_dl_last_n / 8);
     /* overflow != visible clips descendants to the padding box, and they
      * move by its scroll offset (off: only while something is scrolled). */
     int n = ctx->tree.count;
@@ -9496,7 +9596,11 @@ bool css_layout_build_display_list(LayoutContext *ctx, DisplayList *dl)
         }
     }
     g_mc_clip = clip;
+    hid_begin(ctx);
+    dlt_begin(ctx);
     bool ok = build_display_list_impl(ctx, dl, clip, off);
+    dlt_end(ctx, ok);
+    hid_end();
     g_mc_clip = NULL;
     /* (print mode: the first page's area where its margins put it) */
     if (ok && g_css_print.on) {
@@ -10623,6 +10727,163 @@ static void dl_scroll_range(DisplayList *dl, int from, int mask_from, const floa
     }
 }
 
+/* ---- Text boxes' commands, kept from one build to the next ----
+ *
+ * What a text box painted (its glyphs, the rectangles of its shadows'
+ * decorations), before the loop moves it by scroll offsets and clips it:
+ * the next build, after one layout that carried the box over as it was
+ * (flow_reused: its subtree copied, only moved), copies it moved by as much
+ * as the box was, rather than painting the box again.  Only where nothing
+ * from outside the box goes in: no decoration of an ancestor reaches it
+ * (dl_deco_reach), no highlight on the page, no caret, autospace or
+ * ::first-line in it, nothing painted for it before (a split inline's
+ * pieces), and its painting left the loop as it found it (no mask, group,
+ * outline or clip-text it opened) and made rectangles and glyphs alone.
+ * The key: the box's style slot (style_left: as it was), size, opacity,
+ * fragments and text.  CYBER_DL_TEXT_REUSE=0 turns it off. */
+typedef struct DlTxt {
+    uint64_t key;
+    float x0, y0;
+    int off, n;
+    int si_a, si_b, si_ga, si_gb;   /* (its skip-ink state after it, from its first command) */
+    float si_end, si_by;
+    unsigned char si;               /* (0: left as it was; 1: its own) */
+    unsigned char valid;
+} DlTxt;
+typedef struct DlTxtSet {
+    DlTxt *e;
+    int n;
+    DisplayListCmd *pool;
+    int pool_n, pool_cap;
+} DlTxtSet;
+static __thread DlTxtSet t_dlt_old, t_dlt_new;
+static __thread const LayoutContext *t_dlt_ctx;
+static __thread uint64_t t_dlt_gen;
+static __thread bool t_dlt_on, t_dlt_reuse;
+static __thread unsigned char *t_deco;
+static __thread int t_deco_cap;
+static __thread int t_dlt_hits, t_dlt_kept;
+
+static bool dlt_set_size(DlTxtSet *s, int n)
+{
+    DlTxt *e = (DlTxt *)calloc((size_t)n + 1, sizeof(DlTxt));
+    if (!e) return false;
+    free(s->e);
+    s->e = e;
+    s->n = n;
+    s->pool_n = 0;
+    return true;
+}
+
+static bool dlt_pool_add(DlTxtSet *s, const DisplayListCmd *c, int n, int *off)
+{
+    if (s->pool_n + n > s->pool_cap) {
+        int cap = s->pool_cap ? s->pool_cap : 4096;
+        while (cap < s->pool_n + n) cap *= 2;
+        DisplayListCmd *p = (DisplayListCmd *)realloc(s->pool, sizeof(DisplayListCmd) * (size_t)cap);
+        if (!p) return false;
+        s->pool = p;
+        s->pool_cap = cap;
+    }
+    memcpy(s->pool + s->pool_n, c, sizeof(DisplayListCmd) * (size_t)n);
+    *off = s->pool_n;
+    s->pool_n += n;
+    return true;
+}
+
+/* (whether an ancestor's text decoration reaches box i's text, as
+ * dl_text_decorations walks up for it: per box, from its parent's) */
+static void dl_deco_reach(const LayoutContext *ctx)
+{
+    int n = ctx->tree.count;
+    if (t_deco_cap < n) {
+        unsigned char *nv = (unsigned char *)realloc(t_deco, (size_t)n + 1);
+        if (!nv) { t_dlt_on = false; return; }
+        t_deco = nv;
+        t_deco_cap = n;
+    }
+    for (int k = 0; k < n; k++) {
+        int x = ctx->tree.preorder[k];
+        int p = ctx->tree.nodes[x].parent_idx;
+        unsigned char v = 0;
+        if (p >= 0) {
+            const LayoutStyle *ps = ctx->boxes[p].s;
+            bool deco = ps->text_decoration_set && ps->text_decoration;
+            bool blocker = ps->float_side || ps->position == CSS_POSITION_ABSOLUTE || ps->position == CSS_POSITION_FIXED ||
+                           (ps->display == CSS_DISPLAY_INLINE_BLOCK && !ps->inl_ctl) || ps->inline_level;
+            v = deco || (!blocker && t_deco[p]);
+        }
+        t_deco[x] = v;
+    }
+}
+
+static void dlt_begin(const LayoutContext *ctx)
+{
+    static int env = -1;
+    if (env < 0) { const char *e = getenv("CYBER_DL_TEXT_REUSE"); env = !(e && e[0] == '0'); }
+    t_dlt_hits = t_dlt_kept = 0;
+    t_dlt_on = env && !g_hl_nseg && !g_css_print.on && ctx->flow_reused && ctx->style_left && ctx->doc;
+    t_dlt_reuse = t_dlt_on && t_dlt_ctx == ctx && t_dlt_gen + 1 == ctx->layout_gen && t_dlt_old.e;
+    if (t_dlt_on && !dlt_set_size(&t_dlt_new, ctx->tree.count)) t_dlt_on = false;
+    if (t_dlt_on) dl_deco_reach(ctx);
+    if (getenv("CYBER_DL_TEXT_LOG")) {
+        int fr_ = 0, sl_ = 0, both_ = 0;
+        for (int k = 0; k < ctx->tree.count; k++) {
+            bool a_ = ctx->flow_reused && k < ctx->flow_reused_n && ctx->flow_reused[k], b_ = ctx->style_left && ctx->style_left[k];
+            fr_ += a_; sl_ += b_; both_ += a_ && b_;
+        }
+        fprintf(stderr, "[dl-text] begin: gen %llu (last %llu, same ctx %d), reused %d, style left %d, both %d\n", (unsigned long long)ctx->layout_gen, (unsigned long long)t_dlt_gen, t_dlt_ctx == ctx, fr_, sl_, both_);
+    }
+    if (!t_dlt_on) t_dlt_reuse = false;
+}
+
+static void dlt_end(const LayoutContext *ctx, bool ok)
+{
+    if (!t_dlt_on || !ok) { t_dlt_ctx = NULL; return; }
+    DlTxtSet t = t_dlt_old;
+    t_dlt_old = t_dlt_new;
+    t_dlt_new = t;
+    t_dlt_ctx = ctx;
+    t_dlt_gen = ctx->layout_gen;
+    if (getenv("CYBER_DL_TEXT_LOG")) fprintf(stderr, "[dl-text] copied %d, kept %d\n", t_dlt_hits, t_dlt_kept);
+}
+
+/* Box i's key, 0 if it is not one to keep. */
+static uint64_t dlt_key(const LayoutContext *ctx, int i, const HtmlNode *node, float op)
+{
+    const LayoutBox *box = &ctx->boxes[i];
+    if (!t_dlt_on || t_deco[i] ||
+        t_caret_box == i || box->s->autospace || box->s->writing_mode != 0 || box->s->text_decoration_set ||
+        box->s->font_palette)   /* (a palette by name: its @font-palette-values rule may change, the style not) */
+        return 0;
+    if (ctx->pieces && i < ctx->pieces_n && ctx->pieces[i].n) return 0;
+    const LayoutTextFragList *tfl = ctx->text_frags && i < ctx->text_frags_n ? &ctx->text_frags[i] : NULL;
+    const char *t = css_layout_node_text((LayoutContext *)ctx, (HtmlNode *)node);
+    if (!t) return 0;
+    uint64_t h = 1469598103934665603ull;
+    #define DLT_MIX(v) do { uint64_t w_ = 0; memcpy(&w_, &(v), sizeof(v) < 8 ? sizeof(v) : 8); h = (h ^ w_) * 0x9E3779B97F4A7C15ull; h ^= h >> 29; } while (0)
+    const void *sp = box->s;
+    DLT_MIX(sp);
+    DLT_MIX(box->width);
+    DLT_MIX(box->height);
+    DLT_MIX(op);
+    int fn = tfl ? tfl->n : 0;
+    DLT_MIX(fn);
+    for (int q = 0; q < fn; q++) {
+        const LayoutTextFrag *f = &tfl->f[q];
+        if (f->fl) return 0;
+        DLT_MIX(f->start); DLT_MIX(f->end); DLT_MIX(f->dx); DLT_MIX(f->dy); DLT_MIX(f->w);
+        DLT_MIX(f->level); DLT_MIX(f->ellipsis); DLT_MIX(f->ell_by); DLT_MIX(f->ell_dir); DLT_MIX(f->ell_abs);
+        DLT_MIX(f->ell_top); DLT_MIX(f->ell_dx); DLT_MIX(f->jls);
+    }
+    size_t tl = strlen(t);
+    for (size_t k = 0; k + 8 <= tl; k += 8) { uint64_t w_; memcpy(&w_, t + k, 8); DLT_MIX(w_); }
+    for (size_t k = tl & ~(size_t)7; k < tl; k++) { unsigned char c_ = (unsigned char)t[k]; DLT_MIX(c_); }
+    DLT_MIX(tl);
+    #undef DLT_MIX
+    return h ? h : 1;
+}
+
 static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (*clip)[4], float (*off)[2])
 {
     bool dark_mode = document_is_dark_mode(ctx);
@@ -10840,10 +11101,41 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
     enum { CBMAX = 256 };
     int cbt[CBMAX], cba[CBMAX], cbb[CBMAX], ncb = 0;   /* (collapsed cell borders waiting for their table's end) */
 
+    /* (a text box whose painting is being kept: dlt_key; the loop's state as it began) */
+    int rec_i = -1, rec_from = 0;
+    uint64_t rec_key = 0;
+    int rec_st[10];
+    const DisplayList *rec_si_dl = NULL;
+    int rec_si[4];
+    float rec_sif[2];
+    #define DLT_STATE(a_) do { (a_)[0] = nmask; (a_)[1] = ngrp; (a_)[2] = n_ct; (a_)[3] = ncb; (a_)[4] = nreg; (a_)[5] = dl->mask_count; \
+                               (a_)[6] = t_olk_n; (a_)[7] = t_olc_n; (a_)[8] = t_ctm_n; (a_)[9] = (int)mc_hold; } while (0)
+    #define DLT_FINISH() do { \
+        if (rec_i >= 0) { \
+            int st_[10]; DLT_STATE(st_); \
+            bool ok_ = !pending_hidden && !memcmp(st_, rec_st, sizeof st_) && dl->count >= rec_from; \
+            for (int q_ = rec_from; ok_ && q_ < dl->count; q_++) ok_ = dl->cmds[q_].type == DL_GLYPH || dl->cmds[q_].type == DL_RECT; \
+            DlTxt *ne_ = &t_dlt_new.e[rec_i]; \
+            ne_->si = 0; \
+            bool si_moved_ = t_si_dl != rec_si_dl || t_si_a != rec_si[0] || t_si_b != rec_si[1] || t_si_ga != rec_si[2] || t_si_gb != rec_si[3] || \
+                             t_si_end != rec_sif[0] || t_si_by != rec_sif[1]; \
+            if (ok_ && si_moved_) { \
+                ok_ = t_si_dl == dl && t_si_a >= rec_from && t_si_b >= rec_from && t_si_ga >= rec_from && t_si_gb >= rec_from; \
+                if (ok_) { ne_->si = 1; ne_->si_a = t_si_a - rec_from; ne_->si_b = t_si_b - rec_from; ne_->si_ga = t_si_ga - rec_from; \
+                           ne_->si_gb = t_si_gb - rec_from; ne_->si_end = t_si_end - (float)ctx->boxes[rec_i].x; ne_->si_by = t_si_by - (float)ctx->boxes[rec_i].y; } \
+            } \
+            if (ok_ && dlt_pool_add(&t_dlt_new, dl->cmds + rec_from, dl->count - rec_from, &ne_->off)) { \
+                ne_->key = rec_key; ne_->n = dl->count - rec_from; ne_->x0 = (float)ctx->boxes[rec_i].x; ne_->y0 = (float)ctx->boxes[rec_i].y; \
+                ne_->valid = 1; t_dlt_kept++; \
+            } \
+            rec_i = -1; \
+        } \
+    } while (0)
     for (int k = 0; k < order.n; k++) {
         int i = order.v[k] & ~OL_LATER;
         bool ol_later = (order.v[k] & OL_LATER) != 0;   /* (its outline only, kept aside) */
         text_shaper_base_shift = 0.0f;   /* (a text box's own, set with its fonts) */
+        DLT_FINISH();
         /* (facing away, hidden: what it painted taken back) */
         if (pending_box >= 0 && pending_hidden) { dl->count = pending_from; dl->mask_count = pending_mask; }
         pending_hidden = false;
@@ -11021,9 +11313,50 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
         float op = (float)box->opacity_eff;
         if (op < 0.004f) continue;
         if (box_or_ancestor_hidden(ctx, i)) continue;
+        /* (a text box as it was: what it painted, moved; else kept for the next build) */
+        if (t_dlt_on && !ol_later && dl->count == pending_from && dl->mask_count == pending_mask) {
+            HtmlNode *tn_ = css_layout_box_node(ctx, i);
+            uint64_t key_ = tn_ && tn_->type == HTML_NODE_TEXT ? dlt_key(ctx, i, tn_, op) : 0;
+            if (key_) {
+                int o_ = ctx->flow_old ? ctx->flow_old[i] : i;
+                /* (copied only for a box the layout carried over as it was, its style slot left) */
+                bool same_ = t_dlt_reuse && i < ctx->flow_reused_n && ctx->flow_reused[i] && ctx->style_left[i];
+                const DlTxt *pe_ = same_ && o_ >= 0 && o_ < t_dlt_old.n ? &t_dlt_old.e[o_] : NULL;
+                if (pe_ && pe_->valid && pe_->key == key_ && display_list_reserve(dl, pe_->n)) {
+                    float dx_ = (float)box->x - pe_->x0, dy_ = (float)box->y - pe_->y0;
+                    int base_ = dl->count;
+                    DisplayListCmd *out_ = dl->cmds + base_;
+                    memcpy(out_, t_dlt_old.pool + pe_->off, sizeof(DisplayListCmd) * (size_t)pe_->n);
+                    for (int q_ = 0; q_ < pe_->n; q_++) { out_[q_].x += dx_; out_[q_].y += dy_; }
+                    dl->count += pe_->n;
+                    if (pe_->si) {
+                        t_si_dl = dl;
+                        t_si_a = base_ + pe_->si_a; t_si_b = base_ + pe_->si_b; t_si_ga = base_ + pe_->si_ga; t_si_gb = base_ + pe_->si_gb;
+                        t_si_end = (float)box->x + pe_->si_end; t_si_by = (float)box->y + pe_->si_by;
+                    }
+                    /* (and kept for the next build, as it is now) */
+                    DlTxt *ne_ = &t_dlt_new.e[i];
+                    *ne_ = *pe_;
+                    ne_->x0 = (float)box->x;
+                    ne_->y0 = (float)box->y;
+                    if (!dlt_pool_add(&t_dlt_new, out_, pe_->n, &ne_->off)) ne_->valid = 0;
+                    t_dlt_hits++;
+                    continue;
+                }
+                rec_i = i;
+                rec_key = key_;
+                rec_from = dl->count;
+                DLT_STATE(rec_st);
+                rec_si_dl = t_si_dl;
+                rec_si[0] = t_si_a; rec_si[1] = t_si_b; rec_si[2] = t_si_ga; rec_si[3] = t_si_gb;
+                rec_sif[0] = t_si_end; rec_sif[1] = t_si_by;
+            }
+        }
         /* (opacity over content that overlaps itself: painted as one, faded as one) */
         bool ct_op_ = false;   /* (under a background clipped to its text: no opacity of its own) */
-        for (int q = ctx->tree.nodes[i].parent_idx; q >= 0 && !ct_op_; q = ctx->tree.nodes[q].parent_idx) ct_op_ = ctx->boxes[q].s->bg_clip == 3;
+        /* (looked for only where it matters: a walk to the root for every box otherwise) */
+        if ((box->s->opacity_set && box->s->opacity < 0.999) || box->s->blend)
+            for (int q = ctx->tree.nodes[i].parent_idx; q >= 0 && !ct_op_; q = ctx->tree.nodes[q].parent_idx) ct_op_ = ctx->boxes[q].s->bg_clip == 3;
         if (box->s->opacity_set && box->s->opacity < 0.999 && !ct_op_ && !box->s->filt_n && !box->s->filt_url && !box->s->bf_n && !box->s->blend &&
             nmask < 64 && ngrp < 64 && dl_opacity_overlaps(ctx, i, subtree_end(ctx, i))) {
             DisplayMask m;
@@ -13490,6 +13823,9 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
         }
 
     }
+    DLT_FINISH();
+    #undef DLT_FINISH
+    #undef DLT_STATE
     if (pending_box >= 0 && pending_hidden) { dl->count = pending_from; dl->mask_count = pending_mask; }
     if (pending_box >= 0 && off) dl_scroll_range(dl, pending_from, pending_mask, off[pending_box]);
     if (pending_box >= 0 && clip) dl_clip_range(dl, pending_from, clip[pending_box]);

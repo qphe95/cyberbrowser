@@ -1187,6 +1187,17 @@ typedef struct LayoutContext {
      * index -> the record's (NULL: the same; a tree rebuilt after children
      * changed maps them). */
     unsigned char *style_left;
+    /* (and those recomputed to the same style: the flow pass's alone, as
+     * left; the animation and transition code looks at style_left) */
+    unsigned char *style_same;
+    /* (per box: its subtree copied from the last layout's record by the flow
+     * pass, as it was but moved; and a count of this context's layouts: what
+     * the display list keeps of a build is good for the next layout's
+     * reused boxes, display_list.c) */
+    unsigned char *flow_reused;
+    int flow_reused_n;
+    uint64_t layout_gen;
+    bool laid_anims;                /* (the last layout had animations running: what it is depends on who laid it out) */
     struct LayoutFlow *flow;
     int *flow_old;
     /* DOM index -> layout index (-1: not in the tree), dom_map_n of them. */
@@ -1354,6 +1365,7 @@ bool css_layout_box_map(const LayoutContext *ctx, int idx, int stop, double m[6]
  * opaque), its subtree marked for a layer of its own (css_layout_comp_mark),
  * which the GPU process moves and fades at every vsync; NULL: off. */
 void css_layout_comp_target(LayoutContext *ctx);
+LayoutContext *css_layout_comp_target_get(void);
 typedef struct LayoutCompAnim {
     uint32_t el;            /* (NodeId) */
     int ps, box;

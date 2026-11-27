@@ -416,7 +416,7 @@ int main(int argc, char *argv[]) {
         return 1;
     }
     printf("platform_init ok\n");
-    cyber_sampler_start();
+    if (!getenv("CYBER_SAMPLE_BENCH")) cyber_sampler_start();   /* (CYBER_SAMPLE_BENCH: the layout bench's first scenario only) */
     cyber_heapcheck_start();
     if (!platform_http_init()) {
         printf("FATAL: platform_http_init() failed\n");
@@ -853,6 +853,9 @@ int main(int argc, char *argv[]) {
                 "d.textContent='Bench item '+i+' with some text to wrap across a line or two';r.appendChild(d);}"
                 "document.body.insertBefore(r,document.body.firstChild);void r.offsetHeight;})();";
             static const struct { const char *label, *js; } scen[] = {
+                /* (a relayout request, nothing changed: what a CSSOM change or
+                 * a frame of animations costs a query, the floor of each layout) */
+                { "relayout (nothing changed)", NULL },
                 { "append (infinite scroll)",
                   "(function(n){var r=document.getElementById('layout-bench');var made=[];"
                   "for(var i=0;i<n;i++){var d=document.createElement('div');d.className='bench-item';"
@@ -876,9 +879,21 @@ int main(int argc, char *argv[]) {
                 css_layout_tree_stats(&kept0, &built0);
                 css_layout_flow_stats(&fs0, &fb0);
                 css_layout_bench_record(true);
+                if (getenv("CYBER_SAMPLE_BENCH") && (int)k == atoi(getenv("CYBER_SAMPLE_BENCH")) - 1) cyber_sampler_start();
                 double t0 = (double)platform_get_time_ms();
-                GCValue r = JS_Eval(g_ctx, js, strlen(js), "<layout-bench>", JS_EVAL_TYPE_GLOBAL);
+                GCValue r = JS_UNDEFINED;
+                if (scen[k].js) r = JS_Eval(g_ctx, js, strlen(js), "<layout-bench>", JS_EVAL_TYPE_GLOBAL);
+                else {
+                    extern uint64_t g_dom_relayout_requests;
+                    static const char q[] = "void document.body.offsetHeight;";
+                    for (int i = 0; i < n; i++) {
+                        g_dom_relayout_requests++;
+                        r = JS_Eval(g_ctx, q, strlen(q), "<layout-bench>", JS_EVAL_TYPE_GLOBAL);
+                        if (JS_IsException(r)) break;
+                    }
+                }
                 double t1 = (double)platform_get_time_ms();
+                if (getenv("CYBER_SAMPLE_BENCH") && (int)k == atoi(getenv("CYBER_SAMPLE_BENCH")) - 1) cyber_sampler_stop();
                 css_layout_bench_record(false);
                 if (JS_IsException(r)) JS_GetException(g_ctx);
                 css_layout_tree_stats(&kept1, &built1);
@@ -888,6 +903,19 @@ int main(int argc, char *argv[]) {
                         (unsigned long long)(kept1 - kept0), (unsigned long long)(built1 - built0),
                         (unsigned long long)(fs1 - fs0), (unsigned long long)(fb1 - fb0));
                 css_layout_bench_report(scen[k].label);
+                {
+                    /* CYBER_BENCH_DUMP=<path>: each scenario's last layout, its boxes, to <path>.<scenario> */
+                    const char *dp = getenv("CYBER_BENCH_DUMP");
+                    if (dp && dp[0]) {
+                        static const char q[] = "void document.body.offsetHeight;";
+                        GCValue r2 = JS_Eval(g_ctx, q, strlen(q), "<layout-bench>", JS_EVAL_TYPE_GLOBAL);
+                        if (JS_IsException(r2)) JS_GetException(g_ctx);
+                        extern void layout_api_dump(const char *path);
+                        char p_[1024];
+                        snprintf(p_, sizeof p_, "%s.%d", dp, (int)k);
+                        layout_api_dump(p_);
+                    }
+                }
             }
         }
     }

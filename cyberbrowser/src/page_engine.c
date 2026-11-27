@@ -1117,6 +1117,7 @@ static const char *layout_dump_path(void) {
 void page_frame_free(PageFrame *f) {
     if (!f->valid) return;
     display_list_free(&f->dl);
+    { extern void layout_api_shared_freed(void); if (f == page_frame()) layout_api_shared_freed(); }
     css_layout_tree_free(&f->layout);
     f->valid = false;
 }
@@ -1124,6 +1125,7 @@ void page_frame_free(PageFrame *f) {
 uint64_t gc_os_now_ns(void);
 
 /* CYBER_FRAME_LOG=1: each frame's stages and their times. */
+uint64_t g_frame_dup_last_version;  /* (CYBER_DUP_LOG) */
 static bool frame_log(void) {
     static int on = -1;
     if (on < 0) on = cyber_getenv("CYBER_FRAME_LOG") ? 1 : 0;
@@ -1143,6 +1145,7 @@ static bool frame_images_in_same_frame(void) {
 
 uint64_t g_frame_layouts;
 static PageFrame g_frame;           /* (below) */
+static uint64_t g_frame_dl_gen;     /* (below) */
 static bool g_page_comp_anims;      /* (page_set_comp_anims) */
 
 /* (whether a frame's size differs from what its list was made at, remembering it) */
@@ -1278,7 +1281,29 @@ void page_frame_build(PageFrame *f, HtmlDocument *doc, ImageCache *images, int w
         CP_SCOPE("css-layout");
         /* (a browser's tab: animations the compositor can run, given to it) */
         css_layout_comp_target(g_page_comp_anims && f == &g_frame ? &f->layout : NULL);
-        ok = css_layout_run(&f->layout, doc, NULL, (double)width, (double)height);
+        /* (laid out of this DOM already, by a query: taken as it is) */
+        extern bool page_shared_current(int by, const HtmlDocument *doc, double vw, double vh);
+        extern void page_shared_note(int by, const HtmlDocument *doc, double vw, double vh);
+        bool adopt_ = f == page_frame() && page_shared_current(2, doc, (double)width, (double)height);
+        if (adopt_) {
+            ok = true;
+        } else {
+            /* (CYBER_DUP_LOG: each layout's DOM version, the forced layouts' too, layout_api.c) */
+            extern uint64_t page_dom_version(void);
+            extern uint64_t g_lq_dup_last_version;
+            if (cyber_getenv("CYBER_DUP_LOG")) {
+                uint64_t t0_ = gc_os_now_ns();
+                ok = css_layout_run(&f->layout, doc, NULL, (double)width, (double)height);
+                g_frame_dup_last_version = page_dom_version();
+                fprintf(stderr, "[dup] frame layout at version %llu (forced layout's last %llu%s), %dx%d, %.1f ms\n",
+                        (unsigned long long)page_dom_version(), (unsigned long long)g_lq_dup_last_version,
+                        page_dom_version() == g_lq_dup_last_version ? ": the same DOM" : "", (int)width, (int)height, (double)(gc_os_now_ns() - t0_) / 1e6);
+            } else {
+                ok = css_layout_run(&f->layout, doc, NULL, (double)width, (double)height);
+            }
+            /* (the page's layout, the queries' too: what they knew of it is of the one before) */
+            if (f == page_frame()) { extern void layout_api_shared_relaid(void); layout_api_shared_relaid(); page_shared_note(1, doc, (double)width, (double)height); }
+        }
     }
     unsigned long long t1 = gc_os_now_ns() / 1000;
     if (!ok) {
@@ -1308,6 +1333,12 @@ void page_frame_build(PageFrame *f, HtmlDocument *doc, ImageCache *images, int w
             depth++;
             page_frames_build();
             ok = css_layout_run(&f->layout, doc, NULL, (double)width, (double)height);
+            if (f == page_frame()) {
+                extern void layout_api_shared_relaid(void);
+                extern void page_shared_note(int by, const HtmlDocument *doc, double vw, double vh);
+                layout_api_shared_relaid();
+                page_shared_note(1, doc, (double)width, (double)height);
+            }
             depth--;
             if (!ok) { css_layout_tree_free(&f->layout); return; }
         }
@@ -1316,6 +1347,19 @@ void page_frame_build(PageFrame *f, HtmlDocument *doc, ImageCache *images, int w
     {
         CP_SCOPE("build-display-list");
         ok = css_layout_build_display_list(&f->layout, &f->dl);
+        if (f == &g_frame) g_frame_dl_gen = f->layout.layout_gen;
+    }
+    /* (CYBER_DL_REPEAT=n, for profiling: the list built n times more) */
+    {
+        static int rep = -1;
+        if (rep < 0) rep = cyber_getenv("CYBER_DL_REPEAT") ? atoi(cyber_getenv("CYBER_DL_REPEAT")) : 0;
+        for (int k = 0; k < rep && ok; k++) {
+            unsigned long long r0 = gc_os_now_ns();
+            display_list_free(&f->dl);
+            display_list_init(&f->dl);
+            ok = css_layout_build_display_list(&f->layout, &f->dl);
+            if (k == rep - 1) fprintf(stderr, "[dl-repeat] %d commands, %.2f ms a build\n", f->dl.count, (double)(gc_os_now_ns() - r0) / 1e6);
+        }
     }
     if (frame_log()) {
         static uint64_t was_sub, was_box;
@@ -1397,7 +1441,44 @@ static char *g_html;                /* the page as fetched */
 static HtmlDocument *g_doc;         /* the native document of the JS DOM */
 static PageFrame g_frame;           /* g_doc laid out */
 void page_set_comp_anims(bool on) { g_page_comp_anims = on; }
-LayoutContext *page_comp_layout(void) { return g_page_comp_anims && g_frame.valid ? &g_frame.layout : NULL; }
+/* (g_frame_dl_gen: the layout its list was built from; a query's since, of the same context, put its boxes elsewhere) */
+LayoutContext *page_comp_layout(void) {
+    return g_page_comp_anims && g_frame.valid && g_frame.layout.layout_gen == g_frame_dl_gen && g_frame.layout.tree.count > 0 ? &g_frame.layout : NULL;
+}
+/* (the layout script queries read: the page's for its main document, layout_api.c) */
+LayoutContext *page_shared_layout(JSContextHandle ctx) {
+    return ctx && ctx == g_ctx ? &g_frame.layout : NULL;
+}
+
+/* Who laid the shared layout out last, and of what: a frame (1) or a query
+ * (2) finding it laid out of the DOM as it is now, nothing else changed
+ * and no animation running (a frame paints the compositor's at rest, a
+ * query reads them as they are), takes it as it is.  CYBER_SHARED_ADOPT=0:
+ * each lays it out. */
+static struct { uint64_t gen, version, img_gen, relayouts; const HtmlDocument *doc; double vw, vh; int by; } g_shared_laid;
+void page_shared_note(int by, const HtmlDocument *doc, double vw, double vh) {
+    extern uint64_t page_dom_version(void);
+    extern uint64_t g_dom_relayout_requests;
+    g_shared_laid.gen = g_frame.layout.layout_gen;
+    g_shared_laid.version = page_dom_version();
+    g_shared_laid.img_gen = image_cache_size_generation();
+    g_shared_laid.relayouts = g_dom_relayout_requests;
+    g_shared_laid.doc = doc;
+    g_shared_laid.vw = vw;
+    g_shared_laid.vh = vh;
+    g_shared_laid.by = g_frame.layout.laid_anims ? 0 : by;
+}
+bool page_shared_current(int by, const HtmlDocument *doc, double vw, double vh) {
+    static int env = -1;
+    if (env < 0) { const char *e = cyber_getenv("CYBER_SHARED_ADOPT"); env = !(e && e[0] == '0'); }
+    extern uint64_t page_dom_version(void);
+    extern uint64_t g_dom_relayout_requests;
+    return env && g_shared_laid.by == by && g_shared_laid.gen == g_frame.layout.layout_gen && g_frame.layout.tree.count > 0 &&
+           g_shared_laid.version == page_dom_version() && g_shared_laid.img_gen == image_cache_size_generation() &&
+           g_shared_laid.relayouts == g_dom_relayout_requests && g_shared_laid.doc == doc && g_shared_laid.vw == vw && g_shared_laid.vh == vh &&
+           !anim_any();
+}
+const HtmlDocument *page_shared_doc(void) { return g_doc; }
 static bool g_page_is_youtube;
 
 bool page_engine_init(const PageHooks *hooks) {
@@ -2221,6 +2302,7 @@ void page_turn(bool run_timers, bool wait, int width, int height, PageTurn *out)
         if (new_doc && new_doc == g_doc) {
             html_document_free(new_doc);   /* (the same document: one reference is enough) */
         } else if (new_doc) {
+            if (frame_log()) fprintf(stderr, "[frame] a new document (was %p): the frame's layout starts over\n", (void *)g_doc);
             page_frame_free(&g_frame);   /* it refers into the old document */
             if (g_doc) html_document_free(g_doc);
             g_doc = new_doc;
@@ -2257,6 +2339,7 @@ void page_turn(bool run_timers, bool wait, int width, int height, PageTurn *out)
     if (g_dom_scrolls.paint && g_rendering && g_frame.valid) {
         display_list_free(&g_frame.dl);
         g_frame.valid = css_layout_build_display_list(&g_frame.layout, &g_frame.dl);
+        g_frame_dl_gen = g_frame.layout.layout_gen;
         out->new_frame = g_frame.valid;
     }
     out->had_timers = had_timers;

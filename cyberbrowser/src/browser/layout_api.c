@@ -62,7 +62,14 @@
 #include "browser_api_impl_internal.h"
 
 /* The cached forced layout. */
-static LayoutContext g_lq_layout;
+/* The layout the queries read: the page's own (the frame's, page_engine.c)
+ * for its main document, so a frame and a script's query lay it out once
+ * between them, each from the other's record; a layout of its own for
+ * another realm's.  Off unless CYBER_SHARED_LAYOUT=1: measured no faster. */
+static LayoutContext g_lq_own;
+static LayoutContext *g_lq_lc = &g_lq_own;
+static bool g_lq_shared;
+#define g_lq_layout (*g_lq_lc)
 static HtmlDocument *g_lq_doc;
 static bool g_lq_valid;
 static uint64_t g_lq_key;
@@ -161,7 +168,8 @@ uint64_t layout_api_region_layouts(void)
 static void lq_free_keeping(bool keep_tree)
 {
     /* (css_layout_run keeps the tree when it can) */
-    if (!keep_tree) css_layout_tree_free(&g_lq_layout);   /* also a failed run's partial tree */
+    if (!keep_tree && g_lq_shared && cyber_getenv("CYBER_DUP_LOG")) fprintf(stderr, "[dup] the shared tree freed by the queries\n");
+    if (!keep_tree) css_layout_tree_free(&g_lq_layout);   /* also a failed run's partial tree (the page's too, when shared: its next frame lays out anew) */
     if (g_lq_doc) html_document_free(g_lq_doc);
     g_lq_doc = NULL;
     g_lq_valid = false;
@@ -175,7 +183,9 @@ static void lq_free(void)
 
 void layout_api_invalidate(void)
 {
-    lq_free();
+    /* (the page's layout, shared: its tree kept, the next layout is ours anew) */
+    if (g_lq_shared) lq_free_keeping(true);
+    else lq_free();
     g_lq_key = 0;
     g_lq_cheap_ok = false;
 }
@@ -1079,7 +1089,7 @@ static bool lq_anim_moved(void)
 static bool lq_note_changes(HtmlDocument *doc, char *why, size_t cap)
 {
     snprintf(why, cap, "?");
-    if (g_dom_relayout_requests != g_lq_relayouts || lq_anim_moved()) { snprintf(why, cap, "relayout request"); return false; }
+    if (g_dom_relayout_requests != g_lq_relayouts || lq_anim_moved()) { snprintf(why, cap, "%s", g_dom_relayout_requests != g_lq_relayouts ? "relayout request" : "animations moved"); return false; }
     const HtmlMirrorChange *ch = NULL;
     size_t n = 0;
     if (!html_mirror_changes(doc, g_lq_change_pos, &ch, &n)) { snprintf(why, cap, "change log reset"); return false; }
@@ -1178,6 +1188,25 @@ static void lq_verify_kept(HtmlDocument *doc, double vw, double vh)
             (unsigned long long)checks);
 }
 
+/* The query layout's element boxes, written to path (the layout bench's
+ * CYBER_BENCH_DUMP: a layout reusing subtrees set beside one that does not,
+ * CYBER_FLOW_REUSE=0). */
+void layout_api_dump(const char *path)
+{
+    if (!g_lq_valid || !g_lq_doc) return;
+    FILE *f = fopen(path, "w");
+    if (!f) return;
+    for (int i = 0; i < g_lq_layout.tree.count; i++) {
+        const HtmlNode *hn = (const HtmlNode *)po_array_payload(&g_lq_doc->array, g_lq_layout.tree.nodes[i].dom_node_idx);
+        if (!hn || hn->type != HTML_NODE_ELEMENT || !hn->store_id) continue;
+        const LayoutBox *o = &g_lq_layout.boxes[i];
+        if (!o->s || o->s->display == CSS_DISPLAY_NONE) continue;
+        fprintf(f, "%u %s %.2f %.2f %.2f %.2f %.2f %.2f %.2f\n", (unsigned)hn->store_id, hn->tag_name ? hn->tag_name : "-", o->x, o->y,
+                o->width, o->height, o->mc_src, o->mc_dst, o->mc_seg_h);
+    }
+    fclose(f);
+}
+
 static bool lq_rendered(int idx);
 
 /* CYBER_LQ_SKIP_VERIFY=1: the box a query is answered with from the kept
@@ -1224,6 +1253,7 @@ static void lq_verify_asked(HtmlDocument *doc, double vw, double vh)
     css_layout_tree_free(&fresh);
 }
 
+uint64_t g_lq_dup_last_version;   /* (CYBER_DUP_LOG) */
 static bool lq_ensure(JSContextHandle ctx)
 {
     if (g_lq_running) return g_lq_valid;   /* a query from inside layout */
@@ -1237,6 +1267,26 @@ static bool lq_ensure(JSContextHandle ctx)
     GCValue global = JS_GetGlobalObject(ctx);
     GCValue js_doc = JS_GetPropertyStr(ctx, global, "document");
     if (!JS_IsObject(js_doc)) return false;
+    /* (the page's layout for its main document, else one of our own: what we
+     * knew of the other is of no use) */
+    {
+        static int shared_env = -1;
+        /* (opt in, CYBER_SHARED_LAYOUT=1: measured no faster on Wikipedia's load, 2026-11-27) */
+        if (shared_env < 0) { const char *e = cyber_getenv("CYBER_SHARED_LAYOUT"); shared_env = e && e[0] == '1'; }
+        extern LayoutContext *page_shared_layout(JSContextHandle ctx);
+        LayoutContext *want = shared_env ? page_shared_layout(ctx) : NULL;
+        if (!want) want = &g_lq_own;
+        if (want != g_lq_lc) {
+            lq_free_keeping(true);
+            if (g_lq_lc == &g_lq_own) css_layout_tree_free(&g_lq_own);
+            g_lq_lc = want;
+            g_lq_shared = want != &g_lq_own;
+            g_lq_key = 0;
+            g_lq_cheap_ok = false;
+            g_lq_ndirty = 0;
+            g_lq_nanchor = 0;
+        }
+    }
     /* (while the document loads: the UA trees not made yet (form_controls.js), made now, as the parser would have) */
     {
         static bool in_early_;
@@ -1281,7 +1331,7 @@ static bool lq_ensure(JSContextHandle ctx)
     /* (and an image's size that the last layout asked for and didn't get) */
     uint64_t img_gen = image_cache_size_generation();
     bool relayout = g_lq_valid && (g_dom_relayout_requests != g_lq_relayouts || lq_anim_moved() || img_gen != g_lq_img_gen);
-    if (relayout) snprintf(why, sizeof(why), "relayout request");
+    if (relayout) snprintf(why, sizeof(why), "%s", g_dom_relayout_requests != g_lq_relayouts ? "relayout request" : img_gen != g_lq_img_gen ? "image size" : "animations moved");
     if (!relayout && g_lq_valid && g_lq_cheap_ok && now - g_lq_full_at < LQ_FULL_CHECK_MS &&
         memcmp(cheap, g_lq_cheap, sizeof(cheap)) == 0) {
         g_lq_cheap_hits++;
@@ -1382,6 +1432,7 @@ static bool lq_ensure(JSContextHandle ctx)
         const char *cls = g_lq_who ? dom_get_attr_str(g_lq_who, "class") : NULL;
         fprintf(stderr, "[LQ] forced layout %llu: %s#%s.%.80s (%s)\n", (unsigned long long)g_lq_layouts + 1,
                 tn ? tn : "?", idv ? idv : "", cls ? cls : "", why);
+        if (!strcmp(why, "animations moved")) { extern void anim_debug_live(void); anim_debug_live(); }
         fflush(stderr);
     }
     uint64_t t0 = gc_os_now_ns() / 1000, c0 = platform_thread_cpu_us();
@@ -1394,7 +1445,8 @@ static bool lq_ensure(JSContextHandle ctx)
         if (oi >= 0 && lq_rendered(oi)) { asked_was = g_lq_layout.boxes[oi]; asked_had = true; }
     }
     lq_anchors_note(ctx);
-    lq_free_keeping(doc == g_lq_doc);
+    extern const HtmlDocument *page_shared_doc(void);
+    lq_free_keeping(doc == g_lq_doc || (g_lq_shared && doc == page_shared_doc()));   /* (the page's tree, of its document: kept) */
     g_lq_doc = doc;
     g_lq_layout.js_ctx = ctx;
     g_lq_layout.style_all = g_lq_style_all;
@@ -1403,12 +1455,38 @@ static bool lq_ensure(JSContextHandle ctx)
      * parallel. */
     static int par_env = -1;
     if (par_env < 0) par_env = cyber_getenv("CYBER_LQ_PAR") && cyber_getenv("CYBER_LQ_PAR")[0] == '1';
+    /* (the page's: its frames lay it out in parallel, with its composited
+     * animations at rest; a query reads them as they are, on this thread) */
+    bool serial_was = g_lq_layout.serial;
+    JSContextHandle js_was = g_lq_layout.js_ctx;
+    LayoutContext *comp_was = css_layout_comp_target_get();
+    if (g_lq_shared) css_layout_comp_target(NULL);
     g_lq_layout.serial = !par_env;
     if (g_lq_style_all) g_lq_style_all_layouts++;
     g_lq_style_all = false;
     {
         CP_ACC("forced layout: layout");
-        g_lq_valid = css_layout_run(&g_lq_layout, doc, NULL, vw, vh);
+        uint64_t t0_ = gc_os_now_ns();
+        /* (the page's, laid out of this DOM already by a frame: taken as it is) */
+        extern bool page_shared_current(int by, const HtmlDocument *doc, double vw, double vh);
+        extern void page_shared_note(int by, const HtmlDocument *doc, double vw, double vh);
+        if (g_lq_shared && !g_lq_layout.style_all && page_shared_current(1, doc, vw, vh)) g_lq_valid = true;
+        else {
+            g_lq_valid = css_layout_run(&g_lq_layout, doc, NULL, vw, vh);
+            if (g_lq_shared) page_shared_note(2, doc, vw, vh);
+        }
+        if (g_lq_shared) {
+            g_lq_layout.serial = serial_was;
+            g_lq_layout.js_ctx = js_was ? js_was : ctx;
+            css_layout_comp_target(comp_was);
+        }
+        extern uint64_t page_dom_version(void);
+        extern uint64_t g_frame_dup_last_version;
+        g_lq_dup_last_version = page_dom_version();
+        if (cyber_getenv("CYBER_DUP_LOG"))
+            fprintf(stderr, "[dup] forced layout at version %llu (frame's last %llu%s), %.0fx%.0f, %.1f ms\n",
+                    (unsigned long long)g_lq_dup_last_version, (unsigned long long)g_frame_dup_last_version,
+                    g_lq_dup_last_version == g_frame_dup_last_version ? ": the same DOM" : "", vw, vh, (double)(gc_os_now_ns() - t0_) / 1e6);
     }
     g_lq_ndirty = 0;
     g_lq_nanchor = 0;
@@ -2987,4 +3065,28 @@ uint64_t layout_api_cpu_ms(void)
 uint64_t layout_api_ondemand_kept(void)
 {
     return g_lq_ondemand_kept;
+}
+
+/* The page laid its layout out (a frame): what the queries know of it is
+ * of the layout before, so the next one lays it out again, from the
+ * frame's record (cheaply), its tree kept. */
+void layout_api_shared_relaid(void)
+{
+    if (!g_lq_shared) return;
+    lq_free_keeping(true);
+    g_lq_key = 0;
+    g_lq_cheap_ok = false;
+    g_lq_ndirty = 0;
+    g_lq_nanchor = 0;
+}
+
+/* The page's layout is freed (another document): nothing of it kept. */
+void layout_api_shared_freed(void)
+{
+    if (!g_lq_shared) return;
+    lq_free_keeping(true);
+    g_lq_key = 0;
+    g_lq_cheap_ok = false;
+    g_lq_ndirty = 0;
+    g_lq_nanchor = 0;
 }

@@ -1472,8 +1472,10 @@ static TextShaper *ts_create(uint8_t *data, size_t size, int font_index, float s
     return s;
 }
 
+static void span_clear(void);
 void text_shaper_destroy(TextShaper *s)
 {
+    span_clear();   /* (its spans: another font may come to have its address) */
     if (!s) return;
     strike_free_all(s);       /* (their atlas entries go when evicted) */
     if (s->metric_pages) {
@@ -2350,9 +2352,194 @@ float text_shaper_span_width(const TextShaper *s, const char *utf8, size_t start
 }
 
 __thread float text_shaper_base_shift;   /* (px: the first available font's baseline under the shaper's) */
+/* ---- Shaped spans, kept from one display list to the next ----
+ *
+ * A page's display list is built again after every change, and most of its
+ * text is as it was: the glyphs a span shaped to, relative to its pen, are
+ * kept (keyed by the font, the text, the scale, direction and color, and
+ * the shaping state the calls before set: the fallback chain, features,
+ * spacing) and the next build copies them, moved, rather than shaping
+ * again.  Only plain spans: no autospace, upright text, palettes, nor
+ * characters past U+07FF (CJK punctuation trims by its neighbours, emoji
+ * sequences), nor one starting with a combining mark (it sits on the glyph
+ * before).  A glyph atlas eviction since an entry was made drops it; one
+ * during a build that copied entries has the build redone without them
+ * (text_shaper_span_cache_end).  CYBER_SPAN_CACHE=0 turns it off. */
+typedef struct SpanEntry {
+    uint64_t key;
+    const TextShaper *s;
+    char *text;
+    uint32_t len;
+    float scale, rgba[4];
+    bool rtl;
+    uint64_t state, ev;
+    DisplayListCmd *cmds;
+    int n;
+    float x0, y0;
+    /* (what the call leaves for the next) */
+    float last_sp, mb_x, gp_dx;
+    int mb_gi;
+    uint32_t sp_prev;
+} SpanEntry;
+enum { SPAN_SLOTS = 1 << 15 };
+static __thread SpanEntry *t_span;
+static __thread size_t t_span_bytes;
+static __thread int t_span_n;
+static __thread bool t_span_off;
+static __thread int t_span_replays;
+static __thread uint64_t t_span_ev0;
+static __thread bool t_span_inited;
+static __thread int t_span_st[4];   /* (CYBER_SPAN_LOG: copied, shaped and kept, shaped not plain, shaped not kept) */
+
+static uint64_t span_mix(uint64_t h, const void *p, size_t n)
+{
+    const unsigned char *b = (const unsigned char *)p;
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t w;
+        memcpy(&w, b + i, 8);
+        h = (h ^ w) * 0x9E3779B97F4A7C15ull;
+        h ^= h >> 29;
+    }
+    for (; i < n; i++) h = (h ^ b[i]) * 1099511628211ull;
+    return h;
+}
+
+static void span_clear(void)
+{
+    if (!t_span) return;
+    for (int i = 0; i < SPAN_SLOTS; i++) {
+        free(t_span[i].text);
+        free(t_span[i].cmds);
+    }
+    memset(t_span, 0, sizeof(SpanEntry) * SPAN_SLOTS);
+    t_span_bytes = 0;
+    t_span_n = 0;
+}
+
+void text_shaper_span_cache_begin(bool off)
+{
+    if (!t_span_inited) {
+        t_span_inited = true;
+        const char *e = getenv("CYBER_SPAN_CACHE");
+        if (e && e[0] == '0') t_span_off = true;
+    }
+    t_span_replays = 0;
+    t_span_ev0 = g_atlas ? glyph_atlas_evictions(g_atlas) : 0;
+    if (off) { span_clear(); t_span_replays = -1; }   /* (-1: this build without it) */
+}
+
+bool text_shaper_span_cache_end(void)
+{
+    if (getenv("CYBER_SPAN_LOG")) fprintf(stderr, "[span] copied %d, kept %d, not plain %d, not kept %d\n", t_span_st[0], t_span_st[1], t_span_st[2], t_span_st[3]);
+    memset(t_span_st, 0, sizeof t_span_st);
+    bool redo = t_span_replays > 0 && g_atlas && glyph_atlas_evictions(g_atlas) != t_span_ev0;
+    if (redo) span_clear();
+    t_span_replays = 0;
+    return redo;
+}
+
+/* The shaping state a span's glyphs depend on, besides its arguments. */
+static uint64_t span_state(void)
+{
+    uint64_t h = 1469598103934665603ull;
+    h = span_mix(h, &t_chain_n, sizeof t_chain_n);
+    h = span_mix(h, t_chain, sizeof(t_chain[0]) * (size_t)(t_chain_n > 0 && t_chain_n <= 6 ? t_chain_n : 0));
+    h = span_mix(h, t_chain_k, sizeof(t_chain_k[0]) * (size_t)(t_chain_n > 0 && t_chain_n <= 6 ? t_chain_n : 0));
+    h = span_mix(h, &t_emo, sizeof t_emo);
+    h = span_mix(h, &t_ot_key, sizeof t_ot_key);
+    h = span_mix(h, &t_ot_n, sizeof t_ot_n);
+    h = span_mix(h, &t_no_kern, sizeof t_no_kern);
+    h = span_mix(h, &t_letter_sp, sizeof t_letter_sp);
+    h = span_mix(h, &t_word_sp, sizeof t_word_sp);
+    h = span_mix(h, &t_emit_last_sp, sizeof t_emit_last_sp);
+    h = span_mix(h, &text_shaper_base_shift, sizeof text_shaper_base_shift);
+    return h;
+}
+
+static bool span_plain(const char *utf8, size_t start, size_t end)
+{
+    if (t_autospace || t_upright || t_pal_n || t_pal_kind || t_pal_nf || t_force_gi != -1 || t_trim_text) return false;
+    const unsigned char *p = (const unsigned char *)utf8 + start, *e = (const unsigned char *)utf8 + end;
+    if (p < e && (*p == 0xCC || *p == 0xCD)) return false;   /* (U+0300..: a mark on the glyph before) */
+    for (; p < e; p++) if (*p >= 0xE0) return false;
+    return true;
+}
+
+static bool shape_span_uncached(const TextShaper *s, const char *utf8, size_t start, size_t end,
+                                float x, float y, float scale, bool rtl,
+                                float r, float g, float b, float a, DisplayList *dl);
+
 bool text_shaper_shape_span(const TextShaper *s, const char *utf8, size_t start, size_t end,
                             float x, float y, float scale, bool rtl,
                             float r, float g, float b, float a, DisplayList *dl)
+{
+    if (!s || !utf8 || !dl || end <= start || t_span_off || t_span_replays < 0 || end - start > 4096 || !span_plain(utf8, start, end))
+        return t_span_st[2]++, shape_span_uncached(s, utf8, start, end, x, y, scale, rtl, r, g, b, a, dl);
+    if (scale <= 0.0f) scale = 1.0f;
+    if (!t_span) {
+        t_span = (SpanEntry *)calloc(SPAN_SLOTS, sizeof(SpanEntry));
+        if (!t_span) return shape_span_uncached(s, utf8, start, end, x, y, scale, rtl, r, g, b, a, dl);
+    }
+    uint32_t len = (uint32_t)(end - start);
+    float rgba[4] = { r, g, b, a };
+    uint64_t st = span_state();
+    uint64_t key = span_mix(st, &s, sizeof s);
+    key = span_mix(key, &scale, sizeof scale);
+    key = span_mix(key, &rtl, sizeof rtl);
+    key = span_mix(key, rgba, sizeof rgba);
+    key = span_mix(key, utf8 + start, len);
+    if (!key) key = 1;
+    uint64_t ev = g_atlas ? glyph_atlas_evictions(g_atlas) : 0;
+    SpanEntry *e = &t_span[key & (SPAN_SLOTS - 1)];
+    if (e->key == key && e->s == s && e->len == len && e->scale == scale && e->rtl == rtl && e->state == st &&
+        !memcmp(e->rgba, rgba, sizeof rgba) && e->ev == ev && !memcmp(e->text, utf8 + start, len) &&
+        (dl->count + e->n <= dl->capacity || display_list_reserve(dl, e->n))) {   /* (no flags to clear: the copies set every field) */
+        float dx = x - e->x0, dy = y - e->y0;
+        DisplayListCmd *out = dl->cmds + dl->count;
+        memcpy(out, e->cmds, sizeof(DisplayListCmd) * (size_t)e->n);
+        for (int k = 0; k < e->n; k++) { out[k].x += dx; out[k].y += dy; }
+        dl->count += e->n;
+        t_as_prev = t_as_seed;
+        t_as_seed = 0;
+        t_emit_last_sp = e->last_sp;
+        t_mb_gi = e->mb_gi;
+        t_mb_x = e->mb_x + dx;
+        t_gp_dx = e->gp_dx;
+        t_sp_prev = e->sp_prev;
+        t_vs = 0;
+        t_zwj = false;
+        t_span_replays++;
+        t_span_st[0]++;
+        return true;
+    }
+    int c0 = dl->count, m0 = dl->mask_count;
+    bool ok = shape_span_uncached(s, utf8, start, end, x, y, scale, rtl, r, g, b, a, dl);
+    t_span_st[3]++;
+    if (!ok || dl->mask_count != m0 || dl->count < c0) return ok;
+    int n = dl->count - c0;
+    for (int k = c0; k < dl->count; k++) if (dl->cmds[k].type != DL_GLYPH) return ok;
+    if (g_atlas && glyph_atlas_evictions(g_atlas) != ev) return ok;   /* (its own shaping evicted some: not kept) */
+    size_t bytes = sizeof(DisplayListCmd) * (size_t)n + len;
+    if (t_span_bytes + bytes > ((size_t)96 << 20)) span_clear();
+    DisplayListCmd *cc = (DisplayListCmd *)malloc(sizeof(DisplayListCmd) * (size_t)(n ? n : 1));
+    char *tx = (char *)malloc(len);
+    if (!cc || !tx) { free(cc); free(tx); return ok; }
+    if (e->key) { t_span_bytes -= sizeof(DisplayListCmd) * (size_t)e->n + e->len; free(e->cmds); free(e->text); }
+    memcpy(cc, dl->cmds + c0, sizeof(DisplayListCmd) * (size_t)n);
+    memcpy(tx, utf8 + start, len);
+    e->key = key; e->s = s; e->text = tx; e->len = len; e->scale = scale; e->rtl = rtl; e->state = st;
+    memcpy(e->rgba, rgba, sizeof rgba);
+    e->ev = ev; e->cmds = cc; e->n = n; e->x0 = x; e->y0 = y;
+    e->last_sp = t_emit_last_sp; e->mb_gi = t_mb_gi; e->mb_x = t_mb_x - x; e->gp_dx = t_gp_dx; e->sp_prev = t_sp_prev;
+    t_span_bytes += bytes;
+    t_span_st[3]--; t_span_st[1]++;
+    return ok;
+}
+
+static bool shape_span_uncached(const TextShaper *s, const char *utf8, size_t start, size_t end,
+                                float x, float y, float scale, bool rtl,
+                                float r, float g, float b, float a, DisplayList *dl)
 {
     if (!s || !utf8 || !dl || end <= start) return s && utf8 && dl;
     if (scale <= 0.0f) scale = 1.0f;
