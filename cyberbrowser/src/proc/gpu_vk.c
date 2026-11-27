@@ -525,6 +525,13 @@ static VkDescriptorSet layer_set(const DisplayList *dl, int mi, GpuTexture *cons
 }
 
 static float g_clear_alpha = 1.0f;     /* (0: a layer's, render_layer) */
+/* (set_damage: the next render's only rectangle, x0 y0 x1 y1) */
+static int32_t g_dmg[4];
+static bool g_dmg_on;
+static void vk_set_damage(const int32_t *r) {
+    g_dmg_on = r != NULL;
+    if (r) memcpy(g_dmg, r, sizeof(g_dmg));
+}
 static bool vk_render(GpuTarget **tp, uint32_t w, uint32_t h, const DisplayList *dl, GpuTexture *const *atlases,
                       GpuTexture *const *images, const RasterResources *res) {
     (void)res;
@@ -698,6 +705,8 @@ static bool vk_render(GpuTarget **tp, uint32_t w, uint32_t h, const DisplayList 
         o->quad[0] = clampi(x0, 0, W); o->quad[1] = clampi(y0, 0, H);
         o->quad[2] = clampi(x1, 0, W); o->quad[3] = clampi(y1, 0, H);
         if (o->quad[2] <= o->quad[0] || o->quad[3] <= o->quad[1]) continue;
+        /* (only the damage drawn: what lies wholly outside it, not) */
+        if (g_dmg_on && (o->quad[2] <= g_dmg[0] || o->quad[0] >= g_dmg[2] || o->quad[3] <= g_dmg[1] || o->quad[1] >= g_dmg[3])) continue;
         /* Into the current run if it draws with the same texture, or with
          * none (a rectangle, a border, a shadow: it samples nothing, so any
          * run's texture does; a page's text and its boxes interleave, and
@@ -743,6 +752,18 @@ static bool vk_render(GpuTarget **tp, uint32_t w, uint32_t h, const DisplayList 
     rb.framebuffer = t->fb;
     rb.renderArea.extent.width = w;
     rb.renderArea.extent.height = h;
+    int32_t dm[4] = { 0, 0, (int32_t)w, (int32_t)h };
+    if (g_dmg_on) {
+        dm[0] = g_dmg[0] < 0 ? 0 : g_dmg[0] > (int32_t)w ? (int32_t)w : g_dmg[0];
+        dm[1] = g_dmg[1] < 0 ? 0 : g_dmg[1] > (int32_t)h ? (int32_t)h : g_dmg[1];
+        dm[2] = g_dmg[2] < dm[0] ? dm[0] : g_dmg[2] > (int32_t)w ? (int32_t)w : g_dmg[2];
+        dm[3] = g_dmg[3] < dm[1] ? dm[1] : g_dmg[3] > (int32_t)h ? (int32_t)h : g_dmg[3];
+        /* (the render pass clears, and draws, only there) */
+        rb.renderArea.offset.x = dm[0];
+        rb.renderArea.offset.y = dm[1];
+        rb.renderArea.extent.width = (uint32_t)(dm[2] - dm[0]);
+        rb.renderArea.extent.height = (uint32_t)(dm[3] - dm[1]);
+    }
     rb.clearValueCount = 1;
     rb.pClearValues = &white;
     barrier(g_cb, t->img.img, &t->img.layout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
@@ -750,7 +771,7 @@ static bool vk_render(GpuTarget **tp, uint32_t w, uint32_t h, const DisplayList 
     vkCmdBeginRenderPass(g_cb, &rb, VK_SUBPASS_CONTENTS_INLINE);
     rb.renderPass = g_rp_load;
     VkViewport vp = { 0, 0, (float)w, (float)h, 0, 1 };
-    VkRect2D sc = { { 0, 0 }, { w, h } };
+    VkRect2D sc = { { dm[0], dm[1] }, { (uint32_t)(dm[2] - dm[0]), (uint32_t)(dm[3] - dm[1]) } };
     float size[2] = { (float)w, (float)h };
     bool in_pass = true;
     VkPipeline bound = VK_NULL_HANDLE;
@@ -791,10 +812,13 @@ static bool vk_render(GpuTarget **tp, uint32_t w, uint32_t h, const DisplayList 
                 ca.colorAttachment = 0;
                 VkClearRect cr;
                 memset(&cr, 0, sizeof cr);
-                cr.rect.offset.x = op->box[0]; cr.rect.offset.y = op->box[1];
-                cr.rect.extent.width = (uint32_t)bw; cr.rect.extent.height = (uint32_t)bh;
+                /* (no further than the damage: what lies outside it isn't drawn again) */
+                int32_t cx0 = op->box[0] > dm[0] ? op->box[0] : dm[0], cy0 = op->box[1] > dm[1] ? op->box[1] : dm[1];
+                int32_t cx1 = op->box[2] < dm[2] ? op->box[2] : dm[2], cy1 = op->box[3] < dm[3] ? op->box[3] : dm[3];
+                cr.rect.offset.x = cx0; cr.rect.offset.y = cy0;
+                cr.rect.extent.width = (uint32_t)(cx1 > cx0 ? cx1 - cx0 : 0); cr.rect.extent.height = (uint32_t)(cy1 > cy0 ? cy1 - cy0 : 0);
                 cr.layerCount = 1;
-                vkCmdClearAttachments(g_cb, 1, &ca, 1, &cr);
+                if (cx1 > cx0 && cy1 > cy0) vkCmdClearAttachments(g_cb, 1, &ca, 1, &cr);
                 continue;
             }
             if (op->kind == OP_SAVE || bw <= 0 || bh <= 0) continue;
@@ -1335,7 +1359,7 @@ static bool pipelines(void) {
 
 static const GpuBackend g_vk = {
     "Vulkan", vk_texture_new, vk_texture_update, vk_texture_free, vk_render, vk_render_layer, vk_target_free, vk_present, vk_readback,
-    vk_window_gone,
+    vk_window_gone, vk_set_damage,
 };
 
 const GpuBackend *gpu_vk_backend(void) {

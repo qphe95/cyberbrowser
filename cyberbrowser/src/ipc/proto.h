@@ -292,7 +292,14 @@ enum {
                          * viewport scrolls (fixed boxes, sticky ones stuck), a viewport's size: shown over the
                          * frame's layer at the viewport's top, however far it is scrolled ahead (Chrome's
                          * composited fixed layers); none sent: the frame has none */
+    TG_DAMAGE,          /* TgDamage: just before the frame of its number, the part of its layer that differs
+                         * from the last frame's (the same layer's place and size): only that drawn again */
 };
+
+typedef struct TgDamage {
+    uint32_t frame;
+    int32_t x0, y0, x1, y1;     /* in the layer; empty: nothing differs */
+} TgDamage;
 
 typedef struct TgAtlas {
     uint32_t slot;

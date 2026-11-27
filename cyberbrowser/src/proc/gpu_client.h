@@ -24,6 +24,8 @@ bool gpu_client_send(const DisplayList *dl, const GpuFrame *hdr);
 /* Just before a frame: its layer of what stays put as the viewport scrolls
  * (TG_LAYER), the same way. */
 bool gpu_client_send_layer(const DisplayList *dl, const GpuFrame *hdr);
+/* Just before a frame: the part of its layer that changed (TG_DAMAGE). */
+bool gpu_client_send_damage(const TgDamage *d);
 
 /* Take what the GPU process sent: 1 a frame was drawn (*frame), 0 nothing
  * (yet), -1 the channel broke. */

@@ -83,6 +83,10 @@ typedef struct Client {
     int64_t seen_cum;
     struct { uint32_t seq; int64_t cum; } steps[GPU_MAX_STEPS];
     uint32_t nsteps;
+    TgDamage damage;                    /* (TG_DAMAGE: the next frame's changed part) */
+    bool images_changed;                /* (an image or atlas replaced since the last frame: its pixels, not in the list, differ) */
+    bool has_damage;
+    double defer_since;                 /* (frames left waiting while a smooth scroll runs: since when) */
 } Client;
 
 /* One of the UI's content windows. */
@@ -279,7 +283,7 @@ static bool cpu_readback(GpuTarget *t, uint8_t *out, size_t cap, uint32_t *w, ui
 }
 
 static const GpuBackend g_cpu = {
-    "cpu", NULL, NULL, NULL, cpu_render, cpu_render_layer, cpu_target_free, cpu_present, cpu_readback, NULL,
+    "cpu", NULL, NULL, NULL, cpu_render, cpu_render_layer, cpu_target_free, cpu_present, cpu_readback, NULL, NULL,
 };
 
 /* ---- a tab's resources --------------------------------------------------------- */
@@ -335,7 +339,7 @@ static void upload_atlas(Client *c, const uint8_t *m, uint32_t len) {
     Res *r = &c->atlas[a.slot];
     int plan = gpu_upload_plan(&c->ns.font[a.slot], &c->bytes, &r->p, a.width, a.height, 1, true);
     if (plan == GPU_UP_DROP) return;
-    if (plan == GPU_UP_NEW) res_new(c, r, a.width, a.height, 1);
+    if (plan == GPU_UP_NEW) { res_new(c, r, a.width, a.height, 1); c->images_changed = true; }
     if (!gpu_atlas_put(&c->ns, &r->p, &a, m, len)) return;
     if (r->tex) g_be->texture_update(r->tex, a.y0, a.rows, r->p.px + (size_t)a.y0 * a.width);
 }
@@ -354,6 +358,7 @@ static void upload_image(Client *c, const uint8_t *m, uint32_t len) {
     if (plan == GPU_UP_NEW) res_new(c, r, t.width, t.height, 4);
     if (!gpu_image_put(&c->ns, &r->p, &t, m, len)) return;
     if (r->tex) g_be->texture_update(r->tex, 0, t.height, r->p.px);
+    c->images_changed = true;
 }
 
 /* ---- frames -------------------------------------------------------------------- */
@@ -535,7 +540,7 @@ static void present_dirty(void) {
         GpuTarget *over = c->layer_shown ? c->layer[c->layer_shown - 1] : NULL;
         bool presented = g_be->present(w->hwnd, w->w, w->h, c->target, row, over);
         stat_add(ST_PRESENT, t0);
-        if (gpu_trace()) fprintf(stderr, "[gpu] %.1f present row %d (page y %d; %u scrolls ahead, curve %lld ahead%s): %.1f ms\n", t0, row, (int)(row + (int64_t)c->at.origin_y), c->nscrolls, (long long)curve_ahead(c, t0), over ? ", fixed layer" : "", stat_now() - t0);
+        if (gpu_trace()) fprintf(stderr, "[gpu] %.1f present row %d (page y %d; %u scrolls ahead, curve %lld ahead [frame y %u seq %u, seen %lld, to %.0f, %u steps]%s): %.1f ms\n", t0, row, (int)(row + (int64_t)c->at.origin_y), c->nscrolls, (long long)curve_ahead(c, t0), c->at.scroll_y, c->at.scroll_seq, (long long)c->seen_cum, c->curve.to, c->nsteps, over ? ", fixed layer" : "", stat_now() - t0);
         if (presented && !w->shown) {
             w->shown = true;
             GuShown s = { c->tab, (uint64_t)(uintptr_t)w->hwnd };
@@ -612,7 +617,24 @@ static void frame(Client *c, const uint8_t *m, uint32_t len) {
     if (!decode_list(c, m, len, &head, &f, &dl)) return;
     RasterResources res = { client_atlas, client_image, c };
     double tr = stat_now();
-    bool drawn = g_be->render(&c->target, f.width, f.height, dl, g_atlases, g_images, &res);
+    /* (only what changed since the last frame, when the tab says what that
+     * is and the layer is where and as big as it was) */
+    bool partial = c->has_damage && c->damage.frame == f.frame && c->target && g_be->set_damage &&
+                   c->width == f.width && c->height == f.height && !c->images_changed;
+    c->has_damage = false;
+    c->images_changed = false;
+    bool drawn;
+    if (partial && (c->damage.x1 <= c->damage.x0 || c->damage.y1 <= c->damage.y0)) {
+        drawn = true;                   /* (nothing changed) */
+    } else if (partial) {
+        int32_t r[4] = { c->damage.x0, c->damage.y0, c->damage.x1, c->damage.y1 };
+        g_be->set_damage(r);
+        drawn = g_be->render(&c->target, f.width, f.height, dl, g_atlases, g_images, &res);
+        g_be->set_damage(NULL);
+    } else {
+        drawn = g_be->render(&c->target, f.width, f.height, dl, g_atlases, g_images, &res);
+    }
+    if (gpu_trace() && partial) fprintf(stderr, "[gpu] frame %u: only %d,%d - %d,%d drawn\n", f.frame, c->damage.x0, c->damage.y0, c->damage.x1, c->damage.y1);
     if (gpu_trace()) fprintf(stderr, "[gpu] frame %u: decoded %d records in %.1f ms, drawn %ux%u in %.1f ms\n", f.frame, dl->count, tr - td, f.width, f.height, stat_now() - tr);
     if (drawn) {
         c->width = f.width;
@@ -663,6 +685,12 @@ static void client_message(Client *c) {
     case TG_ATLAS: { double t0 = stat_now(); upload_atlas(c, c->rx.buf, c->rx.total); stat_add(ST_ATLAS, t0); break; }
     case TG_IMAGE: { double t0 = stat_now(); upload_image(c, c->rx.buf, c->rx.total); stat_add(ST_IMAGE, t0); break; }
     case TG_LAYER: layer(c, c->rx.buf, c->rx.total); break;
+    case TG_DAMAGE:
+        if (c->rx.total == sizeof(TgDamage)) {
+            memcpy(&c->damage, c->rx.buf, sizeof(TgDamage));
+            c->has_damage = true;
+        }
+        break;
     default: break;
     }
 }
@@ -875,6 +903,23 @@ static void revoke(uint32_t tab) {
     }
 }
 
+/* While a smooth scroll runs and the layer drawn already reaches where it
+ * is going, a tab's next frame waits (its channel not read, 400 ms at most):
+ * drawing it would hold up the vsyncs the scroll is shown at, as Chrome's
+ * compositor keeps scrolling with the tiles it has while new ones raster. */
+static bool defer_frames(Client *c, double now) {
+    if (!c->has_curve || !c->seen_valid || !c->target || !sc_running(&c->curve, now)) {
+        c->defer_since = 0.0;
+        return false;
+    }
+    if (c->defer_since == 0.0) c->defer_since = now;
+    if (now - c->defer_since > 400.0) return false;
+    int64_t y = gpu_view_y(&c->at, c->scrolls, c->nscrolls) + llround(c->curve.to - (double)c->seen_cum);
+    int64_t max = c->at.content_h > c->at.view_h ? (int64_t)c->at.content_h - c->at.view_h : 0;
+    y = y < 0 ? 0 : y > max ? max : y;
+    return y >= (int64_t)c->at.origin_y && y + c->at.view_h <= (int64_t)c->at.origin_y + c->at.height;
+}
+
 /* Until the next vsync: the desktop compositor's next frame (DwmFlush), as
  * Chrome's compositor begins its frames at vsync; else a 60 Hz frame's time. */
 static void wait_vsync(void) {
@@ -927,9 +972,11 @@ int main(int argc, char **argv) {
                 g_have_ui = false;
             }
         }
+        double t_in = stat_now();
         for (int i = 0; i < MAX_CLIENTS; i++) {
             Client *c = g_clients[i];
             int got;
+            if (c && defer_frames(c, t_in)) continue;
             while (c && (got = big_recv(&c->chan, &c->rx)) > 0) client_message(c);
             if (c && got < 0) {
                 fprintf(stderr, "[gpu] tab %u broke its channel\n", c->tab);

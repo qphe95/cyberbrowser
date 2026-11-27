@@ -41,6 +41,10 @@ typedef struct GpuBackend {
     bool (*readback)(GpuTarget *t, uint8_t *out, size_t cap, uint32_t *w, uint32_t *h, bool alpha);
     /* Window hwnd shows nothing any more: drop what presenting to it took. */
     void (*window_gone)(HWND hwnd);
+    /* The next render draws only rectangle r (x0 y0 x1 y1) of its target,
+     * the rest kept as the last render left it; NULL: all of it.  (NULL
+     * here: the backend always draws all.) */
+    void (*set_damage)(const int32_t *r);
 } GpuBackend;
 
 /* The Vulkan backend, or NULL if Vulkan can't be used here. */

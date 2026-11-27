@@ -231,6 +231,10 @@ static bool send_list(const DisplayList *dl, const GpuFrame *hdr, uint32_t type)
 
 bool gpu_client_send(const DisplayList *dl, const GpuFrame *hdr) { return send_list(dl, hdr, TG_FRAME); }
 bool gpu_client_send_layer(const DisplayList *dl, const GpuFrame *hdr) { return send_list(dl, hdr, TG_LAYER); }
+bool gpu_client_send_damage(const TgDamage *d) {
+    if (!g_attached) return false;
+    return big_send(&g_ch, TG_DAMAGE, d, sizeof(*d), NULL, 0, NULL, 0, 1000);
+}
 
 int gpu_client_poll(uint32_t *frame) {
     if (!g_attached) return -1;

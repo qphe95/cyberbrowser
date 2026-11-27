@@ -1074,6 +1074,10 @@ static void smooth_scroll(Win *w, int dy, int x, int y) {
         double end = at + (target - pos);
         if (end > max) target -= end - max;
         if (end < 0.0) target -= end;
+        /* (an estimate of where the page ends, which can be behind: it shortens a
+         * scroll, never turns it back) */
+        if (dy > 0 && target < pos) target = pos;
+        if (dy < 0 && target > pos) target = pos;
         target = (double)llround(target);
         if (fabs(target - pos) < 0.5 && !t->sc_on) return;
     } else if (!t->has_frame) {

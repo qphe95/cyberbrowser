@@ -19,6 +19,7 @@
  * navigate; every navigation gets a new tab process (the engine holds one
  * page per process). */
 #include "cyber_sampler.h"
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -329,6 +330,125 @@ static bool split_fixed(const DisplayList *dl) {
     return any;
 }
 
+/* The last frame's list as sent, and where its layer lay: what the next one
+ * changed is drawn again, the rest kept (frame_damage, TG_DAMAGE), as a
+ * browser repaints only what an animation's frame invalidated. */
+static DisplayListCmd *g_prev_cmds;
+static DisplayMask *g_prev_masks;
+static int g_prev_n, g_prev_nm, g_prev_cap, g_prev_mcap;
+static uint32_t g_prev_origin, g_prev_h, g_prev_w;
+static bool g_prev_ok;
+
+/* (rectangle x y w h under affine f, into the bounds d) */
+static void dmg_add(float *d, const float *f, float x, float y, float w, float h) {
+    float xs[2] = { x, x + w }, ys[2] = { y, y + h };
+    for (int i = 0; i < 2; i++)
+        for (int j = 0; j < 2; j++) {
+            float X = f[0] * xs[i] + f[2] * ys[j] + f[4], Y = f[1] * xs[i] + f[3] * ys[j] + f[5];
+            if (X < d[0]) d[0] = X;
+            if (Y < d[1]) d[1] = Y;
+            if (X > d[2]) d[2] = X;
+            if (Y > d[3]) d[3] = Y;
+        }
+}
+
+/* (where mask m can paint: its box, a filter's or a blend's reach past it) */
+static void dmg_mask(float *d, const float *f, const DisplayMask *m) {
+    float g = m->blur * 3.0f + 4.0f;
+    if (m->kind == 8 || m->kind == 9 || m->kind == 10) g += 64.0f + fabsf(m->ix) + fabsf(m->iy);
+    dmg_add(d, f, m->x - g, m->y - g, m->w + 2.0f * g, m->h + 2.0f * g);
+    if ((m->kind == 3 || m->kind == 7) && m->iw > 0.0f && m->ih > 0.0f) dmg_add(d, f, m->ix, m->iy, m->iw, m->ih);
+}
+
+static bool mask_same(const DisplayList *dl, int m) {
+    if (m < 0 || m >= dl->mask_count || m >= g_prev_nm) return false;
+    int n = dl->masks[m].kind == 12 ? 1 + dl->masks[m].nstops : 1;
+    for (int k = 0; k < n && m + k < dl->mask_count; k++)
+        if (memcmp(&dl->masks[m + k], &g_prev_masks[m + k], sizeof(DisplayMask))) return false;
+    return true;
+}
+
+/* What of the layer differs from the last frame's (x0 y0 x1 y1, empty when
+ * nothing does); false when that can't be said (another place or size, other
+ * records): all of it is drawn again. */
+static bool frame_damage(const DisplayList *dl, uint32_t origin, uint32_t h, int32_t out[4]) {
+    if (!g_prev_ok || origin != g_prev_origin || h != g_prev_h || g_width != g_prev_w || dl->count != g_prev_n ||
+        dl->mask_count != g_prev_nm)
+        return false;
+    float d[4] = { 1e30f, 1e30f, -1e30f, -1e30f };
+    float xa[6] = { 1, 0, 0, 1, 0, 0 }, xb[6] = { 1, 0, 0, 1, 0, 0 };
+    bool xdiff = false;
+    enum { DEPTH = 64 };
+    int open[DEPTH], depth = 0;         /* (the masks open in the new list: a filter spreads what changes in it) */
+    for (int i = 0; i < dl->count; i++) {
+        const DisplayListCmd *a = &g_prev_cmds[i], *b = &dl->cmds[i];
+        if (a->type != b->type) return false;
+        bool same = memcmp(a, b, sizeof(*a)) == 0;
+        if (b->type == DL_XFORM) {
+            memcpy(xa, a->u.xf, sizeof(xa));
+            memcpy(xb, b->u.xf, sizeof(xb));
+            xdiff = memcmp(xa, xb, sizeof(xa)) != 0;
+            continue;
+        }
+        if (b->type == DL_MASK_END) {
+            if (depth) depth--;
+            continue;
+        }
+        bool mref = b->type == DL_MASK_BEGIN || b->type == DL_SHADOW;
+        bool mdiff = mref && (a->u.mask_index != b->u.mask_index || !mask_same(dl, b->u.mask_index));
+        if (b->type == DL_MASK_BEGIN) {
+            if (depth < DEPTH) open[depth++] = b->u.mask_index;
+            else return false;
+        }
+        if (same && !xdiff && !mdiff) continue;
+        if (mref) {
+            if (a->u.mask_index >= 0 && a->u.mask_index < g_prev_nm) dmg_mask(d, xa, &g_prev_masks[a->u.mask_index]);
+            if (b->u.mask_index >= 0 && b->u.mask_index < dl->mask_count) dmg_mask(d, xb, &dl->masks[b->u.mask_index]);
+            if (b->type == DL_MASK_BEGIN) continue;
+        }
+        dmg_add(d, xa, a->x - 1.0f, a->y - 1.0f, a->w + 2.0f, a->h + 2.0f);
+        dmg_add(d, xb, b->x - 1.0f, b->y - 1.0f, b->w + 2.0f, b->h + 2.0f);
+        /* (inside a filter or a blend: what it does with the change reaches further) */
+        for (int k = 0; k < depth; k++) {
+            int m = open[k];
+            if (m >= 0 && m < dl->mask_count && (dl->masks[m].kind == 8 || dl->masks[m].kind == 9 || dl->masks[m].kind == 10))
+                dmg_mask(d, xb, &dl->masks[m]);
+        }
+    }
+    if (d[2] < d[0]) { out[0] = out[1] = out[2] = out[3] = 0; return true; }
+    float x0 = floorf(d[0]) - 2.0f, y0 = floorf(d[1]) - 2.0f, x1 = ceilf(d[2]) + 2.0f, y1 = ceilf(d[3]) + 2.0f;
+    out[0] = x0 < 0.0f ? 0 : x0 > (float)g_width ? (int32_t)g_width : (int32_t)x0;
+    out[1] = y0 < 0.0f ? 0 : y0 > (float)h ? (int32_t)h : (int32_t)y0;
+    out[2] = x1 < 0.0f ? 0 : x1 > (float)g_width ? (int32_t)g_width : (int32_t)x1;
+    out[3] = y1 < 0.0f ? 0 : y1 > (float)h ? (int32_t)h : (int32_t)y1;
+    if (out[2] <= out[0] || out[3] <= out[1]) out[0] = out[1] = out[2] = out[3] = 0;
+    return true;
+}
+
+/* (the list just sent, kept for the next frame's comparison) */
+static void keep_frame(const DisplayList *dl, uint32_t origin, uint32_t h) {
+    if (g_prev_cap < dl->count) {
+        DisplayListCmd *c = (DisplayListCmd *)realloc(g_prev_cmds, (size_t)dl->count * sizeof(*c));
+        if (!c) { g_prev_ok = false; return; }
+        g_prev_cmds = c;
+        g_prev_cap = dl->count;
+    }
+    if (g_prev_mcap < dl->mask_count) {
+        DisplayMask *m = (DisplayMask *)realloc(g_prev_masks, (size_t)dl->mask_count * sizeof(*m));
+        if (!m) { g_prev_ok = false; return; }
+        g_prev_masks = m;
+        g_prev_mcap = dl->mask_count;
+    }
+    if (dl->count) memcpy(g_prev_cmds, dl->cmds, (size_t)dl->count * sizeof(*dl->cmds));
+    if (dl->mask_count) memcpy(g_prev_masks, dl->masks, (size_t)dl->mask_count * sizeof(*dl->masks));
+    g_prev_n = dl->count;
+    g_prev_nm = dl->mask_count;
+    g_prev_origin = origin;
+    g_prev_h = h;
+    g_prev_w = g_width;
+    g_prev_ok = true;
+}
+
 /* Where the last frame's layer lay in the page: the GPU process shows no
  * further than it while scrolling ahead of the next. */
 static bool g_scroll_up;           /* (the last scroll was up: paint() draws further above) */
@@ -367,6 +487,22 @@ static void paint(void) {
     uint32_t layer_h = g_scroll - origin + g_height + below;
     if (g_content_height > origin && layer_h > g_content_height - origin) layer_h = g_content_height - origin;
     if (layer_h < g_height) layer_h = g_height;
+    /* (the last frame's layer kept while it still holds the viewport and a
+     * viewport's more the way it is scrolling (or the page's end): a frame
+     * then differs from the last only where the page changed, and the GPU
+     * process draws only that (TG_DAMAGE), where moving the layer drew all
+     * of it again, 20 ms and more, under the scroll; Chrome's tiles stay
+     * put in the page the same way) */
+    if (g_prev_ok && g_prev_w == g_width && g_shown_any) {
+        uint64_t top = g_shown_origin, bottom = (uint64_t)g_shown_origin + g_shown_layer_h;
+        uint64_t need_top = g_scroll_up && g_scroll > g_height ? g_scroll - g_height : (g_scroll_up ? 0 : g_scroll);
+        uint64_t need_bottom = (uint64_t)g_scroll + g_height + (g_scroll_up ? 0 : g_height);
+        if (need_bottom > g_content_height) need_bottom = g_content_height > (uint64_t)g_scroll + g_height ? g_content_height : (uint64_t)g_scroll + g_height;
+        if (top <= need_top && bottom >= need_bottom && bottom <= (g_content_height > (uint64_t)g_scroll + g_height ? g_content_height : (uint64_t)g_scroll + g_height)) {
+            origin = g_shown_origin;
+            layer_h = g_shown_layer_h;
+        }
+    }
     g_shown_origin = origin;
     g_shown_layer_h = layer_h;
     g_shown_any = true;
@@ -381,11 +517,21 @@ static void paint(void) {
         gpu_client_send_layer(&g_fixed_layer.dl, &lh);
         trace("fixed layer", (unsigned)g_fixed_layer.dl.count);
     }
+    {
+        int32_t r[4];
+        if (frame_damage(&g_main_layer.dl, origin, layer_h, r)) {
+            TgDamage dmg = { hdr.frame, r[0], r[1], r[2], r[3] };
+            gpu_client_send_damage(&dmg);
+            trace("damage rows", (unsigned)(dmg.y1 - dmg.y0));
+        }
+    }
     if (!gpu_client_send(&g_main_layer.dl, &hdr)) {
+        g_prev_ok = false;
         fprintf(stderr, "[tab %u] the GPU process isn't answering\n", g_tab);
         g_need_paint = false;
         return;
     }
+    keep_frame(&g_main_layer.dl, origin, layer_h);
     trace("frame sent", g_frame_no);
     TuFrame fr = { g_frame_no, keys_scroll_viewport() ? TU_FRAME_KEYS_SCROLL : 0u, g_width, g_height, g_scroll, g_content_height, g_scroll_seq };
     chan_send(&g_chan, TU_FRAME, &fr, sizeof(fr), 1000);

@@ -2122,9 +2122,11 @@ static void page_scroll_clamp(void) {
 /* Animations that loop for ever (a spinner, a pulse) lay the page out again
  * at every frame, which a large page can't afford (Wikipedia's article page:
  * 130 ms a frame for a pulsing dot).  In a browser's tab their frames come as
- * the page can afford them: spaced six times what the last layout took (16 ms
- * to 1 s), and none while the user's input is coming in (half a second after
- * the last), so a scroll's frame never waits behind one. */
+ * the page can afford them: spaced half as long as the last one took to
+ * build (16 ms to 1 s; two thirds of the main thread at most), and none while the user's input
+ * is coming in (half a second after the last), so a scroll's frame never
+ * waits behind one.  The GPU process draws only what such a frame changed
+ * (TG_DAMAGE). */
 bool g_page_anim_throttle;
 bool g_dom_anim_layout;                 /* (such a frame wanted: anim_api_tick) */
 static double g_last_layout_ms;
@@ -2147,7 +2149,7 @@ void page_turn(bool run_timers, bool wait, int width, int height, PageTurn *out)
     }
     if (g_dom_anim_layout && !g_dom_needs_layout && g_rendering) {
         unsigned long long now = gc_os_now_ns() / 1000000ull;
-        double gap = g_last_layout_ms * 6.0;
+        double gap = g_last_layout_ms * 0.5;
         gap = gap < 16.0 ? 16.0 : gap > 1000.0 ? 1000.0 : gap;
         if (now - g_input_at >= 500 && (double)(now - g_anim_layout_at) >= gap) {
             g_dom_needs_layout = 1;
