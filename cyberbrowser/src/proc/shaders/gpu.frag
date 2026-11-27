@@ -109,7 +109,9 @@ void main() {
         float kx = it.rect.z > 0.0 ? (it.uv.z - it.uv.x) * float(ts.x) / it.rect.z : 1.0;
         float ky = it.rect.w > 0.0 ? (it.uv.w - it.uv.y) * float(ts.y) / it.rect.w : 1.0;
         vec4 s;
-        if (it.color.r >= 0.5 || (abs(kx - 1.0) < 1e-3 && abs(ky - 1.0) < 1e-3)) {
+        // (a layer the compositor moves, transformed: sampled smoothly though texel for texel)
+        bool moved = it.color.g >= 0.5 && it.xf1.z >= 0.5;
+        if (it.color.r >= 0.5 || (!moved && abs(kx - 1.0) < 1e-3 && abs(ky - 1.0) < 1e-3)) {
             float v = it.rect.w > 0.0 ? div_(float(pix.y - dy0) + 0.5, it.rect.w) : 0.0;
             float u = it.rect.z > 0.0 ? div_(float(pix.x - dx0) + 0.5, it.rect.z) : 0.0;
             v = it.uv.y + v * (it.uv.w - it.uv.y);
@@ -137,6 +139,7 @@ void main() {
         if (s.a <= 0.0) discard;
         rgb = it.color.g >= 0.5 ? s.rgb / s.a : s.rgb;
         a = s.a;
+        if (it.color.g >= 0.5) a *= it.color.a;     // (a layer's opacity)
     } else if (type == SHADOW) {
         Mask m = masks[it.info.y];
         float sigma = m.misc.y * 0.5;
@@ -153,6 +156,11 @@ void main() {
         if (a <= 0.002) discard;
     }
     a *= edge_cov;
+    // (a rounded rectangle's clip drawn with the record, gpu_vk.c: its coverage)
+    if (type != SHADOW && it.info.y > 0) {
+        Mask cm = masks[it.info.y - 1];
+        a *= rrect_alpha(cm.box, cm.rx, cm.ry, p);
+    }
     if (a <= 0.0) discard;
     // (on the 8-bit grid, halves up: the blend's own rounding of 1/2 is the hardware's)
     out_color = vec4(rgb, floor(min(a, 1.0) * 255.0 + 0.5) / 255.0);

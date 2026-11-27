@@ -1647,3 +1647,54 @@ bool anim_live_loops_only(void)
     }
     return any;
 }
+
+/* ---- Animations the compositor runs (a browser's tab: css_layout.c) ---- */
+
+/* Whether what runs on el (pseudo ps) is one animation the compositor can run
+ * on its own, as Chrome runs one off the main thread: it loops for ever, is
+ * playing, and moves only transform and opacity (no transition beside it);
+ * the length of one cycle of it (both ways, alternating), ms. */
+bool anim_compositable(NodeId el, int ps, double *cycle)
+{
+    int anims = 0, tracks = 0;
+    double cyc = 0.0;
+    FOR_ROWS(r, el) {
+        if (A.ps[r] != ps || !bit(A.alive, r)) continue;
+        if (A.kind[r] == K_TRANS) return false;
+        if (A.kind[r] == K_ANIM) {
+            if (++anims > 1 || !isinf(A.iters[r]) || bit(A.paused, r) || !(A.dur[r] > 0.0) || A.comp[r]) return false;
+            cyc = A.dur[r] * (A.dir[r] == D_ALTERNATE || A.dir[r] == D_ALT_REVERSE ? 2.0 : 1.0);
+        } else if (A.kind[r] == K_TRACK) {
+            if (A.prop[r] != ANIM_TRANSFORM && A.prop[r] != ANIM_OPACITY) return false;
+            tracks++;
+        }
+    }
+    if (anims != 1 || !tracks || cyc < 16.0 || (ps == 0 && anim_api_web_style(el))) return false;   /* (no script animation over it) */
+    if (cycle) *cycle = cyc;
+    return true;
+}
+
+/* The elements whose animation the compositor runs now (the last layout's). */
+#define ANIM_COMP_MAX 16
+static NodeId g_comp_el[ANIM_COMP_MAX];
+static int g_comp_ps[ANIM_COMP_MAX], g_comp_n;
+void anim_comp_clear(void) { g_comp_n = 0; }
+void anim_comp_add(NodeId el, int ps)
+{
+    if (g_comp_n < ANIM_COMP_MAX) { g_comp_el[g_comp_n] = el; g_comp_ps[g_comp_n] = ps; g_comp_n++; }
+}
+
+/* Whether all that runs now is run by the compositor: a frame of it needs no
+ * layout. */
+bool anim_live_composited_only(void)
+{
+    bool any = false;
+    for (int r = 0; r < A.n; r++) {
+        if (!bit(A.alive, r) || !dom_valid(A.el[r]) || A.kind[r] == K_BASE) continue;
+        bool in = false;
+        for (int k = 0; k < g_comp_n && !in; k++) in = g_comp_el[k] == A.el[r] && g_comp_ps[k] == A.ps[r];
+        if (!in) return false;
+        any = true;
+    }
+    return any;
+}

@@ -104,6 +104,9 @@ typedef struct {
      * a fixed one, a sticky one stuck to the viewport, their subtrees; a
      * browser's tab draws those as a layer of their own, tab_main.c) */
     unsigned char fix;
+    /* (painted by an element whose animation the compositor runs, or under it:
+     * its layer, k + 1 (css_layout_comp_mark); 0 none) */
+    unsigned char comp;
 } DisplayListCmd;
 
 typedef struct {

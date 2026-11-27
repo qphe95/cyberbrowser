@@ -93,6 +93,10 @@ const char *page_title(void);
 void page_wheel(double x, double y, int dy);
 /* (a browser's tab: animations that loop for ever get frames as the page can afford them) */
 void page_set_anim_throttle(bool on);
+/* (a browser's tab: transform and opacity animations that loop for ever run in
+ * the GPU process, css_layout_comp_target; page_comp_layout: the layout they are in) */
+void page_set_comp_anims(bool on);
+struct LayoutContext *page_comp_layout(void);
 /* (in the load progress hook: called between the page's tasks, where the
  * user's input may be given to it; false inside a script's wait) */
 bool page_load_input_ok(void);

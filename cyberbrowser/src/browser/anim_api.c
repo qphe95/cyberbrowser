@@ -561,7 +561,10 @@ int anim_api_tick(JSContextHandle ctx)
         /* (only loops for ever, in a browser's tab: their frames as the page can afford them, page_turn) */
         extern bool g_page_anim_throttle, g_dom_anim_layout;
         extern bool anim_live_loops_only(void);
-        if (g_page_anim_throttle && anim_live_loops_only()) g_dom_anim_layout = true;
+        extern bool anim_live_composited_only(void);
+        /* (all of it the compositor's, in the GPU process: no layout for it at all) */
+        if (g_page_anim_throttle && anim_live_composited_only()) { }
+        else if (g_page_anim_throttle && anim_live_loops_only()) g_dom_anim_layout = true;
         else dom_request_layout();
         timer_anim_wake(ctx);
     }

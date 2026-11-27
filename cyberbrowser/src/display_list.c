@@ -84,7 +84,7 @@ bool display_list_reserve(DisplayList *dl, int extra)
  * grows through display_list_reserve, which clears that for what it hands out) */
 static void dl_fix_clear(DisplayList *dl, int extra)
 {
-    for (int k = dl->count; k < dl->count + extra && k < dl->capacity; k++) dl->cmds[k].fix = 0;
+    for (int k = dl->count; k < dl->count + extra && k < dl->capacity; k++) dl->cmds[k].fix = dl->cmds[k].comp = 0;
 }
 
 /* (the last rectangle snapped to whole pixels: where it was put, and how far each edge moved to get there) */
@@ -1298,6 +1298,18 @@ static __thread unsigned char *t_vfix;
 /* Commands [from, count) of a box that stays put, marked (under a transform,
  * its own space: not marked, the compositor moves them with the rest until
  * the next frame). */
+/* Commands [from, count) of box b: the layer of the compositor's animation
+ * it is in, if any (its own, or its nearest ancestor's). */
+static void dl_comp_note(const LayoutContext *ctx, DisplayList *dl, int from, int b)
+{
+    const LayoutCompAnim *ca;
+    if (!css_layout_comp_anims(ctx, &ca)) return;
+    int k = 0;
+    for (int p = b, d = 0; p >= 0 && d < 512 && !k; p = ctx->tree.nodes[p].parent_idx, d++) k = css_layout_comp_of_box(ctx, p);
+    if (!k) return;
+    for (int q = from; q < dl->count; q++) dl->cmds[q].comp = (unsigned char)k;
+}
+
 static void dl_fix_note(DisplayList *dl, int from, const float *xf)
 {
     if (xf && !(xf[0] == 1.0f && xf[1] == 0.0f && xf[2] == 0.0f && xf[3] == 1.0f && xf[4] == 0.0f && xf[5] == 0.0f)) return;
@@ -10810,6 +10822,8 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
         if (pending_box >= 0 && off) dl_scroll_range(dl, pending_from, pending_mask, off[pending_box]);
         if (pending_box >= 0 && clip) dl_clip_range(dl, pending_from, clip[pending_box]);
         if (pending_box >= 0 && t_vfix && t_vfix[pending_box] && !pending_hidden) dl_fix_note(dl, pending_from, range_xf);
+    if (pending_box >= 0 && !pending_hidden) dl_comp_note(ctx, dl, pending_from, pending_box);
+        if (pending_box >= 0 && !pending_hidden) dl_comp_note(ctx, dl, pending_from, pending_box);
         if (pending_box >= 0) dl_mark_pixelated(dl, pending_from, ctx->boxes[pending_box].s->img_px != 0);
         /* (a GPU filter moving its content: what clips it, on its output) */
         if (pending_box >= 0 && t_flt_clip && t_flt_clip[pending_box][2] > t_flt_clip[pending_box][0] &&

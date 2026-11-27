@@ -46623,9 +46623,112 @@ static void layout_anim_fs_down(LayoutContext *ctx, int idx, double was, double 
     }
 }
 
+/* ---- Animations the compositor runs (css_layout.h) ---- */
+static LayoutContext *g_comp_ctx;
+#define COMP_MAX 5               /* (TG_ANIM_MAX less the layer over them, tab_main.c) */
+static LayoutCompAnim g_comp[COMP_MAX];
+static int g_comp_n;
+static unsigned char *g_comp_marks;     /* (by box: its layer, k + 1) */
+static int g_comp_marks_n;
+static NodeId g_comp_blocked[32];
+static int g_comp_blocked_n;
+
+void css_layout_comp_target(LayoutContext *ctx) { g_comp_ctx = ctx; }
+void css_layout_comp_block(uint32_t el) {
+    for (int k = 0; k < g_comp_blocked_n; k++) if (g_comp_blocked[k] == el) return;
+    if (g_comp_blocked_n < 32) g_comp_blocked[g_comp_blocked_n++] = el;
+}
+int css_layout_comp_anims(const LayoutContext *ctx, const LayoutCompAnim **out) {
+    *out = g_comp;
+    return ctx == g_comp_ctx ? g_comp_n : 0;
+}
+int css_layout_comp_of_box(const LayoutContext *ctx, int idx) {
+    if (ctx != g_comp_ctx || !g_comp_n || idx < 0 || idx >= ctx->tree.count || !ctx->doc) return 0;
+    int k = css_layout_comp_mark(ctx, idx);
+    if (k) return k;
+    int di = ctx->tree.nodes[idx].dom_node_idx;
+    for (int d = 0; di >= 0 && di < LAYOUT_PSEUDO_DOM0 && d < 256; d++) {
+        HtmlNode *n = (HtmlNode *)po_array_payload(&ctx->doc->array, di);
+        if (!n) break;
+        for (int q = 0; q < g_comp_n; q++) if (g_comp[q].ps == 0 && n->store_id && g_comp[q].el == n->store_id) return q + 1;
+        di = n->array_node.parent;
+    }
+    return 0;
+}
+int css_layout_comp_mark(const LayoutContext *ctx, int idx) {
+    if (ctx != g_comp_ctx || !g_comp_n || idx < 0 || idx >= ctx->tree.count || !ctx->ids) return 0;
+    /* (by its element, as layout_animate found it: box indices move as the tree is built) */
+    int base = ctx->base_count, pn = ctx->pseudo_nodes_n, ps = 0;
+    NodeId el = 0;
+    if (idx < base) el = ctx->ids[idx];
+    else if (idx - base < pn && !((idx - base) & 1) && ctx->pseudo_pairs) {
+        const LayoutPseudoPair *pp = &ctx->pseudo_pairs[(idx - base) / 2];
+        if (pp->side > 1) return 0;
+        el = ctx->ids[pp->owner];
+        ps = pp->side + 1;
+    }
+    if (!el) return 0;
+    for (int k = 0; k < g_comp_n; k++) if (g_comp[k].el == el && g_comp[k].ps == ps) return k + 1;
+    return 0;
+}
+bool css_layout_comp_sample(LayoutContext *ctx, int k, double t, float out[7]) {
+    if (ctx != g_comp_ctx || k < 0 || k >= g_comp_n) return false;
+    const LayoutCompAnim *a = &g_comp[k];
+    /* (its box now: found by its element, the tree's indices having moved since) */
+    int bi = -1;
+    for (int i = 0; i < ctx->tree.count && bi < 0; i++)
+        if (a->ps == 0 ? (css_layout_box_node(ctx, i) && css_layout_box_node(ctx, i)->store_id == a->el && css_layout_box_node(ctx, i)->type == HTML_NODE_ELEMENT)
+                       : css_layout_comp_mark(ctx, i) == k + 1) bi = i;
+    if (bi < 0) return false;
+    LayoutBox *b = &ctx->boxes[bi];
+    double m0[6] = { 1, 0, 0, 1, 0, 0 }, m1[6] = { 1, 0, 0, 1, 0, 0 };
+    if (!css_layout_box_map(ctx, bi, -1, m0)) { m0[0] = m0[3] = 1; m0[1] = m0[2] = m0[4] = m0[5] = 0; }
+    LayoutStyle keep = *b->s;
+    double x = b->x, y = b->y;
+    double tx0 = b->s->translate_x + b->s->translate_xpct * b->width, ty0 = b->s->translate_y + b->s->translate_ypct * b->height;
+    AnimVal v;
+    float op = 1.0f;
+    if (anim_value(a->el, a->ps, ANIM_TRANSFORM, t, &v)) layout_anim_write(b->s, ANIM_TRANSFORM, &v);
+    if (anim_value(a->el, a->ps, ANIM_OPACITY, t, &v)) op = v.x < 0 ? 0.0f : v.x > 1 ? 1.0f : v.x;
+    /* (the box where that translation puts it: the map takes its place as moved) */
+    b->x += b->s->translate_x + b->s->translate_xpct * b->width - tx0;
+    b->y += b->s->translate_y + b->s->translate_ypct * b->height - ty0;
+    if (!css_layout_box_map(ctx, bi, -1, m1)) { m1[0] = m1[3] = 1; m1[1] = m1[2] = m1[4] = m1[5] = 0; }
+    *b->s = keep;
+    b->x = x;
+    b->y = y;
+    /* (m1 after the inverse of m0) */
+    double det = m0[0] * m0[3] - m0[1] * m0[2];
+    if (fabs(det) < 1e-9) return false;
+    double i0[6] = { m0[3] / det, -m0[1] / det, -m0[2] / det, m0[0] / det, 0, 0 };
+    i0[4] = -(i0[0] * m0[4] + i0[2] * m0[5]);
+    i0[5] = -(i0[1] * m0[4] + i0[3] * m0[5]);
+    double c[6];
+    c[0] = m1[0] * i0[0] + m1[2] * i0[1];
+    c[1] = m1[1] * i0[0] + m1[3] * i0[1];
+    c[2] = m1[0] * i0[2] + m1[2] * i0[3];
+    c[3] = m1[1] * i0[2] + m1[3] * i0[3];
+    c[4] = m1[0] * i0[4] + m1[2] * i0[5] + m1[4];
+    c[5] = m1[1] * i0[4] + m1[3] * i0[5] + m1[5];
+    for (int q = 0; q < 6; q++) out[q] = (float)c[q];
+    out[6] = op;
+    return true;
+}
+
 static void layout_animate(LayoutContext *ctx, const CssStyleSet *set)
 {
     bool any = anim_any();
+    /* (the page's, in a browser's tab: what the compositor runs found again) */
+    bool comp_on = g_comp_ctx == ctx && !ctx->cache_readonly;
+    if (comp_on) {
+        g_comp_n = 0;
+        anim_comp_clear();
+        if (g_comp_marks_n < ctx->tree.count) {
+            unsigned char *m = (unsigned char *)realloc(g_comp_marks, (size_t)ctx->tree.count + 1);
+            if (m) { g_comp_marks = m; g_comp_marks_n = ctx->tree.count; }
+        }
+        if (g_comp_marks) memset(g_comp_marks, 0, (size_t)g_comp_marks_n);
+    }
     int base = ctx->base_count, pn = ctx->pseudo_nodes_n;
     if (!ctx->ids) return;
     double now = anim_now();
@@ -46724,6 +46827,26 @@ static void layout_animate(LayoutContext *ctx, const CssStyleSet *set)
                 double r_ = bs_->background_color_r * k_, g_ = bs_->background_color_g * k_, b_ = bs_->background_color_b * k_;
                 bool field_ = bs_->background_color_a >= 0.999 && ((r_ > 0.995 && g_ > 0.995 && b_ > 0.995) || (fabs(r_ - 239.0 / 255.0) < 0.003 && fabs(g_ - 239.0 / 255.0) < 0.003 && fabs(b_ - 239.0 / 255.0) < 0.003));
                 if (field_) set_p[ANIM_BGCOLOR] = false;
+            }
+        }
+        /* (one the compositor can run: painted at rest, in a layer of its own;
+         * not under a transform of its own beside the animation's, nor
+         * blocked for what is painted over it) */
+        if (comp_on && rows && !unrendered && g_comp_n < COMP_MAX && g_comp_marks && i < g_comp_marks_n) {
+            double cyc = 0.0;
+            bool blocked = false;
+            for (int k = 0; k < g_comp_blocked_n; k++) blocked = blocked || g_comp_blocked[k] == el;
+            if (!blocked && anim_compositable(el, ps, &cyc) && !box->s->tf_rotate && !box->s->tf_scale && !box->s->op_kind) {
+                if (set_p[ANIM_TRANSFORM]) { memset(&cur[ANIM_TRANSFORM], 0, sizeof(AnimVal)); cur[ANIM_TRANSFORM].ok = 1; }
+                if (set_p[ANIM_OPACITY]) { memset(&cur[ANIM_OPACITY], 0, sizeof(AnimVal)); cur[ANIM_OPACITY].x = 1.0f; cur[ANIM_OPACITY].ok = 1; }
+                LayoutCompAnim *ca = &g_comp[g_comp_n++];
+                ca->el = el;
+                ca->ps = ps;
+                ca->box = i;
+                ca->dom = ctx->tree.nodes[i].dom_node_idx;
+                ca->cycle = cyc;
+                g_comp_marks[i] = (unsigned char)g_comp_n;
+                anim_comp_add(el, ps);
             }
         }
         bool wrote = false;

@@ -1142,6 +1142,8 @@ static bool frame_images_in_same_frame(void) {
 }
 
 uint64_t g_frame_layouts;
+static PageFrame g_frame;           /* (below) */
+static bool g_page_comp_anims;      /* (page_set_comp_anims) */
 
 /* (whether a frame's size differs from what its list was made at, remembering it) */
 static bool page_frame_size_changed(uint32_t node, double w, double h)
@@ -1274,6 +1276,8 @@ void page_frame_build(PageFrame *f, HtmlDocument *doc, ImageCache *images, int w
     unsigned long long t0 = gc_os_now_ns() / 1000;
     {
         CP_SCOPE("css-layout");
+        /* (a browser's tab: animations the compositor can run, given to it) */
+        css_layout_comp_target(g_page_comp_anims && f == &g_frame ? &f->layout : NULL);
         ok = css_layout_run(&f->layout, doc, NULL, (double)width, (double)height);
     }
     unsigned long long t1 = gc_os_now_ns() / 1000;
@@ -1384,6 +1388,8 @@ static void prepare_page_scripts(void) {
 static char *g_html;                /* the page as fetched */
 static HtmlDocument *g_doc;         /* the native document of the JS DOM */
 static PageFrame g_frame;           /* g_doc laid out */
+void page_set_comp_anims(bool on) { g_page_comp_anims = on; }
+LayoutContext *page_comp_layout(void) { return g_page_comp_anims && g_frame.valid ? &g_frame.layout : NULL; }
 static bool g_page_is_youtube;
 
 bool page_engine_init(const PageHooks *hooks) {

@@ -20,6 +20,7 @@
  * page per process). */
 #include "cyber_sampler.h"
 #include <math.h>
+#include "css_anim.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -219,12 +220,48 @@ typedef struct Shifted {
     int xf_keep_cap;
 } Shifted;
 static Shifted g_main_layer, g_fixed_layer;
+/* A layer's list as last sent (same_list): one the same again needn't go. */
+typedef struct ListCopy {
+    DisplayListCmd *cmds;
+    DisplayMask *masks;
+    int n, nm, cap, mcap;
+    bool ok;
+} ListCopy;
+static bool g_resend_layers = true;     /* (a new GPU process: every layer goes again) */
+/* Whether dl is the list kept in k (and keep it). */
+static bool same_list(ListCopy *k, const DisplayList *dl) {
+    bool same = k->ok && k->n == dl->count && k->nm == dl->mask_count &&
+                (!dl->count || !memcmp(k->cmds, dl->cmds, (size_t)dl->count * sizeof(*dl->cmds))) &&
+                (!dl->mask_count || !memcmp(k->masks, dl->masks, (size_t)dl->mask_count * sizeof(*dl->masks)));
+    if (same) return true;
+    if (k->cap < dl->count) {
+        DisplayListCmd *c = (DisplayListCmd *)realloc(k->cmds, (size_t)dl->count * sizeof(*c));
+        if (!c) { k->ok = false; return false; }
+        k->cmds = c;
+        k->cap = dl->count;
+    }
+    if (k->mcap < dl->mask_count) {
+        DisplayMask *m = (DisplayMask *)realloc(k->masks, (size_t)dl->mask_count * sizeof(*m));
+        if (!m) { k->ok = false; return false; }
+        k->masks = m;
+        k->mcap = dl->mask_count;
+    }
+    if (dl->count) memcpy(k->cmds, dl->cmds, (size_t)dl->count * sizeof(*dl->cmds));
+    if (dl->mask_count) memcpy(k->masks, dl->masks, (size_t)dl->mask_count * sizeof(*dl->masks));
+    k->n = dl->count;
+    k->nm = dl->mask_count;
+    k->ok = true;
+    return false;
+}
+static ListCopy g_fixed_sent;
+static uint32_t send_anim_layers(const DisplayList *dl, unsigned char layers, const GpuFrame *hdr);
+static void prepare_anim_layers(const DisplayList *dl, unsigned char *layers);
 
 /* What goes in which layer (split_fixed): 1 the page's, 2 the fixed one's. */
 static unsigned char *g_route;
 static int g_route_cap;
 
-static void shift_frame(Shifted *o, const DisplayList *dl, float dy, uint32_t h, unsigned char want) {
+static void shift_frame(Shifted *o, const DisplayList *dl, float dx, float dy, uint32_t h, unsigned char want) {
     if (o->cap < dl->count) {
         o->cap = dl->count;
         o->dl.cmds = (DisplayListCmd *)realloc(o->dl.cmds, (size_t)o->cap * sizeof(DisplayListCmd));
@@ -250,7 +287,7 @@ static void shift_frame(Shifted *o, const DisplayList *dl, float dy, uint32_t h,
         if (c.type == DL_XFORM) {
             const float *f = c.u.xf;
             xf_on = !(f[0] == 1.0f && f[1] == 0.0f && f[2] == 0.0f && f[3] == 1.0f && f[4] == 0.0f && f[5] == 0.0f);
-            if (xf_on) c.u.xf[5] -= dy;
+            if (xf_on) { c.u.xf[4] -= dx; c.u.xf[5] -= dy; }
             out->cmds[n++] = c;
             continue;
         }
@@ -268,9 +305,10 @@ static void shift_frame(Shifted *o, const DisplayList *dl, float dy, uint32_t h,
             continue;
         }
         c.y -= dy;
+        c.x -= dx;
         bool bracket = c.type == DL_MASK_BEGIN || c.type == DL_MASK_END;
         if (!bracket && (c.y + c.h < 0 || c.y > (float)h)) continue;
-        if (c.type == DL_BORDER) c.u.border.y -= dy;
+        if (c.type == DL_BORDER) { c.u.border.y -= dy; c.u.border.x -= dx; }
         out->cmds[n++] = c;
     }
     for (int i = 0; i < dl->mask_count; i++) {
@@ -278,6 +316,8 @@ static void shift_frame(Shifted *o, const DisplayList *dl, float dy, uint32_t h,
         if (!(xf_keep && xf_keep[i])) {
             m.y -= dy;
             m.iy -= dy;
+            m.x -= dx;
+            m.ix -= dx;
         }
         out->masks[i] = m;
     }
@@ -295,34 +335,67 @@ static void shift_frame(Shifted *o, const DisplayList *dl, float dy, uint32_t h,
  * command goes to, in g_route: a mask's brackets and a transform to each
  * layer that draws something under them.  Whether any goes to the fixed one. */
 static bool g_fixed_layers;
-static bool split_fixed(const DisplayList *dl) {
+static bool g_comp_layers;      /* (animations the compositor runs: layers of their own, 4 << (k - 1)) */
+/* Which layers the list has commands for (bits past the page's, 1). */
+/* (what the builder adds to an element's painting past the ranges it marks,
+ * its text among them: the unmarked records right after a layer's own and
+ * inside where those paint, that layer's too) */
+static void comp_extend(DisplayList *dl) {
+    for (int i = 0; i < dl->count; i++) {
+        unsigned char k = dl->cmds[i].comp;
+        if (!k || dl->cmds[i].fix) continue;
+        int first = i, last = i;
+        float b[4] = { 1e30f, 1e30f, -1e30f, -1e30f };
+        for (int j = i; j < dl->count && dl->cmds[j].comp == k; j++) {
+            const DisplayListCmd *c = &dl->cmds[j];
+            last = j;
+            if (c->type == DL_MASK_BEGIN || c->type == DL_MASK_END || c->type == DL_XFORM || c->w <= 0.0f || c->h <= 0.0f) continue;
+            if (c->x < b[0]) b[0] = c->x;
+            if (c->y < b[1]) b[1] = c->y;
+            if (c->x + c->w > b[2]) b[2] = c->x + c->w;
+            if (c->y + c->h > b[3]) b[3] = c->y + c->h;
+        }
+        int j = last + 1;
+        for (; j < dl->count; j++) {
+            DisplayListCmd *c = &dl->cmds[j];
+            if (c->comp || c->fix || c->type == DL_MASK_BEGIN || c->type == DL_MASK_END || c->type == DL_XFORM) break;
+            if (!(c->x >= b[0] - 1.0f && c->y >= b[1] - 1.0f && c->x + c->w <= b[2] + 1.0f && c->y + c->h <= b[3] + 1.0f)) break;
+            c->comp = k;
+        }
+        (void)first;
+        i = j - 1;
+    }
+}
+
+static unsigned char split_layers(const DisplayList *dl) {
+    if (g_comp_layers) comp_extend((DisplayList *)dl);
     if (g_route_cap < dl->count) {
         g_route_cap = dl->count;
         g_route = (unsigned char *)realloc(g_route, (size_t)g_route_cap);
         if (!g_route) { g_route_cap = 0; return false; }
     }
     enum { DEPTH = 64 };
-    int open[DEPTH], depth = 0, lost = 0;      /* (lost: brackets deeper than that, sent to both) */
-    bool any = false;
+    int open[DEPTH], depth = 0, lost = 0;      /* (lost: brackets deeper than that, sent to all) */
+    unsigned char any = 0;
     for (int i = 0; i < dl->count; i++) {
         const DisplayListCmd *c = &dl->cmds[i];
         if (c->type == DL_MASK_BEGIN) {
             g_route[i] = 0;
             if (depth < DEPTH) open[depth++] = i;
-            else { lost++; g_route[i] = 3; }
+            else { lost++; g_route[i] = 0xFF; }
             continue;
         }
         if (c->type == DL_MASK_END) {
-            if (lost) { lost--; g_route[i] = 3; continue; }
+            if (lost) { lost--; g_route[i] = 0xFF; continue; }
             if (!depth) { g_route[i] = 1; continue; }
             int b = open[--depth];
             if (!g_route[b]) g_route[b] = 1;
             g_route[i] = g_route[b];
             continue;
         }
-        if (c->type == DL_XFORM) { g_route[i] = 3; continue; }
-        unsigned char r = c->fix ? 2 : 1;
-        any = any || c->fix;
+        if (c->type == DL_XFORM) { g_route[i] = 0xFF; continue; }
+        unsigned char r = g_fixed_layers && c->fix ? 2 : g_comp_layers && c->comp && c->comp <= TG_ANIM_MAX ? (unsigned char)(4u << (c->comp - 1)) : 1;
+        any |= r & ~1u;
         g_route[i] = r;
         for (int k = 0; k < depth; k++) g_route[open[k]] |= r;
     }
@@ -506,17 +579,35 @@ static void paint(void) {
     g_shown_origin = origin;
     g_shown_layer_h = layer_h;
     g_shown_any = true;
-    bool layered = g_fixed_layers && split_fixed(&f->dl);
-    shift_frame(&g_main_layer, &f->dl, (float)origin, layer_h, layered ? 1 : 0);
+    unsigned char layers = g_fixed_layers || g_comp_layers ? split_layers(&f->dl) : 0;
+    if (layers & ~3u) prepare_anim_layers(&f->dl, &layers);
+    bool layered = (layers & 2) != 0;
+    shift_frame(&g_main_layer, &f->dl, 0.0f, (float)origin, layer_h, layers ? 1 : 0);
     text_shaper_frame_uses(&f->dl);     /* (what scrolls into the layer later is on screen too) */
     GpuFrame hdr = { ++g_frame_no, g_width, layer_h, 0, 0, origin, g_height, g_scroll, g_scroll_seq, g_content_height };
+    uint32_t keep = 0;
     if (layered) {
         /* (its layer first: the GPU process takes it with the frame of its number) */
-        shift_frame(&g_fixed_layer, &f->dl, (float)g_scroll, g_height, 2);
+        shift_frame(&g_fixed_layer, &f->dl, 0.0f, (float)g_scroll, g_height, 2);
         GpuFrame lh = { hdr.frame, g_width, g_height, 0, 0, g_scroll, g_height, g_scroll, g_scroll_seq, g_content_height };
-        gpu_client_send_layer(&g_fixed_layer.dl, &lh);
-        trace("fixed layer", (unsigned)g_fixed_layer.dl.count);
+        static uint32_t sent_w, sent_h;
+        /* (the same as the last frame's: kept where it is, TG_KEEP) */
+        if (same_list(&g_fixed_sent, &g_fixed_layer.dl) && !g_resend_layers && sent_w == g_width && sent_h == g_height) {
+            keep |= TG_KEEP_FIXED;
+        } else {
+            gpu_client_send_layer(&g_fixed_layer.dl, &lh);
+            sent_w = g_width;
+            sent_h = g_height;
+            trace("fixed layer", (unsigned)g_fixed_layer.dl.count);
+        }
     }
+    if (g_comp_layers) keep |= send_anim_layers(&f->dl, layers, &hdr);
+    if (!layered) g_fixed_sent.ok = false;
+    if (keep) {
+        TgKeep tk = { hdr.frame, keep };
+        gpu_client_send_keep(&tk);
+    }
+    g_resend_layers = false;
     {
         int32_t r[4];
         if (frame_damage(&g_main_layer.dl, origin, layer_h, r)) {
@@ -537,6 +628,200 @@ static void paint(void) {
     chan_send(&g_chan, TU_FRAME, &fr, sizeof(fr), 1000);
     g_in_flight = true;
     g_need_paint = false;
+}
+
+/* ---- animations the compositor runs ---- */
+
+static double qpc_ms(void) {
+    static LARGE_INTEGER f;
+    LARGE_INTEGER c;
+    if (!f.QuadPart) QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&c);
+    return (double)c.QuadPart * 1000.0 / (double)f.QuadPart;
+}
+
+/* (bounds d of rectangle x y w h under affine f) */
+static void box_under(float *d, const float *f, float x, float y, float w, float h) {
+    float xs[2] = { x, x + w }, ys[2] = { y, y + h };
+    for (int i = 0; i < 2; i++)
+        for (int j = 0; j < 2; j++) {
+            float X = f[0] * xs[i] + f[2] * ys[j] + f[4], Y = f[1] * xs[i] + f[3] * ys[j] + f[5];
+            if (X < d[0]) d[0] = X;
+            if (Y < d[1]) d[1] = Y;
+            if (X > d[2]) d[2] = X;
+            if (Y > d[3]) d[3] = Y;
+        }
+}
+
+/* Each animation the compositor runs (layers 1 .. TG_ANIM_MAX - 1, past the
+ * fixed one): where its layer lies in the page, the animation sampled over
+ * a cycle; what the page paints after it where it goes (and what that in
+ * turn has over it) moved to a layer of its own over them (TG_ANIM_MAX, at
+ * rest), as Chrome gives content over an animated layer one of its own.  One
+ * that can't be (sampled, or what is over it in a mask) not by the
+ * compositor from the next frame on.  Prepared before the page's layer is
+ * cut from the list (what goes over is not in it), sent before the frame. */
+#define ABOVE_LAYER TG_ANIM_MAX
+static Shifted g_anim_layer;
+static struct {
+    bool ok;
+    TgAnim ta;
+    float s[TG_ANIM_SAMPLES][7];
+} g_al[TG_ANIM_MAX + 1];
+
+static bool rect_meets(const float *a, const float *b) {
+    return a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1];
+}
+
+static void prepare_anim_layers(const DisplayList *dl, unsigned char *layers) {
+    for (int k = 0; k <= TG_ANIM_MAX; k++) g_al[k].ok = false;
+    LayoutContext *lc = page_comp_layout();
+    const LayoutCompAnim *ca;
+    int nca = lc ? css_layout_comp_anims(lc, &ca) : 0;
+    float above[4] = { 1e30f, 1e30f, -1e30f, -1e30f };
+    bool any_above = false;
+    for (int k = 1; k < ABOVE_LAYER && k <= nca; k++) {
+        unsigned char bit = (unsigned char)(4u << (k - 1));
+        if (!(*layers & bit)) continue;
+        /* (where it paints, and the first of it in paint order) */
+        float d[4] = { 1e30f, 1e30f, -1e30f, -1e30f }, xf[6] = { 1, 0, 0, 1, 0, 0 };
+        int first = -1;
+        for (int i = 0; i < dl->count; i++) {
+            const DisplayListCmd *c = &dl->cmds[i];
+            if (c->type == DL_XFORM) { memcpy(xf, c->u.xf, sizeof(xf)); continue; }
+            if (!(g_route[i] & bit) || g_route[i] == 0xFF || c->type == DL_MASK_BEGIN || c->type == DL_MASK_END) continue;
+            if (first < 0) first = i;
+            float g = c->type == DL_SHADOW ? 24.0f : 1.0f;
+            box_under(d, xf, c->x - g, c->y - g, c->w + 2 * g, c->h + 2 * g);
+        }
+        const LayoutCompAnim *a = &ca[k - 1];
+        bool ok = first >= 0 && d[2] > d[0] && d[3] > d[1] && d[2] - d[0] <= 4096.0f && d[3] - d[1] <= 4096.0f;
+        if (!ok) trace("anim layer bounds bad", (unsigned)first);
+        int32_t x0 = (int32_t)floorf(d[0]) - 2, y0 = (int32_t)floorf(d[1]) - 2;
+        uint32_t w = ok ? (uint32_t)(ceilf(d[2]) + 2 - x0) : 0, h = ok ? (uint32_t)(ceilf(d[3]) + 2 - y0) : 0;
+        /* (sampled over one cycle from now, on the page's clock; sample 0 now on the performance counter) */
+        uint32_t n = (uint32_t)(a->cycle / 16.0);
+        n = n < 16 ? 16 : n > TG_ANIM_SAMPLES ? TG_ANIM_SAMPLES : n;
+        double t0 = anim_now(), q0 = qpc_ms();
+        float reach[4] = { 1e30f, 1e30f, -1e30f, -1e30f };
+        for (uint32_t j = 0; ok && j < n; j++) {
+            ok = css_layout_comp_sample(lc, k - 1, t0 + a->cycle * j / n, g_al[k].s[j]);
+            if (!ok) trace("anim sample failed", j);
+            if (ok) box_under(reach, g_al[k].s[j], (float)x0, (float)y0, (float)w, (float)h);
+        }
+        /* (what the page paints after it where it goes, and what is over
+         * that in turn: over it, in the layer above; none of it in a mask of
+         * the page's, which that layer could not carry) */
+        float r[4] = { reach[0], reach[1], reach[2], reach[3] };
+        for (int pass = 0; ok && pass < 8; pass++) {
+            bool grew = false;
+            /* (the page's masks open there: the layer over takes their brackets too) */
+            const unsigned char ab = (unsigned char)(4u << (ABOVE_LAYER - 1));
+            int open[64], depth = 0, lost = 0;
+            memcpy(xf, (float[6]){ 1, 0, 0, 1, 0, 0 }, sizeof(xf));
+            for (int i = 0; ok && i < dl->count; i++) {
+                const DisplayListCmd *c = &dl->cmds[i];
+                if (c->type == DL_XFORM) { memcpy(xf, c->u.xf, sizeof(xf)); continue; }
+                if (c->type == DL_MASK_BEGIN && (g_route[i] & 1)) { if (depth < 64) open[depth++] = i; else lost++; continue; }
+                if (c->type == DL_MASK_END && (g_route[i] & 1)) {
+                    if (lost) lost--;
+                    else if (depth) { int b_ = open[--depth]; if (g_route[b_] & ab) g_route[i] |= ab; }
+                    continue;
+                }
+                if (i <= first || g_route[i] != 1 || c->w <= 0.0f || c->h <= 0.0f || c->a <= 0.0f) continue;
+                float b[4] = { 1e30f, 1e30f, -1e30f, -1e30f };
+                box_under(b, xf, c->x, c->y, c->w, c->h);
+                if (!rect_meets(b, r)) continue;
+                if (lost || xf[0] != 1.0f || xf[1] != 0.0f || xf[2] != 0.0f || xf[3] != 1.0f) { trace(lost ? "anim over: masks too deep" : "anim over: transformed", (unsigned)i); ok = false; break; }
+                g_route[i] = ab;
+                for (int q = 0; q < depth; q++) g_route[open[q]] |= ab;
+                any_above = true;
+                for (int q = 0; q < 4; q++) {
+                    if (q < 2 ? b[q] < r[q] : b[q] > r[q]) { r[q] = b[q]; grew = true; }
+                    if (q < 2 ? b[q] < above[q] : b[q] > above[q]) above[q] = b[q];
+                }
+            }
+            if (!grew) break;
+        }
+        if (!ok) {
+            css_layout_comp_block(a->el);
+            page_request_layout();
+            trace("anim layer refused", (unsigned)k);
+            continue;
+        }
+        TgAnim *ta = &g_al[k].ta;
+        memset(ta, 0, sizeof(*ta));
+        ta->id = (uint32_t)k;
+        ta->n = n;
+        ta->x = x0;
+        ta->y = y0;
+        ta->w = w;
+        ta->h = h;
+        ta->cycle_ms = a->cycle;
+        ta->t0 = q0;
+        g_al[k].ok = true;
+    }
+    if (any_above && above[2] - above[0] <= 4096.0f && above[3] - above[1] <= 4096.0f) {
+        /* (the layer over them: at rest, two samples of no change) */
+        TgAnim *ta = &g_al[ABOVE_LAYER].ta;
+        memset(ta, 0, sizeof(*ta));
+        ta->id = ABOVE_LAYER;
+        ta->n = 2;
+        ta->x = (int32_t)floorf(above[0]) - 1;
+        ta->y = (int32_t)floorf(above[1]) - 1;
+        ta->w = (uint32_t)(ceilf(above[2]) + 1 - ta->x);
+        ta->h = (uint32_t)(ceilf(above[3]) + 1 - ta->y);
+        ta->cycle_ms = 1000.0;
+        ta->t0 = qpc_ms();
+        for (int j = 0; j < 2; j++) {
+            float id[7] = { 1, 0, 0, 1, 0, 0, 1 };
+            memcpy(g_al[ABOVE_LAYER].s[j], id, sizeof(id));
+        }
+        g_al[ABOVE_LAYER].ok = true;
+        *layers |= (unsigned char)(4u << (ABOVE_LAYER - 1));
+    } else if (any_above) {
+        /* (too large a layer over them: back in the page's, and the animations with it) */
+        for (int i = 0; i < dl->count; i++)
+            if (g_route[i] == (unsigned char)(4u << (ABOVE_LAYER - 1))) g_route[i] = 1;
+        for (int k = 1; k < ABOVE_LAYER && k <= nca; k++)
+            if (g_al[k].ok) { css_layout_comp_block(ca[k - 1].el); g_al[k].ok = false; page_request_layout(); }
+    }
+}
+
+/* (what was last sent of each: its place and cycle, and its list) */
+static ListCopy g_anim_sent[TG_ANIM_MAX + 1];
+static TgAnim g_anim_sent_ta[TG_ANIM_MAX + 1];
+static bool g_anim_sent_on[TG_ANIM_MAX + 1];
+static Shifted g_anim_lists[TG_ANIM_MAX + 1];
+
+/* TG_KEEP_ANIMS when they are all as last sent (the GPU process keeps them,
+ * each still where its cycle has it), else 0, all sent. */
+static uint32_t send_anim_layers(const DisplayList *dl, unsigned char layers, const GpuFrame *hdr) {
+    bool same = !g_resend_layers;
+    for (int k = 1; k <= TG_ANIM_MAX; k++) {
+        unsigned char bit = (unsigned char)(4u << (k - 1));
+        bool on = (layers & bit) && g_al[k].ok;
+        if (on) shift_frame(&g_anim_lists[k], dl, (float)g_al[k].ta.x, (float)g_al[k].ta.y, g_al[k].ta.h, bit);
+        bool list_same = on ? same_list(&g_anim_sent[k], &g_anim_lists[k].dl) : true;
+        const TgAnim *a = &g_al[k].ta, *b = &g_anim_sent_ta[k];
+        if (on != g_anim_sent_on[k] || (on && (!list_same || a->x != b->x || a->y != b->y || a->w != b->w || a->h != b->h ||
+                                                a->n != b->n || a->cycle_ms != b->cycle_ms)))
+            same = false;
+        if (!on) g_anim_sent[k].ok = false;
+    }
+    if (same) return TG_KEEP_ANIMS;
+    for (int k = 1; k <= TG_ANIM_MAX; k++) {
+        unsigned char bit = (unsigned char)(4u << (k - 1));
+        g_anim_sent_on[k] = (layers & bit) && g_al[k].ok;
+        if (!g_anim_sent_on[k]) continue;
+        TgAnim *ta = &g_al[k].ta;
+        ta->frame = hdr->frame;
+        g_anim_sent_ta[k] = *ta;
+        GpuFrame lh = { hdr->frame, ta->w, ta->h, 0, 0, (uint32_t)(ta->y < 0 ? 0 : ta->y), ta->h, 0, g_scroll_seq, g_content_height };
+        gpu_client_send_anim(ta, (const float (*)[7])g_al[k].s, &g_anim_lists[k].dl, &lh);
+        trace("anim layer", (unsigned)g_anim_lists[k].dl.count);
+    }
+    return 0;
 }
 
 /* Where a wheel is a box's, when that's changed. */
@@ -872,6 +1157,7 @@ static void ctl_message(const ChanMsg *m) {
         /* A new GPU process: everything goes again, and a frame now. */
         if (gpu_client_attach(s, e0, e1)) {
             fprintf(stderr, "[tab %u] drawing with a new GPU process\n", g_tab);
+            g_resend_layers = true;
             g_in_flight = false;
             g_need_paint = true;
         }
@@ -1623,6 +1909,8 @@ int main(int argc, char **argv) {
     /* (a browser's tab, not a test run's: CYBER_NO_ANIM_THROTTLE=1 keeps every animation frame) */
     page_set_anim_throttle(!page_clock_virtual() && !getenv("CYBER_REFTEST_HOOKS") && !getenv("CYBER_NO_ANIM_THROTTLE"));
     g_fixed_layers = !page_clock_virtual() && !getenv("CYBER_REFTEST_HOOKS") && !getenv("CYBER_NO_FIXED_LAYER");
+    g_comp_layers = !page_clock_virtual() && !getenv("CYBER_REFTEST_HOOKS") && !getenv("CYBER_NO_COMP_ANIMS");
+    page_set_comp_anims(g_comp_layers);
     memory_report("engine ready");
     bool reused = false;
     sampler_start();

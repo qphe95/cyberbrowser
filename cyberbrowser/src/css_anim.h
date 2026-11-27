@@ -151,4 +151,15 @@ void anim_row_pause(int r, uint32_t gen, double now, bool paused);
 /* A value as CSS text for prop (buf of cap). */
 void anim_val_css(int prop, const AnimVal *v, char *buf, size_t cap);
 
+
+/* ---- Animations the compositor runs (a browser's tab) ---- */
+/* Whether el's (pseudo ps) one animation loops for ever on transform and
+ * opacity alone, playing: the compositor can run it; its cycle in ms. */
+bool anim_compositable(NodeId el, int ps, double *cycle);
+/* The elements the last layout gave the compositor (cleared, then added). */
+void anim_comp_clear(void);
+void anim_comp_add(NodeId el, int ps);
+/* Whether everything running now is the compositor's: no layout for it. */
+bool anim_live_composited_only(void);
+
 #endif

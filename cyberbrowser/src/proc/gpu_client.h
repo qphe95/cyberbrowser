@@ -26,6 +26,10 @@ bool gpu_client_send(const DisplayList *dl, const GpuFrame *hdr);
 bool gpu_client_send_layer(const DisplayList *dl, const GpuFrame *hdr);
 /* Just before a frame: the part of its layer that changed (TG_DAMAGE). */
 bool gpu_client_send_damage(const TgDamage *d);
+bool gpu_client_send_keep(const TgKeep *k);
+/* Just before a frame: an animation the compositor runs (TG_ANIM, then its
+ * layer's list, TG_ANIM_LIST). */
+bool gpu_client_send_anim(const TgAnim *a, const float (*samples)[7], const DisplayList *dl, const GpuFrame *hdr);
 
 /* Take what the GPU process sent: 1 a frame was drawn (*frame), 0 nothing
  * (yet), -1 the channel broke. */

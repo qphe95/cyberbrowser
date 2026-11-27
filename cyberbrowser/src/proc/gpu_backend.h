@@ -15,6 +15,16 @@
 typedef struct GpuTarget GpuTarget;         /* a tab's rendered content */
 typedef struct GpuTexture GpuTexture;       /* an atlas (8-bit) or an image (RGBA) */
 
+/* A layer shown over a tab's (render_layer's, premultiplied): its pixels
+ * taken to the window's by affine xf (a b c d e f), at opacity alpha;
+ * smooth: sampled bilinearly (it moves), else texel for pixel. */
+typedef struct GpuOverlay {
+    GpuTarget *t;
+    float xf[6];
+    float alpha;
+    bool smooth;
+} GpuOverlay;
+
 typedef struct GpuBackend {
     const char *name;
     /* Textures for a tab's resources; NULL if the backend draws from the
@@ -32,10 +42,10 @@ typedef struct GpuBackend {
                          GpuTexture *const *atlases, GpuTexture *const *images, const RasterResources *res);
     void (*target_free)(GpuTarget *t);
     /* Show target rows [src_y, src_y + h) in window hwnd (its client area:
-     * w x h), white where the target has none; and over them, from the
-     * window's top, layer "over" if any (render_layer's: what stays put while
-     * the content scrolls). */
-    bool (*present)(HWND hwnd, uint32_t w, uint32_t h, GpuTarget *t, int32_t src_y, GpuTarget *over);
+     * w x h), white where the target has none; and over them, in order,
+     * overlays ov[0 .. nov) (a tab's animations the compositor runs, what
+     * stays put while the content scrolls). */
+    bool (*present)(HWND hwnd, uint32_t w, uint32_t h, GpuTarget *t, int32_t src_y, const GpuOverlay *ov, uint32_t nov);
     /* The target's pixels, BGRX top-down, into out (cap bytes; false if its
      * w * h * 4 don't fit); alpha: BGRA, as a layer has them. */
     bool (*readback)(GpuTarget *t, uint8_t *out, size_t cap, uint32_t *w, uint32_t *h, bool alpha);
@@ -45,6 +55,9 @@ typedef struct GpuBackend {
      * the rest kept as the last render left it; NULL: all of it.  (NULL
      * here: the backend always draws all.) */
     void (*set_damage)(const int32_t *r);
+    /* Until every window's last present is on the screen (timeout ms);
+     * false if the backend can't tell (NULL: never can). */
+    bool (*wait_presented)(double timeout_ms);
 } GpuBackend;
 
 /* The Vulkan backend, or NULL if Vulkan can't be used here. */

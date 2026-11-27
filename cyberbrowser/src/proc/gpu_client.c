@@ -231,6 +231,15 @@ static bool send_list(const DisplayList *dl, const GpuFrame *hdr, uint32_t type)
 
 bool gpu_client_send(const DisplayList *dl, const GpuFrame *hdr) { return send_list(dl, hdr, TG_FRAME); }
 bool gpu_client_send_layer(const DisplayList *dl, const GpuFrame *hdr) { return send_list(dl, hdr, TG_LAYER); }
+bool gpu_client_send_anim(const TgAnim *a, const float (*samples)[7], const DisplayList *dl, const GpuFrame *hdr) {
+    if (!g_attached) return false;
+    if (!big_send(&g_ch, TG_ANIM, a, sizeof(*a), samples, a->n * 7 * sizeof(float), NULL, 0, 1000)) return false;
+    return send_list(dl, hdr, TG_ANIM_LIST);
+}
+bool gpu_client_send_keep(const TgKeep *k) {
+    if (!g_attached) return false;
+    return big_send(&g_ch, TG_KEEP, k, sizeof(*k), NULL, 0, NULL, 0, 1000);
+}
 bool gpu_client_send_damage(const TgDamage *d) {
     if (!g_attached) return false;
     return big_send(&g_ch, TG_DAMAGE, d, sizeof(*d), NULL, 0, NULL, 0, 1000);

@@ -51,7 +51,7 @@ static const uint32_t g_mask_spv[] =
     X(vkCmdPipelineBarrier) X(vkCmdCopyBufferToImage) X(vkCmdCopyImage) X(vkCmdCopyImageToBuffer) X(vkCmdClearAttachments) \
     X(vkCmdClearColorImage) X(vkCmdBeginRenderPass) X(vkCmdEndRenderPass) X(vkCmdBindPipeline) \
     X(vkCmdBindDescriptorSets) X(vkCmdPushConstants) X(vkCmdDraw) X(vkCmdSetViewport) X(vkCmdSetScissor) \
-    X(vkDeviceWaitIdle) X(vkCmdBlitImage)
+    X(vkDeviceWaitIdle) X(vkCmdBlitImage) X(vkGetPhysicalDeviceSurfacePresentModesKHR)
 
 #define DECLARE(f) static PFN_##f f;
 VK_FUNCS(DECLARE)
@@ -573,6 +573,12 @@ static bool vk_render(GpuTarget **tp, uint32_t w, uint32_t h, const DisplayList 
     static int lvl_mask[GPU_MAX_DEPTH + 1];
     static uint32_t lvl_op[GPU_MAX_DEPTH + 1], lvl_items[GPU_MAX_DEPTH + 1];
     static bool lvl_skip[GPU_MAX_DEPTH + 1];
+    /* (a rounded rectangle's clip over a few records that don't overlap, at
+     * no transform: drawn with each record, its coverage times the rounded
+     * rectangle's in the shader (info[1], the mask + 1), not saved and
+     * blended; the same pixels but at the edges' rounding, a pass less a
+     * clip: a page's rounded buttons and chips were a thousand passes) */
+    int inline_clip = 0, inline_level = -1;
     /* (the transform in force: its matrix and inverse; xf_on when not the identity) */
     float xfm[6] = { 1, 0, 0, 1, 0, 0 }, xfi[6] = { 1, 0, 0, 1, 0, 0 };
     bool xf_on = false, xf_flat = false;   /* (flat: a transform with no inverse, nothing drawn under it) */
@@ -584,6 +590,36 @@ static bool vk_render(GpuTarget **tp, uint32_t w, uint32_t h, const DisplayList 
             xf_on = !ident && xf_invert(xfm, xfi);
             xf_flat = !ident && !xf_on;
             continue;
+        }
+        static int skip_inline = -1;
+        if (skip_inline < 0) skip_inline = getenv("CYBER_NO_INLINE_CLIP") ? 1 : 0;
+        if (c->type == DL_MASK_BEGIN && !skip_inline && !xf_on && !inline_clip && level < GPU_MAX_DEPTH && c->u.mask_index >= 0 && c->u.mask_index < dl->mask_count) {
+            const DisplayMask *m = &dl->masks[c->u.mask_index];
+            bool simple = m->kind == 3 && !(m->iw > 0.0f && m->ih > 0.0f) &&
+                          m->nstops <= 1 && m->blur == 0.0f;
+            for (int q = 0; simple && q < 8; q++) simple = m->stop_pos[q] == 0.0f && m->stop_alpha[q] == 0.0f;
+            for (int q = 0; simple && q < 4; q++) simple = m->border[q] == 0.0f;   /* (a plain rounded rectangle: no corner shapes, no ring) */
+            /* (and the same at every corner, as a rounded button's or avatar's: a lone rounded corner's edge came out apart from the mask pass's) */
+            if (simple) { simple = m->rx[0] > 0.0f; for (int q = 0; q < 4; q++) simple = simple && m->rx[q] == m->rx[0] && m->ry[q] == m->rx[0]; }
+            int end = -1, n = 0;
+            float qs[8][4];
+            for (int k = i + 1; simple && k < dl->count; k++) {
+                const DisplayListCmd *q = &dl->cmds[k];
+                if (q->type == DL_MASK_END) { end = k; break; }
+                if (q->type != DL_RECT && q->type != DL_BORDER && q->type != DL_GLYPH && q->type != DL_IMAGE) { simple = false; break; }
+                if (n == 8) { simple = false; break; }
+                float r[4] = { floorf(q->x), floorf(q->y), ceilf(q->x + q->w), ceilf(q->y + q->h) };
+                for (int j = 0; j < n && simple; j++)
+                    if (r[0] < qs[j][2] && r[2] > qs[j][0] && r[1] < qs[j][3] && r[3] > qs[j][1]) simple = false;
+                memcpy(qs[n++], r, sizeof(r));
+            }
+            if (simple && end > i) {
+                lvl_skip[level] = true;
+                inline_clip = c->u.mask_index + 1;
+                inline_level = level;
+                level++;
+                continue;
+            }
         }
         if (c->type == DL_MASK_BEGIN) {
             const DisplayMask *m = &dl->masks[c->u.mask_index];
@@ -617,7 +653,10 @@ static bool vk_render(GpuTarget **tp, uint32_t w, uint32_t h, const DisplayList 
         if (c->type == DL_MASK_END) {
             if (level == 0) continue;
             level--;
-            if (lvl_skip[level]) continue;
+            if (lvl_skip[level]) {
+                if (level == inline_level) { inline_clip = 0; inline_level = -1; }
+                continue;
+            }
             /* (nothing drawn under it, and not one that works on what is behind it
              * (a blend, a filter, a backdrop: clear): its save, and those of any empty ones
              * in it, are dropped; a layer's list keeps the brackets of what
@@ -652,6 +691,7 @@ static bool vk_render(GpuTarget **tp, uint32_t w, uint32_t h, const DisplayList 
         o->rect[0] = c->x; o->rect[1] = c->y; o->rect[2] = c->w; o->rect[3] = c->h;
         o->color[0] = c->r; o->color[1] = c->g; o->color[2] = c->b; o->color[3] = c->a;
         o->info[0] = (int32_t)c->type;
+        if (inline_clip && c->type != DL_SHADOW) o->info[1] = inline_clip;
         GpuTexture *tex = NULL;
         double x0 = floor(c->x), y0 = floor(c->y), x1, y1;
         switch (c->type) {
@@ -901,7 +941,13 @@ typedef struct Chain {
     VkSwapchainKHR chain;
     VkImage img[8];
     uint32_t n, w, h;
+    uint64_t present_id, shown_id;      /* (VK_KHR_present_id: the last present's, the last waited to the screen) */
 } Chain;
+
+/* VK_KHR_present_wait, where the driver has it: a present's id, and a wait
+ * until it is on the screen (wait_presented). */
+static bool g_present_wait;
+static PFN_vkWaitForPresentKHR p_vkWaitForPresentKHR;
 
 #define MAX_CHAINS 16
 static Chain g_chains[MAX_CHAINS];
@@ -964,11 +1010,31 @@ static Chain *chain_make(HWND hwnd) {
     ci.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     ci.preTransform = caps.currentTransform;
     ci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    /* (mailbox where there is one: a present replaces the one waiting, never
+     * blocks, and is shown at the next vsync, so a frame drawn for that vsync
+     * is the one shown then; else FIFO, always there) */
     ci.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+    uint32_t fifo_count = ci.minImageCount;
+    static bool no_mailbox;     /* (a driver that lists mailbox and then won't make one: FIFO from then on) */
+    if (getenv("CYBER_NO_MAILBOX")) no_mailbox = true;
+    if (!no_mailbox) {
+        VkPresentModeKHR modes[16];
+        uint32_t nm = 16;
+        if (vkGetPhysicalDeviceSurfacePresentModesKHR(g_pd, c->surface, &nm, modes) == VK_SUCCESS)
+            for (uint32_t k = 0; k < nm; k++) if (modes[k] == VK_PRESENT_MODE_MAILBOX_KHR) ci.presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
+        if (ci.presentMode == VK_PRESENT_MODE_MAILBOX_KHR && ci.minImageCount < 3) ci.minImageCount = caps.maxImageCount && caps.maxImageCount < 3 ? caps.maxImageCount : 3;
+    }
     ci.clipped = VK_TRUE;
     ci.oldSwapchain = old;
     vkDeviceWaitIdle(g_dev);
     VkResult r = vkCreateSwapchainKHR(g_dev, &ci, NULL, &c->chain);
+    if (r != VK_SUCCESS && ci.presentMode != VK_PRESENT_MODE_FIFO_KHR) {
+        fprintf(stderr, "[gpu] no mailbox swap chain (%d): FIFO\n", (int)r);
+        no_mailbox = true;
+        ci.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+        ci.minImageCount = fifo_count;
+        r = vkCreateSwapchainKHR(g_dev, &ci, NULL, &c->chain);
+    }
     if (old) vkDestroySwapchainKHR(g_dev, old, NULL);
     if (!ok(r, "vkCreateSwapchainKHR")) {
         c->chain = VK_NULL_HANDLE;
@@ -976,6 +1042,7 @@ static Chain *chain_make(HWND hwnd) {
         return NULL;
     }
     c->n = 8;
+    c->present_id = c->shown_id = 0;
     vkGetSwapchainImagesKHR(g_dev, c->chain, &c->n, c->img);
     c->w = caps.currentExtent.width;
     c->h = caps.currentExtent.height;
@@ -992,51 +1059,76 @@ static bool vk_render_layer(GpuTarget **tp, uint32_t w, uint32_t h, const Displa
     return r;
 }
 
-static bool vk_present(HWND hwnd, uint32_t w, uint32_t h, GpuTarget *t, int32_t src_y, GpuTarget *over);
+static bool vk_present(HWND hwnd, uint32_t w, uint32_t h, GpuTarget *t, int32_t src_y, const GpuOverlay *ov, uint32_t nov);
 
-/* Rows [src_y, src_y + h) of t with layer over on them, into a window-sized
- * target of their own (drawn as two images, the shader's compositing flags),
- * presented. */
-static bool vk_present_over(HWND hwnd, uint32_t w, uint32_t h, GpuTarget *t, int32_t src_y, GpuTarget *over) {
+#define VK_OVERLAYS_MAX 8
+/* Rows [src_y, src_y + h) of t with the overlays on them, into a
+ * window-sized target of their own (drawn as images, each under its affine
+ * and at its opacity: the shader's compositing flags), presented. */
+static bool vk_present_over(HWND hwnd, uint32_t w, uint32_t h, GpuTarget *t, int32_t src_y, const GpuOverlay *ov, uint32_t nov) {
     static GpuTarget *comp;
+    if (nov > VK_OVERLAYS_MAX) nov = VK_OVERLAYS_MAX;
     if (!begin()) return false;
     barrier(g_cb, t->img.img, &t->img.layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    barrier(g_cb, over->img.img, &over->img.layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    for (uint32_t k = 0; k < nov; k++) barrier(g_cb, ov[k].t->img.img, &ov[k].t->img.layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     if (!submit(VK_NULL_HANDLE)) return false;
-    GpuTexture tm, to;
-    memset(&tm, 0, sizeof(tm));
-    memset(&to, 0, sizeof(to));
-    tm.img = t->img;
-    to.img = over->img;
-    tm.rgba = to.rgba = true;
-    GpuTexture *imgs[2] = { &tm, &to };
-    DisplayListCmd cmds[2];
+    GpuTexture tex[VK_OVERLAYS_MAX + 1];
+    GpuTexture *imgs[VK_OVERLAYS_MAX + 1];
+    memset(tex, 0, sizeof(tex));
+    tex[0].img = t->img;
+    tex[0].rgba = true;
+    imgs[0] = &tex[0];
+    DisplayListCmd cmds[1 + 3 * VK_OVERLAYS_MAX];
     memset(cmds, 0, sizeof(cmds));
-    cmds[0].type = cmds[1].type = DL_IMAGE;
-    cmds[0].y = (float)-src_y;
-    cmds[0].w = (float)t->img.w;
-    cmds[0].h = (float)t->img.h;
-    cmds[0].r = 1.0f;           /* (texel for pixel) */
-    cmds[0].b = 1.0f;           /* (opaque) */
-    cmds[0].u.image.image_handle = 0;
-    cmds[1].w = (float)over->img.w;
-    cmds[1].h = (float)over->img.h;
-    cmds[1].r = 1.0f;
-    cmds[1].g = 1.0f;           /* (premultiplied) */
-    cmds[1].u.image.image_handle = 1;
-    for (int k = 0; k < 2; k++) { cmds[k].a = 1.0f; cmds[k].u.image.u1 = cmds[k].u.image.v1 = 1.0f; }
+    int n = 0;
+    DisplayListCmd *c = &cmds[n++];
+    c->type = DL_IMAGE;
+    c->y = (float)-src_y;
+    c->w = (float)t->img.w;
+    c->h = (float)t->img.h;
+    c->r = 1.0f;                /* (texel for pixel) */
+    c->b = 1.0f;                /* (opaque) */
+    c->a = 1.0f;
+    c->u.image.u1 = c->u.image.v1 = 1.0f;
+    c->u.image.image_handle = 0;
+    for (uint32_t k = 0; k < nov; k++) {
+        tex[k + 1].img = ov[k].t->img;
+        tex[k + 1].rgba = true;
+        imgs[k + 1] = &tex[k + 1];
+        const float *f = ov[k].xf;
+        bool ident = f[0] == 1.0f && f[1] == 0.0f && f[2] == 0.0f && f[3] == 1.0f && f[4] == 0.0f && f[5] == 0.0f;
+        if (!ident) {
+            c = &cmds[n++];
+            c->type = DL_XFORM;
+            memcpy(c->u.xf, f, 6 * sizeof(float));
+        }
+        c = &cmds[n++];
+        c->type = DL_IMAGE;
+        c->w = (float)ov[k].t->img.w;
+        c->h = (float)ov[k].t->img.h;
+        c->r = ov[k].smooth ? 0.0f : 1.0f;
+        c->g = 1.0f;            /* (premultiplied) */
+        c->a = ov[k].alpha;
+        c->u.image.u1 = c->u.image.v1 = 1.0f;
+        c->u.image.image_handle = (int)k + 1;
+        if (!ident) {
+            c = &cmds[n++];
+            c->type = DL_XFORM;
+            c->u.xf[0] = c->u.xf[3] = 1.0f;
+        }
+    }
     DisplayList dl;
     memset(&dl, 0, sizeof(dl));
     dl.cmds = cmds;
-    dl.count = dl.capacity = 2;
+    dl.count = dl.capacity = n;
     uint32_t cw = w ? w : t->img.w, ch = h ? h : t->img.h;
     if (cw > t->img.w) cw = t->img.w;
     if (!vk_render(&comp, cw, ch, &dl, imgs, imgs, NULL)) return false;
-    return vk_present(hwnd, w, h, comp, 0, NULL);
+    return vk_present(hwnd, w, h, comp, 0, NULL, 0);
 }
 
-static bool vk_present(HWND hwnd, uint32_t w, uint32_t h, GpuTarget *t, int32_t src_y, GpuTarget *over) {
-    if (over) return vk_present_over(hwnd, w, h, t, src_y, over);
+static bool vk_present(HWND hwnd, uint32_t w, uint32_t h, GpuTarget *t, int32_t src_y, const GpuOverlay *ov, uint32_t nov) {
+    if (nov) return vk_present_over(hwnd, w, h, t, src_y, ov, nov);
     for (int attempt = 0; attempt < 2; attempt++) {
         Chain *c = chain_make(hwnd);
         if (!c) return false;
@@ -1075,11 +1167,31 @@ static bool vk_present(HWND hwnd, uint32_t w, uint32_t h, GpuTarget *t, int32_t 
         pi.swapchainCount = 1;
         pi.pSwapchains = &c->chain;
         pi.pImageIndices = &idx;
+        VkPresentIdKHR pid = { VK_STRUCTURE_TYPE_PRESENT_ID_KHR };
+        uint64_t id = c->present_id + 1;
+        if (g_present_wait) {
+            pid.swapchainCount = 1;
+            pid.pPresentIds = &id;
+            pi.pNext = &pid;
+        }
         r = vkQueuePresentKHR(g_queue, &pi);
         if (r == VK_ERROR_OUT_OF_DATE_KHR) { chain_free(c); continue; }
+        if (g_present_wait && (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR)) c->present_id = id;
         return r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR;
     }
     return false;
+}
+
+static bool vk_wait_presented(double timeout_ms) {
+    if (!g_present_wait || !p_vkWaitForPresentKHR) return false;
+    for (int i = 0; i < MAX_CHAINS; i++) {
+        Chain *c = &g_chains[i];
+        if (!c->chain || c->shown_id >= c->present_id) continue;
+        VkResult r = p_vkWaitForPresentKHR(g_dev, c->chain, c->present_id, (uint64_t)(timeout_ms * 1e6));
+        if (r == VK_SUCCESS) c->shown_id = c->present_id;
+        else if (r != VK_TIMEOUT) return false;
+    }
+    return true;
 }
 
 static Buf g_readback;
@@ -1287,13 +1399,42 @@ static bool device(void) {
     qi.queueFamilyIndex = g_qfam;
     qi.queueCount = 1;
     qi.pQueuePriorities = &prio;
-    const char *dexts[1] = { "VK_KHR_swapchain" };
+    const char *dexts[3] = { "VK_KHR_swapchain", "VK_KHR_present_id", "VK_KHR_present_wait" };
     VkDeviceCreateInfo di = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
     di.queueCreateInfoCount = 1;
     di.pQueueCreateInfos = &qi;
     di.enabledExtensionCount = 1;
     di.ppEnabledExtensionNames = dexts;
-    if (!ok(vkCreateDevice(g_pd, &di, NULL, &g_dev), "vkCreateDevice")) return false;
+    /* (present_id and present_wait where the driver has them: frames paced
+     * by when the last is on the screen, wait_presented) */
+    VkPhysicalDevicePresentIdFeaturesKHR fid = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR };
+    VkPhysicalDevicePresentWaitFeaturesKHR fwait = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR };
+    fid.presentId = VK_TRUE;
+    fwait.presentWait = VK_TRUE;
+    fid.pNext = &fwait;
+    {
+        PFN_vkEnumerateDeviceExtensionProperties enum_ext = (PFN_vkEnumerateDeviceExtensionProperties)g_gipa(g_inst, "vkEnumerateDeviceExtensionProperties");
+        VkExtensionProperties ep[512];
+        uint32_t ne = 512;
+        bool has_id = false, has_wait = false;
+        if (enum_ext && enum_ext(g_pd, NULL, &ne, ep) >= 0)
+            for (uint32_t k = 0; k < ne; k++) {
+                if (!strcmp(ep[k].extensionName, "VK_KHR_present_id")) has_id = true;
+                if (!strcmp(ep[k].extensionName, "VK_KHR_present_wait")) has_wait = true;
+            }
+        if (has_id && has_wait && !getenv("CYBER_NO_PRESENT_WAIT")) {
+            di.enabledExtensionCount = 3;
+            di.pNext = &fid;
+            if (vkCreateDevice(g_pd, &di, NULL, &g_dev) == VK_SUCCESS) g_present_wait = true;
+            else { di.enabledExtensionCount = 1; di.pNext = NULL; g_dev = VK_NULL_HANDLE; }
+        }
+    }
+    if (!g_dev && !ok(vkCreateDevice(g_pd, &di, NULL, &g_dev), "vkCreateDevice")) return false;
+    if (g_present_wait) {
+        p_vkWaitForPresentKHR = (PFN_vkWaitForPresentKHR)g_gipa(g_inst, "vkWaitForPresentKHR");
+        if (!p_vkWaitForPresentKHR) g_present_wait = false;
+    }
+    fprintf(stderr, "[gpu] frames paced by %s\n", g_present_wait ? "when each is shown (VK_KHR_present_wait)" : "the display's vblanks");
     vkGetDeviceQueue(g_dev, g_qfam, 0, &g_queue);
     VkCommandPoolCreateInfo pi = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
     pi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -1359,7 +1500,7 @@ static bool pipelines(void) {
 
 static const GpuBackend g_vk = {
     "Vulkan", vk_texture_new, vk_texture_update, vk_texture_free, vk_render, vk_render_layer, vk_target_free, vk_present, vk_readback,
-    vk_window_gone, vk_set_damage,
+    vk_window_gone, vk_set_damage, vk_wait_presented,
 };
 
 const GpuBackend *gpu_vk_backend(void) {

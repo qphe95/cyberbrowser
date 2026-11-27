@@ -33,6 +33,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <windows.h>
+#include <dwmapi.h>
 
 #include "chan.h"
 #include "bigmsg.h"
@@ -83,6 +84,20 @@ typedef struct Client {
     int64_t seen_cum;
     struct { uint32_t seq; int64_t cum; } steps[GPU_MAX_STEPS];
     uint32_t nsteps;
+    /* Animations the compositor runs (TG_ANIM, TG_ANIM_LIST): two sets, the
+     * shown one (anim_cur) and the next frame's; the last TG_ANIM's id, for
+     * the list after it. */
+    struct AnimLayer {
+        TgAnim a;
+        float s[TG_ANIM_SAMPLES][7];
+        GpuTarget *t;
+        bool live;
+    } anims[2][TG_ANIM_MAX];
+    int anim_cur;
+    double anim_shown_at;               /* (when its animations were last presented) */
+    uint32_t anim_next_frame;
+    uint32_t anim_pending;
+    TgKeep keep;                        /* (TG_KEEP: the next frame's layers kept as they are) */
     TgDamage damage;                    /* (TG_DAMAGE: the next frame's changed part) */
     bool images_changed;                /* (an image or atlas replaced since the last frame: its pixels, not in the list, differ) */
     bool has_damage;
@@ -217,10 +232,48 @@ static void blend_row(uint8_t *row, const uint8_t *over, uint32_t n) {
     }
 }
 
-static bool cpu_present(HWND hwnd, uint32_t w, uint32_t h, GpuTarget *t, int32_t src_y, GpuTarget *over) {
+/* Layer pixels (BGRA, premultiplied; sw x sh) over BGRX ones (dw x dh) where
+ * affine f takes them, at opacity alpha: each covered pixel takes the layer's
+ * texel its centre maps back to. */
+static void blit_affine(uint8_t *dst, uint32_t dw, uint32_t dh, const uint8_t *src, uint32_t sw, uint32_t sh,
+                        const float *f, float alpha) {
+    bool ident = f[0] == 1.0f && f[1] == 0.0f && f[2] == 0.0f && f[3] == 1.0f && f[4] == 0.0f && f[5] == 0.0f;
+    if (ident && alpha >= 1.0f) {
+        for (uint32_t y = 0; y < dh && y < sh; y++) blend_row(dst + (size_t)y * dw * 4, src + (size_t)y * sw * 4, dw < sw ? dw : sw);
+        return;
+    }
+    double det = (double)f[0] * f[3] - (double)f[1] * f[2];
+    if (fabs(det) < 1e-9 || alpha <= 0.0f) return;
+    double i0 = f[3] / det, i1 = -f[1] / det, i2 = -f[2] / det, i3 = f[0] / det;
+    double i4 = -(i0 * f[4] + i2 * f[5]), i5 = -(i1 * f[4] + i3 * f[5]);
+    double xs[2] = { 0, (double)sw }, ys[2] = { 0, (double)sh }, b[4] = { 1e30, 1e30, -1e30, -1e30 };
+    for (int i = 0; i < 2; i++)
+        for (int j = 0; j < 2; j++) {
+            double X = f[0] * xs[i] + f[2] * ys[j] + f[4], Y = f[1] * xs[i] + f[3] * ys[j] + f[5];
+            if (X < b[0]) b[0] = X;
+            if (Y < b[1]) b[1] = Y;
+            if (X > b[2]) b[2] = X;
+            if (Y > b[3]) b[3] = Y;
+        }
+    int x0 = b[0] < 0 ? 0 : (int)b[0], y0 = b[1] < 0 ? 0 : (int)b[1];
+    int x1 = b[2] > dw ? (int)dw : (int)ceil(b[2]), y1 = b[3] > dh ? (int)dh : (int)ceil(b[3]);
+    unsigned al = (unsigned)(alpha * 255.0f + 0.5f);
+    for (int y = y0; y < y1; y++)
+        for (int x = x0; x < x1; x++) {
+            double u = i0 * (x + 0.5) + i2 * (y + 0.5) + i4, v = i1 * (x + 0.5) + i3 * (y + 0.5) + i5;
+            if (u < 0 || v < 0 || u >= sw || v >= sh) continue;
+            const uint8_t *s = src + ((size_t)(int)v * sw + (size_t)(int)u) * 4;
+            unsigned a = s[3] * al / 255u;
+            if (!a) continue;
+            uint8_t *d = dst + ((size_t)y * dw + (size_t)x) * 4;
+            for (int k = 0; k < 3; k++) d[k] = (uint8_t)(s[k] * al / 255u + (d[k] * (255u - a) + 127u) / 255u);
+        }
+}
+
+static bool cpu_present(HWND hwnd, uint32_t w, uint32_t h, GpuTarget *t, int32_t src_y, const GpuOverlay *ov, uint32_t nov) {
     HDC dc = GetDC(hwnd);
     if (!dc) return false;
-    if (over) {
+    if (nov) {
         /* (the rows with the layer on them, put up at once) */
         static uint8_t *comp;
         static size_t have;
@@ -232,8 +285,8 @@ static bool cpu_present(HWND hwnd, uint32_t w, uint32_t h, GpuTarget *t, int32_t
                 uint8_t *row = comp + (size_t)y * t->w * 4;
                 if (sy >= 0 && sy < t->h) memcpy(row, t->bgrx + (size_t)sy * t->w * 4, (size_t)t->w * 4);
                 else memset(row, 255, (size_t)t->w * 4);
-                if (y < over->h) blend_row(row, over->bgrx + (size_t)y * over->w * 4, t->w < over->w ? t->w : over->w);
             }
+            for (uint32_t k = 0; k < nov; k++) blit_affine(comp, t->w, h, ov[k].t->bgrx, ov[k].t->w, ov[k].t->h, ov[k].xf, ov[k].alpha);
             BITMAPINFO bi;
             memset(&bi, 0, sizeof(bi));
             bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
@@ -283,7 +336,7 @@ static bool cpu_readback(GpuTarget *t, uint8_t *out, size_t cap, uint32_t *w, ui
 }
 
 static const GpuBackend g_cpu = {
-    "cpu", NULL, NULL, NULL, cpu_render, cpu_render_layer, cpu_target_free, cpu_present, cpu_readback, NULL, NULL,
+    "cpu", NULL, NULL, NULL, cpu_render, cpu_render_layer, cpu_target_free, cpu_present, cpu_readback, NULL, NULL, NULL,
 };
 
 /* ---- a tab's resources --------------------------------------------------------- */
@@ -527,6 +580,48 @@ static void mark_dirty(uint32_t tab) {
         if (g_windows[i].hwnd && g_windows[i].tab == tab) g_windows[i].dirty = true;
 }
 
+/* What c shows over its layer now, at time t with its viewport at page row
+ * view_y: its animations, each where its samples have it, then what stays
+ * put; how many. */
+static uint32_t overlays(Client *c, double t, int64_t view_y, GpuOverlay *ov, uint32_t cap) {
+    uint32_t n = 0;
+    for (int k = 0; k < TG_ANIM_MAX && n < cap; k++) {
+        struct AnimLayer *L = &c->anims[c->anim_cur][k];
+        if (!L->live || !L->t) continue;
+        double ph = fmod(t - L->a.t0, L->a.cycle_ms);
+        if (ph < 0) ph += L->a.cycle_ms;
+        double pos = ph / L->a.cycle_ms * L->a.n;
+        uint32_t i0 = (uint32_t)pos % L->a.n, i1 = (i0 + 1) % L->a.n;
+        float fr = (float)(pos - floor(pos)), m[7];
+        for (int q = 0; q < 7; q++) m[q] = L->s[i0][q] + (L->s[i1][q] - L->s[i0][q]) * fr;
+        /* (the layer's pixels to the page, where the animation has them then, to the window) */
+        GpuOverlay *o = &ov[n++];
+        o->t = L->t;
+        o->xf[0] = m[0]; o->xf[1] = m[1]; o->xf[2] = m[2]; o->xf[3] = m[3];
+        o->xf[4] = m[0] * (float)L->a.x + m[2] * (float)L->a.y + m[4];
+        o->xf[5] = m[1] * (float)L->a.x + m[3] * (float)L->a.y + m[5] - (float)view_y;
+        o->alpha = m[6] < 0 ? 0.0f : m[6] > 1 ? 1.0f : m[6];
+        o->smooth = true;
+    }
+    if (c->layer_shown && n < cap) {
+        GpuOverlay *o = &ov[n++];
+        memset(o, 0, sizeof(*o));
+        o->t = c->layer[c->layer_shown - 1];
+        o->xf[0] = o->xf[3] = 1.0f;
+        o->alpha = 1.0f;
+    }
+    return n;
+}
+
+static bool anims_live(const Client *c) {
+    for (int k = 0; k < TG_ANIM_MAX; k++) if (c->anims[c->anim_cur][k].live) return true;
+    return false;
+}
+
+static double g_show_at;           /* (wait_vsync: when the next presented frame is shown) */
+static double g_last_vsync, g_period = 1000.0 / 60.0;   /* (wait_vsync's: when it last returned, the display's refresh) */
+static bool g_moving;               /* (something moved at vsync the last time round) */
+
 /* Present every window with something new to show. */
 static void present_dirty(void) {
     for (int i = 0; i < MAX_WINDOWS; i++) {
@@ -536,11 +631,16 @@ static void present_dirty(void) {
         Client *c = client_of(w->tab);
         if (!c || !c->target) continue;
         double t0 = stat_now();
-        int32_t row = shown_row(c, w->h, t0);
-        GpuTarget *over = c->layer_shown ? c->layer[c->layer_shown - 1] : NULL;
-        bool presented = g_be->present(w->hwnd, w->w, w->h, c->target, row, over);
+        /* (what moves, where it is when this frame is shown: paced at vsync, the
+         * vblank wait_vsync found; else now) */
+        double ts = g_show_at >= t0 ? g_show_at : t0;
+        int32_t row = shown_row(c, w->h, ts);
+        GpuOverlay ov[TG_ANIM_MAX + 1];
+        uint32_t nov = overlays(c, ts, (int64_t)row + c->at.origin_y, ov, TG_ANIM_MAX + 1);
+        bool over = nov > 0;
+        bool presented = g_be->present(w->hwnd, w->w, w->h, c->target, row, ov, nov);
         stat_add(ST_PRESENT, t0);
-        if (gpu_trace()) fprintf(stderr, "[gpu] %.1f present row %d (page y %d; %u scrolls ahead, curve %lld ahead [frame y %u seq %u, seen %lld, to %.0f, %u steps]%s): %.1f ms\n", t0, row, (int)(row + (int64_t)c->at.origin_y), c->nscrolls, (long long)curve_ahead(c, t0), c->at.scroll_y, c->at.scroll_seq, (long long)c->seen_cum, c->curve.to, c->nsteps, over ? ", fixed layer" : "", stat_now() - t0);
+        if (gpu_trace()) fprintf(stderr, "[gpu] %.1f present row %d (page y %d; %u scrolls ahead, curve %lld ahead [frame y %u seq %u, seen %lld, to %.0f, %u steps]%s): %.1f ms\n", t0, row, (int)(row + (int64_t)c->at.origin_y), c->nscrolls, (long long)curve_ahead(c, t0), c->at.scroll_y, c->at.scroll_seq, (long long)c->seen_cum, c->curve.to, c->nsteps, over ? ", overlays" : "", stat_now() - t0);
         if (presented && !w->shown) {
             w->shown = true;
             GuShown s = { c->tab, (uint64_t)(uintptr_t)w->hwnd };
@@ -609,6 +709,47 @@ static void layer(Client *c, const uint8_t *m, uint32_t len) {
     c->layer_frame[nx] = f.frame;
 }
 
+/* TG_ANIM: an animation the compositor runs, for the next frame (in range,
+ * or nothing: its numbers are the tab's to choose, not ours to trust). */
+static void anim_header(Client *c, const uint8_t *m, uint32_t len) {
+    c->anim_pending = 0;
+    if (len < sizeof(TgAnim)) return;
+    TgAnim a;
+    memcpy(&a, m, sizeof(a));
+    if (a.id < 1 || a.id > TG_ANIM_MAX || a.n < 2 || a.n > TG_ANIM_SAMPLES || len != sizeof(TgAnim) + a.n * 7 * sizeof(float) ||
+        a.w < 1 || a.h < 1 || a.w > 4096 || a.h > 4096 || !(a.cycle_ms >= 16.0 && a.cycle_ms <= 1e7) || !(a.t0 == a.t0))
+        return;
+    int nx = 1 - c->anim_cur;
+    if (c->anim_next_frame != a.frame) {
+        for (int k = 0; k < TG_ANIM_MAX; k++) c->anims[nx][k].live = false;
+        c->anim_next_frame = a.frame;
+    }
+    struct AnimLayer *L = &c->anims[nx][a.id - 1];
+    L->a = a;
+    memcpy(L->s, m + sizeof(TgAnim), a.n * 7 * sizeof(float));
+    for (uint32_t j = 0; j < a.n; j++)
+        for (int q = 0; q < 7; q++) {
+            float v = L->s[j][q];
+            if (!(v == v) || v > 1e6f || v < -1e6f) return;
+        }
+    L->live = false;
+    c->anim_pending = a.id;
+}
+
+/* TG_ANIM_LIST: the last TG_ANIM's layer, drawn. */
+static void anim_list(Client *c, const uint8_t *m, uint32_t len) {
+    uint32_t id = c->anim_pending;
+    c->anim_pending = 0;
+    if (!id) return;
+    GpuFrame head, f;
+    DisplayList *dl;
+    if (!decode_list(c, m, len, &head, &f, &dl)) return;
+    struct AnimLayer *L = &c->anims[1 - c->anim_cur][id - 1];
+    if (f.width != L->a.w || f.height != L->a.h) return;
+    RasterResources res = { client_atlas, client_image, c };
+    L->live = g_be->render_layer(&L->t, f.width, f.height, dl, g_atlases, g_images, &res);
+}
+
 /* TG_FRAME: decode against this tab's namespace, draw, present, answer. */
 static void frame(Client *c, const uint8_t *m, uint32_t len) {
     GpuFrame head, f;
@@ -646,9 +787,18 @@ static void frame(Client *c, const uint8_t *m, uint32_t len) {
         c->at.width = f.width;
         c->at.height = f.height;
         /* (what stays put in it: its layer, if the tab sent one just before) */
+        bool keep_fixed = c->keep.frame == f.frame && (c->keep.what & TG_KEEP_FIXED);
+        bool keep_anims = c->keep.frame == f.frame && (c->keep.what & TG_KEEP_ANIMS);
         int nx = c->layer_shown == 1 ? 1 : 0;
-        c->layer_shown = c->layer_ok[nx] && c->layer_frame[nx] == f.frame ? nx + 1 : 0;
+        if (!keep_fixed) c->layer_shown = c->layer_ok[nx] && c->layer_frame[nx] == f.frame ? nx + 1 : 0;
         c->layer_ok[nx] = false;
+        /* (its animations: those the tab sent just before it, or the last
+         * frame's kept, else none) */
+        if (keep_anims) { }
+        else if (c->anim_next_frame == f.frame) c->anim_cur = 1 - c->anim_cur;
+        else for (int k = 0; k < TG_ANIM_MAX; k++) c->anims[c->anim_cur][k].live = false;
+        for (int k = 0; k < TG_ANIM_MAX; k++) c->anims[1 - c->anim_cur][k].live = false;
+        c->anim_next_frame = 0;
         /* The scrolls this frame has seen are in its scroll_y; so is the
          * smooth scroll as far as the last of its steps it had. */
         c->nscrolls = gpu_scrolls_seen(c->scrolls, c->nscrolls, head.scroll_seq);
@@ -685,6 +835,11 @@ static void client_message(Client *c) {
     case TG_ATLAS: { double t0 = stat_now(); upload_atlas(c, c->rx.buf, c->rx.total); stat_add(ST_ATLAS, t0); break; }
     case TG_IMAGE: { double t0 = stat_now(); upload_image(c, c->rx.buf, c->rx.total); stat_add(ST_IMAGE, t0); break; }
     case TG_LAYER: layer(c, c->rx.buf, c->rx.total); break;
+    case TG_ANIM: anim_header(c, c->rx.buf, c->rx.total); break;
+    case TG_ANIM_LIST: anim_list(c, c->rx.buf, c->rx.total); break;
+    case TG_KEEP:
+        if (c->rx.total == sizeof(TgKeep)) memcpy(&c->keep, c->rx.buf, sizeof(TgKeep));
+        break;
     case TG_DAMAGE:
         if (c->rx.total == sizeof(TgDamage)) {
             memcpy(&c->damage, c->rx.buf, sizeof(TgDamage));
@@ -775,7 +930,7 @@ static void ui_message(void) {
         if (!c) return;
         ScrollCurve k = { q.t0, q.dur, q.from, q.to, q.x1, q.y1, q.x2, q.y2 };
         /* (in range: a curve's numbers are the UI's to choose, not ours to trust) */
-        if (!(k.dur >= 0.0 && k.dur <= 10000.0 && fabs(k.from) < 1e15 && fabs(k.to) < 1e15 && k.x1 >= 0.0 && k.x1 <= 1.0 &&
+        if (!(k.dur >= 0.0 && k.dur <= 10000.0 && fabs(k.from) < 1e15 && fabs(k.to) < 1e15 && fabs(k.x1) <= 100.0 && k.y1 > 0.0 &&
               k.x2 >= 0.0 && k.x2 <= 1.0 && fabs(k.y1) <= 10.0 && fabs(k.y2) <= 10.0 && k.t0 == k.t0))
             return;
         if (!c->seen_valid) { c->seen_cum = llround(k.from); c->seen_valid = true; }   /* (what came before it, the tab has) */
@@ -811,12 +966,13 @@ static void ui_message(void) {
                     int64_t sy = (int64_t)row + y;
                     if (sy >= 0 && sy < th) memcpy(out + (size_t)y * tw * 4, px + (size_t)sy * tw * 4, (size_t)tw * 4);
                 }
-                /* (what stays put, as presenting shows it) */
-                GpuTarget *over = c->layer_shown ? c->layer[c->layer_shown - 1] : NULL;
-                uint32_t lw = 0, lh = 0;
-                if (over && g_be->readback(over, px, px_cap, &lw, &lh, true))
-                    for (uint32_t y = 0; y < w->h && y < lh; y++)
-                        blend_row(out + (size_t)y * tw * 4, px + (size_t)y * lw * 4, lw < tw ? lw : tw);
+                /* (what is over it, as presenting shows it) */
+                GpuOverlay ov[TG_ANIM_MAX + 1];
+                uint32_t nov = overlays(c, stat_now(), (int64_t)row + c->at.origin_y, ov, TG_ANIM_MAX + 1);
+                for (uint32_t k = 0; k < nov; k++) {
+                    uint32_t lw = 0, lh = 0;
+                    if (g_be->readback(ov[k].t, px, px_cap, &lw, &lh, true)) blit_affine(out, tw, w->h, px, lw, lh, ov[k].xf, ov[k].alpha);
+                }
                 s.width = tw;
                 s.height = w->h;
             }
@@ -863,6 +1019,9 @@ static void client_free(Client *c) {
     if (c->target) g_be->target_free(c->target);
     for (int k = 0; k < 2; k++)
         if (c->layer[k]) g_be->target_free(c->layer[k]);
+    for (int s = 0; s < 2; s++)
+        for (int k = 0; k < TG_ANIM_MAX; k++)
+            if (c->anims[s][k].t) g_be->target_free(c->anims[s][k].t);
     big_free(&c->rx);
     chan_close(&c->chan);
     free(c);
@@ -913,7 +1072,7 @@ static bool defer_frames(Client *c, double now) {
         return false;
     }
     if (c->defer_since == 0.0) c->defer_since = now;
-    if (now - c->defer_since > 400.0) return false;
+    if (now - c->defer_since > 1500.0) return false;
     int64_t y = gpu_view_y(&c->at, c->scrolls, c->nscrolls) + llround(c->curve.to - (double)c->seen_cum);
     int64_t max = c->at.content_h > c->at.view_h ? (int64_t)c->at.content_h - c->at.view_h : 0;
     y = y < 0 ? 0 : y > max ? max : y;
@@ -922,15 +1081,103 @@ static bool defer_frames(Client *c, double now) {
 
 /* Until the next vsync: the desktop compositor's next frame (DwmFlush), as
  * Chrome's compositor begins its frames at vsync; else a 60 Hz frame's time. */
-static void wait_vsync(void) {
-    static HRESULT (WINAPI *flush)(void);
+/* (dwmapi.h's, packed as it declares it) */
+typedef DWM_TIMING_INFO CbDwmTiming;
+
+/* The display's refresh: its period and the time of its last vblank, ms on
+ * the performance counter (stat_now's clock); false if DWM doesn't say. */
+static bool vsync_timing(double *period, double *vblank) {
+    static HRESULT (WINAPI *timing)(HWND, CbDwmTiming *);
     static bool looked;
     if (!looked) {
         looked = true;
         HMODULE m = LoadLibraryW(L"dwmapi.dll");
-        if (m) flush = (HRESULT (WINAPI *)(void))(void *)GetProcAddress(m, "DwmFlush");
+        if (m) timing = (HRESULT (WINAPI *)(HWND, CbDwmTiming *))(void *)GetProcAddress(m, "DwmGetCompositionTimingInfo");
     }
-    if (!flush || FAILED(flush())) Sleep(16);
+    if (!timing) return false;
+    CbDwmTiming t;
+    memset(&t, 0, sizeof(t));
+    t.cbSize = sizeof(t);
+    if (FAILED(timing(NULL, &t)) || !t.qpcRefreshPeriod) return false;
+    static LARGE_INTEGER f;
+    if (!f.QuadPart) QueryPerformanceFrequency(&f);
+    *period = (double)t.qpcRefreshPeriod * 1000.0 / (double)f.QuadPart;
+    *vblank = (double)t.qpcVBlank * 1000.0 / (double)f.QuadPart;
+    return *period > 2.0 && *period < 100.0;
+}
+
+/* When the frame presented now reaches the screen (the curve and the
+ * animations are sampled for then, as Chrome's compositor draws for the
+ * vsync its frame will be shown at): the vblank after the next. */
+
+/* Until the next vsync, once per refresh: the desktop compositor's next
+ * frame (DwmFlush), again if that came back within half a refresh of the
+ * last present (it can return at once, and presenting faster than the
+ * display queues frames whose showing then lags unevenly); else a 60 Hz
+ * frame's time. */
+/* The frame cadence while something moves: every vblank, or every few at a
+ * display faster than this (a 500 Hz one: every other, 250 a second), so
+ * that each frame comes the same time after the last. */
+#define FRAME_MIN_MS 3.5
+
+/* Until the vblank the next frame is for, as Chrome's compositor begins its
+ * frames on the display's own vsync, not the desktop compositor's (DwmFlush
+ * came back 2 to 10 ms late whenever DWM was busy, and the frames with it):
+ * the display's refresh and its last vblank from DWM's timing, slept to on a
+ * high-resolution timer, just past it.  Without DWM's timing, DwmFlush. */
+static void wait_vsync(void) {
+    static HRESULT (WINAPI *flush)(void);
+    static HANDLE timer;
+    static bool looked;
+    static double last_target;
+    if (!looked) {
+        looked = true;
+        HMODULE m = LoadLibraryW(L"dwmapi.dll");
+        if (m) flush = (HRESULT (WINAPI *)(void))(void *)GetProcAddress(m, "DwmFlush");
+        timer = CreateWaitableTimerExW(NULL, NULL, 0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
+        if (!timer) timer = CreateWaitableTimerW(NULL, TRUE, NULL);
+    }
+    double period = 1000.0 / 60.0, vblank = 0.0;
+    bool timed = vsync_timing(&period, &vblank);
+    {
+        static int told;
+        if (told < 1 && gpu_trace()) { told++; fprintf(stderr, "[gpu] display refresh: %s %.3f ms (%.1f Hz)\n", timed ? "DWM says" : "assumed", period, 1000.0 / period); }
+    }
+    g_period = period;
+    if (!timed || !timer) {
+        if (!flush || FAILED(flush())) Sleep((DWORD)(period + 0.5));
+        g_last_vsync = stat_now();
+        g_show_at = g_last_vsync + period;
+        return;
+    }
+    /* (the last frame on the screen first, where the driver can say: no
+     * frame waits in the present queue behind another, the next drawn for
+     * the vblank it will be shown at) */
+    if (g_be->wait_presented) g_be->wait_presented(50.0);
+    int every = (int)ceil(FRAME_MIN_MS / period - 0.01);
+    if (every < 1) every = 1;
+    double step = period * every;
+    /* (the vblank a step after the last frame's, or the next one if that has
+     * gone by: on the display's grid) */
+    double now = stat_now();
+    /* (the first vblank on the display's grid, which DWM's last vblank, past or
+     * a prediction, fixes, both after now and a step after the last frame's) */
+    double t_min = now + 0.2;
+    if (last_target + step - period * 0.5 > t_min && last_target + step - period * 0.5 < now + step + period) t_min = last_target + step - period * 0.5;
+    double target = vblank + ceil((t_min - vblank) / period) * period;
+    /* (the timer to a little before it, then the counter: timers wake late) */
+    double wait_ms = target + 0.25 - 1.2 - stat_now();
+    if (wait_ms > 0.0) {
+        LARGE_INTEGER due;
+        due.QuadPart = -(LONGLONG)(wait_ms * 10000.0);
+        if (SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE)) WaitForSingleObject(timer, (DWORD)(wait_ms + 50.0));
+        else Sleep((DWORD)(wait_ms + 0.5));
+    }
+    while (stat_now() < target + 0.25) YieldProcessor();
+    last_target = target;
+    g_last_vsync = stat_now();
+    /* (presented now, after the vblank at target: shown at the next one) */
+    g_show_at = target + period;
 }
 
 int main(int argc, char **argv) {
@@ -977,7 +1224,13 @@ int main(int argc, char **argv) {
             Client *c = g_clients[i];
             int got;
             if (c && defer_frames(c, t_in)) continue;
-            while (c && (got = big_recv(&c->chan, &c->rx)) > 0) client_message(c);
+            /* (while something moves at vsync: a present due comes before the
+             * rest of a tab's messages, each of which can take milliseconds) */
+            while (c && (got = big_recv(&c->chan, &c->rx)) > 0) {
+                client_message(c);
+                if (g_moving && stat_now() - g_last_vsync >= g_period * 0.6) break;
+            }
+            if (gpu_trace() && c && stat_now() - t_in > 1.0) fprintf(stderr, "[gpu] %.1f took tab %u's messages: %.1f ms\n", t_in, c->tab, stat_now() - t_in);
             if (c && got < 0) {
                 fprintf(stderr, "[gpu] tab %u broke its channel\n", c->tab);
                 revoke(c->tab);
@@ -990,6 +1243,17 @@ int main(int argc, char **argv) {
         double now = stat_now();
         for (int i = 0; i < MAX_CLIENTS; i++) {
             Client *c = g_clients[i];
+            /* (an animation the compositor runs: shown again at vsync, at 120
+             * frames a second at most when nothing scrolls: a pulsing dot needs
+             * no more, and a display's 500 would keep the GPU busy for it) */
+            if (c && anims_live(c)) {
+                bool scrolling = c->has_curve && now < c->curve.t0 + c->curve.dur + 50.0;
+                for (int k = 0; k < MAX_WINDOWS; k++)
+                    if (g_windows[k].hwnd && g_windows[k].tab == c->tab && g_windows[k].shown) {
+                        animating = true;
+                        if (scrolling || now - c->anim_shown_at >= 1000.0 / 120.0 - 2.5) { g_windows[k].dirty = true; c->anim_shown_at = now; }
+                    }
+            }
             if (!c || !c->has_curve) continue;
             if (now < c->curve.t0 + c->curve.dur + 50.0) {
                 animating = true;
@@ -998,7 +1262,12 @@ int main(int argc, char **argv) {
                 c->has_curve = c->nsteps > 0;   /* (kept while the tab hasn't the last of it) */
             }
         }
-        if (animating) wait_vsync();
+        g_moving = animating;
+        if (animating) {
+            double tw = stat_now();
+            wait_vsync();
+            if (gpu_trace() && stat_now() - tw > 3.0) fprintf(stderr, "[gpu] %.1f waited for vsync %.1f ms\n", tw, stat_now() - tw);
+        }
         present_dirty();
         fflush(stderr);
         HANDLE waits[MAX_CLIENTS + 2];

@@ -1346,6 +1346,32 @@ void css_layout_box_scrolled(const LayoutContext *ctx, int idx, double *dx, doub
 /* What idx's transforms and its ancestors' (up to, not with, stop) make of points
  * in laid-out coordinates: an affine m[6] (a b c d e f); false when they make nothing of them. */
 bool css_layout_box_map(const LayoutContext *ctx, int idx, int stop, double m[6]);
+
+/* ---- Animations the compositor runs (a browser's tab, as Chrome runs
+ * transform and opacity animations off the main thread) ---- */
+/* On: layouts of ctx (the page's) paint an element whose one animation loops
+ * for ever on transform and opacity alone at rest (no transform of its own,
+ * opaque), its subtree marked for a layer of its own (css_layout_comp_mark),
+ * which the GPU process moves and fades at every vsync; NULL: off. */
+void css_layout_comp_target(LayoutContext *ctx);
+typedef struct LayoutCompAnim {
+    uint32_t el;            /* (NodeId) */
+    int ps, box;
+    int dom;                /* (its node in the layout's document, ps 0) */
+    double cycle;           /* ms */
+} LayoutCompAnim;
+/* The last layout's such animations (layer k + 1 is the k-th); how many. */
+int css_layout_comp_anims(const LayoutContext *ctx, const LayoutCompAnim **out);
+/* The layer box idx is painted in (k + 1), 0 none. */
+int css_layout_comp_mark(const LayoutContext *ctx, int idx);
+/* The layer of box idx by its node in the document or the nearest of that's
+ * ancestors (k + 1; a text's box, an anonymous one), 0 none. */
+int css_layout_comp_of_box(const LayoutContext *ctx, int idx);
+/* Animation k at page time t: the affine that takes what was painted to
+ * where it is then, in the page (a b c d e f), and its opacity (out[6]). */
+bool css_layout_comp_sample(LayoutContext *ctx, int k, double t, float out[7]);
+/* Not by the compositor again (what it would cover is painted over it). */
+void css_layout_comp_block(uint32_t el);
 /* (offset-path path(): the point offset-distance along it and the turn offset-rotate gives there) */
 bool css_layout_motion_point(const LayoutStyle *s, double *px, double *py, double *rot_deg);
 /* (the same with what is in multicol container mc about its piece in column

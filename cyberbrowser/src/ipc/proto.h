@@ -292,9 +292,37 @@ enum {
                          * viewport scrolls (fixed boxes, sticky ones stuck), a viewport's size: shown over the
                          * frame's layer at the viewport's top, however far it is scrolled ahead (Chrome's
                          * composited fixed layers); none sent: the frame has none */
+    TG_ANIM,            /* TgAnim + float[n][7]: an animation the compositor runs (above) */
+    TG_ANIM_LIST,       /* as TG_FRAME: that animation's layer */
+    TG_KEEP,            /* TgKeep: the frame's layers that are the last's (not sent again) */
     TG_DAMAGE,          /* TgDamage: just before the frame of its number, the part of its layer that differs
                          * from the last frame's (the same layer's place and size): only that drawn again */
 };
+
+/* Animations the compositor runs (Chrome's way with transform and opacity
+ * animations): before the frame of its number, for each, TG_ANIM (where its
+ * layer is, and the animation as samples over one cycle) then TG_ANIM_LIST
+ * (as TG_FRAME: what the layer paints, in its own space).  The GPU process
+ * shows each over the frame's layer, moved and faded at every vsync. */
+#define TG_ANIM_MAX 6
+#define TG_ANIM_SAMPLES 120
+typedef struct TgAnim {
+    uint32_t frame, id, n;      /* id 1 .. TG_ANIM_MAX; n samples, 2 .. TG_ANIM_SAMPLES (float[n][7] after it) */
+    int32_t x, y;               /* the layer's top left in the page */
+    uint32_t w, h;
+    uint32_t pad;
+    double cycle_ms;            /* one cycle of the animation */
+    double t0;                  /* when sample 0 is: ms on the performance counter (the GPU process's clock too) */
+} TgAnim;
+/* (a sample: the affine a b c d e f that takes the layer's place in the page
+ * to where the animation has it then, and its opacity) */
+
+/* (TG_KEEP: just before the frame of its number, its layers that are as the
+ * last frame's were, not sent again: the GPU process keeps showing those) */
+enum { TG_KEEP_FIXED = 1, TG_KEEP_ANIMS = 2 };
+typedef struct TgKeep {
+    uint32_t frame, what;
+} TgKeep;
 
 typedef struct TgDamage {
     uint32_t frame;
