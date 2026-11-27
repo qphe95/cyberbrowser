@@ -902,6 +902,25 @@ bool tls_client_readable(TlsClient *client, unsigned ms) {
     return select(0, &rs, NULL, NULL, &tv) != 0;
 }
 
+/* A connection just opened, before it carries a request: the session
+ * tickets a TLS 1.3 server sends after the handshake taken now (within
+ * first_ms, then more_ms after each), else they would sit unread and the
+ * pool would take the connection for closed (pool_client_alive).  False if
+ * anything else came. */
+bool tls_client_settle(TlsClient *client, unsigned first_ms, unsigned more_ms) {
+    if (!client || !client->connected) return false;
+    if (client->plain) return true;
+    unsigned ms = first_ms;
+    for (int i = 0; i < 8; i++) {
+        if (!tls_client_readable(client, ms)) return true;
+        unsigned char b[1];
+        int ret = mbedtls_ssl_read(&client->ssl, b, sizeof(b));
+        if (ret == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET || ret == MBEDTLS_ERR_SSL_WANT_READ) { ms = more_ms; continue; }
+        return false;
+    }
+    return false;
+}
+
 ssize_t tls_client_read(TlsClient *client, unsigned char *buf, size_t len) {
     if (!client || !client->connected) {
         return -1;

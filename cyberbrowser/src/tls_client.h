@@ -76,6 +76,8 @@ void tls_client_close(TlsClient *client);
 TlsClient *conn_pool_acquire(bool tls, const char *host, const char *port, bool fresh,
                              bool *reused, char *err, size_t errLen);
 void conn_pool_release(TlsClient *client, bool keep_alive);
+/* (a connection just opened: the server's post-handshake messages taken, tls_client.c) */
+bool tls_client_settle(TlsClient *client, unsigned first_ms, unsigned more_ms);
 
 typedef struct ConnPoolStats {
     long connects;        /* new connections opened (successful) */

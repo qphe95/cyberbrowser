@@ -154,6 +154,7 @@ set(BE_SOURCES
     src/tls_client.c
     src/proc/net_policy.c
     src/http_download.c
+    src/inflate_stream.c
     
     # Platform abstraction
     src/platform/platform.c

@@ -121,6 +121,7 @@ typedef struct Client {
     Out *out_head, *out_tail;
     uint32_t out_n;
     uint64_t out_bytes;
+    int preconnects;                /* TN_PRECONNECTs taken (a few per tab) */
 } Client;
 
 typedef struct Job {
@@ -1425,6 +1426,18 @@ static void ws_client_gone(Client *c) {
     ReleaseSRWLockShared(&g_ws_lock);
 }
 
+/* TN_PRECONNECT: the tab is about to ask for url, its document: connections
+ * to it opened now, while the tab starts its engine (as Chrome's browser
+ * process starts a navigation before its renderer is ready).  Only to the
+ * tab's own site's documents (P10), a few times per tab. */
+static void preconnect(Client *c, const uint8_t *m, uint32_t len) {
+    if (!len || len > PROTO_URL_MAX || m[len - 1] != 0 || c->preconnects >= 4) return;
+    const char *url = (const char *)m;
+    if (strlen(url) + 1 != len || doc_verdict(c, HTTP_MODE_NAVIGATE, url) != NET_DOC_OK) return;
+    c->preconnects++;
+    http_preconnect(url, 3);
+}
+
 static DWORD WINAPI reader(void *arg) {
     Client *c = (Client *)arg;
     BigRx rx = { 0 };
@@ -1442,6 +1455,7 @@ static DWORD WINAPI reader(void *arg) {
         else if (rx.type == TN_WS_OPEN) ws_open(c, rx.buf, rx.total);
         else if (rx.type == TN_WS_SEND) ws_send(c, rx.buf, rx.total);
         else if (rx.type == TN_WS_CLOSE) ws_close(c, rx.buf, rx.total);
+        else if (rx.type == TN_PRECONNECT) preconnect(c, rx.buf, rx.total);
     }
     ws_client_gone(c);
     big_free(&rx);

@@ -190,6 +190,7 @@ enum {
     TN_WS_CLOSE,        /* u32 id, i32 code (-1: none) + the reason's bytes */
     NT_WS_EVENT,        /* u32 id, u32 kind (NET_WS_*), i32 code, u32 clean + bytes (open: protocol NUL extensions; a message's;
                          * close: the reason) */
+    TN_PRECONNECT,      /* url, NUL: the document the tab is about to ask for (connections opened ahead) */
 };
 enum { NET_WS_OPEN = 1, NET_WS_TEXT = 2, NET_WS_BINARY = 3, NET_WS_CLOSE = 4, NET_WS_ERROR = 5,
        NET_WS_SENT = 6 /* (code: the bytes of a message the server now has, of what send() gave) */ };

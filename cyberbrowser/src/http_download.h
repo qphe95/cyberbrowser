@@ -45,6 +45,8 @@ bool http_get_to_memory_with_headers(const char *url, const char **headers, size
  * caller's).  For starting what the body asks for (a preload scan) before
  * the download ends; the buffer still gets the whole body. */
 typedef void (*HttpBodyObserver)(void *user, const char *data, size_t len);
+/* n connections to url's origin (https) opened ahead of its requests, in the pool (http_download.c). */
+void http_preconnect(const char *url, int n);
 bool http_get_to_memory_observed(const char *url, const char **headers, size_t headerCount,
                                  HttpBuffer *outBuffer, char *err, size_t errLen,
                                  HttpBodyObserver observe, void *user);

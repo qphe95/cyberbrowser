@@ -24,6 +24,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <brotli/decode.h>
+#include "inflate_stream.h"
 #include "platform.h"
 
 
@@ -71,6 +72,10 @@ static inline size_t atomic_load_size(size_t *ptr) {
 #endif
 
 #define CHUNK_SIZE 8192
+
+/* (CYBER_NET_LOG: this thread's last response, as read: first byte after the
+ * request went, reads, empty reads, bytes on the wire) */
+static __thread struct { double first_ms, obs_ms; int reads, zero; size_t wire; bool reused; } t_dl_stats;
 
 /* ============================================================================
  * DownloadState helpers (atomic, no mutex)
@@ -1632,13 +1637,25 @@ static void body_observe(const char *data, size_t len) {
 typedef struct BodyObs {
     bool on;
     bool chunked;
-    BrotliDecoderState *br;     /* NULL: identity */
+    BrotliDecoderState *br;     /* NULL: identity (or gz) */
+    InflateStream *gz;          /* gzip / deflate, decoded a block at a time (inflate_stream.c) */
+    size_t gz_emitted;          /* of gz->out, observed */
     size_t fed;                 /* raw body bytes consumed */
     int cstate;                 /* 0 size, 1 extension, 2 LF after size, 3 data, 4 CR after data, 5 LF after data, 6 done */
     size_t chunk_left;
 } BodyObs;
 
 static void body_obs_emit(BodyObs *o, const uint8_t *p, size_t n) {
+    if (o->gz) {
+        if (!inflate_stream_feed(o->gz, p, n)) { o->on = false; return; }
+        if (o->gz->out_len > o->gz_emitted) {
+            size_t k = o->gz->out_len - o->gz_emitted;
+            const char *at = (const char *)o->gz->out + o->gz_emitted;
+            o->gz_emitted = o->gz->out_len;
+            body_observe(at, k);
+        }
+        return;
+    }
     if (!o->br) {
         if (n) body_observe((const char *)p, n);
         return;
@@ -1704,6 +1721,15 @@ static void body_obs_start(BodyObs *o, const char *data, size_t header_len, int 
     if (cl == 2 && strncasecmp(ce, "br", 2) == 0) {
         o->br = BrotliDecoderCreateInstance(NULL, NULL, NULL);
         if (!o->br) return;
+    } else if ((cl == 4 && strncasecmp(ce, "gzip", 4) == 0) || (cl == 6 && strncasecmp(ce, "x-gzip", 6) == 0) ||
+               (cl == 7 && strncasecmp(ce, "deflate", 7) == 0)) {
+        static int off = -1;
+        if (off < 0) off = getenv("CYBER_NO_GZ_STREAM") != NULL;    /* (A/B tests: the whole body at the end) */
+        if (off) return;
+        /* (as it arrives too: most servers send pages gzipped, Wikipedia's whatever is offered) */
+        o->gz = (InflateStream *)malloc(sizeof(InflateStream));
+        if (!o->gz) return;
+        inflate_stream_init(o->gz, ce[0] == 'd' || ce[0] == 'D' ? INFLATE_ZLIB : INFLATE_GZIP);
     } else if (cl && !(cl == 8 && strncasecmp(ce, "identity", 8) == 0)) {
         return;
     }
@@ -1714,6 +1740,8 @@ static void body_obs_start(BodyObs *o, const char *data, size_t header_len, int 
 static void body_obs_end(BodyObs *o) {
     if (o->br) BrotliDecoderDestroyInstance(o->br);
     o->br = NULL;
+    if (o->gz) { inflate_stream_free(o->gz); free(o->gz); }
+    o->gz = NULL;
     o->on = false;
 }
 
@@ -1825,8 +1853,9 @@ static bool http_request_with_method_internal0(const char *url, const char *meth
         clock_gettime(CLOCK_MONOTONIC, &t1);
         double s = t0.tv_sec * 1e3 + t0.tv_nsec / 1e6, e = t1.tv_sec * 1e3 + t1.tv_nsec / 1e6;
         size_t bytes = outBuffer ? outBuffer->size : (outTotalSize ? *outTotalSize : 0);
-        fprintf(stderr, "[net-log] start %.1f dur %.1f status %d bytes %zu tid %lu %s %.200s\n", s, e - s,
-                outStatus ? *outStatus : 0, bytes, (unsigned long)GetCurrentThreadId(), method ? method : "GET",
+        fprintf(stderr, "[net-log] start %.1f dur %.1f status %d bytes %zu tid %lu ttfb %.1f obs %.1f reads %d zero %d wire %zu%s %s %.200s\n", s, e - s,
+                outStatus ? *outStatus : 0, bytes, (unsigned long)GetCurrentThreadId(), t_dl_stats.first_ms, t_dl_stats.obs_ms,
+                t_dl_stats.reads, t_dl_stats.zero, t_dl_stats.wire, t_dl_stats.reused ? " reused" : "", method ? method : "GET",
                 url ? url : "");
     }
     if (ok && in_memory)
@@ -2147,10 +2176,27 @@ retry_connection:
 
     LOGI("Starting to read HTTP response...");
     size_t last_size = 0;
+    struct timespec rd_t0_;
+    clock_gettime(CLOCK_MONOTONIC, &rd_t0_);
+    t_dl_stats.first_ms = -1;
+    t_dl_stats.obs_ms = 0;
+    t_dl_stats.reads = t_dl_stats.zero = 0;
+    t_dl_stats.wire = 0;
+    t_dl_stats.reused = conn_reused;
     while (!message_complete) {
         n = tls_client_read(client, buf, sizeof(buf));
+        if (n > 0) {
+            t_dl_stats.reads++;
+            t_dl_stats.wire += (size_t)n;
+            if (t_dl_stats.first_ms < 0) {
+                struct timespec t1_;
+                clock_gettime(CLOCK_MONOTONIC, &t1_);
+                t_dl_stats.first_ms = (t1_.tv_sec - rd_t0_.tv_sec) * 1e3 + (t1_.tv_nsec - rd_t0_.tv_nsec) / 1e6;
+            }
+        }
         if (n < 0) break;                       /* EOF or error */
         if (n == 0) {
+            t_dl_stats.zero++;
             if (++zero_reads >= max_zero_reads) break;
             platform_sleep_ms(10);
             int current_max_time = headers_parsed ? max_body_time : max_header_time;
@@ -2259,8 +2305,13 @@ retry_connection:
                                  : (outBuffer->size > header_len_val ? outBuffer->size - header_len_val : 0);
             if (obs.on) {
                 size_t lim = body_len_known && body_received > body_expected ? body_expected : body_received;
-                if (lim > obs.fed)
+                if (lim > obs.fed) {
+                    struct timespec a_, b_;
+                    clock_gettime(CLOCK_MONOTONIC, &a_);
                     body_obs_feed(&obs, (const uint8_t *)outBuffer->data + header_len_val + obs.fed, lim - obs.fed);
+                    clock_gettime(CLOCK_MONOTONIC, &b_);
+                    t_dl_stats.obs_ms += (b_.tv_sec - a_.tv_sec) * 1e3 + (b_.tv_nsec - a_.tv_nsec) / 1e6;
+                }
             }
             if (body_len_known) {
                 if (body_received >= body_expected) {
@@ -2549,10 +2600,20 @@ h2_received:
             /* (and in the message, for the tab process this answer goes back to: its Resource Timing status) */
             if (k) { size_t el = strlen(err); snprintf(err + el, errLen > el ? errLen - el : 0, " [acao %s]", t_err_acao); }
         }
+        /* (a 304's headers kept: the cache merges them into the stored
+         * response's, its freshness renewed, RFC 9111 4.3.4) */
+        char *keep_h = NULL;
+        size_t keep_n = 0;
+        if (status == 304) {
+            keep_n = (size_t)(header_end - outBuffer->data) + (strncmp(header_end, "\r\n\r\n", 4) ? 2 : 4);
+            keep_h = (char *)malloc(keep_n + 1);
+            if (keep_h) { memcpy(keep_h, outBuffer->data, keep_n); keep_h[keep_n] = 0; }
+            else keep_n = 0;
+        }
         free(outBuffer->data);
         free(outBuffer->headers);
-        outBuffer->headers = NULL;
-        outBuffer->headers_size = 0;
+        outBuffer->headers = keep_h;
+        outBuffer->headers_size = keep_n;
         outBuffer->data = NULL;
         return false;
     }
@@ -3473,6 +3534,36 @@ void http_net_log_stats(void) {
         fprintf(stderr, "[net] %lld compressed responses: %.1f KB on the wire, %.1f KB decoded\n", coded,
                 (double)__atomic_load_n(&g_coded_bytes, __ATOMIC_RELAXED) / 1024.0,
                 (double)__atomic_load_n(&g_decoded_bytes, __ATOMIC_RELAXED) / 1024.0);
+}
+
+/* n connections to url's origin opened now, in parallel, and parked in the
+ * pool: the navigation about to ask for url, and its first subresources,
+ * then skip DNS, TCP and TLS (Chrome preconnects for a navigation it is
+ * starting while its renderer gets ready).  https only; not in a replay. */
+typedef struct PreconnectArg { char host[256], port[8]; } PreconnectArg;
+static DWORD WINAPI preconnect_one(void *arg) {
+    PreconnectArg *a = (PreconnectArg *)arg;
+    bool reused = false;
+    char err[256];
+    TlsClient *c = conn_pool_acquire(true, a->host, a->port, true, &reused, err, sizeof(err));
+    if (c) conn_pool_release(c, tls_client_settle(c, 150, 40));
+    free(a);
+    return 0;
+}
+
+void http_preconnect(const char *url, int n) {
+    if (getenv("CYBER_REPLAY") || getenv("CYBER_NO_PRECONNECT")) return;
+    char host[256], path[64], port[8];
+    bool tls = false;
+    if (!parse_url_ex(url, host, sizeof(host), path, sizeof(path), port, sizeof(port), &tls, NULL, 0) || !tls) return;
+    for (int i = 0; i < n && i < 6; i++) {
+        PreconnectArg *a = (PreconnectArg *)malloc(sizeof(PreconnectArg));
+        if (!a) return;
+        snprintf(a->host, sizeof(a->host), "%s", host);
+        snprintf(a->port, sizeof(a->port), "%s", port);
+        HANDLE h = CreateThread(NULL, 0, preconnect_one, a, 0, NULL);
+        if (h) CloseHandle(h); else free(a);
+    }
 }
 
 void http_net_close_idle(void) {

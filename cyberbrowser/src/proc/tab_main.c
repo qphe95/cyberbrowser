@@ -1896,6 +1896,12 @@ int main(int argc, char **argv) {
     if (g_have_ctl && g_site[0]) webgpu_bridge_set(&g_webgpu_bridge);
     fprintf(stderr, "[tab %u] %s (%ux%u)\n", g_tab, url, g_width, g_height);
     memory_report("at start");
+    /* (the document's connections opened while the engine starts: TN_PRECONNECT) */
+    if (!strncmp(url, "https://", 8) && strlen(url) < PROTO_URL_MAX) {
+        EnterCriticalSection(&g_net_send);
+        if (!g_net_broken) big_send(&g_net, TN_PRECONNECT, url, (uint32_t)strlen(url) + 1, NULL, 0, NULL, 0, 30000);
+        LeaveCriticalSection(&g_net_send);
+    }
 
     send_state(TAB_LOADING);
     /* (CYBER_SAMPLE: this load's main thread; needs CYBER_NO_SANDBOX to write it) */

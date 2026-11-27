@@ -344,7 +344,9 @@ static bool vary_key(const char *h, size_t hl, const char *const *req, uint32_t 
 static bool freshness(const char *h, size_t hl, int64_t now, int64_t *until) {
     char cc[512], v[256];
     header_all(h, hl, "Cache-Control", cc, sizeof(cc));
-    if (directive(cc, "no-store", NULL) || header(h, hl, "Set-Cookie", v, sizeof(v))) return false;
+    /* (a Set-Cookie doesn't keep it out: the cookie was set as it arrived, and the entry is stored without it, put_entry,
+     * as Chromium's cache persists headers "sans cookies") */
+    if (directive(cc, "no-store", NULL)) return false;
     char etag[8], lm[64];
     bool validators = header(h, hl, "ETag", etag, sizeof(etag)) | header(h, hl, "Last-Modified", lm, sizeof(lm));
     long long n;
@@ -376,12 +378,26 @@ static bool freshness(const char *h, size_t hl, int64_t now, int64_t *until) {
 
 /* An entry: magic, fresh until (i64), status (u32), url, headers, the
  * request's side of Vary (vary_key), body (each a u32 length and its bytes). */
-static void put_entry(const char *site, const char *url, int64_t until, int status, const char *h, size_t hl,
+static void put_entry(const char *site, const char *url, int64_t until, int status, const char *h0, size_t hl0,
                       const char *vary, const char *body, size_t bl) {
+    /* (without its Set-Cookie lines: a cookie is the response's as it came, not each later use's) */
+    char *hs = (char *)malloc(hl0 + 1);
+    if (!hs) return;
+    size_t hl = 0;
+    for (size_t i = 0; i < hl0;) {
+        size_t e = i;
+        while (e < hl0 && h0[e] != '\n') e++;
+        size_t ln = e - i + (e < hl0 ? 1 : 0);
+        bool cookie = (ln > 11 && !_strnicmp(h0 + i, "Set-Cookie:", 11)) || (ln > 12 && !_strnicmp(h0 + i, "Set-Cookie2:", 12));
+        if (!cookie) { memcpy(hs + hl, h0 + i, ln); hl += ln; }
+        i = e + 1;
+    }
+    hs[hl] = 0;
+    const char *h = hs;
     size_t ul = strlen(url), vl = strlen(vary), n = 8 + 8 + 8 + 8 + 4 + 4 + ul + 4 + hl + 4 + vl + 4 + bl;
-    if (n > NET_CACHE_ENTRY_MAX) return;
+    if (n > NET_CACHE_ENTRY_MAX) { free(hs); return; }
     uint8_t *e = (uint8_t *)malloc(n), *p = e;
-    if (!e) return;
+    if (!e) { free(hs); return; }
     uint32_t u32;
     /* (when it was stored and its Age then: its current age, for a request's max-age / min-fresh / max-stale) */
     int64_t stored = now_ms(), age0 = 0;
@@ -407,6 +423,7 @@ static void put_entry(const char *site, const char *url, int64_t until, int stat
         g_io->write(site, path, e, (uint32_t)n);
     }
     free(e);
+    free(hs);
 }
 
 /* (an entry's file read: 1 if it is url's for this request; -1 if it is url's for another request of its Vary (want:
