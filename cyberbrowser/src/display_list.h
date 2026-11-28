@@ -109,13 +109,37 @@ typedef struct {
     unsigned char comp;
 } DisplayListCmd;
 
+/* A group of sticky boxes the compositor moves as the viewport scrolls
+ * (display_list_set_sticky_layers): their commands' comp is stk_k0 + 1 + its
+ * index; how far scrolling has pushed them, d at viewport scroll s, piecewise
+ * linear through n points (s ascending; flat past the first and the last). */
+#define DL_STK_MAX 5
+#define DL_STK_PTS 16
+typedef struct DisplayListSticky {
+    int n;
+    float s[DL_STK_PTS], d[DL_STK_PTS];
+    float box[4];       /* (the sticky box's border box where it is now, x0 y0 x1 y1: what can be over it is what meets this as it moves) */
+} DisplayListSticky;
+
 typedef struct DisplayList {
     DisplayListCmd *cmds;
     int count;
     int capacity;
     DisplayMask *masks;
     int mask_count, mask_capacity;
+    /* (its sticky groups: stk_n of them, numbered on from stk_k0, the
+     * compositor's animations' layers; built at viewport scroll stk_s0) */
+    int stk_n, stk_k0;
+    float stk_s0;
+    DisplayListSticky stk[DL_STK_MAX];
 } DisplayList;
+
+/* A browser's tab: sticky boxes stuck to (or to be stuck to) the viewport
+ * drawn as layers of their own, which the compositor moves with the scroll
+ * as Chrome's does, not as part of the page's layer or the fixed one. */
+void display_list_set_sticky_layers(bool on);
+/* (where group g has its boxes at viewport scroll y: their shift) */
+float display_list_sticky_at(const DisplayListSticky *g, float y);
 
 void display_list_init(DisplayList *dl);
 void display_list_free(DisplayList *dl);

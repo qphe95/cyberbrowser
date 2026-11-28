@@ -371,8 +371,17 @@ static void comp_extend(DisplayList *dl) {
     }
 }
 
+/* (the animations the page has now: sticky groups numbered on from them,
+ * whatever the list was built with) */
+static int g_nca_now;
 static unsigned char split_layers(const DisplayList *dl) {
     if (g_comp_layers) comp_extend((DisplayList *)dl);
+    {
+        LayoutContext *lc_ = page_comp_layout();
+        const LayoutCompAnim *ca_;
+        g_nca_now = lc_ ? css_layout_comp_anims(lc_, &ca_) : 0;
+        if (g_nca_now < 0) g_nca_now = 0;
+    }
     if (g_route_cap < dl->count) {
         g_route_cap = dl->count;
         g_route = (unsigned char *)realloc(g_route, (size_t)g_route_cap);
@@ -398,7 +407,16 @@ static unsigned char split_layers(const DisplayList *dl) {
             continue;
         }
         if (c->type == DL_XFORM) { g_route[i] = 0xFF; continue; }
-        unsigned char r = g_fixed_layers && c->fix ? 2 : g_comp_layers && c->comp && c->comp <= TG_ANIM_MAX ? (unsigned char)(4u << (c->comp - 1)) : 1;
+        int ck = c->comp;
+        if (ck > dl->stk_k0 && ck <= dl->stk_k0 + dl->stk_n) {
+            /* (a sticky group's: what its box paints across from where it is, not a part placed
+             * far off (Wikipedia's pulsing dot by the title, in the sidebar's subtree), which stays
+             * with the page) */
+            const float *gb = dl->stk[ck - dl->stk_k0 - 1].box;
+            ck = c->w > 0.0f && (c->x + c->w < gb[0] - 16.0f || c->x > gb[2] + 16.0f) ? 0 : ck - dl->stk_k0 + g_nca_now;
+        }
+        else if (ck > g_nca_now) ck = 0;   /* (an animation the page no longer has) */
+        unsigned char r = g_fixed_layers && c->fix ? 2 : g_comp_layers && ck > 0 && ck < TG_ANIM_MAX ? (unsigned char)(4u << (ck - 1)) : 1;
         any |= r & ~1u;
         g_route[i] = r;
         for (int k = 0; k < depth; k++) g_route[open[k]] |= r;
@@ -675,7 +693,21 @@ static struct {
     bool ok;
     TgAnim ta;
     float s[TG_ANIM_SAMPLES][7];
+    float draw_x, draw_y;       /* (where its list is cut from the page's: a sticky group's where it is now, not ta's place) */
 } g_al[TG_ANIM_MAX + 1];
+
+/* A sticky group's layer that can't be (bounds, what's over it): its
+ * commands back where they went before, the fixed layer's while it is stuck
+ * there, else the page's. */
+static void sticky_back(const DisplayList *dl, int k, unsigned char *layers) {
+    const DisplayListSticky *g = &dl->stk[k - g_nca_now - 1];
+    bool stuck = display_list_sticky_at(g, dl->stk_s0 + 1.0f) - display_list_sticky_at(g, dl->stk_s0) > 0.5f && g_fixed_layers;
+    unsigned char bit = (unsigned char)(4u << (k - 1)), to = stuck ? 2 : 1;
+    for (int i = 0; i < dl->count; i++)
+        if (g_route[i] != 0xFF && (g_route[i] & bit)) g_route[i] = (unsigned char)((g_route[i] & ~bit) | to);
+    if (stuck) *layers |= 2;
+    g_al[k].ok = false;
+}
 
 static bool rect_meets(const float *a, const float *b) {
     return a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1];
@@ -688,9 +720,23 @@ static void prepare_anim_layers(const DisplayList *dl, unsigned char *layers) {
     int nca = lc ? css_layout_comp_anims(lc, &ca) : 0;
     float above[4] = { 1e30f, 1e30f, -1e30f, -1e30f };
     bool any_above = false;
-    for (int k = 1; k < ABOVE_LAYER && k <= nca; k++) {
+    /* (and the sticky groups, numbered on from the animations: display_list.h) */
+    if (nca < 0) nca = 0;
+    int nstk = dl->stk_n > 0 && nca == g_nca_now ? dl->stk_n : 0;
+    if (nca + nstk >= ABOVE_LAYER) nstk = ABOVE_LAYER - 1 - nca;
+    if (nstk < 0) nstk = 0;
+    /* (layers past those: none to send, their commands the page's) */
+    for (int k = (nca > 0 ? nca : 0) + nstk + 1; k < ABOVE_LAYER; k++) {
         unsigned char bit = (unsigned char)(4u << (k - 1));
         if (!(*layers & bit)) continue;
+        for (int i = 0; i < dl->count; i++)
+            if (g_route[i] != 0xFF && (g_route[i] & bit)) g_route[i] = (unsigned char)((g_route[i] & ~bit) | 1);
+        *layers &= (unsigned char)~bit;
+    }
+    for (int k = 1; k < ABOVE_LAYER && k <= nca + nstk; k++) {
+        unsigned char bit = (unsigned char)(4u << (k - 1));
+        if (!(*layers & bit)) continue;
+        bool sticky = k > nca;
         /* (where it paints, and the first of it in paint order) */
         float d[4] = { 1e30f, 1e30f, -1e30f, -1e30f }, xf[6] = { 1, 0, 0, 1, 0, 0 };
         int first = -1;
@@ -702,11 +748,118 @@ static void prepare_anim_layers(const DisplayList *dl, unsigned char *layers) {
             float g = c->type == DL_SHADOW ? 24.0f : 1.0f;
             box_under(d, xf, c->x - g, c->y - g, c->w + 2 * g, c->h + 2 * g);
         }
-        const LayoutCompAnim *a = &ca[k - 1];
+        const LayoutCompAnim *a = sticky ? NULL : &ca[k - 1];
         bool ok = first >= 0 && d[2] > d[0] && d[3] > d[1] && d[2] - d[0] <= 4096.0f && d[3] - d[1] <= 4096.0f;
         if (!ok) trace("anim layer bounds bad", (unsigned)first);
         int32_t x0 = (int32_t)floorf(d[0]) - 2, y0 = (int32_t)floorf(d[1]) - 2;
         uint32_t w = ok ? (uint32_t)(ceilf(d[2]) + 2 - x0) : 0, h = ok ? (uint32_t)(ceilf(d[3]) + 2 - y0) : 0;
+        if (sticky) {
+            /* (a sticky group: placed where it is unpushed, with its shift by
+             * the viewport's scroll as its samples, the GPU process moving it
+             * as far as the scroll it shows pushes it: so its place and list
+             * stay the same as the page scrolls, and are kept) */
+            if (!ok) { sticky_back(dl, k, layers); continue; }
+            const DisplayListSticky *g = &dl->stk[k - nca - 1];
+            float d0 = display_list_sticky_at(g, dl->stk_s0), ds = g->d[0];
+            double at = (double)y0 - d0 + ds;
+            int32_t ty = (int32_t)floor(at);
+            float frac = (float)(at - ty);
+            for (int j = 0; j < g->n; j++) {
+                float row[7] = { g->s[j], g->d[j] - ds + frac, 0, 0, 0, 0, 1 };
+                memcpy(g_al[k].s[j], row, sizeof(row));
+            }
+            /* (how far it can move before the tab's next frame: within the
+             * page's layer the GPU process has, four viewports back, ten on) */
+            float s_lo = dl->stk_s0 - 4.0f * (float)g_height, s_hi = dl->stk_s0 + 10.0f * (float)g_height;
+            if (s_lo < 0.0f) s_lo = 0.0f;
+            float lo = 0.0f, hi = 0.0f;
+            {
+                float e[2 + DL_STK_PTS];
+                int ne = 0;
+                e[ne++] = s_lo;
+                e[ne++] = s_hi;
+                for (int j = 0; j < g->n; j++) if (g->s[j] > s_lo && g->s[j] < s_hi) e[ne++] = g->s[j];
+                for (int j = 0; j < ne; j++) {
+                    float v = display_list_sticky_at(g, e[j]) - d0;
+                    if (v < lo) lo = v;
+                    if (v > hi) hi = v;
+                }
+            }
+            /* (what the page paints after it where its box can go: over it, in
+             * the layer above; undone, and it back, if that can't be; its box,
+             * not all it paints, which can reach far: a part of it placed in
+             * the title bar spread over the article) */
+            float r[4] = { g->box[0] - 2.0f, g->box[1] - 2.0f + lo, g->box[2] + 2.0f, g->box[3] + 2.0f + hi };
+            const unsigned char ab = (unsigned char)(4u << (ABOVE_LAYER - 1));
+            float mine[4] = { above[0], above[1], above[2], above[3] };
+            int moved_n = 0;
+            static int *moved;
+            static int moved_cap;
+            if (moved_cap < dl->count) {
+                int *nm = (int *)realloc(moved, (size_t)dl->count * sizeof(int));
+                if (nm) { moved = nm; moved_cap = dl->count; }
+            }
+            bool any_mine = false;
+            for (int pass = 0; ok && pass < 8; pass++) {
+                bool grew = false;
+                int open[64], depth = 0, lost = 0;
+                memcpy(xf, (float[6]){ 1, 0, 0, 1, 0, 0 }, sizeof(xf));
+                for (int i = 0; ok && i < dl->count; i++) {
+                    const DisplayListCmd *c = &dl->cmds[i];
+                    if (c->type == DL_XFORM) { memcpy(xf, c->u.xf, sizeof(xf)); continue; }
+                    if (c->type == DL_MASK_BEGIN && (g_route[i] & 1)) { if (depth < 64) open[depth++] = i; else lost++; continue; }
+                    if (c->type == DL_MASK_END && (g_route[i] & 1)) {
+                        if (lost) lost--;
+                        else if (depth) { int b_ = open[--depth]; if ((g_route[b_] & ab) && !(g_route[i] & ab)) { g_route[i] |= ab; if (moved_n < moved_cap) moved[moved_n++] = -1 - i; } }
+                        continue;
+                    }
+                    if (i <= first || g_route[i] != 1 || c->w <= 0.0f || c->h <= 0.0f || c->a <= 0.0f) continue;
+                    float b[4] = { 1e30f, 1e30f, -1e30f, -1e30f };
+                    box_under(b, xf, c->x, c->y, c->w, c->h);
+                    if (!rect_meets(b, r)) continue;
+                    if (lost || xf[0] != 1.0f || xf[1] != 0.0f || xf[2] != 0.0f || xf[3] != 1.0f || moved_n >= moved_cap) { ok = false; break; }
+                    g_route[i] = ab;
+                    moved[moved_n++] = i;
+                    for (int q = 0; q < depth; q++)
+                        if (!(g_route[open[q]] & ab)) { g_route[open[q]] |= ab; if (moved_n < moved_cap) moved[moved_n++] = -1 - open[q]; }
+                    any_mine = true;
+                    for (int q = 0; q < 4; q++)
+                        if (q < 2 ? b[q] < mine[q] : b[q] > mine[q]) { mine[q] = b[q]; grew = true; }
+                }
+                if (!grew) break;
+            }
+            if (ok && any_mine && (mine[2] - mine[0] > 4096.0f || mine[3] - mine[1] > 4096.0f)) ok = false;
+            if (!ok) {
+                /* (what it moved over it: back in the page's) */
+                for (int q = 0; q < moved_n; q++) {
+                    int i = moved[q];
+                    if (i >= 0) g_route[i] = 1;
+                    else g_route[-1 - i] &= (unsigned char)~ab;
+                }
+                trace("sticky layer refused", (unsigned)k);
+                sticky_back(dl, k, layers);
+                continue;
+            }
+            if (any_mine) {
+                any_above = true;
+                memcpy(above, mine, sizeof(above));
+            }
+            TgAnim *ta = &g_al[k].ta;
+            memset(ta, 0, sizeof(*ta));
+            ta->id = (uint32_t)k;
+            ta->n = (uint32_t)g->n;
+            ta->x = x0;
+            ta->y = ty;
+            ta->w = w;
+            ta->h = h;
+            ta->pad = 1;   /* (moved by the scroll, not the clock: proto.h) */
+            ta->cycle_ms = 1000.0;
+            ta->t0 = qpc_ms();
+            g_al[k].draw_x = (float)x0;
+            g_al[k].draw_y = (float)y0;
+            g_al[k].ok = true;
+            continue;
+        }
         /* (sampled over one cycle from now, on the page's clock; sample 0 now on the performance counter) */
         uint32_t n = (uint32_t)(a->cycle / 16.0);
         n = n < 16 ? 16 : n > TG_ANIM_SAMPLES ? TG_ANIM_SAMPLES : n;
@@ -767,6 +920,8 @@ static void prepare_anim_layers(const DisplayList *dl, unsigned char *layers) {
         ta->h = h;
         ta->cycle_ms = a->cycle;
         ta->t0 = q0;
+        g_al[k].draw_x = (float)x0;
+        g_al[k].draw_y = (float)y0;
         g_al[k].ok = true;
     }
     if (any_above && above[2] - above[0] <= 4096.0f && above[3] - above[1] <= 4096.0f) {
@@ -781,24 +936,31 @@ static void prepare_anim_layers(const DisplayList *dl, unsigned char *layers) {
         ta->h = (uint32_t)(ceilf(above[3]) + 1 - ta->y);
         ta->cycle_ms = 1000.0;
         ta->t0 = qpc_ms();
+        ta->pad = 2;   /* (at rest: proto.h) */
         for (int j = 0; j < 2; j++) {
             float id[7] = { 1, 0, 0, 1, 0, 0, 1 };
             memcpy(g_al[ABOVE_LAYER].s[j], id, sizeof(id));
         }
+        g_al[ABOVE_LAYER].draw_x = (float)ta->x;
+        g_al[ABOVE_LAYER].draw_y = (float)ta->y;
         g_al[ABOVE_LAYER].ok = true;
         *layers |= (unsigned char)(4u << (ABOVE_LAYER - 1));
     } else if (any_above) {
         /* (too large a layer over them: back in the page's, and the animations with it) */
         for (int i = 0; i < dl->count; i++)
             if (g_route[i] == (unsigned char)(4u << (ABOVE_LAYER - 1))) g_route[i] = 1;
-        for (int k = 1; k < ABOVE_LAYER && k <= nca; k++)
-            if (g_al[k].ok) { css_layout_comp_block(ca[k - 1].el); g_al[k].ok = false; page_request_layout(); }
+        for (int k = 1; k < ABOVE_LAYER && k <= nca + nstk; k++)
+            if (g_al[k].ok) {
+                if (k > nca) { sticky_back(dl, k, layers); continue; }
+                css_layout_comp_block(ca[k - 1].el); g_al[k].ok = false; page_request_layout();
+            }
     }
 }
 
 /* (what was last sent of each: its place and cycle, and its list) */
 static ListCopy g_anim_sent[TG_ANIM_MAX + 1];
 static TgAnim g_anim_sent_ta[TG_ANIM_MAX + 1];
+static float g_anim_sent_s[TG_ANIM_MAX + 1][TG_ANIM_SAMPLES][7];
 static bool g_anim_sent_on[TG_ANIM_MAX + 1];
 static Shifted g_anim_lists[TG_ANIM_MAX + 1];
 
@@ -809,11 +971,12 @@ static uint32_t send_anim_layers(const DisplayList *dl, unsigned char layers, co
     for (int k = 1; k <= TG_ANIM_MAX; k++) {
         unsigned char bit = (unsigned char)(4u << (k - 1));
         bool on = (layers & bit) && g_al[k].ok;
-        if (on) shift_frame(&g_anim_lists[k], dl, (float)g_al[k].ta.x, (float)g_al[k].ta.y, g_al[k].ta.h, bit);
+        if (on) shift_frame(&g_anim_lists[k], dl, g_al[k].draw_x, g_al[k].draw_y, g_al[k].ta.h, bit);
         bool list_same = on ? same_list(&g_anim_sent[k], &g_anim_lists[k].dl) : true;
         const TgAnim *a = &g_al[k].ta, *b = &g_anim_sent_ta[k];
         if (on != g_anim_sent_on[k] || (on && (!list_same || a->x != b->x || a->y != b->y || a->w != b->w || a->h != b->h ||
-                                                a->n != b->n || a->cycle_ms != b->cycle_ms)))
+                                                a->n != b->n || a->cycle_ms != b->cycle_ms || a->pad != b->pad ||
+                                                (a->pad == 1 && memcmp(g_al[k].s, g_anim_sent_s[k], (size_t)a->n * sizeof(g_al[k].s[0]))))))
             same = false;
         if (!on) g_anim_sent[k].ok = false;
     }
@@ -825,6 +988,7 @@ static uint32_t send_anim_layers(const DisplayList *dl, unsigned char layers, co
         TgAnim *ta = &g_al[k].ta;
         ta->frame = hdr->frame;
         g_anim_sent_ta[k] = *ta;
+        memcpy(g_anim_sent_s[k], g_al[k].s, (size_t)ta->n * sizeof(g_al[k].s[0]));
         GpuFrame lh = { hdr->frame, ta->w, ta->h, 0, 0, (uint32_t)(ta->y < 0 ? 0 : ta->y), ta->h, 0, g_scroll_seq, g_content_height };
         gpu_client_send_anim(ta, (const float (*)[7])g_al[k].s, &g_anim_lists[k].dl, &lh);
         trace("anim layer", (unsigned)g_anim_lists[k].dl.count);
@@ -1971,6 +2135,7 @@ int main(int argc, char **argv) {
     page_set_anim_throttle(!page_clock_virtual() && !getenv("CYBER_REFTEST_HOOKS") && !getenv("CYBER_NO_ANIM_THROTTLE"));
     g_fixed_layers = !page_clock_virtual() && !getenv("CYBER_REFTEST_HOOKS") && !getenv("CYBER_NO_FIXED_LAYER");
     g_comp_layers = !page_clock_virtual() && !getenv("CYBER_REFTEST_HOOKS") && !getenv("CYBER_NO_COMP_ANIMS");
+    display_list_set_sticky_layers(g_comp_layers && g_fixed_layers && !getenv("CYBER_NO_STICKY_LAYERS"));
     page_set_comp_anims(g_comp_layers);
     memory_report("engine ready");
     bool reused = false;

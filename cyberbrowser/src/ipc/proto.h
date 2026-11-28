@@ -483,7 +483,9 @@ typedef struct TgAnim {
     uint32_t frame, id, n;      /* id 1 .. TG_ANIM_MAX; n samples, 2 .. TG_ANIM_SAMPLES (float[n][7] after it) */
     int32_t x, y;               /* the layer's top left in the page */
     uint32_t w, h;
-    uint32_t pad;
+    uint32_t pad;               /* 0 an animation; 1 a sticky group's layer, moved by the viewport's scroll: its samples
+                                 * (scroll, shift, ...) points, ascending, its place in the page that shift down from (x, y);
+                                 * 2 a layer at rest */
     double cycle_ms;            /* one cycle of the animation */
     double t0;                  /* when sample 0 is: ms on the performance counter (the GPU process's clock too) */
 } TgAnim;

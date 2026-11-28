@@ -45,6 +45,23 @@ void display_list_init(DisplayList *dl)
     dl->capacity = 0;
     dl->masks = NULL;
     dl->mask_count = dl->mask_capacity = 0;
+    dl->stk_n = dl->stk_k0 = 0;
+    dl->stk_s0 = 0.0f;
+}
+
+static bool g_dl_stk_on;
+void display_list_set_sticky_layers(bool on) { g_dl_stk_on = on; }
+
+float display_list_sticky_at(const DisplayListSticky *g, float y)
+{
+    if (!g || g->n < 1) return 0.0f;
+    if (y <= g->s[0]) return g->d[0];
+    for (int k = 1; k < g->n; k++)
+        if (y <= g->s[k]) {
+            float w = g->s[k] - g->s[k - 1];
+            return w > 0.0f ? g->d[k - 1] + (g->d[k] - g->d[k - 1]) * (y - g->s[k - 1]) / w : g->d[k];
+        }
+    return g->d[g->n - 1];
 }
 
 void display_list_free(DisplayList *dl)
@@ -1294,6 +1311,8 @@ static __thread float (*t_flt_clip)[4];
  * tab can draw them as a layer of their own that a compositor scrolling ahead
  * of the next frame keeps in place. */
 static __thread unsigned char *t_vfix;
+/* (by box: the sticky group its commands go to, comp's number; 0 none) */
+static __thread unsigned char *t_stk;
 
 /* Commands [from, count) of a box that stays put, marked (under a transform,
  * its own space: not marked, the compositor moves them with the rest until
@@ -1331,6 +1350,15 @@ static void dl_comp_note(const LayoutContext *ctx, DisplayList *dl, int from, in
     int k = dl_comp_of(ctx, b);
     if (!k) return;
     for (int q = from; q < dl->count; q++) dl->cmds[q].comp = (unsigned char)k;
+}
+
+/* (transformed or not: the layer is drawn with its transforms, and only
+ * moved as a whole) */
+static void dl_stk_note(DisplayList *dl, int from, const float *xf, unsigned char k)
+{
+    (void)xf;
+    for (int q = from; q < dl->count; q++)
+        if (!dl->cmds[q].comp) dl->cmds[q].comp = k;
 }
 
 static void dl_fix_note(DisplayList *dl, int from, const float *xf)
@@ -9241,9 +9269,117 @@ bool css_layout_build_display_list(LayoutContext *ctx, DisplayList *dl)
     return ok;
 }
 
+/* Sticky box a on the viewport, its scrolling shift as a function of the
+ * viewport's scroll s (dl_sticky_shift's, at view x vx), found as points
+ * (it is piecewise linear, pushed along with the scroll or not), checked
+ * between them; its group's comp number, a new one: 0 when it can't be
+ * one (no room, no scrolling, a shift of another shape). */
+typedef struct { LayoutContext *ctx; int a; float vx; int evals; } DlStkFn;
+static float dl_stk_eval(DlStkFn *F, float y)
+{
+    float dx, dy;
+    F->evals++;
+    dl_sticky_shift(F->ctx, F->a, F->vx, y, &dx, &dy);
+    return dy;
+}
+static int dl_stk_add(float *ps, float *pd, int n, float x, float v)
+{
+    if (n > 0 && x <= ps[n - 1]) return n;
+    /* (the last point on the line from the one before to this: this one in its place) */
+    if (n >= 2) {
+        float w = x - ps[n - 2];
+        float at = w > 0.0f ? pd[n - 2] + (v - pd[n - 2]) * (ps[n - 1] - ps[n - 2]) / w : pd[n - 1];
+        if (fabsf(at - pd[n - 1]) < 0.01f) { ps[n - 1] = x; pd[n - 1] = v; return n; }
+    }
+    if (n >= 64) return n;
+    ps[n] = x;
+    pd[n] = v;
+    return n + 1;
+}
+/* (points where the line from (a, fa) to (b, fb) isn't one segment, found by halving) */
+static int dl_stk_split(DlStkFn *F, float a, float fa, float b, float fb, float *ps, float *pd, int n, int depth)
+{
+    float rise = fb - fa, run = b - a;
+    if (fabsf(rise) < 0.01f || fabsf(rise - run) < 0.01f || depth > 24 || F->evals > 4000) return n;
+    if (run <= 1.0f) return dl_stk_add(ps, pd, n, a, fa);
+    float m = a + run * 0.5f, fm = dl_stk_eval(F, m);
+    n = dl_stk_split(F, a, fa, m, fm, ps, pd, n, depth + 1);
+    n = dl_stk_add(ps, pd, n, m, fm);
+    return dl_stk_split(F, m, fm, b, fb, ps, pd, n, depth + 1);
+}
+static unsigned char dl_stk_group(LayoutContext *ctx, DisplayList *dl, int a, float vx, float vy)
+{
+    int root = ctx->tree.root_idx;
+    if (root < 0) return 0;
+    double r = 0.0, bt = 0.0;
+    css_layout_extent(ctx, root, &r, &bt);
+    float most = (float)(bt - ctx->viewport_height);
+    if (!(most > 1.0f) || most > 1e6f) return 0;
+    DlStkFn F = { ctx, a, vx, 0 };
+    float ps[64], pd[64];
+    int n = 0;
+    enum { STEP = 256 };
+    float prev = 0.0f, fprev = dl_stk_eval(&F, 0.0f);
+    n = dl_stk_add(ps, pd, n, 0.0f, fprev);
+    for (float y = STEP; ; y += STEP) {
+        if (y > most) y = most;
+        float fy = dl_stk_eval(&F, y);
+        n = dl_stk_split(&F, prev, fprev, y, fy, ps, pd, n, 0);
+        n = dl_stk_add(ps, pd, n, y, fy);
+        prev = y;
+        fprev = fy;
+        if (y >= most || n >= 64 || F.evals > 4000) break;
+    }
+    if (n >= 64 || F.evals > 4000) return 0;
+    /* (only where it bends) */
+    float qs[DL_STK_PTS], qd[DL_STK_PTS];
+    int m = 0;
+    for (int k = 0; k < n; k++) {
+        if (k > 0 && k + 1 < n) {
+            float w = ps[k + 1] - ps[k - 1];
+            float at = w > 0.0f ? pd[k - 1] + (pd[k + 1] - pd[k - 1]) * (ps[k] - ps[k - 1]) / w : pd[k];
+            if (fabsf(at - pd[k]) < 0.01f) continue;
+        }
+        if (m >= DL_STK_PTS) return 0;
+        qs[m] = ps[k];
+        qd[m] = pd[k];
+        m++;
+    }
+    if (m < 2) return 0;
+    bool moves = false;
+    for (int k = 1; k < m; k++) if (fabsf(qd[k] - qd[0]) > 0.01f) moves = true;
+    if (!moves) return 0;
+    DisplayListSticky g = { m, { 0 }, { 0 }, { 0 } };
+    memcpy(g.s, qs, (size_t)m * sizeof(float));
+    memcpy(g.d, qd, (size_t)m * sizeof(float));
+    {
+        const LayoutBox *bb = &ctx->boxes[a];
+        float d0_ = display_list_sticky_at(&g, vy);
+        g.box[0] = (float)bb->x; g.box[1] = (float)bb->y + d0_;
+        g.box[2] = (float)(bb->x + bb->width); g.box[3] = (float)(bb->y + bb->height) + d0_;
+    }
+    /* (checked: halfway along each piece, and where the viewport is now) */
+    for (int k = 0; k + 1 < m; k++) {
+        float y = (qs[k] + qs[k + 1]) * 0.5f;
+        if (fabsf(dl_stk_eval(&F, y) - display_list_sticky_at(&g, y)) > 0.5f) return 0;
+    }
+    if (fabsf(dl_stk_eval(&F, vy) - display_list_sticky_at(&g, vy)) > 0.5f) return 0;
+    /* (a group of its own, not one with another's points: two apart, the left and the right
+     * columns, made one layer as wide as both, everything between over it) */
+    if (dl->stk_k0 + dl->stk_n + 1 >= DL_STK_MAX + 1 || dl->stk_n >= DL_STK_MAX) return 0;
+    dl->stk[dl->stk_n] = g;
+    return (unsigned char)(dl->stk_k0 + 1 + dl->stk_n++);
+}
+
 static bool build_display_list_once(LayoutContext *ctx, DisplayList *dl)
 {
     if (!ctx || !dl) return false;
+    dl->stk_n = 0;
+    {
+        const LayoutCompAnim *ca_;
+        int nca_ = css_layout_comp_anims(ctx, &ca_);
+        dl->stk_k0 = nca_ > 0 ? nca_ : 0;
+    }
     {
         static struct { const void *ctx; unsigned gen; } bg[8];
         int k = 0;
@@ -9266,6 +9402,7 @@ static bool build_display_list_once(LayoutContext *ctx, DisplayList *dl)
     float (*off)[2] = g_dom_scrolls.n || any_sticky ? (float (*)[2])calloc((size_t)n + 1, sizeof(*off)) : NULL;
     float view_x = 0.0f, view_y = 0.0f;
     if (off) dl_viewport_scroll(ctx, &view_x, &view_y);
+    dl->stk_s0 = view_y;
     bool fixed = false;
     g_dom_scrolls.paint = false;
     bool flt_tf = false, any_flt = false;
@@ -9278,6 +9415,8 @@ static bool build_display_list_once(LayoutContext *ctx, DisplayList *dl)
     t_flt_clip = any_flt ? (float (*)[4])calloc((size_t)n + 1, sizeof(*t_flt_clip)) : NULL;
     free(t_vfix);
     t_vfix = clip ? (unsigned char *)calloc((size_t)n + 1, 1) : NULL;
+    free(t_stk);
+    t_stk = clip && g_dl_stk_on && ctx == css_layout_comp_target_get() ? (unsigned char *)calloc((size_t)n + 1, 1) : NULL;   /* (the page's own, not a frame's: its viewport the one the compositor scrolls) */
     free(t_comp);
     t_comp = (unsigned char *)malloc((size_t)n + 1);
     t_comp_n = t_comp ? n : 0;
@@ -9341,12 +9480,14 @@ static bool build_display_list_once(LayoutContext *ctx, DisplayList *dl)
             if (b->s->position == CSS_POSITION_FIXED && !fixed_contained) {
                 fixed = true;
                 if (t_vfix) t_vfix[i] = 1;
+                if (t_stk) t_stk[i] = 0;
                 /* (the frame scrolls as a whole with the viewport: this stays) */
                 if (off) { off[i][0] = -view_x; off[i][1] = -view_y; }
             }
             if (p >= 0 && CDONE(p) && (b->s->position != CSS_POSITION_FIXED || fixed_contained)) {
                 memcpy(c, clip[p], sizeof(c));
                 if (t_vfix) t_vfix[i] = t_vfix[p];
+                if (t_stk) t_stk[i] = t_stk[p];
                 float sx, sy;
                 if (off) {
                     off[i][0] = off[p][0];
@@ -9437,10 +9578,21 @@ static bool build_display_list_once(LayoutContext *ctx, DisplayList *dl)
             if (off && b->s->position == CSS_POSITION_STICKY) {
                 float dx, dy;
                 dl_sticky_shift(ctx, i, view_x, view_y, &dx, &dy);
+                bool held_ = t_sticky_held_top;
                 off[i][0] -= dx;
                 off[i][1] -= dy;
+                /* (a browser's tab: on the viewport, not in another sticky box or
+                 * a fixed one, a layer the compositor moves with the scroll) */
+                unsigned char g_ = 0;
+                if (t_stk && !t_vfix[i] && dl_sticky_on_viewport(ctx, i)) {
+                    bool nested_ = false;
+                    for (int q = ctx->tree.nodes[i].parent_idx; q >= 0 && !nested_; q = ctx->tree.nodes[q].parent_idx)
+                        nested_ = ctx->boxes[q].s->position == CSS_POSITION_STICKY || (t_stk[q] != 0);
+                    if (!nested_) g_ = dl_stk_group(ctx, dl, i, view_x, view_y);
+                }
+                if (g_) t_stk[i] = g_;
                 /* (stuck to the viewport: it stays put as it scrolls on) */
-                if (t_vfix && (dy != 0.0f || t_sticky_held_top) && dl_sticky_on_viewport(ctx, i)) t_vfix[i] = 1;
+                else if (t_vfix && (dy != 0.0f || held_) && dl_sticky_on_viewport(ctx, i)) t_vfix[i] = 1;
             }
             /* (placed against an anchor before the scrolling: where the anchor's scrolling takes it) */
             if (off && b->anc_used > 0 && b->anc_used - 1 < n && ctx->boxes[b->anc_used - 1].s) {   /* (an anchor later in the tree too: its shift needs nothing of what is after) */
@@ -11126,6 +11278,7 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
         if (pending_box >= 0 && clip) dl_clip_range(dl, pending_from, clip[pending_box]);
         if (pending_box >= 0 && t_vfix && t_vfix[pending_box] && !pending_hidden) dl_fix_note(dl, pending_from, range_xf);
     if (pending_box >= 0 && !pending_hidden) dl_comp_note(ctx, dl, pending_from, pending_box);
+        if (pending_box >= 0 && t_stk && t_stk[pending_box] && !pending_hidden) dl_stk_note(dl, pending_from, range_xf, t_stk[pending_box]);
         if (pending_box >= 0 && !pending_hidden) dl_comp_note(ctx, dl, pending_from, pending_box);
         if (pending_box >= 0) dl_mark_pixelated(dl, pending_from, ctx->boxes[pending_box].s->img_px != 0);
         /* (a GPU filter moving its content: what clips it, on its output) */
@@ -13807,6 +13960,7 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
     if (pending_box >= 0 && off) dl_scroll_range(dl, pending_from, pending_mask, off[pending_box]);
     if (pending_box >= 0 && clip) dl_clip_range(dl, pending_from, clip[pending_box]);
     if (pending_box >= 0 && t_vfix && t_vfix[pending_box] && !pending_hidden) dl_fix_note(dl, pending_from, range_xf);
+    if (pending_box >= 0 && t_stk && t_stk[pending_box] && !pending_hidden) dl_stk_note(dl, pending_from, range_xf, t_stk[pending_box]);
     if (pending_box >= 0) dl_mark_pixelated(dl, pending_from, ctx->boxes[pending_box].s->img_px != 0);
     if (pending_box >= 0 && any_mc) {
         dl_bdb_clone(ctx, dl, pending_from, pending_box, 1.0f);

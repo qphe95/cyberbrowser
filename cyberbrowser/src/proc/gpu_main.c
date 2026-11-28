@@ -632,6 +632,29 @@ static uint32_t overlays(Client *c, double t, int64_t view_y, GpuOverlay *ov, ui
     for (int k = 0; k < TG_ANIM_MAX && n < cap; k++) {
         struct AnimLayer *L = &c->anims[c->anim_cur][k];
         if (!L->live || !L->t) continue;
+        if (L->a.pad == 1) {
+            /* (a sticky group: as far as the viewport's scroll shown pushes it,
+             * through its samples' points: (scroll, shift), flat past the ends) */
+            float y = (float)view_y, d = L->s[0][1];
+            if (y > L->s[0][0]) {
+                d = L->s[L->a.n - 1][1];
+                for (uint32_t j = 1; j < L->a.n; j++)
+                    if (y <= L->s[j][0]) {
+                        float w = L->s[j][0] - L->s[j - 1][0];
+                        d = w > 0.0f ? L->s[j - 1][1] + (L->s[j][1] - L->s[j - 1][1]) * (y - L->s[j - 1][0]) / w : L->s[j][1];
+                        break;
+                    }
+            }
+            GpuOverlay *o = &ov[n++];
+            memset(o, 0, sizeof(*o));
+            o->t = L->t;
+            o->xf[0] = o->xf[3] = 1.0f;
+            o->xf[4] = (float)L->a.x;
+            o->xf[5] = (float)L->a.y + d - (float)view_y;
+            o->alpha = 1.0f;
+            o->smooth = false;
+            continue;
+        }
         double ph = fmod(t - L->a.t0, L->a.cycle_ms);
         if (ph < 0) ph += L->a.cycle_ms;
         double pos = ph / L->a.cycle_ms * L->a.n;
@@ -734,8 +757,11 @@ static bool raster_ahead(Client *c, double now) {
     return true;
 }
 
+/* (an animation running: a sticky group's layer (pad 1) moves only with the
+ * scroll, and the layer over them (pad 2) not at all, neither of them a
+ * reason to show a frame at every vsync) */
 static bool anims_live(const Client *c) {
-    for (int k = 0; k < TG_ANIM_MAX; k++) if (c->anims[c->anim_cur][k].live) return true;
+    for (int k = 0; k < TG_ANIM_MAX; k++) if (c->anims[c->anim_cur][k].live && c->anims[c->anim_cur][k].a.pad == 0) return true;
     return false;
 }
 
