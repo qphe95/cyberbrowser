@@ -203,6 +203,24 @@ static bool url_site(const char *url, char *out) {
            site_of(scheme, host, out);
 }
 
+/* A page t goes to starts where it starts, not moved on by the smooth
+ * scroll it was in (as Chrome ends a scroll animation at a navigation): the
+ * curve stopped where it is.  fresh: another process, the GPU process's
+ * another tab too, whose steps and frames number from the start again, so
+ * the running sum and the steps' record start over with them. */
+static void smooth_curve_to_gpu(Tab *t);
+static void smooth_stop(Tab *t, bool fresh) {
+    bool was = t->sc_on;
+    t->sc_on = false;
+    if (fresh) {
+        t->sc_sent = 0;
+        t->sc_rn = 0;
+    }
+    t->sc = sc_make(ui_now_ms(), (double)t->sc_sent, (double)t->sc_sent, 0.0);
+    t->sc.dur = 0.0;
+    if (was && !fresh) smooth_curve_to_gpu(t);
+}
+
 static void start_process(Tab *t) {
     static uint8_t msg[sizeof(UcOpenTab) + PROTO_URL_MAX];
     Win *w = &g_wins[t->win];
@@ -218,6 +236,7 @@ static void start_process(Tab *t) {
     t->title[0] = 0;
     t->scroll_seq = 0;
     t->scroll_boxes.n = 0;
+    smooth_stop(t, true);
     memset(&t->gesture, 0, sizeof(t->gesture));
     UcOpenTab o = { t->id, (uint32_t)content_w(w), (uint32_t)content_h(w) };
     size_t n = strlen(t->url);
@@ -316,6 +335,7 @@ static void navigate(Tab *t, const char *url) {
         !(g_reuse_max > 0 && t->reuses >= g_reuse_max) && !fresh_url(url) &&
         url_site(url, site) && !strcmp(site, t->site) && chan_send(&t->chan, UT_NAVIGATE, url, (uint32_t)n, 1000)) {
         t->reuses++;
+        smooth_stop(t, false);
         snprintf(t->url, sizeof(t->url), "%s", url);
         t->start_ms = ui_now_ms();
         t->frame_ms = t->loaded_ms = t->last_frame_ms = 0;
@@ -974,7 +994,7 @@ static void send_active(Win *w, uint16_t type, const void *p, uint32_t n) {
  * x < 0: no place, the viewport's. */
 static void scroll_at(Win *w, int dy, int x, int y) {
     Tab *t = active_tab(w);
-    if (!t || !t->started) return;
+    if (!t || !t->started || !t->frames) return;   /* (no frame of its page yet: the last page shows, not this one to scroll) */
     UtScroll s = { dy, ++t->scroll_seq, x, y };
     chan_send(&t->chan, UT_SCROLL, &s, sizeof(s), 100);
     if (x >= 0) {
@@ -1054,7 +1074,7 @@ static void smooth_finish(Tab *t) {
 static bool g_smooth_fine;      /* (1 ms timer resolution while one runs) */
 static void smooth_scroll(Win *w, int dy, int x, int y) {
     Tab *t = active_tab(w);
-    if (!t || !t->started || !dy) return;
+    if (!t || !t->started || !dy || !t->frames) return;   /* (no frame of its page yet: the last page shows, not this one to scroll) */
     bool box = over_scroll_box(t, x, y);
     if (t->sc_on && (box != t->sc_box || (box && (abs(x - t->sc_x) > 8 || abs(y - t->sc_y) > 8))))
         smooth_finish(t);       /* (another thing to scroll: the last one where it was going) */
