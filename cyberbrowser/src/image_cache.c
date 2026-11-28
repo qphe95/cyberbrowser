@@ -32,6 +32,7 @@
 #include <time.h>
 #include <pthread.h>
 #include "url_utils.h"
+#include "display_list.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -69,8 +70,11 @@ enum {
 /* Pixels published as one unit so readers never see mismatched sizes. */
 typedef struct ImagePixels {
     int width, height;
-    uint8_t *data;      /* RGBA, top-left origin */
+    uint8_t *data;      /* RGBA, top-left origin; NULL for one the GPU draws (dl) */
     uint64_t gen;       /* new for every pixels published (image_cache_generation) */
+    DisplayList *dl;    /* (image_cache_put_dl: what the GPU draws, owned) */
+    uint8_t *fx;        /* (image_cache_put_fx: the filter the GPU makes it with, owned) */
+    size_t fx_len;
 } ImagePixels;
 
 static _Atomic uint64_t g_pixels_gen;
@@ -148,6 +152,8 @@ static void pixels_free(ImagePixels *p)
 {
     if (!p) return;
     free(p->data);
+    if (p->dl) { free(p->dl->cmds); free(p->dl->masks); free(p->dl); }
+    free(p->fx);
     free(p);
 }
 
@@ -393,7 +399,7 @@ static void target_size(int nw, int nh, int ww, int wh, int *tw, int *th)
 
 static ImagePixels *pixels_new(int w, int h)
 {
-    ImagePixels *p = (ImagePixels *)malloc(sizeof(ImagePixels));
+    ImagePixels *p = (ImagePixels *)calloc(1, sizeof(ImagePixels));
     if (!p) return NULL;
     p->width = w;
     p->height = h;
@@ -539,7 +545,7 @@ static ImagePixels *decode_svg(const uint8_t *d, size_t n, int nw, int nh, int w
         if (px0) memset(px0->data, 0, (size_t)iw * (size_t)ih * 4);
         return px0;
     }
-    ImagePixels *px = (ImagePixels *)malloc(sizeof(ImagePixels));
+    ImagePixels *px = (ImagePixels *)calloc(1, sizeof(ImagePixels));
     if (!px) { free(rgba); return NULL; }
     px->width = ow;
     px->height = oh;
@@ -750,7 +756,7 @@ static ImagePixels *decode_stb(const uint8_t *d, size_t n)
     uint8_t *data = stbi_load_from_memory(d, (int)n, &w, &h, &ch, 4);
     if (!data) return NULL;
     icc_convert(d, n, data, (size_t)w * (size_t)h);
-    ImagePixels *px = (ImagePixels *)malloc(sizeof(ImagePixels));
+    ImagePixels *px = (ImagePixels *)calloc(1, sizeof(ImagePixels));
     if (!px) { stbi_image_free(data); return NULL; }
     px->width = w;
     px->height = h;
@@ -1744,7 +1750,7 @@ bool image_cache_get(ImageCache *c, int handle,
     pthread_mutex_unlock(&c->mu);
     if (!e) return false;
     ImagePixels *px = atomic_load(&e->pixels);
-    if (!px) return false;
+    if (!px || !px->data) return false;   /* (none here for one the GPU draws) */
     if (out_width)    *out_width    = px->width;
     if (out_height)   *out_height   = px->height;
     if (out_channels) *out_channels = 4;
@@ -1808,6 +1814,7 @@ void image_cache_stats(ImageCache *c, ImageCacheStats *s)
  * video frames).  The entry is never fetched; replaced pixels retire like a
  * re-decode's, so a pointer from image_cache_get stays valid until the next
  * image_cache_process_pending(). */
+static int put_pixels(ImageCache *c, const char *key, int w, int h, ImagePixels *px);
 int image_cache_put_rgba(ImageCache *c, const char *key, int w, int h, const uint8_t *rgba)
 {
     if (!c || !key || !key[0] || w <= 0 || h <= 0 || !rgba) return -1;
@@ -1818,7 +1825,74 @@ int image_cache_put_rgba(ImageCache *c, const char *key, int w, int h, const uin
     memcpy(px->data, rgba, (size_t)w * (size_t)h * 4);
     px->width = w;
     px->height = h;
+    return put_pixels(c, key, w, h, px);
+}
 
+int image_cache_put_dl(ImageCache *c, const char *key, int w, int h, const DisplayList *src)
+{
+    if (!c || !key || !key[0] || w <= 0 || h <= 0 || !src) return -1;
+    ImagePixels *px = (ImagePixels *)calloc(1, sizeof(*px));
+    DisplayList *dl = (DisplayList *)calloc(1, sizeof(*dl));
+    if (!px || !dl) { free(px); free(dl); return -1; }
+    dl->cmds = (DisplayListCmd *)malloc(((size_t)src->count + 1) * sizeof(DisplayListCmd));
+    dl->masks = (DisplayMask *)malloc(((size_t)src->mask_count + 1) * sizeof(DisplayMask));
+    if (!dl->cmds || !dl->masks) { free(dl->cmds); free(dl->masks); free(dl); free(px); return -1; }
+    if (src->count) memcpy(dl->cmds, src->cmds, (size_t)src->count * sizeof(DisplayListCmd));
+    if (src->mask_count) memcpy(dl->masks, src->masks, (size_t)src->mask_count * sizeof(DisplayMask));
+    dl->count = dl->capacity = src->count;
+    dl->mask_count = dl->mask_capacity = src->mask_count;
+    px->dl = dl;
+    px->width = w;
+    px->height = h;
+    return put_pixels(c, key, w, h, px);
+}
+
+int image_cache_put_fx(ImageCache *c, const char *key, int w, int h, const void *fx, size_t len)
+{
+    if (!c || !key || !key[0] || w <= 0 || h <= 0 || !fx || !len) return -1;
+    ImagePixels *px = (ImagePixels *)calloc(1, sizeof(*px));
+    if (!px) return -1;
+    px->fx = (uint8_t *)malloc(len);
+    if (!px->fx) { free(px); return -1; }
+    memcpy(px->fx, fx, len);
+    px->fx_len = len;
+    px->width = w;
+    px->height = h;
+    return put_pixels(c, key, w, h, px);
+}
+
+bool image_cache_get_fx(ImageCache *c, int handle, int *w, int *h, const uint8_t **fx, size_t *len)
+{
+    if (!c || handle < 0) return false;
+    pthread_mutex_lock(&c->mu);
+    ImageEntry *e = handle < c->count ? c->entries[handle] : NULL;
+    pthread_mutex_unlock(&c->mu);
+    ImagePixels *px = e ? atomic_load(&e->pixels) : NULL;
+    if (!px || !px->fx) return false;
+    if (w) *w = px->width;
+    if (h) *h = px->height;
+    if (fx) *fx = px->fx;
+    if (len) *len = px->fx_len;
+    return true;
+}
+
+bool image_cache_get_dl(ImageCache *c, int handle, int *w, int *h, const DisplayList **dl)
+{
+    if (!c || handle < 0) return false;
+    pthread_mutex_lock(&c->mu);
+    ImageEntry *e = handle < c->count ? c->entries[handle] : NULL;
+    pthread_mutex_unlock(&c->mu);
+    ImagePixels *px = e ? atomic_load(&e->pixels) : NULL;
+    if (!px || !px->dl) return false;
+    if (w) *w = px->width;
+    if (h) *h = px->height;
+    if (dl) *dl = px->dl;
+    return true;
+}
+
+/* (key's entry, new or replaced, with pixels px published) */
+static int put_pixels(ImageCache *c, const char *key, int w, int h, ImagePixels *px)
+{
     pthread_mutex_lock(&c->mu);
     uint64_t hs = hash_str(key);
     ImageEntry *e = find_locked(c, key, hs);

@@ -189,11 +189,60 @@ static bool send_page(int page) {
     return true;
 }
 
-static bool send_image(int handle) {
+static bool send_resources(const DisplayList *dl, int depth);
+
+static bool send_image(int handle, int depth) {
     if (handle < 0 || handle >= GPU_MAX_IMAGES) return true;
     ImageCache *cache = display_list_get_image_cache();
     uint64_t gen = cache ? image_cache_generation(cache, handle) : 0;
     if (!gen || gen == g_image_gen[handle]) return true;
+    /* (one the GPU draws: what its list names first, then the list as
+     * TG_IMAGE_DL; its generation taken first, so a list naming itself
+     * goes once, and the GPU process draws nothing of it from itself) */
+    const DisplayList *sub = NULL;
+    int dw = 0, dh = 0;
+    if (image_cache_get_dl(cache, handle, &dw, &dh, &sub)) {
+        g_image_gen[handle] = gen;
+        if (depth > 8 || dw > GPU_MAX_W || dh > GPU_MAX_H) return true;
+        if (!send_resources(sub, depth + 1)) return false;
+        GpuFrame hdr;
+        memset(&hdr, 0, sizeof(hdr));
+        hdr.width = (uint32_t)dw;
+        hdr.height = (uint32_t)dh;
+        hdr.view_h = (uint32_t)dh;
+        hdr.content_h = (uint32_t)dh;
+        uint8_t *msg = NULL;
+        uint32_t n = gpu_encode_frame(sub, &hdr, &msg);
+        if (!n) { g_image_gen[handle] = 0; return false; }
+        TgImage t = { (uint32_t)handle, (uint32_t)dw, (uint32_t)dh };
+        bool ok = big_send(&g_ch, TG_IMAGE_DL, &t, sizeof(t), msg, n, NULL, 0, 5000);
+        free(msg);
+        if (!ok) { g_image_gen[handle] = 0; return false; }
+        text_shaper_frame_sent(sub);
+        return true;
+    }
+    /* (one the GPU makes through a filter: its source and the images its
+     * ops name first, then the ops as TG_IMAGE_FX) */
+    const uint8_t *fx = NULL;
+    size_t fxn = 0;
+    if (image_cache_get_fx(cache, handle, &dw, &dh, &fx, &fxn)) {
+        g_image_gen[handle] = gen;
+        TgFx f;
+        if (depth > 8 || dw > GPU_MAX_W || dh > GPU_MAX_H || fxn < sizeof(f)) return true;
+        memcpy(&f, fx, sizeof(f));
+        if (f.nops == 0 || f.nops > TG_FX_MAX_OPS || fxn != sizeof(f) + (size_t)f.nops * sizeof(TgFxOp) + (size_t)f.ntab * sizeof(float)) return true;
+        if ((int)f.source == handle || !send_image((int)f.source, depth + 1)) return (int)f.source == handle;
+        for (uint32_t k = 0; k < f.nops; k++) {
+            TgFxOp o;
+            memcpy(&o, fx + sizeof(f) + (size_t)k * sizeof(TgFxOp), sizeof(o));
+            uint32_t ins[2] = { o.in1, o.in2 };
+            for (int q = 0; q < 2; q++)
+                if (ins[q] >= TG_FX_IN_IMAGE && (int)(ins[q] - TG_FX_IN_IMAGE) != handle && !send_image((int)(ins[q] - TG_FX_IN_IMAGE), depth + 1)) return false;
+        }
+        TgImage t = { (uint32_t)handle, (uint32_t)dw, (uint32_t)dh };
+        if (!big_send(&g_ch, TG_IMAGE_FX, &t, sizeof(t), fx, (uint32_t)fxn, NULL, 0, 5000)) { g_image_gen[handle] = 0; return false; }
+        return true;
+    }
     int w = 0, h = 0, ch = 0;
     uint8_t *px = NULL;
     if (!image_cache_get(cache, handle, &w, &h, &ch, &px) || !px || ch != 4 || w <= 0 || h <= 0) return true;
@@ -205,9 +254,10 @@ static bool send_image(int handle) {
     return true;
 }
 
-static bool send_list(const DisplayList *dl, const GpuFrame *hdr, uint32_t type) {
-    if (!g_attached) return false;
-    static bool slot_used[GPU_FONT_SLOTS];
+/* The glyph atlas bands and images dl names that the GPU process doesn't
+ * have yet (an image the GPU draws: its own, first). */
+static bool send_resources(const DisplayList *dl, int depth) {
+    bool slot_used[GPU_FONT_SLOTS];
     memset(slot_used, 0, sizeof(slot_used));
     for (int i = 0; i < dl->count; i++) {
         const DisplayListCmd *c = &dl->cmds[i];
@@ -215,11 +265,17 @@ static bool send_list(const DisplayList *dl, const GpuFrame *hdr, uint32_t type)
             slot_used[c->u.glyph.font_slot] = true;
             if (!send_page(c->u.glyph.font_slot)) return false;
         } else if (c->type == DL_IMAGE) {
-            if (!send_image(c->u.image.image_handle)) return false;
+            if (!send_image(c->u.image.image_handle, depth)) return false;
         }
     }
     for (int i = 0; i < dl->mask_count; i++)
-        if ((dl->masks[i].kind == 1 || dl->masks[i].kind == 13) && !send_image(dl->masks[i].image_handle)) return false;   /* (13: a layer of a layered mask) */
+        if ((dl->masks[i].kind == 1 || dl->masks[i].kind == 13) && !send_image(dl->masks[i].image_handle, depth)) return false;   /* (13: a layer of a layered mask) */
+    return true;
+}
+
+static bool send_list(const DisplayList *dl, const GpuFrame *hdr, uint32_t type) {
+    if (!g_attached) return false;
+    if (!send_resources(dl, 0)) return false;
     uint8_t *msg = NULL;
     uint32_t n = gpu_encode_frame(dl, hdr, &msg);
     if (!n) return false;

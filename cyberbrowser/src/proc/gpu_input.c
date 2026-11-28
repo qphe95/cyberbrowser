@@ -41,6 +41,60 @@ bool gpu_image_parse(const uint8_t *m, uint32_t len, TgImage *t) {
     return true;
 }
 
+bool gpu_image_dl_parse(const uint8_t *m, uint32_t len, TgImage *t) {
+    if (len < TG_IMAGE_BYTES + WIRE_FRAME_BYTES) return false;
+    uint32_t id = rd32(m), w = rd32(m + 4), h = rd32(m + 8);
+    if (id >= GPU_MAX_IMAGES || w == 0 || h == 0 || w > GPU_MAX_W || h > GPU_MAX_H) return false;
+    t->id = id;
+    t->width = w;
+    t->height = h;
+    return true;
+}
+
+/*@ requires \valid_read(ns);
+    assigns \nothing;
+    ensures \result <==> fx_in_ok(v, k, ns, id);
+ */
+static bool fx_in(uint32_t v, uint32_t k, const GpuClientRes *ns, uint32_t id) {
+    if (v < 3) return true;
+    if (v >= 16 && v - 16 < k) return true;
+    if (v >= 0x80000000u) {
+        uint32_t i = v - 0x80000000u;
+        return i < GPU_MAX_IMAGES && ns->image[i] != 0 && i != id;
+    }
+    return false;
+}
+
+bool gpu_fx_parse(const uint8_t *m, uint32_t len, const GpuClientRes *ns, TgImage *t, TgFx *fx) {
+    if (len < TG_IMAGE_BYTES + TG_FX_BYTES) return false;
+    uint32_t id = rd32(m), w = rd32(m + 4), h = rd32(m + 8);
+    if (id >= GPU_MAX_IMAGES || w == 0 || h == 0 || w > GPU_MAX_W || h > GPU_MAX_H) return false;
+    uint32_t src = rd32(m + TG_IMAGE_BYTES), nops = rd32(m + TG_IMAGE_BYTES + 4), ntab = rd32(m + TG_IMAGE_BYTES + 8);
+    if (src >= GPU_MAX_IMAGES || ns->image[src] == 0 || src == id || nops == 0 || nops > TG_FX_MAX_OPS || ntab > TG_FX_MAX_TAB)
+        return false;
+    uint64_t need = (uint64_t)TG_IMAGE_BYTES + TG_FX_BYTES + (uint64_t)nops * TG_FX_OP_BYTES + (uint64_t)ntab * 4;
+    if ((uint64_t)len != need) return false;
+    /*@ loop invariant 0 <= k <= nops;
+        loop invariant \forall integer j; 0 <= j < k ==>
+            fx_op_ok(m + TG_IMAGE_BYTES + TG_FX_BYTES + j * TG_FX_OP_BYTES, j, ns, id, ntab);
+        loop assigns k;
+        loop variant nops - k;
+     */
+    for (uint32_t k = 0; k < nops; k++) {
+        const uint8_t *o = m + TG_IMAGE_BYTES + TG_FX_BYTES + k * TG_FX_OP_BYTES;
+        uint32_t op = rd32(o), i1 = rd32(o + 4), i2 = rd32(o + 8), toff = rd32(o + 16), tn = rd32(o + 20);
+        if (op >= TG_FX_NOPS || !fx_in(i1, k, ns, id) || !fx_in(i2, k, ns, id) || toff > ntab || tn > ntab - toff) return false;
+    }
+    t->id = id;
+    t->width = w;
+    t->height = h;
+    fx->source = src;
+    fx->nops = nops;
+    fx->ntab = ntab;
+    fx->pad = 0;
+    return true;
+}
+
 int gpu_upload_plan(uint8_t *mark, uint64_t *bytes, const GpuPixels *cur, uint32_t w, uint32_t h, uint32_t bpp,
                     bool keep_old) {
     if (cur->px && cur->w == w && cur->h == h) return GPU_UP_WRITE;

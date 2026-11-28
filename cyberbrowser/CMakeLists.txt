@@ -613,14 +613,14 @@ if(BE_PLATFORM_WINDOWS)
     target_compile_options(cb_loop PRIVATE -Wall -Wextra)
 
     # The GPU process: the verified decoder, then Vulkan (loaded at run time
-    # from System32) or the CPU rasterizer; no page engine.
+    # from System32); no page engine, no CPU rasterizer.
     # Its shaders, compiled to SPIR-V and embedded (glslc, from MSYS2's
     # shaderc or the Vulkan SDK).
     find_program(GLSLC glslc REQUIRED)
     set(GPU_SHADER_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/proc/shaders)
     set(GPU_SHADER_OUT ${CMAKE_CURRENT_BINARY_DIR}/shaders)
     set(GPU_SHADER_INCS)
-    foreach(s gpu.vert gpu.frag mask.frag)
+    foreach(s gpu.vert gpu.frag mask.frag fx.vert fx.frag)
         add_custom_command(
             OUTPUT ${GPU_SHADER_OUT}/${s}.inc
             COMMAND ${CMAKE_COMMAND} -E make_directory ${GPU_SHADER_OUT}
@@ -629,7 +629,7 @@ if(BE_PLATFORM_WINDOWS)
             VERBATIM)
         list(APPEND GPU_SHADER_INCS ${GPU_SHADER_OUT}/${s}.inc)
     endforeach()
-    add_executable(cb_gpu src/proc/gpu_main.c src/proc/gpu_decode.c src/proc/gpu_input.c src/proc/gpu_vk.c src/raster_cpu.c
+    add_executable(cb_gpu src/proc/gpu_main.c src/proc/gpu_decode.c src/proc/gpu_input.c src/proc/gpu_vk.c
                    ${GPU_SHADER_INCS})
     target_include_directories(cb_gpu PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src

@@ -298,7 +298,61 @@ enum {
     TG_KEEP,            /* TgKeep: the frame's layers that are the last's (not sent again) */
     TG_DAMAGE,          /* TgDamage: just before the frame of its number, the part of its layer that differs
                          * from the last frame's (the same layer's place and size): only that drawn again */
+    TG_IMAGE_DL,        /* TgImage + a TG_FRAME's bytes: an image, new or replaced, that the GPU process draws
+                         * from that list (over transparency, width x height of it, its top left at 0, 0);
+                         * the list may name the tab's other images, not this one */
+    TG_IMAGE_FX,        /* TgImage + TgFx + TgFxOp[nops] + float[ntab]: an image, new or replaced, that the GPU
+                         * process makes from the tab's images through a filter's primitives (below) */
 };
+
+/* A filter (Filter Effects 1) the GPU process runs (TG_IMAGE_FX): ops, each
+ * one pass (or two) over an image of the target's size, from the source
+ * image (what the filtered element painted, one the GPU drew), from earlier
+ * ops' results, or from the tab's other images; the last op's result is the
+ * image, its colors premultiplied, in sRGB.  Inputs: */
+enum {
+    TG_FX_IN_SOURCE = 0,        /* the source, its pixels at the same places */
+    TG_FX_IN_SOURCE_ALPHA = 1,  /* its alpha alone */
+    TG_FX_IN_NONE = 2,          /* transparent black */
+    TG_FX_IN_RESULT = 16,       /* + k: op k's result (k before this op) */
+    TG_FX_IN_IMAGE = 0x80000000u /* | id: one of the tab's images (not this one) */
+};
+/* The ops (the parameters p[] each takes, in the target's pixels): */
+enum {
+    TG_FX_COPY,         /* in1 */
+    TG_FX_FLOOD,        /* p0..p3: the color, premultiplied */
+    TG_FX_OFFSET,       /* p0, p1: dx, dy (whole pixels) */
+    TG_FX_BLUR,         /* p0, p1: standard deviations x, y (two passes) */
+    TG_FX_MATRIX,       /* p0..p19: a color matrix on the unpremultiplied colors */
+    TG_FX_TRANSFER,     /* the table: 4 x 1024 values, R G B A, from tab_off */
+    TG_FX_BLEND,        /* p0: the mode (0 normal .. 15 luminosity); in1 over in2 */
+    TG_FX_COMPOSITE,    /* p0: the operator (0 over, 1 in, 2 out, 3 atop, 4 xor, 5 lighter, 6 arithmetic), p1..p4: k1..k4 */
+    TG_FX_OVER,         /* in1 over in2 (a merge's nodes) */
+    TG_FX_MORPH,        /* p0, p1: radii x, y (whole pixels), p2: 1 dilate (two passes) */
+    TG_FX_TILE,         /* p0..p3: the tile x, y, w, h (in1's subregion) */
+    TG_FX_DISPLACE,     /* p0, p1: scale x, y; p2, p3: the channels for x, y (0 R .. 3 A); in2 the map */
+    TG_FX_CONVOLVE,     /* p0..p11: order x, y, target x, y, divisor, bias, edge mode, preserve alpha, edges x0 y0 x1 y1; the kernel from tab_off */
+    TG_FX_TURBULENCE,   /* p0..p10: frequency x, y, octaves, fractal, stitch, tile x y w h, origin x y; the lattice from tab_off */
+    TG_FX_LIGHTING,     /* p0..p22 (svg_filter.c lighting's numbers) */
+    TG_FX_IMAGE,        /* in1 an image: p0..p3 where it goes x, y, w, h */
+    TG_FX_NOPS
+};
+#define TG_FX_MAX_OPS 64
+#define TG_FX_MAX_TAB 65536
+#define TG_FX_PARAMS 52
+typedef struct TgFx {
+    uint32_t source;            /* an image the tab has (not the one made) */
+    uint32_t nops, ntab;
+    uint32_t pad;
+} TgFx;
+typedef struct TgFxOp {
+    uint32_t op, in1, in2;
+    uint32_t lin;               /* 1: in linearRGB (its inputs taken to it, its result in it) */
+    uint32_t tab_off, tab_n;    /* its part of the table */
+    uint32_t pad[2];
+    float sub[4];               /* its subregion, x0 y0 x1 y1: transparent past it */
+    float p[TG_FX_PARAMS];
+} TgFxOp;
 
 /* Animations the compositor runs (Chrome's way with transform and opacity
  * animations): before the frame of its number, for each, TG_ANIM (where its

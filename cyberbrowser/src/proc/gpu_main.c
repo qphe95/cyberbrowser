@@ -24,8 +24,8 @@
  * viewport scrolls (fixed boxes, sticky ones stuck) comes as a layer of its
  * own (TG_LAYER), shown over the frame's at the viewport's top.
  *
- * It draws with Vulkan (gpu_vk.c) when it can, else with the CPU rasterizer
- * (raster_cpu.c), presenting with GDI; CYBER_GPU=cpu asks for the CPU.
+ * It draws with Vulkan (gpu_vk.c); without a usable Vulkan device it ends,
+ * saying so (the coordinator tells the user once).
  *
  * CYBER_GPU_CRASH_TEST=N (tests): exit after drawing N frames, as a crashing
  * driver would, so the coordinator's restart can be watched. */
@@ -49,8 +49,9 @@
 #define MAX_CLIENTS 61                  /* + the control and UI channels: 63 waits */
 
 typedef struct Res {
-    GpuPixels p;                        /* the CPU copy: w * h (atlas) or w * h * 4 (image) */
+    GpuPixels p;                        /* the CPU copy: w * h (atlas) or w * h * 4 (image); none for a drawn one */
     GpuTexture *tex;
+    bool drawn;                         /* (TG_IMAGE_DL: drawn by the GPU from a list, p.w x p.h, no CPU copy) */
 } Res;
 
 /* A smooth scroll's steps a tab hasn't seen, kept (eight seconds of them). */
@@ -136,243 +137,7 @@ static Client *g_clients[MAX_CLIENTS];
 static const GpuBackend *g_be;
 static Window g_windows[MAX_WINDOWS];
 
-/* ---- the CPU backend ----------------------------------------------------------- */
-
-struct GpuTarget {
-    uint32_t w, h;
-    uint8_t *bgrx;
-};
-
-static bool cpu_render(GpuTarget **tp, uint32_t w, uint32_t h, const DisplayList *dl, GpuTexture *const *atlases,
-                       GpuTexture *const *images, const RasterResources *res) {
-    (void)atlases;
-    (void)images;
-    GpuTarget *t = *tp;
-    if (!t || t->w != w || t->h != h) {
-        if (t) free(t->bgrx);
-        free(t);
-        t = (GpuTarget *)calloc(1, sizeof(*t));
-        if (t) t->bgrx = (uint8_t *)malloc((size_t)w * h * 4);
-        if (!t || !t->bgrx) {
-            free(t);
-            *tp = NULL;
-            return false;
-        }
-        t->w = w;
-        t->h = h;
-        *tp = t;
-    }
-    static uint8_t *rgb;
-    static size_t rgb_bytes;
-    if (rgb_bytes < (size_t)w * h * 3) {
-        free(rgb);
-        rgb_bytes = (size_t)w * h * 3;
-        rgb = (uint8_t *)malloc(rgb_bytes);
-        if (!rgb) { rgb_bytes = 0; return false; }
-    }
-    raster_display_list_with(dl, res, rgb, (int)w, (int)h);
-    const uint8_t *in = rgb;
-    uint8_t *out = t->bgrx;
-    for (size_t i = 0, n = (size_t)w * h; i < n; i++, in += 3, out += 4) {
-        out[0] = in[2];
-        out[1] = in[1];
-        out[2] = in[0];
-        out[3] = 255;
-    }
-    return true;
-}
-
-static void cpu_target_free(GpuTarget *t) {
-    if (t) free(t->bgrx);
-    free(t);
-}
-
-/* A layer over transparency: drawn on black and on white, which give each
- * pixel's alpha (what the white showed through) and its premultiplied color
- * (what it put on the black); BGRA. */
-static bool cpu_render_layer(GpuTarget **tp, uint32_t w, uint32_t h, const DisplayList *dl, GpuTexture *const *atlases,
-                             GpuTexture *const *images, const RasterResources *res) {
-    (void)atlases;
-    (void)images;
-    static uint8_t *on_black, *on_white;
-    static size_t have;
-    size_t need = (size_t)w * h * 3;
-    if (have < need) {
-        free(on_black);
-        free(on_white);
-        on_black = (uint8_t *)malloc(need);
-        on_white = (uint8_t *)malloc(need);
-        have = on_black && on_white ? need : 0;
-        if (!have) return false;
-    }
-    GpuTarget *t = *tp;
-    if (!t || t->w != w || t->h != h) {
-        if (t) free(t->bgrx);
-        free(t);
-        t = (GpuTarget *)calloc(1, sizeof(*t));
-        if (t) t->bgrx = (uint8_t *)malloc((size_t)w * h * 4);
-        if (!t || !t->bgrx) {
-            free(t);
-            *tp = NULL;
-            return false;
-        }
-        t->w = w;
-        t->h = h;
-        *tp = t;
-    }
-    raster_set_background(0);
-    raster_display_list_with(dl, res, on_black, (int)w, (int)h);
-    raster_set_background(255);
-    raster_display_list_with(dl, res, on_white, (int)w, (int)h);
-    uint8_t *out = t->bgrx;
-    for (size_t i = 0, n = (size_t)w * h; i < n; i++, out += 4) {
-        const uint8_t *b = on_black + i * 3, *wt = on_white + i * 3;
-        int through = ((int)wt[0] - b[0] + (int)wt[1] - b[1] + (int)wt[2] - b[2]) / 3;
-        int a = 255 - (through < 0 ? 0 : through > 255 ? 255 : through);
-        out[0] = b[2] < a ? b[2] : (uint8_t)a;
-        out[1] = b[1] < a ? b[1] : (uint8_t)a;
-        out[2] = b[0] < a ? b[0] : (uint8_t)a;
-        out[3] = (uint8_t)a;
-    }
-    return true;
-}
-
-/* BGRA layer pixels (premultiplied) over a row of BGRX ones. */
-static void blend_row(uint8_t *row, const uint8_t *over, uint32_t n) {
-    for (uint32_t x = 0; x < n; x++, row += 4, over += 4) {
-        unsigned a = over[3];
-        if (!a) continue;
-        for (int k = 0; k < 3; k++) row[k] = (uint8_t)(over[k] + (row[k] * (255u - a) + 127u) / 255u);
-    }
-}
-
-/* Layer pixels (BGRA, premultiplied; sw x sh) over BGRX ones (dw x dh) where
- * affine f takes them, at opacity alpha: each covered pixel takes the layer's
- * texel its centre maps back to. */
-static void blit_affine(uint8_t *dst, uint32_t dw, uint32_t dh, const uint8_t *src, uint32_t sw, uint32_t sh,
-                        const float *f, float alpha) {
-    bool ident = f[0] == 1.0f && f[1] == 0.0f && f[2] == 0.0f && f[3] == 1.0f && f[4] == 0.0f && f[5] == 0.0f;
-    if (ident && alpha >= 1.0f) {
-        for (uint32_t y = 0; y < dh && y < sh; y++) blend_row(dst + (size_t)y * dw * 4, src + (size_t)y * sw * 4, dw < sw ? dw : sw);
-        return;
-    }
-    double det = (double)f[0] * f[3] - (double)f[1] * f[2];
-    if (fabs(det) < 1e-9 || alpha <= 0.0f) return;
-    double i0 = f[3] / det, i1 = -f[1] / det, i2 = -f[2] / det, i3 = f[0] / det;
-    double i4 = -(i0 * f[4] + i2 * f[5]), i5 = -(i1 * f[4] + i3 * f[5]);
-    double xs[2] = { 0, (double)sw }, ys[2] = { 0, (double)sh }, b[4] = { 1e30, 1e30, -1e30, -1e30 };
-    for (int i = 0; i < 2; i++)
-        for (int j = 0; j < 2; j++) {
-            double X = f[0] * xs[i] + f[2] * ys[j] + f[4], Y = f[1] * xs[i] + f[3] * ys[j] + f[5];
-            if (X < b[0]) b[0] = X;
-            if (Y < b[1]) b[1] = Y;
-            if (X > b[2]) b[2] = X;
-            if (Y > b[3]) b[3] = Y;
-        }
-    int x0 = b[0] < 0 ? 0 : (int)b[0], y0 = b[1] < 0 ? 0 : (int)b[1];
-    int x1 = b[2] > dw ? (int)dw : (int)ceil(b[2]), y1 = b[3] > dh ? (int)dh : (int)ceil(b[3]);
-    unsigned al = (unsigned)(alpha * 255.0f + 0.5f);
-    for (int y = y0; y < y1; y++)
-        for (int x = x0; x < x1; x++) {
-            double u = i0 * (x + 0.5) + i2 * (y + 0.5) + i4, v = i1 * (x + 0.5) + i3 * (y + 0.5) + i5;
-            if (u < 0 || v < 0 || u >= sw || v >= sh) continue;
-            const uint8_t *s = src + ((size_t)(int)v * sw + (size_t)(int)u) * 4;
-            unsigned a = s[3] * al / 255u;
-            if (!a) continue;
-            uint8_t *d = dst + ((size_t)y * dw + (size_t)x) * 4;
-            for (int k = 0; k < 3; k++) d[k] = (uint8_t)(s[k] * al / 255u + (d[k] * (255u - a) + 127u) / 255u);
-        }
-}
-
-static bool cpu_present(HWND hwnd, uint32_t w, uint32_t h, GpuTarget *t, int32_t src_y, const GpuOverlay *ov, uint32_t nov) {
-    HDC dc = GetDC(hwnd);
-    if (!dc) return false;
-    if (nov) {
-        /* (the rows with the layer on them, put up at once) */
-        static uint8_t *comp;
-        static size_t have;
-        size_t need = (size_t)t->w * h * 4;
-        if (have < need) { free(comp); comp = (uint8_t *)malloc(need); have = comp ? need : 0; }
-        if (comp) {
-            for (uint32_t y = 0; y < h; y++) {
-                int64_t sy = (int64_t)src_y + y;
-                uint8_t *row = comp + (size_t)y * t->w * 4;
-                if (sy >= 0 && sy < t->h) memcpy(row, t->bgrx + (size_t)sy * t->w * 4, (size_t)t->w * 4);
-                else memset(row, 255, (size_t)t->w * 4);
-            }
-            for (uint32_t k = 0; k < nov; k++) blit_affine(comp, t->w, h, ov[k].t->bgrx, ov[k].t->w, ov[k].t->h, ov[k].xf, ov[k].alpha);
-            BITMAPINFO bi;
-            memset(&bi, 0, sizeof(bi));
-            bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
-            bi.bmiHeader.biWidth = (LONG)t->w;
-            bi.bmiHeader.biHeight = -(LONG)h;
-            bi.bmiHeader.biPlanes = 1;
-            bi.bmiHeader.biBitCount = 32;
-            bi.bmiHeader.biCompression = BI_RGB;
-            SetDIBitsToDevice(dc, 0, 0, t->w, h, 0, 0, 0, h, comp, &bi, DIB_RGB_COLORS);
-            if (t->w < w) { RECT r = { (LONG)t->w, 0, (LONG)w, (LONG)h }; FillRect(dc, &r, (HBRUSH)GetStockObject(WHITE_BRUSH)); }
-            ReleaseDC(hwnd, dc);
-            return true;
-        }
-    }
-    int64_t top = src_y < 0 ? 0 : src_y, bottom = (int64_t)src_y + h;
-    if (bottom > t->h) bottom = t->h;
-    HBRUSH white = (HBRUSH)GetStockObject(WHITE_BRUSH);
-    if (bottom > top) {
-        BITMAPINFO bi;
-        memset(&bi, 0, sizeof(bi));
-        bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
-        bi.bmiHeader.biWidth = (LONG)t->w;
-        bi.bmiHeader.biHeight = -(LONG)(bottom - top);
-        bi.bmiHeader.biPlanes = 1;
-        bi.bmiHeader.biBitCount = 32;
-        bi.bmiHeader.biCompression = BI_RGB;
-        SetDIBitsToDevice(dc, 0, (int)(top - src_y), t->w, (DWORD)(bottom - top), 0, 0, 0, (UINT)(bottom - top),
-                          t->bgrx + (size_t)top * t->w * 4, &bi, DIB_RGB_COLORS);
-    } else {
-        top = bottom = src_y;
-    }
-    /* What the target doesn't cover. */
-    if (top > src_y) { RECT r = { 0, 0, (LONG)w, (LONG)(top - src_y) }; FillRect(dc, &r, white); }
-    if (t->w < w) { RECT r = { (LONG)t->w, 0, (LONG)w, (LONG)h }; FillRect(dc, &r, white); }
-    if (bottom - src_y < h) { RECT r = { 0, (LONG)(bottom - src_y), (LONG)w, (LONG)h }; FillRect(dc, &r, white); }
-    ReleaseDC(hwnd, dc);
-    return true;
-}
-
-static bool cpu_readback(GpuTarget *t, uint8_t *out, size_t cap, uint32_t *w, uint32_t *h, bool alpha) {
-    (void)alpha;
-    if ((size_t)t->w * t->h * 4 > cap) return false;
-    memcpy(out, t->bgrx, (size_t)t->w * t->h * 4);
-    *w = t->w;
-    *h = t->h;
-    return true;
-}
-
-static const GpuBackend g_cpu = {
-    "cpu", NULL, NULL, NULL, cpu_render, cpu_render_layer, cpu_target_free, cpu_present, cpu_readback, NULL, NULL, NULL,
-};
-
 /* ---- a tab's resources --------------------------------------------------------- */
-
-static bool client_atlas(void *user, int slot, const uint8_t **pixels, int *w, int *h) {
-    Client *c = (Client *)user;
-    if (slot < 0 || slot >= GPU_FONT_SLOTS || !c->ns.font[slot]) return false;
-    *pixels = c->atlas[slot].p.px;
-    *w = (int)c->atlas[slot].p.w;
-    *h = (int)c->atlas[slot].p.h;
-    return true;
-}
-
-static bool client_image(void *user, int id, const uint8_t **pixels, int *w, int *h, int *ch) {
-    Client *c = (Client *)user;
-    if (id < 0 || id >= GPU_MAX_IMAGES || !c->ns.image[id]) return false;
-    *pixels = c->images[id].p.px;
-    *w = (int)c->images[id].p.w;
-    *h = (int)c->images[id].p.h;
-    *ch = 4;
-    return true;
-}
 
 static void res_free(Res *r) {
     if (r->tex && g_be->texture_free) g_be->texture_free(r->tex);
@@ -411,11 +176,94 @@ static void upload_atlas(Client *c, const uint8_t *m, uint32_t len) {
     if (r->tex) g_be->texture_update(r->tex, a.y0, a.rows, r->p.px + (size_t)a.y0 * a.width);
 }
 
+static bool decode_list(Client *c, const uint8_t *m, uint32_t len, GpuFrame *head_out, GpuFrame *f_out, DisplayList **dl_out);
+static GpuTexture **g_atlases, **g_images;
+
+/* TG_IMAGE_DL: an image, new or replaced, that the GPU draws from the list
+ * after its header.  Counted as an uploaded one of its size (gpu_upload_plan,
+ * a placeholder for the CPU copy it never has); unmarked while its list is
+ * decoded, so the list can't draw from what it is drawing into; marked once
+ * drawn. */
+static void upload_image_dl(Client *c, const uint8_t *m, uint32_t len) {
+    TgImage t;
+    if (!gpu_image_dl_parse(m, len, &t)) return;
+    Res *r = &c->images[t.id];
+    static uint8_t placeholder;
+    GpuPixels cur = { r->p.px ? r->p.px : r->drawn && r->tex ? &placeholder : NULL, r->p.w, r->p.h };
+    int plan = gpu_upload_plan(&c->ns.image[t.id], &c->bytes, &cur, t.width, t.height, 4, false);
+    if (plan == GPU_UP_DROP) {
+        fprintf(stderr, "[gpu] tab %u: over its %llu MB for resources, drawn image %u dropped\n", c->tab,
+                GPU_CLIENT_BYTES >> 20, t.id);
+        return;
+    }
+    if (plan == GPU_UP_NEW) {
+        res_free(r);
+        r->p.w = t.width;
+        r->p.h = t.height;
+        c->bytes += (uint64_t)t.width * t.height * 4;
+    }
+    r->drawn = true;
+    c->ns.image[t.id] = 0;
+    GpuFrame head, f;
+    DisplayList *dl;
+    if (!decode_list(c, m + TG_IMAGE_BYTES, len - TG_IMAGE_BYTES, &head, &f, &dl)) return;
+    if (!g_be->texture_draw(&r->tex, t.width, t.height, dl, g_atlases, g_images)) return;
+    c->ns.image[t.id] = 1;
+    c->images_changed = true;
+}
+
+/* TG_IMAGE_FX: an image, new or replaced, that the GPU makes from the
+ * tab's images through a filter's ops (gpu_fx_parse checked every input
+ * names one the tab has, not this one); counted as a drawn one. */
+static void upload_image_fx(Client *c, const uint8_t *m, uint32_t len) {
+    TgImage t;
+    TgFx fx;
+    if (!gpu_fx_parse(m, len, &c->ns, &t, &fx)) {
+        fprintf(stderr, "[gpu] tab %u: malformed filter (%u bytes)\n", c->tab, len);
+        return;
+    }
+    Res *r = &c->images[t.id];
+    static uint8_t placeholder;
+    GpuPixels cur = { r->p.px ? r->p.px : r->drawn && r->tex ? &placeholder : NULL, r->p.w, r->p.h };
+    int plan = gpu_upload_plan(&c->ns.image[t.id], &c->bytes, &cur, t.width, t.height, 4, false);
+    if (plan == GPU_UP_DROP) return;
+    if (plan == GPU_UP_NEW) {
+        res_free(r);
+        r->p.w = t.width;
+        r->p.h = t.height;
+        c->bytes += (uint64_t)t.width * t.height * 4;
+    }
+    r->drawn = true;
+    c->ns.image[t.id] = 0;
+    static TgFxOp ops[TG_FX_MAX_OPS];
+    static float *tab;
+    static uint32_t tab_cap;
+    memcpy(ops, m + TG_IMAGE_BYTES + TG_FX_BYTES, (size_t)fx.nops * TG_FX_OP_BYTES);
+    if (fx.ntab > tab_cap) {
+        float *nt = (float *)realloc(tab, (size_t)fx.ntab * sizeof(float));
+        if (!nt) return;
+        tab = nt;
+        tab_cap = fx.ntab;
+    }
+    if (fx.ntab) memcpy(tab, m + TG_IMAGE_BYTES + TG_FX_BYTES + (size_t)fx.nops * TG_FX_OP_BYTES, (size_t)fx.ntab * sizeof(float));
+    if (!g_images) {
+        g_atlases = (GpuTexture **)calloc(GPU_FONT_SLOTS, sizeof(*g_atlases));
+        g_images = (GpuTexture **)calloc(GPU_MAX_IMAGES, sizeof(*g_images));
+        if (!g_atlases || !g_images) return;
+    }
+    for (int i = 0; i < GPU_MAX_IMAGES; i++) g_images[i] = c->ns.image[i] ? c->images[i].tex : NULL;
+    GpuTexture *src = c->images[fx.source].tex;
+    if (!src || !g_be->texture_fx(&r->tex, t.width, t.height, ops, fx.nops, tab, fx.ntab, src, g_images)) return;
+    c->ns.image[t.id] = 1;
+    c->images_changed = true;
+}
+
 /* TG_IMAGE: an image, new or replaced, the same way. */
 static void upload_image(Client *c, const uint8_t *m, uint32_t len) {
     TgImage t;
     if (!gpu_image_parse(m, len, &t)) return;
     Res *r = &c->images[t.id];
+    if (r->drawn) res_free(r);   /* (a drawn one replaced by pixels: its texture goes) */
     int plan = gpu_upload_plan(&c->ns.image[t.id], &c->bytes, &r->p, t.width, t.height, 4, false);
     if (plan == GPU_UP_DROP) {
         fprintf(stderr, "[gpu] tab %u: over its %llu MB for resources, image %u dropped\n", c->tab,
@@ -678,17 +526,16 @@ static bool raster_ahead(Client *c, double now) {
     const DisplayList *wl = window_list(c, c->back_y, bend, c->back_done);
     if (!wl) { c->back_on = false; return false; }
     int32_t r[4] = { 0, (int32_t)c->back_done, (int32_t)c->width, (int32_t)(c->back_done + band > wh ? wh : c->back_done + band) };
-    RasterResources res = { client_atlas, client_image, c };
     double t0 = stat_now();
     /* (the first band makes it, the size the window is) */
     bool ok;
     if (c->back_done == 0) {
         g_be->set_damage(r);
-        ok = g_be->render(&c->back, c->width, wh, wl, g_atlases, g_images, &res);
+        ok = g_be->render(&c->back, c->width, wh, wl, g_atlases, g_images);
         g_be->set_damage(NULL);
     } else {
         g_be->set_damage(r);
-        ok = g_be->render(&c->back, c->width, wh, wl, g_atlases, g_images, &res);
+        ok = g_be->render(&c->back, c->width, wh, wl, g_atlases, g_images);
         g_be->set_damage(NULL);
     }
     if (!ok) { c->back_on = false; return false; }
@@ -743,8 +590,8 @@ static void present_dirty(void) {
 
 /* A TG_FRAME's (or TG_LAYER's) list, decoded against this tab's namespace,
  * into *dl; its header as it came (head, for placing) and as decoded (f).
- * The textures the list's resources have, by font slot and image id. */
-static GpuTexture **g_atlases, **g_images;
+ * The textures the list's resources have, by font slot and image id
+ * (g_atlases, g_images, above). */
 static bool decode_list(Client *c, const uint8_t *m, uint32_t len, GpuFrame *head_out, GpuFrame *f_out, DisplayList **dl_out) {
     static WireCmd *cmds;
     static uint8_t *levels;
@@ -796,9 +643,8 @@ static void layer(Client *c, const uint8_t *m, uint32_t len) {
     DisplayList *dl;
     if (!decode_list(c, m, len, &head, &f, &dl)) return;
     int nx = c->layer_shown == 1 ? 1 : 0;
-    RasterResources res = { client_atlas, client_image, c };
     if (f.height > GPU_MAX_H) return;
-    c->layer_ok[nx] = g_be->render_layer(&c->layer[nx], f.width, f.height, dl, g_atlases, g_images, &res);
+    c->layer_ok[nx] = g_be->render_layer(&c->layer[nx], f.width, f.height, dl, g_atlases, g_images);
     c->layer_frame[nx] = f.frame;
 }
 
@@ -839,8 +685,7 @@ static void anim_list(Client *c, const uint8_t *m, uint32_t len) {
     if (!decode_list(c, m, len, &head, &f, &dl)) return;
     struct AnimLayer *L = &c->anims[1 - c->anim_cur][id - 1];
     if (f.width != L->a.w || f.height != L->a.h || f.height > GPU_MAX_H) return;
-    RasterResources res = { client_atlas, client_image, c };
-    L->live = g_be->render_layer(&L->t, f.width, f.height, dl, g_atlases, g_images, &res);
+    L->live = g_be->render_layer(&L->t, f.width, f.height, dl, g_atlases, g_images);
 }
 
 /* (the kept list moved up by dy, without what lies wholly outside rows
@@ -970,7 +815,6 @@ static void frame(Client *c, const uint8_t *m, uint32_t len) {
     DisplayList *dl;
     double td = stat_now();
     if (!decode_list(c, m, len, &head, &f, &dl)) return;
-    RasterResources res = { client_atlas, client_image, c };
     double tr = stat_now();
     /* (only what changed since the last frame, when the tab says what that
      * is and the layer is where and as big as it was) */
@@ -1009,10 +853,10 @@ static void frame(Client *c, const uint8_t *m, uint32_t len) {
     } else if (partial) {
         int32_t r[4] = { c->damage.x0, c->damage.y0 - ry, c->damage.x1, c->damage.y1 - ry };
         g_be->set_damage(r);
-        drawn = g_be->render(&c->target, f.width, wh, wl, g_atlases, g_images, &res);
+        drawn = g_be->render(&c->target, f.width, wh, wl, g_atlases, g_images);
         g_be->set_damage(NULL);
     } else {
-        drawn = g_be->render(&c->target, f.width, wh, wl, g_atlases, g_images, &res);
+        drawn = g_be->render(&c->target, f.width, wh, wl, g_atlases, g_images);
     }
     if (drawn) c->ras_y = ry;
     if (gpu_trace() && partial) fprintf(stderr, "[gpu] frame %u: only %d,%d - %d,%d drawn\n", f.frame, c->damage.x0, c->damage.y0, c->damage.x1, c->damage.y1);
@@ -1074,6 +918,8 @@ static void client_message(Client *c) {
     }
     case TG_ATLAS: { double t0 = stat_now(); upload_atlas(c, c->rx.buf, c->rx.total); stat_add(ST_ATLAS, t0); break; }
     case TG_IMAGE: { double t0 = stat_now(); upload_image(c, c->rx.buf, c->rx.total); stat_add(ST_IMAGE, t0); break; }
+    case TG_IMAGE_DL: { double t0 = stat_now(); upload_image_dl(c, c->rx.buf, c->rx.total); stat_add(ST_IMAGE, t0); break; }
+    case TG_IMAGE_FX: { double t0 = stat_now(); upload_image_fx(c, c->rx.buf, c->rx.total); stat_add(ST_IMAGE, t0); break; }
     case TG_LAYER: layer(c, c->rx.buf, c->rx.total); break;
     case TG_ANIM: anim_header(c, c->rx.buf, c->rx.total); break;
     case TG_ANIM_LIST: anim_list(c, c->rx.buf, c->rx.total); break;
@@ -1187,32 +1033,24 @@ static void ui_message(void) {
          * before what made the UI ask, on its own channel) */
         while (c && big_recv(&c->chan, &c->rx) > 0) client_message(c);
         /* (kept from shot to shot: fresh buffers were a thousand page faults each) */
-        static uint8_t *px, *out, *rle;
-        static size_t px_have, out_have, rle_have;
+        static uint8_t *out, *rle;
+        static size_t out_have, rle_have;
         double t0 = stat_now();
         GuShot s = { 0, 0 };
         if (c && c->target && w->h) {
-            size_t px_cap = (size_t)c->width * c->height * 4, out_cap = (size_t)c->width * w->h * 4;
-            if (px_have < px_cap) { free(px); px = (uint8_t *)malloc(px_cap); px_have = px ? px_cap : 0; }
+            size_t out_cap = (size_t)c->width * w->h * 4;
             if (out_have < out_cap) { free(out); out = (uint8_t *)malloc(out_cap); out_have = out ? out_cap : 0; }
             uint32_t tw = 0, th = 0;
-            /* (The target can differ from the tab's size, if a resize was
-             * made and its render failed: the readback is refused then, and
-             * out is only ever written c->width wide.) */
-            if (px && out && g_be->readback(c->target, px, px_cap, &tw, &th, false) && tw == c->width) {
-                int32_t row = shown_row(c, w->h, stat_now());
-                memset(out, 255, (size_t)tw * w->h * 4);
-                for (uint32_t y = 0; y < w->h; y++) {
-                    int64_t sy = (int64_t)row + y;
-                    if (sy >= 0 && sy < th) memcpy(out + (size_t)y * tw * 4, px + (size_t)sy * tw * 4, (size_t)tw * 4);
-                }
-                /* (what is over it, as presenting shows it) */
-                GpuOverlay ov[TG_ANIM_MAX + 1];
-                uint32_t nov = overlays(c, stat_now(), (int64_t)row + c->ras_y + c->at.origin_y, ov, TG_ANIM_MAX + 1);
-                for (uint32_t k = 0; k < nov; k++) {
-                    uint32_t lw = 0, lh = 0;
-                    if (g_be->readback(ov[k].t, px, px_cap, &lw, &lh, true)) blit_affine(out, tw, w->h, px, lw, lh, ov[k].xf, ov[k].alpha);
-                }
+            /* (what presenting shows, the overlays on it, composited on the
+             * GPU and read back; the target can differ from the tab's size if
+             * a resize was made and its render failed: refused then, out only
+             * ever written c->width wide) */
+            static GpuTarget *shot;
+            int32_t row = shown_row(c, w->h, stat_now());
+            GpuOverlay ov[TG_ANIM_MAX + 1];
+            uint32_t nov = overlays(c, stat_now(), (int64_t)row + c->ras_y + c->at.origin_y, ov, TG_ANIM_MAX + 1);
+            if (out && g_be->composite(&shot, c->width, w->h, c->target, row, ov, nov) &&
+                g_be->readback(shot, out, out_cap, &tw, &th, false) && tw == c->width && th == w->h) {
                 s.width = tw;
                 s.height = w->h;
             }
@@ -1415,9 +1253,12 @@ int main(int argc, char **argv) {
         fprintf(stderr, "cb_gpu: bad arguments\n");
         return 1;
     }
-    const char *want = getenv("CYBER_GPU");
-    g_be = want && !strcmp(want, "cpu") ? NULL : gpu_vk_backend();
-    if (!g_be) g_be = &g_cpu;
+    g_be = gpu_vk_backend();
+    if (!g_be) {
+        /* (exit code 3: the coordinator stops starting it again and tells the user) */
+        fprintf(stderr, "[gpu] no usable Vulkan device: this browser draws only with a GPU\n");
+        return 3;
+    }
     fprintf(stderr, "[gpu] drawing with %s\n", g_be->name);
     if (getenv("CYBER_GPU_CRASH_TEST")) fprintf(stderr, "[gpu] CYBER_GPU_CRASH_TEST=%s\n", getenv("CYBER_GPU_CRASH_TEST"));
     static ChanMsg m;

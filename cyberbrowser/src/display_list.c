@@ -1511,6 +1511,33 @@ static bool dl_flt_image(void *ud, const char *href, const uint8_t **px, int *w,
 }
 /* (feImage of an element: it serialized into an svg of its own) */
 static bool dl_flt_element(void *ud, const char *id, int w, int h, const uint8_t **px, int *ch);
+/* (for the GPU's filters: an feImage's image by its handle) */
+static int dl_flt_image_handle(void *ud, const char *href, int *w, int *h)
+{
+    const LayoutContext *fc = (const LayoutContext *)ud;
+    if (!g_image_cache || !href || href[0] == '#') return -1;
+    char *abs = dl_resolve_url(fc ? fc->base_url : NULL, href);
+    int hd = image_cache_request(g_image_cache, abs ? abs : href, 0, 0);
+    free(abs);
+    bool got = hd >= 0 && (image_cache_get(g_image_cache, hd, w, h, NULL, NULL) || image_cache_get_dl(g_image_cache, hd, w, h, NULL));
+    if (!got) { t_flt_img_pend = true; return -1; }
+    return hd;
+}
+/* (and an element, drawn as an image of the cache's) */
+static int dl_flt_element_handle(void *ud, const char *id, int w, int h)
+{
+    const uint8_t *px = NULL;
+    int ch = 0;
+    if (!dl_flt_element(ud, id, w, h, &px, &ch) || ch != 4) return -1;
+    uint64_t hs = 1469598103934665603ull;
+    size_t n = (size_t)w * h * 4;
+    for (size_t i = 0; i < n; i++) { hs ^= px[i]; hs *= 1099511628211ull; }
+    char key[80];
+    snprintf(key, sizeof key, "cyber-fimg:%016llx:%dx%d", (unsigned long long)hs, w, h);
+    int hd = image_cache_put_rgba(g_image_cache, key, w, h, px);
+    free((void *)px);
+    return hd;
+}
 static __thread LayoutContext *t_flt_ctx;
 static __thread double t_flt_color[4];
 static __thread bool t_svg_noexif;   /* (the svg being drawn: image-orientation none) */
@@ -1630,47 +1657,77 @@ static void dl_clip_text_all(LayoutContext *ctx, DisplayList *dl, const int *Ps,
         for (size_t q = 0; q < (size_t)ng * sizeof(DisplayListCmd); q++) { hs ^= hp[q]; hs *= 1099511628211ull; }
         char key[64];
         snprintf(key, sizeof key, "cyber-ctext:%016llx:%dx%d", (unsigned long long)hs, W, H);
+        /* (the glyphs, as an image the GPU draws: their coverage is its alpha,
+         * through which the backgrounds show, a mask over them) */
         if (image_cache_status(g_image_cache, key) != 1) {
-            uint8_t *a = (uint8_t *)malloc((size_t)W * H * 4), *b = (uint8_t *)malloc((size_t)W * H * 4);
-            if (a && b && dl_cmds_rgba(dl, dl->cmds + P, E - P, ax, ay, W, H, a) && dl_cmds_rgba(dl, glyphs, ng, ax, ay, W, H, b)) {
-                for (size_t q = 0; q < (size_t)W * H; q++) a[q * 4 + 3] = (uint8_t)(((int)a[q * 4 + 3] * b[q * 4 + 3] + 127) / 255);
-                image_cache_put_rgba(g_image_cache, key, W, H, a);
+            DisplayList sub;
+            memset(&sub, 0, sizeof(sub));
+            sub.cmds = (DisplayListCmd *)malloc((size_t)ng * sizeof(DisplayListCmd));
+            if (sub.cmds) {
+                for (int q = 0; q < ng; q++) {
+                    sub.cmds[q] = glyphs[q];
+                    sub.cmds[q].x -= (float)ax;
+                    sub.cmds[q].y -= (float)ay;
+                }
+                sub.count = sub.capacity = ng;
+                image_cache_put_dl(g_image_cache, key, W, H, &sub);
+                free(sub.cmds);
             }
-            free(a); free(b);
         }
         img[e] = image_cache_request(g_image_cache, key, W, H);
         ix[e * 4] = ax; ix[e * 4 + 1] = ay; ix[e * 4 + 2] = W; ix[e * 4 + 3] = H;
     }
-    /* (the list again: each background's range as its image, the marked glyphs gone) */
-    int w = 0, N0 = dl->count;
+    /* (the list again: each background's range inside its mask, the marked glyphs gone) */
+    int N0 = dl->count, w = 0;
+    DisplayListCmd *out = (DisplayListCmd *)malloc(((size_t)N0 + 2 * (size_t)n + 1) * sizeof(DisplayListCmd));
+    if (!out) { t_ctm_n = 0; free(img); free(ix); free(glyphs); return; }
+    int *mi = (int *)malloc((size_t)n * sizeof(int));
+    for (int e = 0; mi && e < n; e++) {
+        mi[e] = -1;
+        if (img[e] < 0) continue;
+        DisplayMask m;
+        memset(&m, 0, sizeof(m));
+        m.kind = 1;
+        m.x = m.ix = (float)ix[e * 4]; m.y = m.iy = (float)ix[e * 4 + 1];
+        m.w = m.iw = (float)ix[e * 4 + 2]; m.h = m.ih = (float)ix[e * 4 + 3];
+        m.image_handle = img[e];
+        m.nstops = 1;
+        m.stop_alpha[0] = 1.0f;
+        mi[e] = dl_add_mask(dl, &m);
+    }
     for (int k = 0; k < N0; k++) {
         bool drop = false;
-        for (int e = 0; e < n && !drop; e++) {
-            if (k < Ps[e] || k >= Es[e]) continue;
-            drop = true;
-            if (k == Ps[e] && img[e] >= 0) {
-                DisplayList one = *dl;
-                one.count = 0;
-                /* (the image command, made in place) */
-                DisplayListCmd keep = dl->cmds[k];
-                int c0 = dl->count;
-                if (display_list_reserve(dl, 1)) {
-                    display_list_add_image(dl, (float)ix[e * 4], (float)ix[e * 4 + 1], (float)ix[e * 4 + 2], (float)ix[e * 4 + 3], img[e], 0.0f, 0.0f, 1.0f, 1.0f);
-                    if (dl->count > c0) { DisplayListCmd im = dl->cmds[dl->count - 1]; dl->count = c0; dl->cmds[w++] = im; }
-                }
-                (void)keep; (void)one;
-            }
+        for (int e = 0; mi && e < n; e++) {
+            if (mi[e] < 0 || k != Ps[e]) continue;
+            DisplayListCmd *c = &out[w++];
+            memset(c, 0, sizeof(*c));
+            c->type = DL_MASK_BEGIN;
+            c->x = (float)ix[e * 4]; c->y = (float)ix[e * 4 + 1]; c->w = (float)ix[e * 4 + 2]; c->h = (float)ix[e * 4 + 3];
+            c->a = 1.0f;
+            c->u.mask_index = mi[e];
         }
         for (int q = 0; q < t_ctm_n && !drop; q++) {
             bool own = false;
             for (int e = 0; e < n && !own; e++) own = boxes[e] == t_ctm_o[q] && img[e] >= 0;
             drop = own && k >= t_ctm_s[q] && k < t_ctm_e[q] && dl->cmds[k].type != DL_XFORM;
         }
-        if (!drop) dl->cmds[w++] = dl->cmds[k];
+        if (!drop) out[w++] = dl->cmds[k];
+        for (int e = n - 1; mi && e >= 0; e--) {
+            if (mi[e] < 0 || k != Es[e] - 1) continue;
+            DisplayListCmd *c = &out[w++];
+            memset(c, 0, sizeof(*c));
+            c->type = DL_MASK_END;
+            c->x = (float)ix[e * 4]; c->y = (float)ix[e * 4 + 1]; c->w = (float)ix[e * 4 + 2]; c->h = (float)ix[e * 4 + 3];
+            c->a = 1.0f;
+            c->u.mask_index = mi[e];
+        }
     }
+    free(dl->cmds);
+    dl->cmds = out;
+    dl->capacity = N0 + 2 * n + 1;
     dl->count = w;
     t_ctm_n = 0;
-    free(img); free(ix); free(glyphs);
+    free(mi); free(img); free(ix); free(glyphs);
 }
 /* (unused: kept for the per-subtree form) */
 static void dl_clip_text_end(LayoutContext *ctx, DisplayList *dl, int P, int E, int m0) __attribute__((unused));
@@ -1810,20 +1867,17 @@ static void dl_ref_filter_end(LayoutContext *ctx, DisplayList *dl, int box_i, in
     int vx0 = ax > px0 ? ax : px0, vy0 = ay > py0 ? ay : py0, vx1 = ax + WM < px1 ? ax + WM : px1, vy1 = ay + HM < py1 ? ay + HM : py1;
     if (vx1 <= vx0 || vy1 <= vy0) { dl->count = from; return; }
     int VW = vx1 - vx0, VH = vy1 - vy0;
-    char key[64];
-    snprintf(key, sizeof key, "cyber-filt:%016llx:%dx%d", (unsigned long long)hs, VW, VH);
+    char key[96];
+    snprintf(key, sizeof key, "cyber-filt:%016llx:%d,%d,%dx%d", (unsigned long long)hs, ax, ay, WM, HM);
     if (image_cache_status(g_image_cache, key) != 1) {
-        uint8_t *rgb_w = (uint8_t *)malloc((size_t)WM * HM * 3), *rgb_b = (uint8_t *)malloc((size_t)WM * HM * 3), *rgba = (uint8_t *)malloc((size_t)WM * HM * 4);
+        /* what the box and its subtree painted, an image the GPU draws; the
+         * filter, ops the GPU runs over it (TG_IMAGE_FX) */
         DisplayListCmd *cmds = (DisplayListCmd *)malloc((size_t)(ncmd + 1) * sizeof(DisplayListCmd));
         DisplayMask *mcopy = dl->mask_count > 0 ? (DisplayMask *)malloc((size_t)dl->mask_count * sizeof(DisplayMask)) : NULL;
-        if (rgb_w && rgb_b && rgba && cmds && (mcopy || !dl->mask_count)) {
-            /* on white and on black: the difference is its alpha */
-            memset(&cmds[0], 0, sizeof cmds[0]);
-            cmds[0].type = DL_RECT;
-            cmds[0].x = 0; cmds[0].y = 0; cmds[0].w = (float)WM; cmds[0].h = (float)HM;
-            cmds[0].r = cmds[0].g = cmds[0].b = 0; cmds[0].a = 255;
-            if (ncmd) memcpy(cmds + 1, dl->cmds + from, (size_t)ncmd * sizeof(DisplayListCmd));
-            for (int k = 1; k <= ncmd; k++) {
+        SvgFxProg *P = (SvgFxProg *)malloc(sizeof(SvgFxProg));
+        if (cmds && P && (mcopy || !dl->mask_count)) {
+            if (ncmd) memcpy(cmds, dl->cmds + from, (size_t)ncmd * sizeof(DisplayListCmd));
+            for (int k = 0; k < ncmd; k++) {
                 cmds[k].x -= (float)ax; cmds[k].y -= (float)ay;
                 if (cmds[k].type == DL_BORDER) { cmds[k].u.border.x -= (float)ax; cmds[k].u.border.y -= (float)ay; }
             }
@@ -1836,40 +1890,49 @@ static void dl_ref_filter_end(LayoutContext *ctx, DisplayList *dl, int box_i, in
             }
             DisplayList tmp = *dl;
             tmp.masks = mcopy;
-            tmp.cmds = cmds + 1; tmp.count = ncmd; tmp.capacity = ncmd;
-            raster_display_list(&tmp, rgb_w, WM, HM);
-            tmp.cmds = cmds; tmp.count = ncmd + 1; tmp.capacity = ncmd + 1;
-            raster_display_list(&tmp, rgb_b, WM, HM);
-            size_t N = (size_t)WM * HM;
-            for (size_t k = 0; k < N; k++) {
-                int a = 255;
-                for (int c = 0; c < 3; c++) { int v = 255 - (int)rgb_w[k * 3 + c] + (int)rgb_b[k * 3 + c]; if (v < a) a = v; }
-                if (a < 0) a = 0;
-                rgba[k * 4 + 3] = (uint8_t)a;
-                for (int c = 0; c < 3; c++) {
-                    int v = a > 0 ? ((int)rgb_b[k * 3 + c] * 255 + a / 2) / a : 0;
-                    rgba[k * 4 + c] = (uint8_t)(v > 255 ? 255 : v);
-                }
-            }
+            tmp.cmds = cmds; tmp.count = ncmd; tmp.capacity = ncmd;
+            char skey[112];
+            snprintf(skey, sizeof skey, "%s:src", key);
+            int sh = image_cache_put_dl(g_image_cache, skey, WM, HM, &tmp);
             float bx[4] = { (float)box->x - ax, (float)box->y - ay, (float)box->width, (float)box->height };
-            SvgFilterEnv env = { ctx->doc, dl_flt_prop, dl_flt_color, dl_flt_image, dl_flt_element, (void *)ctx, { box->s->color_r, box->s->color_g, box->s->color_b, box->s->color_a }, false, dl_flt_ext_doc };
+            SvgFilterEnv env = { ctx->doc, dl_flt_prop, dl_flt_color, dl_flt_image, dl_flt_element, (void *)ctx, { box->s->color_r, box->s->color_g, box->s->color_b, box->s->color_a }, false, dl_flt_ext_doc, { 0, 0 },
+                                 dl_flt_image_handle, dl_flt_element_handle };
             t_flt_img_pend = false;
-            svg_filter_apply(&env, ftext_, bx, (float)box->s->font_size, rgba, WM, HM);
-            if (t_flt_img_pend) { size_t kl = strlen(key); if (kl + 3 < sizeof key) memcpy(key + kl, ":p", 3); }   /* (an image yet to come: kept apart) */
-            /* (the viewport's part) */
-            for (int y = 0; y < VH; y++) memmove(rgba + ((size_t)y * VW) * 4, rgba + ((size_t)(y + vy0 - ay) * WM + (vx0 - ax)) * 4, (size_t)VW * 4);
-            image_cache_put_rgba(g_image_cache, key, VW, VH, rgba);
+            if (!svg_filter_compile(&env, ftext_, bx, (float)box->s->font_size, WM, HM, P)) {
+                /* (one the GPU can't run: what it painted, unfiltered) */
+                svg_filter_prog_free(P);
+                P->nops = 1;
+                P->ops[0].op = TG_FX_COPY;
+                P->ops[0].in1 = TG_FX_IN_SOURCE;
+                P->ops[0].in2 = TG_FX_IN_NONE;
+                P->ops[0].sub[2] = (float)WM;
+                P->ops[0].sub[3] = (float)HM;
+            }
+            if (P->pending || t_flt_img_pend) { size_t kl = strlen(key); if (kl + 3 < sizeof key) memcpy(key + kl, ":p", 3); }   /* (an image yet to come: kept apart) */
+            size_t len = sizeof(TgFx) + (size_t)P->nops * sizeof(TgFxOp) + (size_t)P->ntab * sizeof(float);
+            uint8_t *blob = sh >= 0 ? (uint8_t *)malloc(len) : NULL;
+            if (blob) {
+                TgFx f = { (uint32_t)sh, (uint32_t)P->nops, (uint32_t)P->ntab, 0 };
+                memcpy(blob, &f, sizeof f);
+                memcpy(blob + sizeof f, P->ops, (size_t)P->nops * sizeof(TgFxOp));
+                if (P->ntab) memcpy(blob + sizeof f + (size_t)P->nops * sizeof(TgFxOp), P->tab, (size_t)P->ntab * sizeof(float));
+                image_cache_put_fx(g_image_cache, key, WM, HM, blob, len);
+                free(blob);
+            }
+            svg_filter_prog_free(P);
         }
-        free(rgb_w); free(rgb_b); free(rgba); free(cmds); free(mcopy);
+        free(cmds); free(mcopy); free(P);
     }
     /* the last transform set in there stays in force for what follows */
     DisplayListCmd lastx;
     bool has_x = false;
     for (int k = from; k < dl->count; k++) if (dl->cmds[k].type == DL_XFORM) { lastx = dl->cmds[k]; has_x = true; }
     dl->count = from;
-    int handle = image_cache_request(g_image_cache, key, VW, VH);
+    int handle = image_cache_request(g_image_cache, key, WM, HM);
     if (handle >= 0) {
-        display_list_add_image(dl, (float)vx0, (float)vy0, (float)VW, (float)VH, handle, 0.0f, 0.0f, 1.0f, 1.0f);
+        /* (the viewport's part of it) */
+        display_list_add_image(dl, (float)vx0, (float)vy0, (float)VW, (float)VH, handle, (float)(vx0 - ax) / WM, (float)(vy0 - ay) / HM,
+                               (float)(vx1 - ax) / WM, (float)(vy1 - ay) / HM);
         if (t_flt_clip && t_flt_clip[box_i][2] > t_flt_clip[box_i][0]) dl_clip_range(dl, from, t_flt_clip[box_i]);
     }
     if (has_x && display_list_reserve(dl, 1)) dl->cmds[dl->count++] = lastx;
@@ -11925,22 +11988,16 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
                              box->s->border_style[0], box->s->border_style[1], box->s->border_style[2], box->s->border_style[3],
                              ba_m.rx[0], ba_m.rx[1], ba_m.rx[2], ba_m.rx[3], ba_m.ry[0], ba_m.ry[1], ba_m.ry[2], ba_m.ry[3]);
                     if (image_cache_status(g_image_cache, key_) != 1) {
+                        /* (the sides drawn white over transparency, an image the GPU
+                         * draws: their coverage its alpha, which the mask takes) */
                         DisplayList tl_;
                         display_list_init(&tl_);
-                        display_list_add_rect(&tl_, 0.0f, 0.0f, (float)W_, (float)H_, 0.0f, 0.0f, 0.0f, 1.0f);
                         float col_[4][4];
                         for (int k = 0; k < 4; k++) { col_[k][0] = col_[k][1] = col_[k][2] = col_[k][3] = 1.0f; }
                         LayoutBox lb_ = *box;
                         lb_.x = 0.0; lb_.y = 0.0;
                         paint_border_sides(&tl_, &lb_, 0.0f, 0.0f, (float)box->width, (float)box->height, (const float (*)[4])col_, bwid_);
-                        uint8_t *rgb_ = (uint8_t *)malloc((size_t)W_ * H_ * 3), *rgba_ = (uint8_t *)malloc((size_t)W_ * H_ * 4);
-                        if (rgb_ && rgba_) {
-                            raster_display_list(&tl_, rgb_, W_, H_);
-                            for (size_t k = 0, N = (size_t)W_ * H_; k < N; k++) { rgba_[k * 4] = rgba_[k * 4 + 1] = rgba_[k * 4 + 2] = 255; rgba_[k * 4 + 3] = rgb_[k * 3]; }
-                            image_cache_put_rgba(g_image_cache, key_, W_, H_, rgba_);
-                        }
-                        free(rgb_);
-                        free(rgba_);
+                        image_cache_put_dl(g_image_cache, key_, W_, H_, &tl_);
                         display_list_free(&tl_);
                     }
                     int h_ = image_cache_request(g_image_cache, key_, W_, H_);

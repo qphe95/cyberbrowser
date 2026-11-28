@@ -28,6 +28,12 @@ static const uint32_t g_vert_spv[] =
 static const uint32_t g_frag_spv[] =
 #include "gpu.frag.inc"
 ;
+static const uint32_t g_fxv_spv[] =
+#include "fx.vert.inc"
+;
+static const uint32_t g_fxf_spv[] =
+#include "fx.frag.inc"
+;
 static const uint32_t g_mask_spv[] =
 #include "mask.frag.inc"
 ;
@@ -256,6 +262,8 @@ struct GpuTexture {
     bool rgba;
     Img mips;
     uint32_t levels;                /* (mips': 0 none) */
+    bool premul;                    /* (drawn by the GPU, texture_draw: its colors premultiplied, as its mips') */
+    GpuTarget *target;              /* (texture_draw's: what it is drawn in first) */
 };
 
 /* (one level's barrier: a mip chain is made a level at a time) */
@@ -349,11 +357,13 @@ static void vk_texture_update(GpuTexture *t, uint32_t y0, uint32_t rows, const u
     submit(VK_NULL_HANDLE);
 }
 
+static void vk_target_free(GpuTarget *t);
 static void vk_texture_free(GpuTexture *t) {
     if (!t) return;
     vkDeviceWaitIdle(g_dev);
     img_free(&t->img);
     if (t->levels) img_free(&t->mips);
+    if (t->target) vk_target_free(t->target);
     free(t);
 }
 
@@ -533,8 +543,7 @@ static void vk_set_damage(const int32_t *r) {
     if (r) memcpy(g_dmg, r, sizeof(g_dmg));
 }
 static bool vk_render(GpuTarget **tp, uint32_t w, uint32_t h, const DisplayList *dl, GpuTexture *const *atlases,
-                      GpuTexture *const *images, const RasterResources *res) {
-    (void)res;
+                      GpuTexture *const *images) {
     GpuTarget *t = *tp;
     if (!t || t->img.w != w || t->img.h != h) {
         vk_target_free(t);
@@ -722,6 +731,7 @@ static bool vk_render(GpuTarget **tp, uint32_t w, uint32_t h, const DisplayList 
             tex = c->u.image.image_handle >= 0 && c->u.image.image_handle < GPU_MAX_IMAGES
                       ? images[c->u.image.image_handle] : NULL;
             o->uv[0] = c->u.image.u0; o->uv[1] = c->u.image.v0; o->uv[2] = c->u.image.u1; o->uv[3] = c->u.image.v1;
+            if (tex && tex->premul) o->info[2] = 1;   /* (its texels premultiplied: gpu.frag) */
             break;
         case DL_SHADOW:
             x1 = ceil(c->x + c->w);
@@ -1052,21 +1062,367 @@ static Chain *chain_make(HWND hwnd) {
 /* Over transparency: what blending onto it leaves is premultiplied (the
  * pipeline's alpha: one, one minus source alpha). */
 static bool vk_render_layer(GpuTarget **tp, uint32_t w, uint32_t h, const DisplayList *dl, GpuTexture *const *atlases,
-                            GpuTexture *const *images, const RasterResources *res) {
+                            GpuTexture *const *images) {
     g_clear_alpha = 0.0f;
-    bool r = vk_render(tp, w, h, dl, atlases, images, res);
+    bool r = vk_render(tp, w, h, dl, atlases, images);
     g_clear_alpha = 1.0f;
     return r;
 }
 
 static bool vk_present(HWND hwnd, uint32_t w, uint32_t h, GpuTarget *t, int32_t src_y, const GpuOverlay *ov, uint32_t nov);
 
+/* An image the GPU draws (TG_IMAGE_DL): dl over transparency into the
+ * texture's own target, then blitted into the texture (the target's B G R
+ * order to the texture's R G B) and its mipmaps, all premultiplied. */
+static bool vk_texture_draw(GpuTexture **tp, uint32_t w, uint32_t h, const DisplayList *dl, GpuTexture *const *atlases,
+                            GpuTexture *const *images) {
+    GpuTexture *t = *tp;
+    if (t && (t->img.w != w || t->img.h != h || !t->premul)) { vk_texture_free(t); t = *tp = NULL; }
+    if (!t) {
+        t = vk_texture_new(true, w, h);
+        if (!t) return false;
+        t->premul = true;
+        *tp = t;
+    }
+    if (!vk_render_layer(&t->target, w, h, dl, atlases, images)) return false;
+    Img *src = &t->target->img;
+    if (!begin()) return false;
+    barrier(g_cb, src->img, &src->layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    VkImageBlit b;
+    memset(&b, 0, sizeof(b));
+    b.srcSubresource.aspectMask = b.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    b.srcSubresource.layerCount = b.dstSubresource.layerCount = 1;
+    b.srcOffsets[1].x = b.dstOffsets[1].x = (int32_t)w;
+    b.srcOffsets[1].y = b.dstOffsets[1].y = (int32_t)h;
+    b.srcOffsets[1].z = b.dstOffsets[1].z = 1;
+    barrier(g_cb, t->img.img, &t->img.layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    vkCmdBlitImage(g_cb, src->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t->img.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, VK_FILTER_NEAREST);
+    barrier(g_cb, t->img.img, &t->img.layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    if (t->levels) {
+        /* (level 0 as the image, each after halved from the one before) */
+        barrier(g_cb, t->mips.img, &t->mips.layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        vkCmdBlitImage(g_cb, src->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t->mips.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, VK_FILTER_NEAREST);
+        int32_t mw = (int32_t)w, mh = (int32_t)h;
+        for (uint32_t l = 1; l < t->levels; l++) {
+            level_barrier(t->mips.img, l - 1, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            VkImageBlit m;
+            memset(&m, 0, sizeof(m));
+            m.srcSubresource.aspectMask = m.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            m.srcSubresource.mipLevel = l - 1;
+            m.dstSubresource.mipLevel = l;
+            m.srcSubresource.layerCount = m.dstSubresource.layerCount = 1;
+            m.srcOffsets[1].x = mw; m.srcOffsets[1].y = mh; m.srcOffsets[1].z = 1;
+            mw = mw > 1 ? mw / 2 : 1;
+            mh = mh > 1 ? mh / 2 : 1;
+            m.dstOffsets[1].x = mw; m.dstOffsets[1].y = mh; m.dstOffsets[1].z = 1;
+            vkCmdBlitImage(g_cb, t->mips.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t->mips.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                           1, &m, VK_FILTER_LINEAR);
+        }
+        level_barrier(t->mips.img, 0, t->levels - 1, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        level_barrier(t->mips.img, t->levels - 1, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        t->mips.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    }
+    return submit(VK_NULL_HANDLE);
+}
+
+/* ---- filters (TG_IMAGE_FX) ----------------------------------------------------------------- */
+
+static VkShaderModule shader(const uint32_t *code, size_t bytes);
+static VkPipeline pipeline_in(VkPipelineLayout layout, VkShaderModule vs, VkShaderModule fs, bool blend, VkRenderPass rp);
+#define FX_FMT VK_FORMAT_R16G16B16A16_SFLOAT
+static VkRenderPass g_rp_fx;
+static VkPipelineLayout g_fx_layout;
+static VkPipeline g_fx_pipe;
+static VkDescriptorPool g_fx_dpool;
+static Buf g_fx_ops, g_fx_tab;
+typedef struct FxImg { Img img; VkFramebuffer fb; } FxImg;
+static FxImg g_fx_img[TG_FX_MAX_OPS + 3];   /* (each op's result, a two-pass op's middle, the image's) */
+typedef struct FxPush { int32_t op, pass, k1, k2, s1, s2, a1, a2; } FxPush;
+
+static bool fx_setup(void) {
+    VkAttachmentDescription a;
+    memset(&a, 0, sizeof(a));
+    a.format = FX_FMT;
+    a.samples = VK_SAMPLE_COUNT_1_BIT;
+    a.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    a.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    a.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    a.initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    a.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    VkAttachmentReference ref = { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+    VkSubpassDescription sp;
+    memset(&sp, 0, sizeof(sp));
+    sp.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    sp.colorAttachmentCount = 1;
+    sp.pColorAttachments = &ref;
+    VkRenderPassCreateInfo ci = { VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO };
+    ci.attachmentCount = 1;
+    ci.pAttachments = &a;
+    ci.subpassCount = 1;
+    ci.pSubpasses = &sp;
+    if (!ok(vkCreateRenderPass(g_dev, &ci, NULL, &g_rp_fx), "vkCreateRenderPass (fx)")) return false;
+    VkDescriptorSetLayout sets[2] = { g_l0, g_l2 };
+    VkPushConstantRange pr = { VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(FxPush) };
+    VkPipelineLayoutCreateInfo li = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+    li.setLayoutCount = 2;
+    li.pSetLayouts = sets;
+    li.pushConstantRangeCount = 1;
+    li.pPushConstantRanges = &pr;
+    if (!ok(vkCreatePipelineLayout(g_dev, &li, NULL, &g_fx_layout), "vkCreatePipelineLayout (fx)")) return false;
+    VkShaderModule vs = shader(g_fxv_spv, sizeof(g_fxv_spv)), fs = shader(g_fxf_spv, sizeof(g_fxf_spv));
+    if (!vs || !fs) return false;
+    g_fx_pipe = pipeline_in(g_fx_layout, vs, fs, false, g_rp_fx);
+    VkDescriptorPoolSize sizes[2] = { { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8 },
+                                      { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 * (2 * TG_FX_MAX_OPS + 4) } };
+    VkDescriptorPoolCreateInfo dp = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+    dp.maxSets = 2 * TG_FX_MAX_OPS + 8;
+    dp.poolSizeCount = 2;
+    dp.pPoolSizes = sizes;
+    return g_fx_pipe && ok(vkCreateDescriptorPool(g_dev, &dp, NULL, &g_fx_dpool), "descriptor pool (fx)");
+}
+
+/* (image k of the pool, w x h: made again if its size differs) */
+static FxImg *fx_img(int k, uint32_t w, uint32_t h) {
+    FxImg *f = &g_fx_img[k];
+    if (f->img.img && f->img.w == w && f->img.h == h) return f;
+    if (f->img.img) {
+        vkDeviceWaitIdle(g_dev);
+        if (f->fb) vkDestroyFramebuffer(g_dev, f->fb, NULL);
+        img_free(&f->img);
+        memset(f, 0, sizeof(*f));
+    }
+    if (!img_new(&f->img, FX_FMT, w, h, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT))
+        return NULL;
+    VkFramebufferCreateInfo fi = { VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO };
+    fi.renderPass = g_rp_fx;
+    fi.attachmentCount = 1;
+    fi.pAttachments = &f->img.view;
+    fi.width = w;
+    fi.height = h;
+    fi.layers = 1;
+    if (!ok(vkCreateFramebuffer(g_dev, &fi, NULL, &f->fb), "vkCreateFramebuffer (fx)")) { img_free(&f->img); memset(f, 0, sizeof(*f)); return NULL; }
+    return f;
+}
+
+/* (an op's numbers in range: finite, bounded; its table part what it reads;
+ * one that can't be run is transparent) */
+static void fx_sanitize(TgFxOp *o, uint32_t ntab) {
+    for (int i = 0; i < 4; i++) if (!isfinite(o->sub[i])) o->sub[i] = 0.0f;
+    for (int i = 0; i < TG_FX_PARAMS; i++) {
+        float v = o->p[i];
+        o->p[i] = !isfinite(v) ? 0.0f : v > 1e7f ? 1e7f : v < -1e7f ? -1e7f : v;
+    }
+    (void)ntab;
+    bool none = false;
+    switch (o->op) {
+    case TG_FX_BLUR:
+        for (int i = 0; i < 2; i++) o->p[i] = o->p[i] < 0.0f ? 0.0f : o->p[i] > 1000.0f ? 1000.0f : o->p[i];
+        break;
+    case TG_FX_MORPH:
+        for (int i = 0; i < 2; i++) o->p[i] = o->p[i] < 0.0f ? 0.0f : o->p[i] > 512.0f ? 512.0f : floorf(o->p[i]);
+        break;
+    case TG_FX_TRANSFER:
+        none = o->tab_n < 4096;
+        break;
+    case TG_FX_CONVOLVE: {
+        float ow = o->p[0], oh = o->p[1];
+        none = ow < 1.0f || oh < 1.0f || ow > 64.0f || oh > 64.0f || ow * oh > (float)o->tab_n || o->p[4] == 0.0f ||
+               o->p[10] <= o->p[8] || o->p[11] <= o->p[9];
+        break;
+    }
+    case TG_FX_TURBULENCE:
+        none = o->tab_n < 514 + 4 * 514 * 2;
+        o->p[2] = o->p[2] < 0.0f ? 0.0f : o->p[2] > 24.0f ? 24.0f : o->p[2];
+        break;
+    case TG_FX_DISPLACE:
+        for (int i = 2; i < 4; i++) o->p[i] = o->p[i] < 0.0f ? 0.0f : o->p[i] > 3.0f ? 3.0f : floorf(o->p[i]);
+        break;
+    case TG_FX_IMAGE:
+        none = o->in1 < TG_FX_IN_IMAGE;
+        break;
+    default:
+        break;
+    }
+    if (none) {
+        o->op = TG_FX_FLOOD;
+        o->p[0] = o->p[1] = o->p[2] = o->p[3] = 0.0f;
+    }
+}
+
+static bool vk_texture_fx(GpuTexture **tp, uint32_t w, uint32_t h, const TgFxOp *ops_in, uint32_t nops, const float *tab, uint32_t ntab,
+                          GpuTexture *source, GpuTexture *const *images) {
+    if (!source || nops == 0 || nops > TG_FX_MAX_OPS) return false;
+    /* (the ops, then one more: the last result in sRGB, the image's space) */
+    static TgFxOp ops[TG_FX_MAX_OPS + 1];
+    memcpy(ops, ops_in, nops * sizeof(TgFxOp));
+    for (uint32_t k = 0; k < nops; k++) fx_sanitize(&ops[k], ntab);
+    TgFxOp *last = &ops[nops];
+    memset(last, 0, sizeof(*last));
+    last->op = TG_FX_COPY;
+    last->in1 = TG_FX_IN_RESULT + nops - 1;
+    last->in2 = TG_FX_IN_NONE;
+    last->sub[2] = (float)w;
+    last->sub[3] = (float)h;
+    uint32_t n = nops + 1;
+    VkDeviceSize ob = (VkDeviceSize)n * sizeof(TgFxOp), tb = (VkDeviceSize)(ntab ? ntab : 1) * sizeof(float);
+    if (!buf_need(&g_fx_ops, ob, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) || !buf_need(&g_fx_tab, tb, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT))
+        return false;
+    memcpy(g_fx_ops.map, ops, (size_t)ob);
+    if (ntab) memcpy(g_fx_tab.map, tab, (size_t)ntab * sizeof(float));
+    else memset(g_fx_tab.map, 0, sizeof(float));
+    /* (each op's result's space) */
+    static uint8_t space[TG_FX_MAX_OPS + 1];
+    for (uint32_t k = 0; k < n; k++) space[k] = ops[k].lin ? 1 : 0;
+    GpuTexture *t = *tp;
+    if (t && (t->img.w != w || t->img.h != h || !t->premul)) { vk_texture_free(t); t = *tp = NULL; }
+    if (!t) {
+        t = vk_texture_new(true, w, h);
+        if (!t) return false;
+        t->premul = true;
+        *tp = t;
+    }
+    for (uint32_t k = 0; k < n; k++) if (!fx_img((int)k, w, h)) return false;
+    FxImg *mid = fx_img(TG_FX_MAX_OPS + 1, w, h);
+    if (!mid) return false;
+    vkResetDescriptorPool(g_dev, g_fx_dpool, 0);
+    VkDescriptorSetAllocateInfo ai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+    ai.descriptorPool = g_fx_dpool;
+    ai.descriptorSetCount = 1;
+    ai.pSetLayouts = &g_l0;
+    VkDescriptorSet s0;
+    if (vkAllocateDescriptorSets(g_dev, &ai, &s0) != VK_SUCCESS) return false;
+    {
+        VkDescriptorBufferInfo bi[2] = { { g_fx_ops.buf, 0, ob }, { g_fx_tab.buf, 0, tb } };
+        VkWriteDescriptorSet wr = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+        wr.dstSet = s0;
+        wr.descriptorCount = 2;
+        wr.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        wr.pBufferInfo = bi;
+        vkUpdateDescriptorSets(g_dev, 1, &wr, 0, NULL);
+    }
+    if (!begin()) return false;
+    /* (what is sampled, readable) */
+    barrier(g_cb, source->img.img, &source->img.layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    VkViewport vp = { 0, 0, (float)w, (float)h, 0, 1 };
+    VkRect2D sc = { { 0, 0 }, { w, h } };
+    for (uint32_t k = 0; k < n; k++) {
+        TgFxOp *o = &ops[k];
+        bool two = o->op == TG_FX_BLUR || o->op == TG_FX_MORPH;
+        for (int pass = 0; pass < (two ? 2 : 1); pass++) {
+            FxImg *out = two && pass == 0 ? mid : &g_fx_img[k];
+            FxPush pu;
+            memset(&pu, 0, sizeof(pu));
+            pu.op = (int32_t)k;
+            pu.pass = pass;
+            VkImageView v[2] = { g_dummy_view, g_dummy_view };
+            uint32_t ins[2] = { o->in1, o->in2 };
+            int32_t *kinds[2] = { &pu.k1, &pu.k2 }, *spaces[2] = { &pu.s1, &pu.s2 }, *alphas[2] = { &pu.a1, &pu.a2 };
+            for (int q = 0; q < 2; q++) {
+                uint32_t in = ins[q];
+                if (two && pass == 1) {
+                    if (q == 0) { v[0] = mid->img.view; *kinds[0] = 0; *spaces[0] = space[k]; }
+                    else *kinds[1] = 3;
+                    continue;
+                }
+                if (in == TG_FX_IN_SOURCE || in == TG_FX_IN_SOURCE_ALPHA) {
+                    v[q] = source->img.view;
+                    *kinds[q] = source->premul ? 1 : 2;
+                    *alphas[q] = in == TG_FX_IN_SOURCE_ALPHA;
+                } else if (in >= TG_FX_IN_IMAGE) {
+                    GpuTexture *im = in - TG_FX_IN_IMAGE < GPU_MAX_IMAGES ? images[in - TG_FX_IN_IMAGE] : NULL;
+                    if (!im || !im->rgba) { *kinds[q] = 3; continue; }
+                    barrier(g_cb, im->img.img, &im->img.layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                    v[q] = im->img.view;
+                    *kinds[q] = im->premul ? 1 : 2;
+                } else if (in >= TG_FX_IN_RESULT && in - TG_FX_IN_RESULT < k) {
+                    v[q] = g_fx_img[in - TG_FX_IN_RESULT].img.view;
+                    *kinds[q] = 0;
+                    *spaces[q] = space[in - TG_FX_IN_RESULT];
+                } else {
+                    *kinds[q] = 3;
+                }
+            }
+            /* (an op that keeps its input's space: copy, offset, tile take it) */
+            if ((o->op == TG_FX_COPY || o->op == TG_FX_OFFSET || o->op == TG_FX_TILE) && k < nops && pu.k1 != 3) {
+                space[k] = pu.k1 == 0 ? (uint8_t)pu.s1 : 0;
+                pu.s1 = pu.k1 == 0 ? pu.s1 : 0;
+                o->lin = space[k];
+                ((TgFxOp *)g_fx_ops.map)[k].lin = o->lin;
+            }
+            ai.pSetLayouts = &g_l2;
+            VkDescriptorSet s1;
+            if (vkAllocateDescriptorSets(g_dev, &ai, &s1) != VK_SUCCESS) return false;
+            VkDescriptorImageInfo ii[2] = { { g_sampler, v[0], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+                                            { g_sampler, v[1], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } };
+            VkWriteDescriptorSet wr = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+            wr.dstSet = s1;
+            wr.descriptorCount = 2;
+            wr.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            wr.pImageInfo = ii;
+            vkUpdateDescriptorSets(g_dev, 1, &wr, 0, NULL);
+            barrier(g_cb, out->img.img, &out->img.layout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+            VkRenderPassBeginInfo rb = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
+            rb.renderPass = g_rp_fx;
+            rb.framebuffer = out->fb;
+            rb.renderArea.extent.width = w;
+            rb.renderArea.extent.height = h;
+            vkCmdBeginRenderPass(g_cb, &rb, VK_SUBPASS_CONTENTS_INLINE);
+            vkCmdBindPipeline(g_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_fx_pipe);
+            VkDescriptorSet sets[2] = { s0, s1 };
+            vkCmdBindDescriptorSets(g_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_fx_layout, 0, 2, sets, 0, NULL);
+            vkCmdPushConstants(g_cb, g_fx_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pu), &pu);
+            vkCmdSetViewport(g_cb, 0, 1, &vp);
+            vkCmdSetScissor(g_cb, 0, 1, &sc);
+            vkCmdDraw(g_cb, 3, 1, 0, 0);
+            vkCmdEndRenderPass(g_cb);
+            barrier(g_cb, out->img.img, &out->img.layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        }
+    }
+    /* (the last, in sRGB, into the image's texture and its mipmaps) */
+    Img *src = &g_fx_img[n - 1].img;
+    barrier(g_cb, src->img, &src->layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    VkImageBlit b;
+    memset(&b, 0, sizeof(b));
+    b.srcSubresource.aspectMask = b.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    b.srcSubresource.layerCount = b.dstSubresource.layerCount = 1;
+    b.srcOffsets[1].x = b.dstOffsets[1].x = (int32_t)w;
+    b.srcOffsets[1].y = b.dstOffsets[1].y = (int32_t)h;
+    b.srcOffsets[1].z = b.dstOffsets[1].z = 1;
+    barrier(g_cb, t->img.img, &t->img.layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    vkCmdBlitImage(g_cb, src->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t->img.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, VK_FILTER_NEAREST);
+    barrier(g_cb, t->img.img, &t->img.layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    if (t->levels) {
+        barrier(g_cb, t->mips.img, &t->mips.layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        vkCmdBlitImage(g_cb, src->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t->mips.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, VK_FILTER_NEAREST);
+        int32_t mw = (int32_t)w, mh = (int32_t)h;
+        for (uint32_t l = 1; l < t->levels; l++) {
+            level_barrier(t->mips.img, l - 1, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            VkImageBlit m;
+            memset(&m, 0, sizeof(m));
+            m.srcSubresource.aspectMask = m.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            m.srcSubresource.mipLevel = l - 1;
+            m.dstSubresource.mipLevel = l;
+            m.srcSubresource.layerCount = m.dstSubresource.layerCount = 1;
+            m.srcOffsets[1].x = mw; m.srcOffsets[1].y = mh; m.srcOffsets[1].z = 1;
+            mw = mw > 1 ? mw / 2 : 1;
+            mh = mh > 1 ? mh / 2 : 1;
+            m.dstOffsets[1].x = mw; m.dstOffsets[1].y = mh; m.dstOffsets[1].z = 1;
+            vkCmdBlitImage(g_cb, t->mips.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t->mips.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &m, VK_FILTER_LINEAR);
+        }
+        level_barrier(t->mips.img, 0, t->levels - 1, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        level_barrier(t->mips.img, t->levels - 1, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        t->mips.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    }
+    barrier(g_cb, src->img, &src->layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    return submit(VK_NULL_HANDLE);
+}
+
 #define VK_OVERLAYS_MAX 8
-/* Rows [src_y, src_y + h) of t with the overlays on them, into a
- * window-sized target of their own (drawn as images, each under its affine
- * and at its opacity: the shader's compositing flags), presented. */
-static bool vk_present_over(HWND hwnd, uint32_t w, uint32_t h, GpuTarget *t, int32_t src_y, const GpuOverlay *ov, uint32_t nov) {
-    static GpuTarget *comp;
+/* Rows [src_y, src_y + h) of t with the overlays on them, into *out (drawn
+ * as images, each under its affine and at its opacity: the shader's
+ * compositing flags); w 0: t's width. */
+static bool vk_composite(GpuTarget **out, uint32_t w, uint32_t h, GpuTarget *t, int32_t src_y, const GpuOverlay *ov, uint32_t nov) {
     if (nov > VK_OVERLAYS_MAX) nov = VK_OVERLAYS_MAX;
     if (!begin()) return false;
     barrier(g_cb, t->img.img, &t->img.layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -1123,7 +1479,13 @@ static bool vk_present_over(HWND hwnd, uint32_t w, uint32_t h, GpuTarget *t, int
     dl.count = dl.capacity = n;
     uint32_t cw = w ? w : t->img.w, ch = h ? h : t->img.h;
     if (cw > t->img.w) cw = t->img.w;
-    if (!vk_render(&comp, cw, ch, &dl, imgs, imgs, NULL)) return false;
+    return vk_render(out, cw, ch, &dl, imgs, imgs);
+}
+
+/* (the same into a window-sized target of their own, presented) */
+static bool vk_present_over(HWND hwnd, uint32_t w, uint32_t h, GpuTarget *t, int32_t src_y, const GpuOverlay *ov, uint32_t nov) {
+    static GpuTarget *comp;
+    if (!vk_composite(&comp, w, h, t, src_y, ov, nov)) return false;
     return vk_present(hwnd, w, h, comp, 0, NULL, 0);
 }
 
@@ -1259,7 +1621,11 @@ static VkRenderPass render_pass(bool clear) {
     return rp;
 }
 
+static VkPipeline pipeline_in(VkPipelineLayout layout, VkShaderModule vs, VkShaderModule fs, bool blend, VkRenderPass rp);
 static VkPipeline pipeline(VkPipelineLayout layout, VkShaderModule vs, VkShaderModule fs, bool blend) {
+    return pipeline_in(layout, vs, fs, blend, g_rp_load);
+}
+static VkPipeline pipeline_in(VkPipelineLayout layout, VkShaderModule vs, VkShaderModule fs, bool blend, VkRenderPass rp) {
     VkPipelineShaderStageCreateInfo st[2];
     memset(st, 0, sizeof(st));
     st[0].sType = st[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -1310,7 +1676,7 @@ static VkPipeline pipeline(VkPipelineLayout layout, VkShaderModule vs, VkShaderM
     ci.pColorBlendState = &cb;
     ci.pDynamicState = &ds;
     ci.layout = layout;
-    ci.renderPass = g_rp_load;
+    ci.renderPass = rp;
     VkPipeline p = VK_NULL_HANDLE;
     ok(vkCreateGraphicsPipelines(g_dev, VK_NULL_HANDLE, 1, &ci, NULL, &p), "vkCreateGraphicsPipelines");
     return p;
@@ -1486,6 +1852,7 @@ static bool pipelines(void) {
     dp.pPoolSizes = sizes;
     if (!g_draw_pipe || !g_mask_pipe || !ok(vkCreateDescriptorPool(g_dev, &dp, NULL, &g_dpool), "descriptor pool"))
         return false;
+    if (!fx_setup()) return false;
     /* The stand-in texture for records that sample none. */
     Img dummy;
     if (!img_new(&dummy, VK_FORMAT_R8G8B8A8_UNORM, 1, 1, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT) ||
@@ -1503,7 +1870,7 @@ static bool pipelines(void) {
 }
 
 static const GpuBackend g_vk = {
-    "Vulkan", vk_texture_new, vk_texture_update, vk_texture_free, vk_render, vk_render_layer, vk_target_free, vk_present, vk_readback,
+    "Vulkan", vk_texture_new, vk_texture_update, vk_texture_free, vk_texture_draw, vk_texture_fx, vk_render, vk_render_layer, vk_target_free, vk_present, vk_composite, vk_readback,
     vk_window_gone, vk_set_damage, vk_wait_presented,
 };
 

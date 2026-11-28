@@ -98,6 +98,20 @@ void image_cache_stats(ImageCache *cache, ImageCacheStats *out);
 /* Insert or replace pixels the caller decoded itself (video frames) under
  * `key`; returns its handle, or -1. */
 int image_cache_put_rgba(ImageCache *cache, const char *key, int w, int h, const uint8_t *rgba);
+
+/* An image the GPU draws: key's entry (new or replaced, as put_rgba) is
+ * display list dl (copied) drawn over transparency at w x h, its top left
+ * at 0, 0; it has no pixels here (image_cache_get: false), the GPU process
+ * draws it (TG_IMAGE_DL).  Its handle, or -1. */
+struct DisplayList;
+int image_cache_put_dl(ImageCache *cache, const char *key, int w, int h, const struct DisplayList *dl);
+/* handle's display list and size, if it is one the GPU draws. */
+bool image_cache_get_dl(ImageCache *cache, int handle, int *w, int *h, const struct DisplayList **dl);
+/* Insert or replace an image the GPU process makes through a filter
+ * (TG_IMAGE_FX): fx is a TgFx and its ops and table, copied. */
+int image_cache_put_fx(ImageCache *cache, const char *key, int w, int h, const void *fx, size_t len);
+/* handle's filter and size, if it is one the GPU makes so. */
+bool image_cache_get_fx(ImageCache *cache, int handle, int *w, int *h, const uint8_t **fx, size_t *len);
 /* (a blob: URL's bytes, copied, for images fetched from it) */
 void image_cache_blob_register(const char *url, const uint8_t *bytes, size_t n);
 

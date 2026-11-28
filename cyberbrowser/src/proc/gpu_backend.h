@@ -1,16 +1,16 @@
 #ifndef GPU_BACKEND_H
 #define GPU_BACKEND_H
 
-/* The GPU process's rasterizers (SANDBOX_DESIGN.md section 5.3): Vulkan
- * (gpu_vk.c), or the CPU rasterizer when there is no usable GPU
- * (gpu_main.c).  Both draw a tab's decoded display list into that tab's own
- * target, and only compositing puts a target in a window. */
+/* The GPU process's rasterizer (SANDBOX_DESIGN.md section 5.3): Vulkan
+ * (gpu_vk.c); there is no other (a machine without a usable Vulkan device
+ * draws nothing).  It draws a tab's decoded display list into that tab's
+ * own target, and only compositing puts a target in a window. */
 
 #include <stdbool.h>
 #include <stdint.h>
 #include <windows.h>
 #include "display_list.h"
-#include "raster_cpu.h"
+#include "proto.h"
 
 typedef struct GpuTarget GpuTarget;         /* a tab's rendered content */
 typedef struct GpuTexture GpuTexture;       /* an atlas (8-bit) or an image (RGBA) */
@@ -27,25 +27,38 @@ typedef struct GpuOverlay {
 
 typedef struct GpuBackend {
     const char *name;
-    /* Textures for a tab's resources; NULL if the backend draws from the
-     * CPU copies (RasterResources) instead. */
+    /* Textures for a tab's resources. */
     GpuTexture *(*texture_new)(bool rgba, uint32_t w, uint32_t h);
     void (*texture_update)(GpuTexture *t, uint32_t y0, uint32_t rows, const uint8_t *pixels);
     void (*texture_free)(GpuTexture *t);
+    /* Draw dl into *t (made or resized to w x h, an image's texture), over
+     * transparency: an image the GPU draws (TG_IMAGE_DL), sampled as any
+     * other image, its colors premultiplied. */
+    bool (*texture_draw)(GpuTexture **t, uint32_t w, uint32_t h, const DisplayList *dl,
+                         GpuTexture *const *atlases, GpuTexture *const *images);
+    /* Make *t (w x h, an image's texture) from source and images[] through
+     * a filter's ops (TG_IMAGE_FX: checked by gpu_fx_parse; its numbers the
+     * backend keeps in range), tab its table. */
+    bool (*texture_fx)(GpuTexture **t, uint32_t w, uint32_t h, const TgFxOp *ops, uint32_t nops, const float *tab, uint32_t ntab,
+                       GpuTexture *source, GpuTexture *const *images);
     /* Draw dl into *target (made or resized to w x h): textures[] by font
-     * slot and images[] by image id, res for what has no texture. */
+     * slot and images[] by image id. */
     bool (*render)(GpuTarget **target, uint32_t w, uint32_t h, const DisplayList *dl,
-                   GpuTexture *const *atlases, GpuTexture *const *images, const RasterResources *res);
+                   GpuTexture *const *atlases, GpuTexture *const *images);
     /* The same over transparency (a tab's layer of what stays put): its
      * pixels' colors premultiplied by their alpha. */
     bool (*render_layer)(GpuTarget **target, uint32_t w, uint32_t h, const DisplayList *dl,
-                         GpuTexture *const *atlases, GpuTexture *const *images, const RasterResources *res);
+                         GpuTexture *const *atlases, GpuTexture *const *images);
     void (*target_free)(GpuTarget *t);
     /* Show target rows [src_y, src_y + h) in window hwnd (its client area:
      * w x h), white where the target has none; and over them, in order,
      * overlays ov[0 .. nov) (a tab's animations the compositor runs, what
      * stays put while the content scrolls). */
     bool (*present)(HWND hwnd, uint32_t w, uint32_t h, GpuTarget *t, int32_t src_y, const GpuOverlay *ov, uint32_t nov);
+    /* What present shows, into *out (made or resized to w x h) instead of a
+     * window: rows [src_y, src_y + h) of t, white where it has none, the
+     * overlays over them (a screenshot's, read back). */
+    bool (*composite)(GpuTarget **out, uint32_t w, uint32_t h, GpuTarget *t, int32_t src_y, const GpuOverlay *ov, uint32_t nov);
     /* The target's pixels, BGRX top-down, into out (cap bytes; false if its
      * w * h * 4 don't fit); alpha: BGRA, as a layer has them. */
     bool (*readback)(GpuTarget *t, uint8_t *out, size_t cap, uint32_t *w, uint32_t *h, bool alpha);

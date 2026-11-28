@@ -377,19 +377,31 @@ static bool connect_ui_gpu(void) {
     return ok;
 }
 
-/* A GPU process again (CA_RESTART_GPU).  After three starts within a
- * minute the next uses the CPU rasterizer: a driver that keeps crashing it
- * shouldn't take the pages with it. */
+/* A GPU process again (CA_RESTART_GPU).  Not after one that found no
+ * usable Vulkan device, nor after three starts within a minute (a driver
+ * that keeps crashing it): pages are drawn only on the GPU, so the user is
+ * told once and nothing more is started. */
 static void restart_gpu(void) {
+    /* (it ends with 3 when there is no usable Vulkan device: starting it
+     * again would only end the same way) */
+    DWORD code = 0;
+    if (g_gpu.proc && !GetExitCodeProcess(g_gpu.proc, &code)) code = 0;
     if (g_gpu.proc) CloseHandle(g_gpu.proc);
     chan_close(&g_gpu.ctl);
     memset(&g_gpu, 0, sizeof(g_gpu));
     DWORD now = GetTickCount();
-    static bool on_cpu;
-    if (!on_cpu && g_gpu_starts[0] && now - g_gpu_starts[0] < 60000) {
-        on_cpu = true;
-        fprintf(stderr, "cb_coord: the GPU process keeps ending: drawing on the CPU from now on\n");
-        SetEnvironmentVariableW(L"CYBER_GPU", L"cpu");
+    static bool given_up;
+    if (given_up) return;
+    bool storm = g_gpu_starts[0] && now - g_gpu_starts[0] < 60000;
+    if (code == 3 || storm) {
+        /* (pages are drawn only with the GPU: no other way to show them) */
+        given_up = true;
+        fprintf(stderr, "cb_coord: %s: nothing can be drawn\n",
+                code == 3 ? "no usable Vulkan device" : "the GPU process keeps ending");
+        MessageBoxW(NULL, code == 3 ? L"Cyberbrowser needs a GPU with Vulkan to draw pages, and none could be used."
+                                    : L"The GPU process keeps crashing, so pages can't be drawn. Try updating the graphics driver.",
+                    L"Cyberbrowser", MB_OK | MB_ICONERROR);
+        return;
     }
     memmove(g_gpu_starts, g_gpu_starts + 1, sizeof(g_gpu_starts) - sizeof(DWORD));
     g_gpu_starts[2] = now;

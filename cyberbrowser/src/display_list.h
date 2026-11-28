@@ -109,7 +109,7 @@ typedef struct {
     unsigned char comp;
 } DisplayListCmd;
 
-typedef struct {
+typedef struct DisplayList {
     DisplayListCmd *cmds;
     int count;
     int capacity;

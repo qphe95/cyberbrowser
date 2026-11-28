@@ -16,10 +16,11 @@ const int RECT = 0, BORDER = 1, GLYPH = 2, IMAGE = 3, SHADOW = 6;
 
 // The image's texel at t (in texels; clamped to its part lim and the
 // texture), premultiplied.
+bool g_pm = false;   // (the image's texels premultiplied already: one the GPU drew, info.z 1)
 vec4 image_texel(ivec2 t, vec4 lim, ivec2 ts) {
     ivec2 lo = max(ivec2(floor(lim.xy)), ivec2(0)), hi = min(ivec2(ceil(lim.zw)) - 1, ts - 1);
     vec4 c = texelFetch(tex, clamp(t, lo, max(lo, hi)), 0);
-    return vec4(c.rgb * c.a, c.a);
+    return g_pm ? c : vec4(c.rgb * c.a, c.a);
 }
 
 // Bilinear at point t (texels), premultiplied.
@@ -101,6 +102,7 @@ void main() {
         if (c <= 0.0) discard;
         a *= c;
     } else if (type == IMAGE) {
+        g_pm = it.info.z == 1;
         ivec2 ts = textureSize(tex, 0);
         // (at the pixel's center, in the image's part uv names)
         int dx0 = int(floor(it.rect.x)), dy0 = int(floor(it.rect.y));
@@ -119,6 +121,7 @@ void main() {
             int sy = clamp(int(floor(v * float(ts.y))), 0, ts.y - 1);
             int sx = clamp(int(floor(u * float(ts.x))), 0, ts.x - 1);
             s = texelFetch(tex, ivec2(sx, sy), 0);
+            if (g_pm) s = s.a > 0.0 ? vec4(s.rgb / s.a, s.a) : vec4(0.0);
         } else if ((kx > 2.0 + 1e-3 || ky > 2.0 + 1e-3) && it.uv.x <= 0.0 && it.uv.y <= 0.0 && it.uv.z >= 1.0 && it.uv.w >= 1.0) {
             // (shrunk past half: its mipmaps at the level for the texels a pixel covers, trilinear;
             // less, or a part of it (a sprite, a border-image slice: mipmaps would take in what is

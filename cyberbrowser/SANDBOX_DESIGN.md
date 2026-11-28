@@ -482,8 +482,9 @@ scrolls smoothly even while its JS is busy.
 
 ### 5.5 When there is no GPU, or the GPU process crashes
 
-The CPU rasterizer stays. Without a usable GPU, the GPU process rasterizes display lists on the
-CPU with the same decoder, so the security story doesn't change. If the GPU process crashes,
+Pages are drawn only on the GPU (the CPU rasterizer was removed, 2026-11-27). Without a usable
+Vulkan device the GPU process ends with code 3, and the coordinator tells the user once and
+starts no other; so it does after three starts within a minute. If the GPU process crashes,
 the coordinator starts a new one, grants the `draw` channels again, and every client sends a
 full display list and its resources again; tabs keep running.
 
@@ -510,12 +511,10 @@ size:
   compositor scrolling (section 5.4.1).
 - **The decoder** (`src/proc/gpu_decode.c`) is proved (P1, P5, P7; section 8.6). The
   rasterizers draw only what it passes.
-- **Two rasterizers.** The Vulkan one is `src/proc/gpu_vk.c`, with shaders in
-  `src/proc/shaders`, compiled by `glslc` at build time and embedded; it loads
-  `vulkan-1.dll` at run time. It computes the same coverage as the CPU rasterizer
-  (`raster_cpu.c`), so the two agree to within rounding (section 11.1, M5). Without
-  Vulkan, or with `CYBER_GPU=cpu`, the GPU process draws with `raster_cpu.c` and presents
-  with GDI.
+- **One rasterizer.** `src/proc/gpu_vk.c`, with shaders in `src/proc/shaders`, compiled by
+  `glslc` at build time and embedded; it loads `vulkan-1.dll` at run time. (Until 2026-11-27 a
+  CPU rasterizer, `raster_cpu.c`, drew without Vulkan or with `CYBER_GPU=cpu`; it is gone, and
+  a screenshot is composited on the GPU and read back.)
 - **A crash or exit of the GPU process** is an event for the coordinator's core
   (`CE_GPU_EXITED`). Its actions restart the GPU process and grant every live tab a new
   draw channel, badged with its label (`CA_REGRANT_GPU`, proved as part of P3). The new

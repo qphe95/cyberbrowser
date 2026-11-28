@@ -83,6 +83,47 @@ bool gpu_atlas_parse(const uint8_t *m, uint32_t len, TgAtlas *a);
  */
 bool gpu_image_parse(const uint8_t *m, uint32_t len, TgImage *t);
 
+/* TG_IMAGE_DL's header into *t (the list after it is gpu_decode's to
+ * check); false unless the message is of the grammar: a drawn image is a
+ * render target's size at most. */
+/*@ requires \valid_read(m + (0 .. len - 1)) && \valid(t) && \separated(t, m + (0 .. len - 1));
+    assigns *t;
+    ensures \result <==> len >= TG_IMAGE_BYTES + WIRE_FRAME_BYTES && g32(m) < GPU_MAX_IMAGES &&
+        1 <= g32(m + 4) <= GPU_MAX_W && 1 <= g32(m + 8) <= GPU_MAX_H;
+    ensures \result ==> t->id == g32(m) && t->width == g32(m + 4) && t->height == g32(m + 8) &&
+        t->id < GPU_MAX_IMAGES && 1 <= t->width <= GPU_MAX_W && 1 <= t->height <= GPU_MAX_H;
+ */
+bool gpu_image_dl_parse(const uint8_t *m, uint32_t len, TgImage *t);
+
+#define TG_FX_BYTES 16u
+#define TG_FX_OP_BYTES 256u
+
+/*@ predicate fx_in_ok{L}(integer v, integer k, GpuClientRes *ns, integer id) =
+        v < 3 || (16 <= v < 16 + k) ||
+        (v >= 0x80000000 && v - 0x80000000 < GPU_MAX_IMAGES && ns->image[v - 0x80000000] != 0 && v - 0x80000000 != id);
+
+    predicate fx_op_ok{L}(uint8_t *o, integer k, GpuClientRes *ns, integer id, integer ntab) =
+        g32(o) < TG_FX_NOPS && fx_in_ok(g32(o + 4), k, ns, id) && fx_in_ok(g32(o + 8), k, ns, id) &&
+        g32(o + 16) <= ntab && g32(o + 20) <= ntab - g32(o + 16);
+ */
+
+/* TG_IMAGE_FX's headers into *t and *fx; false unless the message is of the
+ * grammar: a made image is a render target's size at most; its source an
+ * image the tab has, not the one made; every op of a kind there is, its
+ * inputs the source, transparency, earlier ops' results or the tab's other
+ * images, its part of the table inside it. */
+/*@ requires \valid_read(m + (0 .. len - 1)) && \valid_read(ns) && \valid(t) && \valid(fx);
+    requires \separated(t, fx, m + (0 .. len - 1), ns);
+    assigns *t, *fx;
+    ensures \result ==> t->id < GPU_MAX_IMAGES && 1 <= t->width <= GPU_MAX_W && 1 <= t->height <= GPU_MAX_H &&
+        1 <= fx->nops <= TG_FX_MAX_OPS && fx->ntab <= TG_FX_MAX_TAB &&
+        len == TG_IMAGE_BYTES + TG_FX_BYTES + fx->nops * TG_FX_OP_BYTES + fx->ntab * 4 &&
+        fx->source < GPU_MAX_IMAGES && ns->image[fx->source] != 0 && fx->source != t->id &&
+        (\forall integer k; 0 <= k < fx->nops ==>
+            fx_op_ok(m + TG_IMAGE_BYTES + TG_FX_BYTES + k * TG_FX_OP_BYTES, k, ns, t->id, fx->ntab));
+ */
+bool gpu_fx_parse(const uint8_t *m, uint32_t len, const GpuClientRes *ns, TgImage *t, TgFx *fx);
+
 /* What to do with an upload of a w x h resource (bpp bytes a pixel) to a
  * slot or id now holding cur, whose mark in the namespace is *mark, *bytes
  * being what the tab's resources take: GPU_UP_WRITE into cur as it is;
