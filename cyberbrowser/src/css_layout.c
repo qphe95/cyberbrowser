@@ -776,6 +776,8 @@ void css_layout_tree_free(LayoutContext *ctx)
     ctx->flow_reused_n = 0;
     layout_flow_free(ctx->flow);
     free(ctx->flow_old);
+    free(ctx->hot);
+    free(ctx->hot_sub);
     if (ctx->text_norm) {
         for (int i = 0; i < ctx->tree.count; i++) free(ctx->text_norm[i]);
         free(ctx->text_norm);
@@ -1926,26 +1928,100 @@ static bool layout_display_is_block_level(CssDisplay d)
  * block boxes a browser creates around its blocks span the same area).
  * Runs bottom-up so a promotion propagates to inline ancestors. */
 static bool grid_is_subgrid(const char *v);
+/* ---- What each box has, for the passes after the cascade ----
+ * Set from its style in the loop after the style pass (and for boxes made
+ * since, pseudo-elements and anonymous ones, when a pass asks); facts no pass
+ * changes, so a pass picking boxes by them takes at least those it would
+ * have found itself, each tested again. */
+enum {
+    HOT_TEXT = 1u << 0, HOT_LI = 1u << 1, HOT_CTR = 1u << 2, HOT_PSEUDO = 1u << 3, HOT_TT = 1u << 4,
+    HOT_HYPH = 1u << 5, HOT_EMOJI = 1u << 6, HOT_TABLE = 1u << 7, HOT_FG = 1u << 8, HOT_RUBY = 1u << 9,
+    HOT_INL = 1u << 10,     /* (display inline, or a table part: blockify's replaced loop may make it inline) */
+    HOT_ABS = 1u << 11,     /* (absolutely positioned or fixed) */
+    HOT_PSC = 1u << 12,     /* (its pseudo-element record has content on some side) */
+    HOT_TA = 1u << 13,      /* (a textarea) */
+    HOT_SMG = 1u << 14,     /* (a scroll-marker-group) */
+    HOT_LIGA = 1u << 15,    /* (ligatures asked for: font-feature or font-variant liga) */
+    HOT_VALID = 1u << 30,   /* (set: kept with its style, from one layout to the next) */
+};
+/* CYBER_HOT=0: every pass looks at every box, as before (to check these against) */
+static int g_hot_env = -1;
+static bool hot_on(void)
+{
+    if (g_hot_env < 0) { const char *e = cyber_getenv("CYBER_HOT"); g_hot_env = !(e && e[0] == '0'); }
+    return g_hot_env != 0;
+}
+static uint32_t hot_bits(const LayoutContext *ctx, int i, bool base_box);   /* (below, after PseudoRec) */
+static bool hot_reserve(LayoutContext *ctx, int n)
+{
+    if (ctx->hot_cap >= n && ctx->hot && ctx->hot_sub) return true;
+    int nc = n + n / 4 + 64;
+    uint32_t *a = (uint32_t *)realloc(ctx->hot, (size_t)nc * sizeof(uint32_t));
+    if (!a) return false;
+    ctx->hot = a;
+    uint32_t *b = (uint32_t *)realloc(ctx->hot_sub, (size_t)nc * sizeof(uint32_t));
+    if (!b) return false;
+    ctx->hot_sub = b;
+    ctx->hot_cap = nc;
+    return true;
+}
+/* (the boxes made since: theirs too, and every subtree's) */
+static bool hot_sync(LayoutContext *ctx)
+{
+    int n = ctx->tree.count;
+    if (!hot_on() || !ctx->hot || ctx->hot_n > n || !hot_reserve(ctx, n)) return false;
+    for (int i = ctx->hot_n; i < n; i++) ctx->hot[i] = hot_bits(ctx, i, false);
+    ctx->hot_n = n;
+    if (ctx->hot_sub_n == n) return true;
+    /* (post-order over the tree's links: each box's after its children's) */
+    for (int i = 0; i < n; i++) ctx->hot_sub[i] = ctx->hot[i];
+    int r = ctx->tree.root_idx;
+    if (r < 0 || r >= n) return false;
+    int c = r;
+    for (int guard = 0; guard < 4 * n + 8; guard++) {
+        int fc = ctx->tree.nodes[c].first_child_idx;
+        if (fc >= 0 && !(ctx->hot_sub[c] & 0x80000000u)) { ctx->hot_sub[c] |= 0x80000000u; c = fc; continue; }
+        /* (done with c: into its parent, then its next sibling) */
+        uint32_t v = ctx->hot_sub[c] & 0x7FFFFFFFu;
+        ctx->hot_sub[c] = v;
+        int p = ctx->tree.nodes[c].parent_idx;
+        if (c == r || p < 0) break;
+        ctx->hot_sub[p] |= v;
+        int ns = ctx->tree.nodes[c].next_sibling_idx;
+        c = ns >= 0 ? ns : p;
+    }
+    ctx->hot_sub_n = n;
+    return true;
+}
+/* (a pass changed the tree's links: subtrees again on the next sync) */
+static void hot_links_moved(LayoutContext *ctx) { ctx->hot_sub_n = -1; }
+
 static void layout_blockify(LayoutContext *ctx)
 {
+    bool hot_ = hot_sync(ctx);
+#define BLK_SKIP_(bits) if (hot_ && !(ctx->hot[i] & (bits))) continue
     /* (collapsed borders: no rounding of the table or its parts) */
     for (int i = 0; i < ctx->tree.count; i++) {
+        BLK_SKIP_(HOT_TABLE);
         LayoutStyle *ts = ctx->boxes[i].s;
         if (ts && ts->border_collapse && ts->table_role && ts->table_role != 5 && !ts->table_caption)
             { ts->radius[0] = ts->radius[1] = ts->radius[2] = ts->radius[3] = 0.0f; ts->radius_v_set = 0; }
     }
     /* (a table row, row group or column: overflow doesn't apply) */
     for (int i = 0; i < ctx->tree.count; i++) {
+        BLK_SKIP_(HOT_TABLE);
         LayoutStyle *os_ = ctx->boxes[i].s;
         if (os_ && os_->overflow && (os_->table_role == 2 || os_->table_role == 3 || os_->table_role == 6)) { os_->overflow = 0; os_->overflow_clip = 0; }
     }
     /* (out of flow: blockified, no vertical-align for its static place) */
     for (int i = 0; i < ctx->tree.count; i++) {
+        BLK_SKIP_(HOT_ABS);
         LayoutStyle *as_ = ctx->boxes[i].s;
         if (as_ && as_->vertical_align != 0 && (as_->position == CSS_POSITION_ABSOLUTE || as_->position == CSS_POSITION_FIXED) && !as_->table_role) as_->vertical_align = 0;
     }
     /* (a replaced element with a table-internal display: an atomic inline, in an anonymous cell as any) */
     for (int i = 0; i < ctx->tree.count; i++) {
+        BLK_SKIP_(HOT_TABLE);
         LayoutStyle *rs_ = ctx->boxes[i].s;
         if (!rs_ || rs_->table_role < 2 || rs_->float_side || rs_->position == CSS_POSITION_ABSOLUTE || rs_->position == CSS_POSITION_FIXED) continue;
         HtmlNode *rn_ = css_layout_box_node(ctx, i);
@@ -1961,6 +2037,7 @@ static void layout_blockify(LayoutContext *ctx)
     }
     /* (layout or paint containment: an independent formatting context, so not a subgrid, CSS Grid 2 9) */
     for (int i = 0; i < ctx->tree.count; i++) {
+        BLK_SKIP_(HOT_FG);
         LayoutStyle *gs = ctx->boxes[i].s;
         if (!gs || !(gs->contain_layout || gs->contain_paint) || gs->display != CSS_DISPLAY_GRID) continue;
         if (gs->grid_cols && grid_is_subgrid(gs->grid_cols)) gs->grid_cols = NULL;
@@ -1968,6 +2045,8 @@ static void layout_blockify(LayoutContext *ctx)
     }
     /* (no grid item, its parent no grid: a subgrid axis is none, CSS Grid 2 9) */
     for (int i = 0; i < ctx->tree.count; i++) {
+        BLK_SKIP_(HOT_FG);
+#undef BLK_SKIP_
         LayoutStyle *gs = ctx->boxes[i].s;
         if (!gs || gs->display != CSS_DISPLAY_GRID) continue;
         bool sc = gs->grid_cols && grid_is_subgrid(gs->grid_cols), sr = gs->grid_rows && grid_is_subgrid(gs->grid_rows);
@@ -2039,6 +2118,7 @@ static void layout_blockify(LayoutContext *ctx)
     bool split = false;
     for (int k = 0; k < ctx->tree.count; k++) {
         int i = post[k];
+        if (hot_ && i < ctx->hot_n && !(ctx->hot[i] & (HOT_INL | HOT_FG))) continue;
         LayoutBox *box = layout_box(ctx, i);
         /* (a grid that is a formatting context apart (out of flow, layout or
          * paint containment, a query container): no subgrid, its tracks none) */
@@ -13946,6 +14026,46 @@ typedef struct PseudoRec {
     uint32_t arena_gen;   /* (owned: the style cache arena it is in, by g_sc_arena_gen) */
 } PseudoRec;
 
+static uint32_t hot_bits(const LayoutContext *ctx, int i, bool base_box)
+{
+    const LayoutStyle *s = ctx->boxes[i].s;
+    const HtmlNode *n = layout_node_dom((LayoutContext *)ctx, ctx->tree.nodes[i].dom_node_idx);
+    uint32_t h = HOT_VALID;
+    if (n && n->type == HTML_NODE_TEXT) h |= HOT_TEXT;
+    if (n && n->type == HTML_NODE_ELEMENT && n->tag_name && (n->tag_name[0] | 32) == 0x74 && !strcasecmp(n->tag_name, "textarea")) h |= HOT_TA;
+    if (!base_box) h |= HOT_PSEUDO;
+    if (base_box && ctx->pseudo_rec && ctx->pseudo_rec[i]) {
+        const PseudoRec *r = (const PseudoRec *)ctx->pseudo_rec[i];
+        /* (the sides that make a box without more: ::before, ::after, ::first-letter, ::first-line,
+         * ::scroll-marker, ::backdrop, ::interest-button; and those that need content: the buttons,
+         * ::checkmark, the menu icon.  Every record has a ::marker, scroll buttons and a column
+         * marker from the UA sheet: those make boxes only for list items, a scroller's buttons
+         * with content, a scroll-marker-group: HOT_LI, the content test, HOT_SMG) */
+#define HOT_NE_(k) (r->side[k].content && r->side[k].content[0])
+        if (r->side[0].content || r->side[1].content || r->side[2].content || r->side[3].content || r->side[SIDE_MARKER].content ||
+            r->side[SIDE_BACKDROP].content || r->side[SIDE_INTEREST].content || HOT_NE_(SIDE_CHECKMARK) || HOT_NE_(SIDE_MENUICON) ||
+            HOT_NE_(SIDE_BUTTONS) || HOT_NE_(SIDE_BUTTON0) || HOT_NE_(SIDE_BUTTON0 + 1) || HOT_NE_(SIDE_BUTTON0 + 2) ||
+            HOT_NE_(SIDE_BUTTON0 + 3) || HOT_NE_(SIDE_LBTN) || HOT_NE_(SIDE_LBTN + 1) || HOT_NE_(SIDE_LBTN + 2) || HOT_NE_(SIDE_LBTN + 3))
+            h |= HOT_PSC;
+#undef HOT_NE_
+    }
+    if (!s) return h;
+    if (s->display == CSS_DISPLAY_INLINE || s->table_role) h |= HOT_INL;
+    if (s->position == CSS_POSITION_ABSOLUTE || s->position == CSS_POSITION_FIXED) h |= HOT_ABS;
+    if (s->scroll_marker_group) h |= HOT_SMG;
+    for (int k = 0; k < s->ot_n && k < 18; k++) if (s->ot_tags[k] == 0x6c696761u) { h |= HOT_LIGA; break; }
+    if (CSS_IS_LI(s) || s->inl_li) h |= HOT_LI;
+    if (s->counter_reset || s->counter_increment || s->counter_set || s->contain_style) h |= HOT_CTR;
+    if (s->text_transform || s->wst) h |= HOT_TT;
+    if (s->hyphens == 2) h |= HOT_HYPH;
+    if (s->fv_emoji) h |= HOT_EMOJI;
+    if (s->table_role) h |= HOT_TABLE;
+    if (s->ruby_role) h |= HOT_RUBY;
+    int sd = s->disp_contents ? (int)s->contents_pd : (int)s->display;
+    if (sd == CSS_DISPLAY_FLEX || sd == CSS_DISPLAY_GRID) h |= HOT_FG;
+    return h;
+}
+
 static const PseudoRec *pseudo_rec_own(const PseudoRec *r);
 /* (::marker's content: none, told apart from normal) */
 static const char k_marker_none[] = "none";
@@ -21194,11 +21314,15 @@ static bool layout_top_layer_box(const LayoutContext *ctx, int i)
     return n && n->tag_name && !strcmp(n->tag_name, "::backdrop");
 }
 
-static void layout_scroll_pseudos_attach(LayoutContext *ctx, LayoutPseudoPair *pairs, HtmlNode *hn, int *kp, bool em_defer)
+/* (list, n: the boxes that may have any, in order: a rendered one with
+ * pseudo-element rules or a scroll-marker-group, layout_pseudo_attach) */
+static void layout_scroll_pseudos_attach(LayoutContext *ctx, LayoutPseudoPair *pairs, HtmlNode *hn, int *kp, bool em_defer,
+                                         const int *list, int nlist)
 {
     static const char *const k_button_tag[4] = { "::scroll-button(up)", "::scroll-button(down)", "::scroll-button(left)", "::scroll-button(right)" };
     int base = ctx->base_count;
-    for (int i = 0; i < base; i++) {
+    for (int li_ = 0; li_ < nlist; li_++) {
+        int i = list[li_];
         const LayoutBox *b = &ctx->boxes[i];
         if (b->s->display == CSS_DISPLAY_NONE || b->s->skipped) continue;
         const PseudoRec *r = (const PseudoRec *)ctx->pseudo_rec[i];
@@ -21542,7 +21666,7 @@ static const char *layout_marker_content(const LayoutBox *b, const PseudoRec *r)
 static const char *layout_textarea_text(LayoutContext *ctx, int i)
 {
     HtmlNode *n = layout_node_dom(ctx, ctx->tree.nodes[i].dom_node_idx);
-    if (!n || n->type != HTML_NODE_ELEMENT || !n->tag_name || strcasecmp(n->tag_name, "textarea") != 0) return NULL;
+    if (!n || n->type != HTML_NODE_ELEMENT || !n->tag_name || (n->tag_name[0] | 32) != 0x74 || strcasecmp(n->tag_name, "textarea") != 0) return NULL;
     if (ctx->boxes[i].s->display == CSS_DISPLAY_NONE || ctx->boxes[i].s->skipped || ctx->boxes[i].s->disp_contents) return NULL;
     return n->text_content && n->text_content[0] ? n->text_content : NULL;
 }
@@ -21565,6 +21689,8 @@ static __thread int *t_pold;
 static __thread int t_pold_n;
 static __thread bool t_pold_shift;
 static __thread const LayoutContext *t_pold_ctx;
+/* (layout_pseudo_attach's lists of the boxes that may have pseudo boxes) */
+static __thread int *t_po_r, *t_po_li, *t_po_ta, *t_po_sc, t_po_rn, t_po_lin, t_po_tan, t_po_scn, t_po_cap;
 
 static void layout_pseudo_attach(LayoutContext *ctx, bool em_defer)
 {
@@ -21575,25 +21701,60 @@ static void layout_pseudo_attach(LayoutContext *ctx, bool em_defer)
     t_pold_n = 0;
     if (!ctx->pseudo_rec) { layout_parked_release(ctx); return; }
     int m = 0;
+    /* (the boxes each pass below takes, in order, found here once: a long
+     * page has a few thousand of tens of thousands) */
+    if (t_po_cap < base) {
+        int nc = base + base / 4 + 64;
+        int *a = (int *)realloc(t_po_r, (size_t)nc * sizeof(int)), *b2 = a ? (int *)realloc(t_po_li, (size_t)nc * sizeof(int)) : NULL;
+        if (a) t_po_r = a;
+        if (b2) t_po_li = b2;
+        int *c2 = b2 ? (int *)realloc(t_po_ta, (size_t)nc * sizeof(int)) : NULL;
+        if (c2) t_po_ta = c2;
+        int *d2 = c2 ? (int *)realloc(t_po_sc, (size_t)nc * sizeof(int)) : NULL;
+        if (d2) t_po_sc = d2;
+        if (!d2) { layout_parked_release(ctx); return; }
+        t_po_cap = nc;
+    }
+    t_po_rn = t_po_lin = t_po_tan = t_po_scn = 0;
+    bool hot_ = hot_sync(ctx);
     for (int i = 0; i < base; i++) {
+        /* (nothing that makes a pseudo box: none here) */
+        if (hot_ && !(ctx->hot[i] & (HOT_PSC | HOT_LI | HOT_TA | HOT_SMG))) continue;
         const PseudoRec *r = (const PseudoRec *)ctx->pseudo_rec[i];
         const LayoutBox *b = &ctx->boxes[i];
         if (b->s->display == CSS_DISPLAY_NONE || b->s->skipped) continue;
+        /* (most elements have a record of pseudo-element rules, few one that
+         * makes a box: the scroll pass takes those that may, by its own tests) */
+        bool sc_ = b->s->scroll_marker_group != 0;
+        if (r && !sc_) {
+#define PO_NE_(x) ((x).content && (x).content[0])
+            sc_ = (r->side[SIDE_BACKDROP].content && layout_in_top_layer(ctx, i)) ||
+                  (r->side[SIDE_INTEREST].content && layout_interest_invoker(ctx, i)) ||
+                  (PO_NE_(r->side[SIDE_CHECKMARK]) && layout_is_option_box(ctx, i)) || PO_NE_(r->side[SIDE_MENUICON]) ||
+                  PO_NE_(r->side[SIDE_BUTTONS]);
+            for (int d = 0; d < 4 && !sc_; d++) sc_ = PO_NE_(r->side[SIDE_BUTTON0 + d]) || PO_NE_(r->side[SIDE_LBTN + d]);
+#undef PO_NE_
+        }
+        if (sc_) t_po_sc[t_po_scn++] = i;
         if (b->s->scroll_marker_group) m++;
-        if (layout_marker_inside(b, r)) m++;
-        if (layout_textarea_text(ctx, i)) m++;
+        if (layout_marker_inside(b, r)) { m++; t_po_li[t_po_lin++] = i; }
+        if (layout_textarea_text(ctx, i)) { m++; t_po_ta[t_po_tan++] = i; }
         if (!r) continue;
+        if (r->side[0].content || r->side[1].content || r->side[2].content || r->side[3].content) t_po_r[t_po_rn++] = i;
         if (r->side[SIDE_BACKDROP].content && layout_in_top_layer(ctx, i)) m++;
         if (r->side[SIDE_INTEREST].content && layout_interest_invoker(ctx, i)) m++;
         if (r->side[SIDE_CHECKMARK].content && r->side[SIDE_CHECKMARK].content[0] && layout_is_option_box(ctx, i)) m++;
         if (r->side[SIDE_MENUICON].content && r->side[SIDE_MENUICON].content[0]) m++;
+        /* (what the scroll pass makes, for any element: a replaced one's buttons
+         * too, as no ::before / ::after of it; they were counted only through
+         * the slack every other element's record gave) */
+        m += (r->side[SIDE_MARKER].content != NULL);
+        if (r->side[SIDE_COLMARK].content && b->s->scroll_marker_group) m += layout_colmark_count(ctx, i);
+        for (int d = 0; d < 4; d++) m += r->side[SIDE_BUTTONS].content || r->side[SIDE_BUTTON0 + d].content || r->side[SIDE_LBTN + d].content;
         if (!layout_pseudo_allowed(layout_node_dom(ctx, ctx->tree.nodes[i].dom_node_idx))) continue;
         m += (r->side[0].content != NULL) + (r->side[1].content != NULL) + (r->side[2].content != NULL);
         m += (r->side[3].content != NULL && !r->side[2].content && fl_font_rule(&r->side[3]));   /* (::first-line's box) */
         m += (r->side[0].content != NULL) + (r->side[1].content != NULL);   /* (a marker each, were they list items) */
-        m += (r->side[SIDE_MARKER].content != NULL);
-        if (r->side[SIDE_COLMARK].content && b->s->scroll_marker_group) m += layout_colmark_count(ctx, i);
-        for (int d = 0; d < 4; d++) m += r->side[SIDE_BUTTONS].content || r->side[SIDE_BUTTON0 + d].content || r->side[SIDE_LBTN + d].content;
     }
     if (m == 0) { layout_parked_release(ctx); return; }
     int n = base + 2 * m;
@@ -21644,8 +21805,8 @@ static void layout_pseudo_attach(LayoutContext *ctx, bool em_defer)
     int k = 0;
     /* (every ::before and ::after first, then the ::first-letters, which
      * take a ::before's text too) */
-    for (int oi = 0; oi < 2 * base; oi++) {
-        int owner = oi % base, pass = oi / base;
+    for (int oi = 0; oi < 2 * t_po_rn; oi++) {
+        int owner = t_po_r[oi % t_po_rn], pass = oi / t_po_rn;
         const PseudoRec *r = (const PseudoRec *)ctx->pseudo_rec[owner];
         if (!r) continue;
         const LayoutBox *b = &ctx->boxes[owner];
@@ -22072,7 +22233,9 @@ static void layout_pseudo_attach(LayoutContext *ctx, bool em_defer)
     /* The inside markers: each its list item's first child, before its ::before; a ::before or
      * ::after that is a list item too */
     int kend = base + k;
-    for (int owner = 0; owner < kend && k / 2 < m; owner++) {
+    for (int oq = 0;; oq++) {
+        int owner = oq < t_po_lin ? t_po_li[oq] : base + (oq - t_po_lin);
+        if (!(owner < kend && k / 2 < m)) break;
         if (owner >= base && (((owner - base) & 1) || pairs[(owner - base) / 2].side > 1)) continue;
         const LayoutBox *b = &ctx->boxes[owner];
         const PseudoRec *r = marker_rec_of(ctx, owner);
@@ -22150,7 +22313,8 @@ static void layout_pseudo_attach(LayoutContext *ctx, bool em_defer)
         k += 2;
     }
     /* A textarea's text: an inline box of it, its only child. */
-    for (int owner = 0; owner < base && k / 2 < m; owner++) {
+    for (int oq = 0; oq < t_po_tan && k / 2 < m; oq++) {
+        int owner = t_po_ta[oq];
         const char *tx = layout_textarea_text(ctx, owner);
         if (!tx) continue;
         static const PseudoSide ta_side = { NULL, 0, NULL };
@@ -22198,7 +22362,7 @@ static void layout_pseudo_attach(LayoutContext *ctx, bool em_defer)
         style_finish_box_em(em_defer, &ctx->boxes[pt], &ctx->boxes[pe], false);
         k += 2;
     }
-    layout_scroll_pseudos_attach(ctx, pairs, hn, &k, em_defer);
+    layout_scroll_pseudos_attach(ctx, pairs, hn, &k, em_defer, t_po_sc, t_po_scn);
     /* (the first :has() target is a preorder position: the same box's in the
      * new order, and "none" stays past the end) */
     int target = ctx->has_target_first >= 0 && ctx->has_target_first < base && ctx->tree.preorder
@@ -22769,6 +22933,12 @@ static int layout_reversed_init(const LayoutContext *ctx, int start, const char 
 }
 
 static __thread int t_ctr_flat;   /* (the walk of a display:contents element's children: at its own level) */
+/* (a display:contents element's box and style without its counter properties,
+ * one per depth: a frame of their size at every level of the walk cost more
+ * than the walk) */
+typedef struct { LayoutBox b; LayoutStyle s; } CtrNoCounters;
+static __thread CtrNoCounters *t_ctr_nc[402];
+static __thread bool t_ctr_hot;   /* (layout_counters: hot_sub is current) */
 static void layout_counters_walk(LayoutContext *ctx, int node, int level, LayoutCounters *cs, int depth)
 {
     if (depth > 400) return;
@@ -22776,17 +22946,21 @@ static void layout_counters_walk(LayoutContext *ctx, int node, int level, Layout
     t_ctr_flat = 0;
     int base = ctx->base_count;
     for (int c = ctx->tree.nodes[node].first_child_idx; c >= 0; c = ctx->tree.nodes[c].next_sibling_idx) {
+        /* (nothing in it counts, sets, resets or shows a counter: nothing to do) */
+        if (t_ctr_hot && c < ctx->hot_sub_n && !(ctx->hot_sub[c] & (HOT_LI | HOT_CTR | HOT_PSEUDO))) continue;
         const LayoutBox *b = &ctx->boxes[c];
         if (b->s->display == CSS_DISPLAY_NONE) continue;
         /* (display: contents: its own counter properties do nothing; its children count) */
-        LayoutBox b_nc;
-        LayoutStyle s_nc;
         if (b->s->disp_contents && (b->s->counter_reset || b->s->counter_increment || b->s->counter_set)) {
-            s_nc = *b->s;
-            s_nc.counter_reset = s_nc.counter_increment = s_nc.counter_set = NULL;
-            b_nc = *b;
-            b_nc.s = &s_nc;
-            b = &b_nc;
+            CtrNoCounters *nc = t_ctr_nc[depth];
+            if (!nc) nc = t_ctr_nc[depth] = (CtrNoCounters *)malloc(sizeof(CtrNoCounters));
+            if (nc) {
+                nc->s = *b->s;
+                nc->s.counter_reset = nc->s.counter_increment = nc->s.counter_set = NULL;
+                nc->b = *b;
+                nc->b.s = &nc->s;
+                b = &nc->b;
+            }
         }
         const HtmlNode *en = c < base || base == 0 ? layout_node_dom(ctx, ctx->tree.nodes[c].dom_node_idx) : NULL;
         if (en && (en->type != HTML_NODE_ELEMENT || !en->tag_name)) en = NULL;
@@ -22991,8 +23165,10 @@ static void layout_counters(LayoutContext *ctx)
     int pairs = ctx->pseudo_nodes_n / 2;
     bool any = false, items = false;
     for (int j = 0; j < pairs && !any; j++) any = ctx->pseudo_pairs && ctx->pseudo_pairs[j].dynamic;
+    bool hot_ = hot_sync(ctx);
     for (int j = 0; j < ctx->tree.count && !items; j++)
-        items = CSS_IS_LI(ctx->boxes[j].s) && ctx->boxes[j].s->list_style_type;
+        items = (!hot_ || (ctx->hot[j] & HOT_LI)) && CSS_IS_LI(ctx->boxes[j].s) && ctx->boxes[j].s->list_style_type;
+    t_ctr_hot = hot_;
     for (int j = 0; j < ctx->marker_text_n; j++) free(ctx->marker_text[j]);
     free(ctx->marker_text);
     ctx->marker_text = NULL;
@@ -23419,7 +23595,8 @@ static void layout_text_transforms(LayoutContext *ctx)
 {
     int n = ctx->tree.count;
     bool any = false;
-    for (int i = 0; i < n && !any; i++) any = ctx->boxes[i].s->text_transform != 0 || ctx->boxes[i].s->wst != 0;
+    bool hot_ = hot_sync(ctx);
+    for (int i = 0; i < n && !any; i++) any = (!hot_ || (ctx->hot[i] & HOT_TT)) && (ctx->boxes[i].s->text_transform != 0 || ctx->boxes[i].s->wst != 0);
     if (!any || !ctx->tree.preorder) return;
     bool in_word = false, changed = false;
     for (int k = 0; k < n; k++) {
@@ -23632,7 +23809,9 @@ static void layout_fvp_synth(LayoutContext *ctx)
 static void layout_hangul_compose(LayoutContext *ctx)
 {
     int n = ctx->tree.count;
+    bool hot_ = hot_sync(ctx);
     for (int i = 0; i < n; i++) {
+        if (hot_ && !(ctx->hot[i] & HOT_TEXT)) continue;
         HtmlNode *hn = layout_node_dom(ctx, ctx->tree.nodes[i].dom_node_idx);
         if (!hn || hn->type != HTML_NODE_TEXT) continue;
         const char *t = css_layout_node_text(ctx, hn);
@@ -23684,16 +23863,24 @@ static void layout_arabic_joining(LayoutContext *ctx)
     int n = ctx->tree.count;
     if (!ctx->tree.preorder || n <= 0) return;
     /* (any Arabic letter at all?) */
-    bool any = false;
+    bool any = false, fend = false;
+    bool hot_ = hot_sync(ctx);
     for (int k = 0; k < n && !any; k++) {
         int i = ctx->tree.preorder[k];
+        if (hot_ && !(ctx->hot[i] & HOT_TEXT)) continue;
         HtmlNode *hn = layout_node_dom(ctx, ctx->tree.nodes[i].dom_node_idx);
         if (!hn || hn->type != HTML_NODE_TEXT) continue;
         const char *t = css_layout_node_text(ctx, hn);
         for (const unsigned char *p = (const unsigned char *)t; p && *p && !any; p++) any = *p == 0xD8 || *p == 0xD9;
         /* (an f at a text box's end, or a box that is one: a ligature may cross into the next) */
         size_t tl_ = t ? strlen(t) : 0;
-        if (!any && tl_ > 0 && t[tl_ - 1] == 'f') any = true;
+        if (!any && tl_ > 0 && t[tl_ - 1] == 'f') fend = true;
+    }
+    /* (only f-ligatures across boxes, which need ligatures asked for: none, nothing to do) */
+    if (!any && fend) {
+        bool liga = !hot_;
+        for (int i = 0; i < n && !liga; i++) liga = (ctx->hot[i] & HOT_LIGA) != 0;
+        any = liga;
     }
     if (!any) return;
     /* (the text of a run of inline content: code points, each's text box) */
@@ -23891,7 +24078,11 @@ static void layout_auto_hyphens(LayoutContext *ctx)
     int n = ctx->tree.count;
     if (!ctx->tree.preorder) return;
     bool any_auto = false;
-    for (int k = 0; k < n && !any_auto; k++) any_auto = ctx->boxes[ctx->tree.preorder[k]].s->hyphens == 2;
+    bool hot_ = hot_sync(ctx);
+    for (int k = 0; k < n && !any_auto; k++) {
+        int i_ = ctx->tree.preorder[k];
+        any_auto = (!hot_ || (ctx->hot[i_] & HOT_HYPH)) && ctx->boxes[i_].s->hyphens == 2;
+    }
     if (!any_auto) return;
     /* (a run of text boxes in one line of content: their text as one, each byte's box) */
     size_t cap = 1024, m = 0;
@@ -24420,8 +24611,10 @@ static void layout_anon_tables(LayoutContext *ctx, bool em_defer)
 {
     int n = ctx->tree.count;
     bool any = false, ruby = false;
-    for (int i = 0; i < n && !ruby; i++) ruby = ctx->boxes[i].s->ruby_role != 0 && ctx->boxes[i].s->display != CSS_DISPLAY_NONE;
+    bool hot_ = hot_sync(ctx);
+    for (int i = 0; i < n && !ruby; i++) ruby = (!hot_ || (ctx->hot[i] & HOT_RUBY)) && ctx->boxes[i].s->ruby_role != 0 && ctx->boxes[i].s->display != CSS_DISPLAY_NONE;
     for (int i = 0; i < n && !any; i++) {
+        if (hot_ && !(ctx->hot[i] & (HOT_TABLE | HOT_FG))) continue;
         const LayoutStyle *s = ctx->boxes[i].s;
         any = s->table_role != 0;
         int sd = s->disp_contents ? (int)s->contents_pd : (int)s->display;
@@ -24860,6 +25053,14 @@ static void layout_apply_stylesheet(LayoutContext *ctx, CssStylesheet *sheet)
     /* The ::before / ::after boxes the styles call for, then (they are
      * children like any other) blockification. */
     STAGE("merge");
+    /* (a box whose style the pass left as it was keeps its entry: styles
+     * the passes below changed last time only lost what they look for) */
+    int hot_was_ = ctx->hot ? ctx->hot_base : 0;
+    bool hot_ok_ = hot_reserve(ctx, ctx->tree.count);
+    ctx->hot_n = 0;
+    ctx->hot_sub_n = -1;
+    static int hot_keep_env_ = -1;
+    if (hot_keep_env_ < 0) { const char *e_ = cyber_getenv("CYBER_HOT_KEEP"); hot_keep_env_ = !(e_ && e_[0] == '0'); }
     /* (the elements an image replaces: layout and paint ask the node) */
     for (int i = 0; i < ctx->tree.count; i++) {
         HtmlNode *cn = css_layout_box_node(ctx, i);
@@ -24886,7 +25087,10 @@ static void layout_apply_stylesheet(LayoutContext *ctx, CssStylesheet *sheet)
             cs->ruby_sv = 0;
         }
         if (cs && (cs->ruby_col | cs->ruby_next | cs->ruby_first)) cs->ruby_col = cs->ruby_next = cs->ruby_first = 0;
+        if (hot_ok_ && !(hot_keep_env_ && i < hot_was_ && (ctx->hot[i] & HOT_VALID) && ctx->style_left && ctx->style_left[i]))
+            ctx->hot[i] = hot_bits(ctx, i, true);
     }
+    if (hot_ok_) ctx->hot_n = ctx->hot_base = ctx->tree.count;
     for (int i = 0; i < ctx->tree.count; i++) {
         const LayoutStyle *cs = ctx->boxes[i].s;
         if (!cs || cs->skipped || cs->display == CSS_DISPLAY_NONE || cs->disp_contents || !cs->content_img) continue;
@@ -52345,9 +52549,11 @@ bool css_layout_document(LayoutContext *ctx, CssStylesheet *sheet)
      * tabs and newlines to one space unless white-space preserves them. */
     if (!ctx->text_norm) ctx->text_norm = (char **)calloc((size_t)ctx->tree.count + 1, sizeof(char *));
     if (ctx->text_norm) {
+        bool hot_ = hot_sync(ctx);
         for (int i = 0; i < ctx->tree.count; i++) {
             free(ctx->text_norm[i]);
             ctx->text_norm[i] = NULL;
+            if (hot_ && !(ctx->hot[i] & HOT_TEXT)) continue;
             HtmlNode *tn = layout_node_dom(ctx, ctx->tree.nodes[i].dom_node_idx);
             if (!tn || tn->type != HTML_NODE_TEXT || !css_layout_node_text(ctx, tn)) continue;
             if (ctx->boxes[i].flags & LAYOUT_STYLE_SKIPPED) continue;
@@ -52393,6 +52599,7 @@ bool css_layout_document(LayoutContext *ctx, CssStylesheet *sheet)
         STAGE("s: white space");
         /* (font-variant-emoji text / emoji: an emoji character with no presentation selector given one) */
         for (int i = 0; i < ctx->tree.count; i++) {
+            if (hot_ && !(ctx->hot[i] & HOT_EMOJI)) continue;
             unsigned char fe = ctx->boxes[i].s ? ctx->boxes[i].s->fv_emoji : 0;
             if (fe == 0) continue;
             if (ctx->boxes[i].flags & LAYOUT_STYLE_SKIPPED) continue;
@@ -53010,6 +53217,13 @@ static bool layout_tree_carry(LayoutContext *ctx, HtmlDocument *doc, bool prune)
             ctx->has_bits = (signed char *)malloc(((size_t)n + 1) * 8);
             if (ctx->has_bits) memset(ctx->has_bits, -1, ((size_t)n + 1) * 8);
         }
+        if (old.hot && old.hot_base > 0) {
+            ctx->hot = (uint32_t *)calloc((size_t)n + 1, sizeof(uint32_t));
+            ctx->hot_sub = (uint32_t *)calloc((size_t)n + 1, sizeof(uint32_t));
+            if (ctx->hot && ctx->hot_sub) { ctx->hot_cap = n + 1; ctx->hot_base = n; }
+            else { free(ctx->hot); free(ctx->hot_sub); ctx->hot = ctx->hot_sub = NULL; }
+            ctx->hot_sub_n = -1;
+        }
         ok = tab && used && ctx->slot && ctx->style_ok && (!old.sc_entry || (ctx->sc_key && ctx->sc_entry && ctx->slot_ver)) &&
              (!old.has_bits || ctx->has_bits);
     }
@@ -53070,6 +53284,7 @@ static bool layout_tree_carry(LayoutContext *ctx, HtmlDocument *doc, bool prune)
                 ctx->slot_ver[i] = old.slot_ver[o];
             }
             if (ctx->has_bits) memcpy(ctx->has_bits + (size_t)i * 8, old.has_bits + (size_t)o * 8, 8);
+            if (ctx->hot) ctx->hot[i] = o < old.hot_base ? old.hot[o] : 0;
         } else {
             ctx->slot[i] = layout_slot_take(ctx);
             if (!ctx->slot[i]) {

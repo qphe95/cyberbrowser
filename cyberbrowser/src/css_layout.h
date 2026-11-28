@@ -1197,6 +1197,13 @@ typedef struct LayoutContext {
     unsigned char *flow_reused;
     int flow_reused_n;
     uint64_t layout_gen;
+    /* (each box's few style facts the passes after the cascade pick their
+     * boxes by, and each subtree's together (hot_sub): a style is ~4 KB, and
+     * a pass reading one field of every box missed the cache at each;
+     * css_layout.c HOT_*) */
+    uint32_t *hot, *hot_sub;
+    int hot_n, hot_cap, hot_sub_n;
+    int hot_base;   /* (the entries of the elements and text boxes (not pseudo or anonymous ones) as the last layout left them) */
     bool laid_anims;                /* (the last layout had animations running: what it is depends on who laid it out) */
     struct LayoutFlow *flow;
     int *flow_old;
