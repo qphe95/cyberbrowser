@@ -778,6 +778,8 @@ void css_layout_tree_free(LayoutContext *ctx)
     free(ctx->flow_old);
     free(ctx->hot);
     free(ctx->hot_sub);
+    free(ctx->bstart);
+    free(ctx->frag_pool);
     if (ctx->text_norm) {
         for (int i = 0; i < ctx->tree.count; i++) free(ctx->text_norm[i]);
         free(ctx->text_norm);
@@ -1942,6 +1944,7 @@ enum {
     HOT_TA = 1u << 13,      /* (a textarea) */
     HOT_SMG = 1u << 14,     /* (a scroll-marker-group) */
     HOT_LIGA = 1u << 15,    /* (ligatures asked for: font-feature or font-variant liga) */
+    HOT_BS = 1u << 16,      /* (ctx->bstart holds its values before layout, as its style gives them) */
     HOT_VALID = 1u << 30,   /* (set: kept with its style, from one layout to the next) */
 };
 /* CYBER_HOT=0: every pass looks at every box, as before (to check these against) */
@@ -20896,7 +20899,8 @@ static void layout_text_frags_free(LayoutContext *ctx)
     free(ctx->lines);
     ctx->lines = NULL;
     ctx->lines_n = 0;
-    for (int i = 0; ctx->text_frags && i < ctx->text_frags_n; i++) free(ctx->text_frags[i].f);
+    for (int i = 0; ctx->text_frags && i < ctx->text_frags_n; i++) if (!ctx->text_frags[i].pooled) free(ctx->text_frags[i].f);
+    ctx->frag_pool_n = 0;   /* (no list points into it any more) */
     free(ctx->text_frags);
     ctx->text_frags = NULL;
     ctx->text_frags_n = 0;
@@ -38400,9 +38404,11 @@ static void ifc_layout(LayoutContext *ctx, int idx, int c0, int stop, const IfcR
                     for (int a = ctx->tree.nodes[b].parent_idx; fl_text && a >= 0 && a != idx; a = ctx->tree.nodes[a].parent_idx)
                         if (layout_box(ctx, a)->s->color_set) fl_text = false;
                     int nf = kk1 - kk0 + 1;
-                    LayoutTextFrag *g = (LayoutTextFrag *)realloc(tf->f, (size_t)nf * sizeof(LayoutTextFrag));
+                    LayoutTextFrag *g = tf->pooled ? (LayoutTextFrag *)malloc((size_t)nf * sizeof(LayoutTextFrag))
+                                                   : (LayoutTextFrag *)realloc(tf->f, (size_t)nf * sizeof(LayoutTextFrag));
                     if (g) {
                         tf->f = g;
+                        tf->pooled = 0;
                         tf->n = 0;
                         for (int q = kk0; q <= kk1; q++) {
                             if (I.t[q].drop || (I.t[q].kind != IFC_WORD && I.t[q].kind != IFC_SPACE)) continue;
@@ -48277,6 +48283,7 @@ typedef struct LayoutFlowBuf {
     LayoutTextFrag *fpool;
     LayoutPiece *ppool;
     size_t fpool_cap, ppool_cap;
+    size_t fpool_n;             /* (the fragments recorded, in all) */
 } LayoutFlowBuf;
 
 #define FLOW_NO_CB (1 << 20)
@@ -48462,6 +48469,12 @@ static void layout_flow_begin(LayoutContext *ctx)
     extern bool g_flow_reuse_off;
     F->reuse = !g_flow_reuse_off && F->rec_valid && F->epoch == g_flow_epoch && F->vw == ctx->viewport_width &&
                F->vh == ctx->viewport_height && ctx->style_left && (ctx->flow_old || F->rec.n == n);
+    /* (room in the block for every fragment the record has, none moved while the pass runs) */
+    if (F->reuse && ctx->frag_pool_n == 0 && ctx->frag_pool_cap < F->rec.fpool_n) {
+        size_t nc = F->rec.fpool_n + F->rec.fpool_n / 8 + 64;
+        LayoutTextFrag *np_ = (LayoutTextFrag *)realloc(ctx->frag_pool, nc * sizeof(LayoutTextFrag));
+        if (np_) { ctx->frag_pool = np_; ctx->frag_pool_cap = nc; }
+    }
     if (!F->reuse && cyber_getenv("CYBER_FLOW_WHY") && F->pass == 1)
         fprintf(stderr, "[flow] no reuse: record %d, epoch %s, viewport %s, style_left %d, old map %d (rec %d, now %d)\n",
                 F->rec_valid, F->epoch == g_flow_epoch ? "same" : "moved", F->vw == ctx->viewport_width && F->vh == ctx->viewport_height ? "same" : "changed",
@@ -48570,7 +48583,20 @@ static void flow_reuse_lines(LayoutContext *ctx, const LayoutFlowBuf *R, const L
     int n = R->frag_n[o];
     LayoutTextFragList *tf = ctx->text_frags && c < ctx->text_frags_n ? &ctx->text_frags[c] : NULL;
     if (tf && (n > 0 || tf->n > 0)) {
-        LayoutTextFrag *g = n > 0 ? (LayoutTextFrag *)realloc(tf->f, (size_t)n * sizeof(LayoutTextFrag)) : tf->f;
+        LayoutTextFrag *g;
+        if (n > 0 && tf->pooled && n <= tf->cap) g = tf->f;   /* (taken again, in the absolute pass) */
+        else if (n > 0 && !tf->f && ctx->frag_pool && ctx->frag_pool_n + (size_t)n <= ctx->frag_pool_cap) {
+            /* (from the block: no allocation each, for each text box on the page, each layout) */
+            g = ctx->frag_pool + ctx->frag_pool_n;
+            ctx->frag_pool_n += (size_t)n;
+            tf->pooled = 1;
+            tf->cap = n;
+        } else if (n > 0 && tf->pooled) {
+            g = (LayoutTextFrag *)malloc((size_t)n * sizeof(LayoutTextFrag));
+            if (g) tf->pooled = 0;
+        } else {
+            g = n > 0 ? (LayoutTextFrag *)realloc(tf->f, (size_t)n * sizeof(LayoutTextFrag)) : tf->f;
+        }
         if (g) {
             tf->f = g;
             if (n > 0) memcpy(g, R->fpool + R->frag0[o], (size_t)n * sizeof(LayoutTextFrag));
@@ -48806,6 +48832,7 @@ static void layout_flow_end(LayoutContext *ctx)
             return;
         }
     }
+    C->fpool_n = nf;
     for (int i = 0; i < n; i++) {
         if (C->frag_n[i]) memcpy(C->fpool + C->frag0[i], ctx->text_frags[i].f, (size_t)C->frag_n[i] * sizeof(LayoutTextFrag));
         if (C->pc_n[i]) memcpy(C->ppool + C->pc0[i], ctx->pieces[i].p, (size_t)C->pc_n[i] * sizeof(LayoutPiece));
@@ -52531,7 +52558,60 @@ bool css_layout_document(LayoutContext *ctx, CssStylesheet *sheet)
     _st_t = layout_now_ms();
 
     /* The used values every box starts from. */
-    for (int i = 0; i < ctx->tree.count; i++) layout_box_start(&ctx->boxes[i]);
+    /* (a box whose style was left as it was starts from the values it
+     * started from last time: its style's fields are several cache lines of
+     * a 4 KB style apart, and most boxes' are as they were.  Not one whose
+     * start reads its line height (lh units), which fonts may change.
+     * CYBER_BSTART_VERIFY=1: worked out as well, every one that differs told) */
+    {
+        int n_ = ctx->tree.count;
+        bool hot_ = hot_sync(ctx);
+        if (hot_ && ctx->bstart_cap < n_) {
+            int nc = n_ + n_ / 4 + 64;
+            double *nb = (double *)realloc(ctx->bstart, (size_t)nc * 16 * sizeof(double));
+            if (nb) { ctx->bstart = nb; ctx->bstart_cap = nc; }
+            else hot_ = false;
+        }
+        static int verify = -1;
+        if (verify < 0) verify = cyber_getenv("CYBER_BSTART_VERIFY") ? 1 : 0;
+        static uint64_t v_checked, v_bad;
+        for (int i = 0; i < n_; i++) {
+            LayoutBox *box = &ctx->boxes[i];
+            double *v = hot_ ? ctx->bstart + (size_t)i * 16 : NULL;
+            if (hot_ && (ctx->hot[i] & HOT_BS) && !verify) {
+                memset((char *)box + sizeof(LayoutStyle *), 0, sizeof(LayoutBox) - sizeof(LayoutStyle *));
+                box->margin_top = v[0]; box->margin_right = v[1]; box->margin_bottom = v[2]; box->margin_left = v[3];
+                box->padding_top = v[4]; box->padding_right = v[5]; box->padding_bottom = v[6]; box->padding_left = v[7];
+                box->min_width = v[8]; box->max_width = v[9]; box->min_height = v[10]; box->max_height = v[11];
+                box->top = v[12]; box->left = v[13]; box->right = v[14]; box->bottom = v[15];
+                continue;
+            }
+            layout_box_start(box);
+            if (!hot_) continue;
+            const LayoutStyle *s = box->s;
+            if ((ctx->hot[i] & HOT_BS) && verify) {
+                v_checked++;
+                bool same = box->margin_top == v[0] && box->margin_right == v[1] && box->margin_bottom == v[2] && box->margin_left == v[3] &&
+                            box->padding_top == v[4] && box->padding_right == v[5] && box->padding_bottom == v[6] && box->padding_left == v[7] &&
+                            box->min_width == v[8] && box->max_width == v[9] && box->min_height == v[10] && box->max_height == v[11] &&
+                            box->top == v[12] && box->left == v[13] && box->right == v[14] && box->bottom == v[15];
+                if (!same && v_bad++ < 20) {
+                    const HtmlNode *hn = css_layout_box_node(ctx, i);
+                    fprintf(stderr, "[bstart] box %d <%s> differs: margins %g %g %g %g / %g %g %g %g, padding %g %g %g %g / %g %g %g %g\n", i,
+                            hn && hn->tag_name ? hn->tag_name : "-", box->margin_top, box->margin_right, box->margin_bottom, box->margin_left,
+                            v[0], v[1], v[2], v[3], box->padding_top, box->padding_right, box->padding_bottom, box->padding_left, v[4], v[5], v[6], v[7]);
+                }
+                if (v_checked % 200000 == 0) fprintf(stderr, "[bstart] %llu checked, %llu differ\n", (unsigned long long)v_checked, (unsigned long long)v_bad);
+            }
+            /* (nor one out of flow: position-try fallbacks write its style as layout goes, anchor-under-invalidation) */
+            if (s->skipped || s->max_h_lh > 0.0f || s->h_lh > 0.0f || s->position == CSS_POSITION_ABSOLUTE || s->position == CSS_POSITION_FIXED) { ctx->hot[i] &= ~HOT_BS; continue; }
+            v[0] = box->margin_top; v[1] = box->margin_right; v[2] = box->margin_bottom; v[3] = box->margin_left;
+            v[4] = box->padding_top; v[5] = box->padding_right; v[6] = box->padding_bottom; v[7] = box->padding_left;
+            v[8] = box->min_width; v[9] = box->max_width; v[10] = box->min_height; v[11] = box->max_height;
+            v[12] = box->top; v[13] = box->left; v[14] = box->right; v[15] = box->bottom;
+            ctx->hot[i] |= HOT_BS;
+        }
+    }
     STAGE("s: box start");
 
     /* Fonts: each box's family / weight / style to a registry slot, after
@@ -53222,6 +53302,10 @@ static bool layout_tree_carry(LayoutContext *ctx, HtmlDocument *doc, bool prune)
             ctx->hot_sub = (uint32_t *)calloc((size_t)n + 1, sizeof(uint32_t));
             if (ctx->hot && ctx->hot_sub) { ctx->hot_cap = n + 1; ctx->hot_base = n; }
             else { free(ctx->hot); free(ctx->hot_sub); ctx->hot = ctx->hot_sub = NULL; }
+            if (ctx->hot && old.bstart) {
+                ctx->bstart = (double *)malloc(((size_t)n + 1) * 16 * sizeof(double));
+                ctx->bstart_cap = ctx->bstart ? n + 1 : 0;
+            }
             ctx->hot_sub_n = -1;
         }
         ok = tab && used && ctx->slot && ctx->style_ok && (!old.sc_entry || (ctx->sc_key && ctx->sc_entry && ctx->slot_ver)) &&
@@ -53285,6 +53369,10 @@ static bool layout_tree_carry(LayoutContext *ctx, HtmlDocument *doc, bool prune)
             }
             if (ctx->has_bits) memcpy(ctx->has_bits + (size_t)i * 8, old.has_bits + (size_t)o * 8, 8);
             if (ctx->hot) ctx->hot[i] = o < old.hot_base ? old.hot[o] : 0;
+            if (ctx->hot && (ctx->hot[i] & HOT_BS)) {
+                if (ctx->bstart && o < old.bstart_cap) memcpy(ctx->bstart + (size_t)i * 16, old.bstart + (size_t)o * 16, 16 * sizeof(double));
+                else ctx->hot[i] &= ~HOT_BS;
+            }
         } else {
             ctx->slot[i] = layout_slot_take(ctx);
             if (!ctx->slot[i]) {

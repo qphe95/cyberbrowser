@@ -1000,6 +1000,8 @@ typedef struct LayoutTextFrag {
 typedef struct LayoutTextFragList {
     LayoutTextFrag *f;
     int n;
+    int cap;                  /* (pooled: room at f) */
+    unsigned char pooled;     /* (f in ctx->frag_pool, not its own allocation) */
 } LayoutTextFragList;
 
 /* (a block's line boxes, top and height, as its inline layout placed them:
@@ -1204,6 +1206,12 @@ typedef struct LayoutContext {
     uint32_t *hot, *hot_sub;
     int hot_n, hot_cap, hot_sub_n;
     int hot_base;   /* (the entries of the elements and text boxes (not pseudo or anonymous ones) as the last layout left them) */
+    double *bstart; /* (each box's used values from its style before layout, LAYOUT_BSTART_N of them: kept with HOT_BS) */
+    /* (the fragments of text boxes reused from the last layout, one block
+     * for all of them, room enough set before the flow pass) */
+    LayoutTextFrag *frag_pool;
+    size_t frag_pool_n, frag_pool_cap;
+    int bstart_cap;
     bool laid_anims;                /* (the last layout had animations running: what it is depends on who laid it out) */
     struct LayoutFlow *flow;
     int *flow_old;
