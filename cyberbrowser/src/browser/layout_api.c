@@ -1201,8 +1201,29 @@ void layout_api_dump(const char *path)
         if (!hn || hn->type != HTML_NODE_ELEMENT || !hn->store_id) continue;
         const LayoutBox *o = &g_lq_layout.boxes[i];
         if (!o->s || o->s->display == CSS_DISPLAY_NONE) continue;
-        fprintf(f, "%u %s %.2f %.2f %.2f %.2f %.2f %.2f %.2f\n", (unsigned)hn->store_id, hn->tag_name ? hn->tag_name : "-", o->x, o->y,
-                o->width, o->height, o->mc_src, o->mc_dst, o->mc_seg_h);
+        const char *cl_ = dom_get_attr_str(hn->store_id, "class");
+        fprintf(f, "%u %s %.2f %.2f %.2f %.2f %.2f %.2f %.2f %.40s\n", (unsigned)hn->store_id, hn->tag_name ? hn->tag_name : "-", o->x, o->y,
+                o->width, o->height, o->mc_src, o->mc_dst, o->mc_seg_h, cl_ ? cl_ : "");
+        /* (CYBER_DUMP_KIDS=<id>: that element's children, hidden ones too, with their subtrees' boxes) */
+        const char *dk = cyber_getenv("CYBER_DUMP_KIDS");
+        if (dk && (unsigned)atoi(dk) == (unsigned)hn->store_id) {
+            int end = i + 1;
+            while (end < g_lq_layout.tree.count) {
+                int a = end;
+                while (a >= 0 && a != i) a = g_lq_layout.tree.nodes[a].parent_idx;
+                if (a != i) break;
+                end++;
+            }
+            for (int c = i + 1; c < end; c++) {
+                const HtmlNode *cn = (const HtmlNode *)po_array_payload(&g_lq_doc->array, g_lq_layout.tree.nodes[c].dom_node_idx);
+                const LayoutBox *cb = &g_lq_layout.boxes[c];
+                int d = 0;
+                for (int a = c; a != i && a >= 0; a = g_lq_layout.tree.nodes[a].parent_idx) d++;
+                if (!cb->s || cb->s->display != CSS_DISPLAY_NONE) continue;
+                fprintf(f, "  hidden d%d %s %.2f %.2f %.2f %.2f\n", d, cn && cn->tag_name ? cn->tag_name : (cn && cn->type == HTML_NODE_TEXT ? "#text" : "-"),
+                        cb->x, cb->y, cb->width, cb->height);
+            }
+        }
     }
     fclose(f);
 }

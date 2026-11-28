@@ -48194,6 +48194,9 @@ static bool layout_has_gen(LayoutContext *ctx, int i)
 
 /* Before the flow pass (styles final): this layout's record, and which
  * subtrees are as recorded. */
+/* (the layout bench's check: the next layouts lay every subtree out, recording as usual) */
+bool g_flow_reuse_off;
+
 static void layout_flow_begin(LayoutContext *ctx)
 {
     static int env = -1;
@@ -48252,7 +48255,8 @@ static void layout_flow_begin(LayoutContext *ctx)
         if (nv) { ctx->flow_reused = nv; ctx->flow_reused_n = n; }
     }
     if (ctx->flow_reused) memset(ctx->flow_reused, 0, (size_t)ctx->flow_reused_n);
-    F->reuse = F->rec_valid && F->epoch == g_flow_epoch && F->vw == ctx->viewport_width &&
+    extern bool g_flow_reuse_off;
+    F->reuse = !g_flow_reuse_off && F->rec_valid && F->epoch == g_flow_epoch && F->vw == ctx->viewport_width &&
                F->vh == ctx->viewport_height && ctx->style_left && (ctx->flow_old || F->rec.n == n);
     if (!F->reuse && cyber_getenv("CYBER_FLOW_WHY") && F->pass == 1)
         fprintf(stderr, "[flow] no reuse: record %d, epoch %s, viewport %s, style_left %d, old map %d (rec %d, now %d)\n",
@@ -48475,9 +48479,16 @@ static uint64_t flow_floats_key(const LayoutContext *ctx, int idx)
     return any ? (h | 1) : 0;
 }
 
+/* Laying out a multi-column container's contents (its one column, its
+ * balancing passes): a subtree's record there is of its geometry after
+ * the columns pushed it past their breaks, which its container's own
+ * pushing adds to its height again; none is reused inside (the container
+ * whole is). */
+static __thread int t_flow_mc;
+
 static bool flow_try(LayoutContext *ctx, LayoutFlow *F, int idx, uint64_t entry)
 {
-    if (!F->clean[idx]) return false;
+    if (!F->clean[idx] || t_flow_mc > 0) return false;
     uint64_t fk = flow_floats_key(ctx, idx);
     const LayoutStyle *st = ctx->boxes[idx].s;
     /* An inline box is part of its container's lines (they move it, not
@@ -48534,10 +48545,18 @@ static void layout_flow_snap(LayoutContext *ctx, bool abs)
 
 /* An empty or hidden box c outside its parent p in snapshot g, moved from
  * the origin it started at: a position some measuring call wrote, which
- * does not follow the parent. */
+ * does not follow the parent.  Off unless CYBER_FLOW_STRAY=1 (it pinned
+ * Wikipedia's reference list in place at every change above it): the
+ * pinning it was for came from a multicol container's contents reused
+ * after its columns had pushed them (t_flow_mc), and the empty boxes it
+ * found sit where their lines put them (an empty text above its span, at
+ * the line's top), which moves with their subtree. */
 static bool flow_stray(const LayoutBox *g, int p, int c, CssDisplay display)
 {
     const LayoutBox *b = &g[c], *pb = &g[p];
+    static int on = -1;
+    if (on < 0) { const char *e = cyber_getenv("CYBER_FLOW_STRAY"); on = e && e[0] == '1'; }
+    if (!on) return false;
     if (display != CSS_DISPLAY_NONE && (b->width != 0.0 || b->height != 0.0)) return false;
     if (b->x == 0.0 && b->y == 0.0) return false;
     return b->x < pb->x || b->x > pb->x + pb->width || b->y < pb->y || b->y > pb->y + pb->height;
@@ -48841,6 +48860,7 @@ static void flow_why(LayoutContext *ctx, LayoutFlow *F, int idx, uint64_t entry)
     else if ((R->ok[o] & (F->pass == 2 ? 6 : 1)) != (F->pass == 2 ? 6 : 1)) why = "not ok";
     else if (R->entry[o] != entry) why = "entry";
     else if (R->ok[o] & 8) why = "pinned in place, moved";
+    if (t_flow_mc > 0 && F->reuse && F->clean[idx]) why = "inside columns";
     HtmlNode *dn = layout_node_dom(ctx, ctx->tree.nodes[idx].dom_node_idx);
     const char *id = dn && dn->type == HTML_NODE_ELEMENT ? layout_node_attribute(dn, "id") : NULL;
     const char *cl = dn && dn->type == HTML_NODE_ELEMENT ? layout_node_attribute(dn, "class") : NULL;
@@ -48868,11 +48888,20 @@ static void layout_node_serial2(LayoutContext *ctx, int idx)
         /* (a grid with boxes positioned in its areas: those areas its track sizing's, not in the record) */
         /* (a multicol container: its columns' places are absolute, not shifted with a reused subtree;
          * where it is as recorded, they are as they were) */
-        if (ctx->boxes[idx].s->column_count > 0 || ctx->boxes[idx].s->column_width_set) F->cur.noreuse[idx] |= 2;
+        bool mc_ = ctx->boxes[idx].s->column_count > 0 || ctx->boxes[idx].s->column_width_set;
         if (ctx->boxes[idx].s->display == CSS_DISPLAY_GRID)
             for (int c_ = ctx->tree.nodes[idx].first_child_idx; c_ >= 0; c_ = ctx->tree.nodes[c_].next_sibling_idx)
                 if (ctx->boxes[c_].s->position == CSS_POSITION_ABSOLUTE) { F->cur.noreuse[idx] |= 1; break; }
+        if (mc_) t_flow_mc++;
         layout_node_serial_impl(ctx, idx);
+        if (mc_) t_flow_mc--;
+        /* (moved whole, its runs move with it as layout_offset_subtree moves
+         * them; not one with spanners deep in it, whose runs are kept apart
+         * (mc_segs), nor one across: those only where they are.
+         * CYBER_MC_MOVE=0: none moved) */
+        static int mc_move = -1;
+        if (mc_move < 0) { const char *e_ = cyber_getenv("CYBER_MC_MOVE"); mc_move = !(e_ && e_[0] == '0'); }
+        if (mc_ && (!mc_move || ctx->boxes[idx].mc_nseg > 0 || ctx->boxes[idx].mc_vert || ctx->boxes[idx].s->writing_mode != 0)) F->cur.noreuse[idx] |= 2;
         F->cur.pass[idx] = F->pass;
         F->cur.entry[idx] = e;
         F->cur.fl[idx] = fk_;

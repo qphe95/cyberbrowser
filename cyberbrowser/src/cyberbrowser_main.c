@@ -914,6 +914,20 @@ int main(int argc, char *argv[]) {
                         char p_[1024];
                         snprintf(p_, sizeof p_, "%s.%d", dp, (int)k);
                         layout_api_dump(p_);
+                        /* (and the same laid out with no subtree reused: <path>.<scenario>.full) */
+                        extern bool g_flow_reuse_off;
+                        extern uint64_t g_dom_relayout_requests;
+                        g_flow_reuse_off = true;
+                        g_dom_relayout_requests++;
+                        r2 = JS_Eval(g_ctx, q, strlen(q), "<layout-bench>", JS_EVAL_TYPE_GLOBAL);
+                        if (JS_IsException(r2)) JS_GetException(g_ctx);
+                        g_flow_reuse_off = false;
+                        snprintf(p_, sizeof p_, "%s.%d.full", dp, (int)k);
+                        layout_api_dump(p_);
+                        /* (the next layout reuses nothing changed since: as a full one would have left it) */
+                        g_dom_relayout_requests++;
+                        r2 = JS_Eval(g_ctx, q, strlen(q), "<layout-bench>", JS_EVAL_TYPE_GLOBAL);
+                        if (JS_IsException(r2)) JS_GetException(g_ctx);
                     }
                 }
             }
