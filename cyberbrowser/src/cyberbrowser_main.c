@@ -49,7 +49,7 @@
 #include "url_whatwg.h"
 
 #include "page_engine.h"
-#include "raster_cpu.h"
+#include "page_gpu.h"
 
 void platform_sleep_ms(unsigned int ms);
 
@@ -103,7 +103,7 @@ static void frame_save_jpg(PageFrame *f, const char *out_path) {
     bool raster_ok;
     {
         CP_SCOPE("raster-jpg");
-        raster_ok = render_display_list_to_jpg(&f->dl, out_path, WIREFRAME_WIDTH, WIREFRAME_HEIGHT);
+        raster_ok = page_gpu_jpg(&f->dl, out_path, WIREFRAME_WIDTH, WIREFRAME_HEIGHT);
     }
     if (raster_ok) printf("Saved screenshot: %s (%dx%d)\n", out_path, WIREFRAME_WIDTH, WIREFRAME_HEIGHT);
     else printf("WARNING: failed to write %s\n", out_path);

@@ -1244,6 +1244,18 @@ static void fx_sanitize(TgFxOp *o, uint32_t ntab) {
     case TG_FX_IMAGE:
         none = o->in1 < TG_FX_IN_IMAGE;
         break;
+    case TG_FX_GRADIENT: {
+        /* (its stops, and the method's table when it has one, in its part of the table) */
+        float n = floorf(o->p[2]), lutn = floorf(o->p[4]);
+        bool lut = o->p[3] >= 0.5f;
+        o->p[2] = n;
+        o->p[4] = lutn;
+        if (o->p[10] < 1e-6f) o->p[10] = 1e-6f;
+        if (o->p[11] < 1e-6f) o->p[11] = 1e-6f;
+        double need = (double)n * 5.0 + (lut ? (double)(n - 1.0f) * (lutn + 1.0f) * 4.0 : 0.0);
+        none = n < 1.0f || n > 64.0f || (lut && (lutn < 1.0f || lutn > 1024.0f)) || need > (double)o->tab_n;
+        break;
+    }
     default:
         break;
     }
@@ -1257,7 +1269,8 @@ static VkRenderPass g_rp_vec8;
 static FxImg g_fx_out8;
 static FxImg *vec_img(FxImg *f, uint32_t w, uint32_t h, bool eight);
 static bool vk_texture_fx(GpuTexture **tp, uint32_t w, uint32_t h, const TgFxOp *ops_in, uint32_t nops, const float *tab, uint32_t ntab,
-                          GpuTexture *source, GpuTexture *const *images) {
+                          GpuTexture *source, GpuTexture *const *images, uint32_t flags) {
+    bool straight = (flags & TG_FX_STRAIGHT) != 0;
     if (!source || nops == 0 || nops > TG_FX_MAX_OPS) return false;
     /* (the ops, then one more: the last result in sRGB, the image's space) */
     static TgFxOp ops[TG_FX_MAX_OPS + 1];
@@ -1270,6 +1283,7 @@ static bool vk_texture_fx(GpuTexture **tp, uint32_t w, uint32_t h, const TgFxOp 
     last->in2 = TG_FX_IN_NONE;
     last->sub[2] = (float)w;
     last->sub[3] = (float)h;
+    if (straight) last->p[0] = 1.0f;   /* (fx.frag: the colors unpremultiplied) */
     uint32_t n = nops + 1;
     VkDeviceSize ob = (VkDeviceSize)n * sizeof(TgFxOp), tb = (VkDeviceSize)(ntab ? ntab : 1) * sizeof(float);
     if (!buf_need(&g_fx_ops, ob, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) || !buf_need(&g_fx_tab, tb, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT))
@@ -1281,11 +1295,11 @@ static bool vk_texture_fx(GpuTexture **tp, uint32_t w, uint32_t h, const TgFxOp 
     static uint8_t space[TG_FX_MAX_OPS + 1];
     for (uint32_t k = 0; k < n; k++) space[k] = ops[k].lin ? 1 : 0;
     GpuTexture *t = *tp;
-    if (t && (t->img.w != w || t->img.h != h || !t->premul)) { vk_texture_free(t); t = *tp = NULL; }
+    if (t && (t->img.w != w || t->img.h != h || t->premul == straight)) { vk_texture_free(t); t = *tp = NULL; }
     if (!t) {
         t = vk_texture_new(true, w, h);
         if (!t) return false;
-        t->premul = true;
+        t->premul = !straight;
         *tp = t;
     }
     for (uint32_t k = 0; k < n; k++) if (!fx_img((int)k, w, h)) return false;
@@ -1389,6 +1403,8 @@ static bool vk_texture_fx(GpuTexture **tp, uint32_t w, uint32_t h, const TgFxOp 
     }
     /* (the last, in sRGB, into the image's texture and its mipmaps) */
     Img *src = &g_fx_out8.img;
+    /* (straight: the mipmaps from the last op's result, premultiplied, as an image's are) */
+    Img *msrc = straight ? &g_fx_img[nops - 1].img : src;
     barrier(g_cb, src->img, &src->layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     VkImageBlit b;
     memset(&b, 0, sizeof(b));
@@ -1401,8 +1417,9 @@ static bool vk_texture_fx(GpuTexture **tp, uint32_t w, uint32_t h, const TgFxOp 
     vkCmdBlitImage(g_cb, src->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t->img.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, VK_FILTER_NEAREST);
     barrier(g_cb, t->img.img, &t->img.layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     if (t->levels) {
+        barrier(g_cb, msrc->img, &msrc->layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         barrier(g_cb, t->mips.img, &t->mips.layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-        vkCmdBlitImage(g_cb, src->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t->mips.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, VK_FILTER_NEAREST);
+        vkCmdBlitImage(g_cb, msrc->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t->mips.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, VK_FILTER_NEAREST);
         int32_t mw = (int32_t)w, mh = (int32_t)h;
         for (uint32_t l = 1; l < t->levels; l++) {
             level_barrier(t->mips.img, l - 1, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
@@ -1423,6 +1440,7 @@ static bool vk_texture_fx(GpuTexture **tp, uint32_t w, uint32_t h, const TgFxOp 
         t->mips.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     }
     barrier(g_cb, src->img, &src->layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    if (msrc != src) barrier(g_cb, msrc->img, &msrc->layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     return submit(VK_NULL_HANDLE);
 }
 

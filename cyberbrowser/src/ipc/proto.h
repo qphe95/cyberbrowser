@@ -337,16 +337,21 @@ enum {
     TG_FX_TURBULENCE,   /* p0..p10: frequency x, y, octaves, fractal, stitch, tile x y w h, origin x y; the lattice from tab_off */
     TG_FX_LIGHTING,     /* p0..p22 (svg_filter.c lighting's numbers) */
     TG_FX_IMAGE,        /* in1 an image: p0..p3 where it goes x, y, w, h */
+    TG_FX_GRADIENT,     /* a CSS gradient (display_list.c grad_raster's): p0 kind (0 linear, 1 radial, 2 conic),
+                         * p1 repeating, p2 stops n, p3 a table of the color method's, p4 its steps, p5 p6 the
+                         * center, p7 p8 the direction, p9 the line's length, p10 p11 radii, p12 conic's from;
+                         * the table: n stops (position, color premultiplied), then (n - 1) x (steps + 1) colors */
     TG_FX_NOPS
 };
 #define TG_FX_MAX_OPS 64
-#define TG_FX_MAX_TAB 65536
+#define TG_FX_MAX_TAB (1u << 20)
 #define TG_FX_PARAMS 52
 typedef struct TgFx {
     uint32_t source;            /* an image the tab has (not the one made) */
     uint32_t nops, ntab;
-    uint32_t pad;
+    uint32_t flags;             /* TG_FX_STRAIGHT: the image's colors kept unpremultiplied (as a decoded image's) */
 } TgFx;
+#define TG_FX_STRAIGHT 1u
 typedef struct TgFxOp {
     uint32_t op, in1, in2;
     uint32_t lin;               /* 1: in linearRGB (its inputs taken to it, its result in it) */

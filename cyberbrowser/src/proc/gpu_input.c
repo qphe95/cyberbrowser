@@ -91,7 +91,7 @@ bool gpu_fx_parse(const uint8_t *m, uint32_t len, const GpuClientRes *ns, TgImag
     fx->source = src;
     fx->nops = nops;
     fx->ntab = ntab;
-    fx->pad = 0;
+    fx->flags = rd32(m + TG_IMAGE_BYTES + 12) & TG_FX_STRAIGHT;
     return true;
 }
 

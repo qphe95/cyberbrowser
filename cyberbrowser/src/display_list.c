@@ -995,6 +995,10 @@ static const char *strcasestr_dl(const char *h, const char *n)
     return NULL;
 }
 
+/* (the GPU's drawing of a gradient (TG_FX_GRADIENT): what grad_raster works out
+ * before its pixels, taken instead of them while t_grad_fx is set) */
+typedef struct { TgFxOp op; float *tab; int ntab; bool ok; } GradFx;
+static __thread GradFx *t_grad_fx;
 static uint8_t *grad_raster(const char *g, int w, int h)
 {
     if (w <= 0 || h <= 0 || w > 4096 || h > 4096) return NULL;
@@ -1043,10 +1047,13 @@ static uint8_t *grad_raster(const char *g, int w, int h)
     double from = 0.0;
     if (kind == 0) {
         double ang = 180.0;
-        if (has_dir) {
-            if (!strcasecmp(fw[0], "to")) {
+        /* (the direction: after an interpolation method when that comes first, "in <space> [<hue> hue]") */
+        int d0 = 0;
+        if (nfw > 0 && !strcasecmp(fw[0], "in")) d0 = nfw > 3 && !strcasecmp(fw[3], "hue") ? 4 : 2;
+        if (has_dir && d0 < nfw) {
+            if (!strcasecmp(fw[d0], "to")) {
                 int sx = 0, sy = 0;
-                for (int k = 1; k < nfw; k++) {
+                for (int k = d0 + 1; k < nfw; k++) {
                     if (!strcasecmp(fw[k], "left")) sx = -1; else if (!strcasecmp(fw[k], "right")) sx = 1;
                     else if (!strcasecmp(fw[k], "top")) sy = -1; else if (!strcasecmp(fw[k], "bottom")) sy = 1;
                 }
@@ -1056,11 +1063,11 @@ static uint8_t *grad_raster(const char *g, int w, int h)
                 } else ang = sx > 0 ? 90.0 : sx < 0 ? 270.0 : sy < 0 ? 0.0 : 180.0;
             } else {
                 char *e;
-                double v = strtod(fw[0], &e);
+                double v = strtod(fw[d0], &e);
                 if (!strncasecmp(e, "turn", 4)) v *= 360.0;
                 else if (!strncasecmp(e, "grad", 4)) v *= 0.9;
                 else if (!strncasecmp(e, "rad", 3)) v *= 180.0 / 3.14159265358979;
-                ang = v;
+                if (e != fw[d0]) ang = v;
             }
         }
         double th = ang * 3.14159265358979 / 180.0;
@@ -1171,6 +1178,33 @@ static uint8_t *grad_raster(const char *g, int w, int h)
                     for (int q = 0; q < 4; q++) lut[i - 1][k][q] = st[i - 1].c[q] + (st[i].c[q] - st[i - 1].c[q]) * f;
                 }
             }
+    if (t_grad_fx) {
+        GradFx *G = t_grad_fx;
+        int lutn = LUTN, nseg = n - 1 < 63 ? n - 1 : 63;
+        G->ntab = n * 5 + (use_lut ? nseg * (lutn + 1) * 4 : 0);
+        G->tab = (float *)malloc((size_t)G->ntab * sizeof(float));
+        if (!G->tab) return NULL;
+        for (int i = 0; i < n; i++) {
+            G->tab[i * 5] = (float)st[i].pos;
+            for (int q = 0; q < 4; q++) G->tab[i * 5 + 1 + q] = (float)st[i].c[q];
+        }
+        if (use_lut)
+            for (int i = 0; i < nseg; i++)
+                for (int k = 0; k <= lutn; k++)
+                    for (int q = 0; q < 4; q++) G->tab[n * 5 + (i * (lutn + 1) + k) * 4 + q] = (float)lut[i][k][q];
+        TgFxOp *o = &G->op;
+        memset(o, 0, sizeof *o);
+        o->op = TG_FX_GRADIENT;
+        o->in1 = o->in2 = TG_FX_IN_NONE;
+        o->tab_off = 0;
+        o->tab_n = (uint32_t)G->ntab;
+        o->sub[2] = (float)w; o->sub[3] = (float)h;
+        float pp[13] = { (float)kind, rep ? 1.0f : 0.0f, (float)n, use_lut ? 1.0f : 0.0f, (float)lutn, (float)cx, (float)cy, (float)dx, (float)dy,
+                         (float)len, (float)rx, (float)ry, (float)from };
+        memcpy(o->p, pp, sizeof pp);
+        G->ok = true;
+        return NULL;
+    }
     uint8_t *px = (uint8_t *)malloc((size_t)w * h * 4);
     if (!px) return NULL;
     for (int y = 0; y < h; y++)
@@ -1213,26 +1247,57 @@ static uint8_t *grad_raster(const char *g, int w, int h)
     return px;
 }
 
-/* (gradient g as an image of w x h in the image cache: its key) */
-static bool grad_image_key(const char *g, int w, int h, char *key, size_t kn)
+static bool grad_put_gpu(const char *g, int w, int h, const char *key);
+/* (gradient g as an image of w x h in the image cache: its key; cpu: its pixels here (a canvas's), else drawn by the GPU) */
+static bool grad_image_key_in(const char *g, int w, int h, char *key, size_t kn, bool cpu)
 {
     uint64_t hs = 1469598103934665603ull;
     for (const char *q = g; *q; q++) { hs ^= (unsigned char)*q; hs *= 1099511628211ull; }
     /* (the units its stops may be in: the viewport's, the container's, rem) */
-    snprintf(key, kn, "cyber-grad:%016llx:%dx%d:%g:%g:%g:%g:%g:%g:%g:%g:%d", (unsigned long long)hs, w, h, t_grad_em, t_grad_rem, t_grad_vw, t_grad_vh, t_grad_cw, t_grad_ch, t_grad_lh, t_grad_rlh, g_css_ld_dark);
+    snprintf(key, kn, "cyber-grad%s:%016llx:%dx%d:%g:%g:%g:%g:%g:%g:%g:%g:%d", cpu ? "c" : "", (unsigned long long)hs, w, h, t_grad_em, t_grad_rem, t_grad_vw, t_grad_vh, t_grad_cw, t_grad_ch, t_grad_lh, t_grad_rlh, g_css_ld_dark);
     if (image_cache_status(g_image_cache, key) == 1) return true;
+    if (!cpu) return grad_put_gpu(g, w, h, key);
     uint8_t *px = grad_raster(g, w, h);
     if (!px) return false;
     image_cache_put_rgba(g_image_cache, key, w, h, px);
     free(px);
     return true;
 }
+/* (gradient g drawn by the GPU at w x h, into the cache under key: its op, over a pixel of nothing as the program's source) */
+static bool grad_put_gpu(const char *g, int w, int h, const char *key)
+{
+    {
+        GradFx G;
+        memset(&G, 0, sizeof G);
+        t_grad_fx = &G;
+        grad_raster(g, w, h);
+        t_grad_fx = NULL;
+        if (!G.ok) { free(G.tab); return false; }
+        static const uint8_t none[4] = { 0, 0, 0, 0 };
+        int src = image_cache_status(g_image_cache, "cyber-1px") == 1 ? image_cache_request(g_image_cache, "cyber-1px", 1, 1)
+                                                                       : image_cache_put_rgba(g_image_cache, "cyber-1px", 1, 1, none);
+        size_t len = sizeof(TgFx) + sizeof(TgFxOp) + (size_t)G.ntab * sizeof(float);
+        uint8_t *blob = src >= 0 ? (uint8_t *)malloc(len) : NULL;
+        bool ok = false;
+        if (blob) {
+            TgFx f = { (uint32_t)src, 1, (uint32_t)G.ntab, TG_FX_STRAIGHT };
+            memcpy(blob, &f, sizeof f);
+            memcpy(blob + sizeof f, &G.op, sizeof G.op);
+            memcpy(blob + sizeof f + sizeof G.op, G.tab, (size_t)G.ntab * sizeof(float));
+            ok = image_cache_put_fx(g_image_cache, key, w, h, blob, len) >= 0;
+            free(blob);
+        }
+        free(G.tab);
+        return ok;
+    }
+}
+static bool grad_image_key(const char *g, int w, int h, char *key, size_t kn) { return grad_image_key_in(g, w, h, key, kn, false); }
 
 /* (a CSS gradient rastered w x h into the image cache: its key (a canvas gradient in another color space)) */
 bool display_list_gradient_image(const char *css, int w, int h, char *key, size_t kn)
 {
     if (!g_image_cache || !css || w <= 0 || h <= 0 || w > 8192 || h > 8192) return false;
-    return grad_image_key(css, w, h, key, kn);
+    return grad_image_key_in(css, w, h, key, kn, true);
 }
 
 static void on_async_image_loaded(const char *url, void *user_data);
@@ -1603,51 +1668,6 @@ static void dl_svg_filter_hook(const char *value, const float box[4], unsigned c
 static int mc_owner(const LayoutContext *ctx, int i, int *child);
 /* (background-clip: text with a gradient or an image: the glyph runs of transparent text under it, by command range) */
 static __thread int t_ctm_s[256], t_ctm_e[256], t_ctm_o[256], t_ctm_n;
-/* (rasterizes cmds[0..n) over W x H at (ax, ay): straight RGBA, alpha from white and black grounds) */
-static bool dl_cmds_rgba(DisplayList *dl, const DisplayListCmd *src, int n, int ax, int ay, int W, int H, uint8_t *rgba)
-{
-    uint8_t *rgb_w = (uint8_t *)malloc((size_t)W * H * 3), *rgb_b = (uint8_t *)malloc((size_t)W * H * 3);
-    DisplayListCmd *cmds = (DisplayListCmd *)malloc((size_t)(n + 1) * sizeof(DisplayListCmd));
-    DisplayMask *mcopy = dl->mask_count > 0 ? (DisplayMask *)malloc((size_t)dl->mask_count * sizeof(DisplayMask)) : NULL;
-    bool ok = rgb_w && rgb_b && cmds && (mcopy || !dl->mask_count);
-    if (ok) {
-        memset(&cmds[0], 0, sizeof cmds[0]);
-        cmds[0].type = DL_RECT;
-        cmds[0].w = (float)W; cmds[0].h = (float)H;
-        cmds[0].a = 255;
-        if (n) memcpy(cmds + 1, src, (size_t)n * sizeof(DisplayListCmd));
-        for (int k = 1; k <= n; k++) {
-            cmds[k].x -= (float)ax; cmds[k].y -= (float)ay;
-            if (cmds[k].type == DL_BORDER) { cmds[k].u.border.x -= (float)ax; cmds[k].u.border.y -= (float)ay; }
-        }
-        if (dl->mask_count) {
-            memcpy(mcopy, dl->masks, (size_t)dl->mask_count * sizeof(DisplayMask));
-            for (int k = 0; k < dl->mask_count; k++) {
-                mcopy[k].x -= (float)ax; mcopy[k].y -= (float)ay;
-                if (mcopy[k].kind == 1 || mcopy[k].iw > 0.0f) { mcopy[k].ix -= (float)ax; mcopy[k].iy -= (float)ay; }
-            }
-        }
-        DisplayList tmp = *dl;
-        tmp.masks = mcopy;
-        tmp.cmds = cmds + 1; tmp.count = n; tmp.capacity = n;
-        raster_display_list(&tmp, rgb_w, W, H);
-        tmp.cmds = cmds; tmp.count = n + 1; tmp.capacity = n + 1;
-        raster_display_list(&tmp, rgb_b, W, H);
-        size_t N = (size_t)W * H;
-        for (size_t k = 0; k < N; k++) {
-            int a = 255;
-            for (int c = 0; c < 3; c++) { int v = 255 - (int)rgb_w[k * 3 + c] + (int)rgb_b[k * 3 + c]; if (v < a) a = v; }
-            if (a < 0) a = 0;
-            rgba[k * 4 + 3] = (uint8_t)a;
-            for (int c = 0; c < 3; c++) {
-                int v = a > 0 ? ((int)rgb_b[k * 3 + c] * 255 + a / 2) / a : 0;
-                rgba[k * 4 + c] = (uint8_t)(v > 255 ? 255 : v);
-            }
-        }
-    }
-    free(rgb_w); free(rgb_b); free(cmds); free(mcopy);
-    return ok;
-}
 /* (each background painted at [P, E) shown only through its box's marked glyphs, which go) */
 static void dl_clip_text_all(LayoutContext *ctx, DisplayList *dl, const int *Ps, const int *Es, const int *boxes, int n)
 {
@@ -1756,64 +1776,6 @@ static void dl_clip_text_all(LayoutContext *ctx, DisplayList *dl, const int *Ps,
     dl->count = w;
     t_ctm_n = 0;
     free(mi); free(img); free(ix); free(glyphs);
-}
-/* (unused: kept for the per-subtree form) */
-static void dl_clip_text_end(LayoutContext *ctx, DisplayList *dl, int P, int E, int m0) __attribute__((unused));
-static void dl_clip_text_end(LayoutContext *ctx, DisplayList *dl, int P, int E, int m0)
-{
-    int VW = (int)ctx->viewport_width, VH = (int)ctx->viewport_height;
-    if (P < 0 || E < P || E > dl->count || !g_image_cache || VW < 1 || VH < 1 || VW > 8192 || VH > 8192) { t_ctm_n = m0; return; }
-    /* (the marked glyph commands; the rest of the subtree kept) */
-    int nall = dl->count - E;
-    DisplayListCmd *glyphs = (DisplayListCmd *)malloc((size_t)(nall + 1) * sizeof(DisplayListCmd));
-    DisplayListCmd *rest = (DisplayListCmd *)malloc((size_t)(nall + 1) * sizeof(DisplayListCmd));
-    int ng = 0, nr = 0;
-    if (!glyphs || !rest) { free(glyphs); free(rest); t_ctm_n = m0; return; }
-    for (int k = E; k < dl->count; k++) {
-        bool mk = false;
-        for (int q = m0; q < t_ctm_n && !mk; q++) mk = k >= t_ctm_s[q] && k < t_ctm_e[q];
-        if (mk && dl->cmds[k].type != DL_XFORM) glyphs[ng++] = dl->cmds[k];
-        else rest[nr++] = dl->cmds[k];
-    }
-    t_ctm_n = m0;
-    /* (the area: the background's, in the viewport) */
-    double x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
-    for (int k = P; k < E; k++) {
-        const DisplayListCmd *c = &dl->cmds[k];
-        if (c->type == DL_XFORM || c->type == DL_MASK_BEGIN || c->type == DL_MASK_END || c->w <= 0.0f || c->h <= 0.0f) continue;
-        if (c->x < x0) x0 = c->x;
-        if (c->y < y0) y0 = c->y;
-        if (c->x + c->w > x1) x1 = c->x + c->w;
-        if (c->y + c->h > y1) y1 = c->y + c->h;
-    }
-    int ax = (int)floor(x0 < 0 ? 0 : x0), ay = (int)floor(y0 < 0 ? 0 : y0);
-    int bx = (int)ceil(x1 > VW ? VW : x1), by = (int)ceil(y1 > VH ? VH : y1);
-    int W = bx - ax, H = by - ay;
-    DisplayListCmd *bg = (DisplayListCmd *)malloc((size_t)(E - P + 1) * sizeof(DisplayListCmd));
-    if (bg && E > P) memcpy(bg, dl->cmds + P, (size_t)(E - P) * sizeof(DisplayListCmd));
-    int nbg = E - P;
-    dl->count = P;
-    if (bg && W > 0 && H > 0 && ng > 0) {
-        uint64_t hs = 1469598103934665603ull;
-        const unsigned char *hp = (const unsigned char *)bg;
-        for (size_t q = 0; q < (size_t)nbg * sizeof(DisplayListCmd); q++) { hs ^= hp[q]; hs *= 1099511628211ull; }
-        hp = (const unsigned char *)glyphs;
-        for (size_t q = 0; q < (size_t)ng * sizeof(DisplayListCmd); q++) { hs ^= hp[q]; hs *= 1099511628211ull; }
-        char key[64];
-        snprintf(key, sizeof key, "cyber-ctext:%016llx:%dx%d", (unsigned long long)hs, W, H);
-        if (image_cache_status(g_image_cache, key) != 1) {
-            uint8_t *a = (uint8_t *)malloc((size_t)W * H * 4), *b = (uint8_t *)malloc((size_t)W * H * 4);
-            if (a && b && dl_cmds_rgba(dl, bg, nbg, ax, ay, W, H, a) && dl_cmds_rgba(dl, glyphs, ng, ax, ay, W, H, b)) {
-                for (size_t q = 0; q < (size_t)W * H; q++) a[q * 4 + 3] = (uint8_t)(((int)a[q * 4 + 3] * b[q * 4 + 3] + 127) / 255);
-                image_cache_put_rgba(g_image_cache, key, W, H, a);
-            }
-            free(a); free(b);
-        }
-        int handle = image_cache_request(g_image_cache, key, W, H);
-        if (handle >= 0) display_list_add_image(dl, (float)ax, (float)ay, (float)W, (float)H, handle, 0.0f, 0.0f, 1.0f, 1.0f);
-    }
-    if (display_list_reserve(dl, nr)) { memcpy(dl->cmds + dl->count, rest, (size_t)nr * sizeof(DisplayListCmd)); dl->count += nr; }
-    free(bg); free(glyphs); free(rest);
 }
 static void dl_ref_filter_end(LayoutContext *ctx, DisplayList *dl, int box_i, int from)
 {
@@ -4756,10 +4718,7 @@ static void mk_layer_mask(LayoutContext *ctx, const LayoutBox *box, const MkLaye
         snprintf(key, sizeof key, "cyber-mkg:%016llx:%dx%d:%g:%g:%g:%g:%g", (unsigned long long)mk_mix(1469598103934665603ull, img, strlen(img)), pw, ph,
                  t_grad_em, t_grad_lh, t_grad_vw, t_grad_vh, t_grad_cw);
         if (image_cache_status(g_image_cache, key) != 1) {
-            uint8_t *grad = grad_raster(img, pw, ph);
-            if (!grad) return;
-            image_cache_put_rgba(g_image_cache, key, pw, ph, grad);
-            free(grad);
+            if (!grad_put_gpu(img, pw, ph, key)) return;
         }
         m->image_handle = mk_texture(key, pw, ph);
     } else {

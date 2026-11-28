@@ -40,7 +40,7 @@ typedef struct GpuBackend {
      * a filter's ops (TG_IMAGE_FX: checked by gpu_fx_parse; its numbers the
      * backend keeps in range), tab its table. */
     bool (*texture_fx)(GpuTexture **t, uint32_t w, uint32_t h, const TgFxOp *ops, uint32_t nops, const float *tab, uint32_t ntab,
-                       GpuTexture *source, GpuTexture *const *images);
+                       GpuTexture *source, GpuTexture *const *images, uint32_t flags);
     /* Make *t (w x h, an image's texture) by drawing a vector recording
      * (TG_IMAGE_VEC: checked by gpu_vec_parse; the rest the backend checks),
      * layers[] its layers' sizes, images[] the tab's images by id. */

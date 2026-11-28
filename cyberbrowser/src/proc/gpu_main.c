@@ -253,7 +253,7 @@ static void upload_image_fx(Client *c, const uint8_t *m, uint32_t len) {
     }
     for (int i = 0; i < GPU_MAX_IMAGES; i++) g_images[i] = c->ns.image[i] ? c->images[i].tex : NULL;
     GpuTexture *src = c->images[fx.source].tex;
-    if (!src || !g_be->texture_fx(&r->tex, t.width, t.height, ops, fx.nops, tab, fx.ntab, src, g_images)) return;
+    if (!src || !g_be->texture_fx(&r->tex, t.width, t.height, ops, fx.nops, tab, fx.ntab, src, g_images, fx.flags)) return;
     c->ns.image[t.id] = 1;
     c->images_changed = true;
 }

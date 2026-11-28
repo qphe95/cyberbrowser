@@ -638,6 +638,10 @@ if(BE_PLATFORM_WINDOWS)
     )
     target_include_directories(cb_gpu BEFORE PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/win32)
     target_link_libraries(cb_gpu PRIVATE cb_ipc gdi32 user32)
+    # (the harness's screenshots: the same backend in its own process, page_gpu.c)
+    target_sources(cb_harness PRIVATE src/proc/gpu_vk.c src/page_gpu.c ${GPU_SHADER_INCS})
+    target_include_directories(cb_harness PRIVATE ${GPU_SHADER_OUT} ${CMAKE_CURRENT_SOURCE_DIR}/src/proc ${CMAKE_CURRENT_SOURCE_DIR}/src/ipc)
+    target_link_libraries(cb_harness PRIVATE gdi32 user32)
     target_compile_options(cb_gpu PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
 
     # A site's web-GPU process (SANDBOX_DESIGN.md section 5.7): WebGL on ANGLE

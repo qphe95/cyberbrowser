@@ -1,0 +1,16 @@
+#ifndef PAGE_GPU_H
+#define PAGE_GPU_H
+
+/* The harness's screenshots drawn by the GPU (page_gpu.c): the Vulkan
+ * backend in this process, with the page engine's resources. */
+
+#include <stdbool.h>
+#include <stdint.h>
+#include "display_list.h"
+
+/* dl drawn w x h into rgb (w * h * 3, R G B); false without Vulkan. */
+bool page_gpu_render(const DisplayList *dl, int w, int h, uint8_t *rgb);
+/* The same as a JPEG at path. */
+bool page_gpu_jpg(const DisplayList *dl, const char *path, int w, int h);
+
+#endif

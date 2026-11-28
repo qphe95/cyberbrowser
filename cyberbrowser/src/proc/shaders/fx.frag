@@ -22,7 +22,7 @@ layout(push_constant) uniform Push {
 layout(location = 0) out vec4 o_color;
 
 const int COPY = 0, FLOOD = 1, OFFSET = 2, BLUR = 3, MATRIX = 4, TRANSFER = 5, BLEND = 6, COMPOSITE = 7, OVER = 8,
-          MORPH = 9, TILE = 10, DISPLACE = 11, CONVOLVE = 12, TURBULENCE = 13, LIGHTING = 14, IMAGE = 15;
+          MORPH = 9, TILE = 10, DISPLACE = 11, CONVOLVE = 12, TURBULENCE = 13, LIGHTING = 14, IMAGE = 15, GRADIENT = 16;
 
 int g_base;
 int imod(int a, int n) { return a >= 0 ? a % n : (n - ((-a) % n)) % n; }
@@ -160,6 +160,8 @@ void main() {
     vec4 r = vec4(0.0);
     if (op == COPY) {
         r = inp(1, p);
+        // (the image's last op, p0 1: its colors unpremultiplied, rounded as grad_raster's are)
+        if (P(0) >= 0.5) { o_color = r.a > 0.0 ? vec4(min(r.rgb / r.a + 0.01 / 255.0, 1.0), min(r.a, 1.0)) : vec4(0.0); return; }
     } else if (op == FLOOD) {
         r = vec4(P(0), P(1), P(2), P(3));
     } else if (op == OFFSET) {
@@ -314,6 +316,45 @@ void main() {
                 float nh = hl > 0.0 ? max(dot(N, Hv) / hl, 0.0) : 0.0;
                 vec3 q = clamp(ks * pow(nh, spec) * lc, 0.0, 1.0);
                 r = vec4(q, max(max(q.r, q.g), q.b));
+            }
+        }
+    } else if (op == GRADIENT) {
+        int kind = int(P(0)), n = int(P(2)), lutn = int(P(4));
+        bool rep = P(1) >= 0.5, lut = P(3) >= 0.5;
+        int to = OPW(4);
+        float qx = c.x - P(5), qy = c.y - P(6), t;
+        if (kind == 0) t = qx * P(7) + qy * P(8) + P(9) / 2.0;
+        else if (kind == 1) t = sqrt((qx / P(10)) * (qx / P(10)) + (qy / P(11)) * (qy / P(11))) * P(10);
+        else { t = degrees(atan(qx, -qy)) - P(12); t = mod(t, 360.0); }
+        float p0 = tab.t[to], pn = tab.t[to + (n - 1) * 5];
+        bool wrap = rep && n > 1 && pn > p0;
+        if (wrap) t = p0 + mod(t - p0, pn - p0);
+        if (rep && n > 1 && !(pn > p0)) r = vec4(tab.t[to + (n - 1) * 5 + 1], tab.t[to + (n - 1) * 5 + 2], tab.t[to + (n - 1) * 5 + 3], tab.t[to + (n - 1) * 5 + 4]);
+        else if (t <= p0) r = vec4(tab.t[to + 1], tab.t[to + 2], tab.t[to + 3], tab.t[to + 4]);
+        else {
+            int b = to + (n - 1) * 5;
+            r = vec4(tab.t[b + 1], tab.t[b + 2], tab.t[b + 3], tab.t[b + 4]);
+            for (int i = 1; i < n; i++) {
+                int bi = to + i * 5, ba = bi - 5;
+                float pi = tab.t[bi], pa = tab.t[ba];
+                if (t < pi) {
+                    float f = pi > pa ? (t - pa) / (pi - pa) : 1.0;
+                    if (lut && t >= pa && i <= 63) {
+                        // (the method's colors, between the two nearest entries)
+                        float fk = f * float(lutn);
+                        int k = clamp(int(floor(fk)), 0, lutn - 1);
+                        float u = clamp(fk - float(k), 0.0, 1.0);
+                        int lb = to + n * 5 + ((i - 1) * (lutn + 1) + k) * 4;
+                        vec4 c0 = vec4(tab.t[lb], tab.t[lb + 1], tab.t[lb + 2], tab.t[lb + 3]);
+                        vec4 c1 = vec4(tab.t[lb + 4], tab.t[lb + 5], tab.t[lb + 6], tab.t[lb + 7]);
+                        r = c0 * (1.0 - u) + c1 * u;
+                    } else {
+                        vec4 ca = vec4(tab.t[ba + 1], tab.t[ba + 2], tab.t[ba + 3], tab.t[ba + 4]);
+                        vec4 cb = vec4(tab.t[bi + 1], tab.t[bi + 2], tab.t[bi + 3], tab.t[bi + 4]);
+                        r = ca + (cb - ca) * f;
+                    }
+                    break;
+                }
             }
         }
     } else if (op == IMAGE) {

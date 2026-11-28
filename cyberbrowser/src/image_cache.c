@@ -912,7 +912,7 @@ static ImagePixels *decode_bytes(ImageEntry *e, int ww, int wh)
     case FMT_WEBP: px = decode_webp(e->bytes, e->nbytes, ww, wh); break;
     case FMT_SVG:
         /* (pixels here when they'll be changed here: a p3 one, an orientation, a filter() of it) */
-        t_svg_cpu = e->p3 || e->orient > 1 || (e->source && !strncmp(e->source, "cbfilter:", 9));
+        t_svg_cpu = e->p3 || e->orient > 1;
         px = decode_svg(e->bytes, e->nbytes, atomic_load(&e->nat_w),
                         atomic_load(&e->nat_h), ww, wh, atomic_load(&e->dims));
         t_svg_cpu = false;
@@ -1047,6 +1047,77 @@ static void flt_target(ImageEntry *e, int *tw, int *th)
     int ww = atomic_load(&e->want_w), wh = atomic_load(&e->want_h);
     *tw = ww > 0 && ww < 4096 ? ww : atomic_load(&e->nat_w);
     *th = wh > 0 && wh < 4096 ? wh : atomic_load(&e->nat_h);
+}
+
+/* (the same made by the GPU: the url's image an entry of its own, the filter() one
+ * ops over it (TG_IMAGE_FX), the image to the size first as pixels_filter takes it;
+ * NULL when the list can't be (a url() in it)) */
+static ImagePixels *pixels_filter_gpu(ImageCache *c, ImagePixels *px, const char *source, int tw, int th)
+{
+    const char *bar = strchr(source, '|');
+    char list[512];
+    size_t n = bar ? (size_t)(bar - source - 9) : 0;
+    if (!c || !px || !bar || n >= sizeof list || (!px->data && !(px->fx && px->fx_type == TG_IMAGE_VEC))) return NULL;
+    for (size_t i = 0; i < n; i++) {
+        char ch = source[9 + i];
+        list[i] = ch == '[' ? '(' : ch == ']' ? ')' : ch == ';' ? ',' : ch == '_' ? ' ' : ch;
+    }
+    list[n] = 0;
+    if (strstr(list, "url(")) return NULL;
+    if (tw <= 0 || th <= 0) { tw = px->width; th = px->height; }
+    if (tw > 4096 || th > 4096) return NULL;
+    /* (its source: the url's image as decoded) */
+    char key[96];
+    uint64_t hs = hash_str(source);
+    snprintf(key, sizeof key, "cyber-cbsrc:%016llx:%dx%d", (unsigned long long)hs, px->width, px->height);
+    int sh = px->data ? image_cache_put_rgba(c, key, px->width, px->height, px->data)
+                      : image_cache_put_vec(c, key, px->width, px->height, px->fx, px->fx_len);
+    if (sh < 0) return NULL;
+    SvgFilterEnv env;
+    memset(&env, 0, sizeof env);
+    env.color = flt_color;
+    env.current[3] = 1.0;
+    float box[4] = { 0, 0, (float)tw, (float)th };
+    SvgFxProg *P = (SvgFxProg *)malloc(sizeof(SvgFxProg));
+    if (!P) return NULL;
+    ImagePixels *out = NULL;
+    if (svg_filter_compile(&env, list, box, 16.0f, tw, th, P) && P->nops + 1 <= TG_FX_MAX_OPS) {
+        /* (op 0 the source at the size; the list's ops after it, their source that) */
+        static __thread TgFxOp ops[TG_FX_MAX_OPS];
+        memset(&ops[0], 0, sizeof ops[0]);
+        ops[0].op = TG_FX_IMAGE;
+        ops[0].in1 = TG_FX_IN_IMAGE | (uint32_t)sh;
+        ops[0].in2 = TG_FX_IN_NONE;
+        ops[0].sub[2] = (float)tw; ops[0].sub[3] = (float)th;
+        ops[0].p[2] = (float)tw; ops[0].p[3] = (float)th;
+        for (int k = 0; k < P->nops; k++) {
+            TgFxOp o = P->ops[k];
+            uint32_t *ins[2] = { &o.in1, &o.in2 };
+            for (int q = 0; q < 2; q++) {
+                if (*ins[q] == TG_FX_IN_SOURCE) *ins[q] = TG_FX_IN_RESULT;
+                else if (*ins[q] >= TG_FX_IN_RESULT && *ins[q] < TG_FX_IN_IMAGE) *ins[q] += 1;
+            }
+            ops[k + 1] = o;
+        }
+        int nops = P->nops + 1;
+        size_t len = sizeof(TgFx) + (size_t)nops * sizeof(TgFxOp) + (size_t)P->ntab * sizeof(float);
+        out = (ImagePixels *)calloc(1, sizeof(ImagePixels));
+        uint8_t *blob = out ? (uint8_t *)malloc(len) : NULL;
+        if (blob) {
+            TgFx f = { (uint32_t)sh, (uint32_t)nops, (uint32_t)P->ntab, 0 };
+            memcpy(blob, &f, sizeof f);
+            memcpy(blob + sizeof f, ops, (size_t)nops * sizeof(TgFxOp));
+            if (P->ntab) memcpy(blob + sizeof f + (size_t)nops * sizeof(TgFxOp), P->tab, (size_t)P->ntab * sizeof(float));
+            out->fx = blob;
+            out->fx_len = len;
+            out->fx_type = TG_IMAGE_FX;
+            out->width = tw;
+            out->height = th;
+        } else { free(out); out = NULL; }
+    }
+    svg_filter_prog_free(P);
+    free(P);
+    return out;
 }
 
 /* (a filter() image, "cbfilter:<list>|<url>": the url's pixels at the size they're painted at, through the list) */
@@ -1214,7 +1285,13 @@ static void work_entry(ImageCache *c, ImageEntry *e)
     {
         CP_SCOPE_CAT("image-decode", "img");
         px = decode_bytes(e, ww, wh);
-        if (flt && px) { int tw, th; flt_target(e, &tw, &th); px = pixels_filter(px, e->source, tw, th); }
+        if (flt && px) {
+            int tw, th;
+            flt_target(e, &tw, &th);
+            ImagePixels *q = pixels_filter_gpu(c, px, e->source, tw, th);
+            if (q) { pixels_free(px); px = q; }
+            else if (px_cpu(px)) px = pixels_filter(px, e->source, tw, th);
+        }
     }
     pthread_mutex_lock(&c->mu);
     if (!px) {
