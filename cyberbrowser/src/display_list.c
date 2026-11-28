@@ -10,7 +10,6 @@
 #include "font_registry.h"
 #include "url_whatwg.h"
 #include "image_cache.h"
-#include "raster_cpu.h"
 #include "svg_filter.h"
 #include "third_party/plutosvg/plutosvg.h"
 #include "svg_render.h"
@@ -1280,7 +1279,7 @@ static bool grad_put_gpu(const char *g, int w, int h, const char *key)
         uint8_t *blob = src >= 0 ? (uint8_t *)malloc(len) : NULL;
         bool ok = false;
         if (blob) {
-            TgFx f = { (uint32_t)src, 1, (uint32_t)G.ntab, TG_FX_STRAIGHT };
+            TgFx f = { (uint32_t)src, 1, (uint32_t)G.ntab, TG_FX_STRAIGHT | (G.op.p[3] >= 0.5f ? TG_FX_TIES_UP : 0u) };
             memcpy(blob, &f, sizeof f);
             memcpy(blob + sizeof f, &G.op, sizeof G.op);
             memcpy(blob + sizeof f + sizeof G.op, G.tab, (size_t)G.ntab * sizeof(float));
@@ -4047,64 +4046,12 @@ static void emit_inline_svg(LayoutContext *ctx, DisplayList *dl, const LayoutBox
 static int dl_layered_mask(LayoutContext *ctx, DisplayList *dl, const LayoutBox *box);
 static __thread bool t_mk_svg;   /* (an SVG element's mask: border box its stroke box, content its fill box, margin its view box) */
 /* (a CSS mask on an SVG element: its layers over the surface, the element's layer's alpha times their coverage) */
+/* (a CSS mask on an SVG element when the SVG is drawn here, not recorded for the GPU
+ * (svg_render_rgba: pixels a reader here asks for): not applied; set so PlutoSVG
+ * still finds the element's mask, which recording hands to dl_vec_mask) */
 static void dl_svg_mask_hook(const char *value, const float fb0[4], const float sb0[4], const float vb0[4], const float sp[4], unsigned char *rgba, int w0, int h0)
 {
-    LayoutContext *ctx = t_flt_ctx;
-    int di = atoi(value);
-    LayoutBox *eb = ctx ? css_layout_box_for_node(ctx, di) : NULL;
-    if (!eb || !eb->s || w0 <= 0 || h0 <= 0) return;
-    /* (in user units: the surface's pixels through the space's scale and offset) */
-    float fb[4], sb[4], vb[4];
-    for (int k = 0; k < 2; k++) {
-        fb[k] = (fb0[k] - sp[2 + k]) / sp[k]; fb[2 + k] = fb0[2 + k] / sp[k];
-        sb[k] = (sb0[k] - sp[2 + k]) / sp[k]; sb[2 + k] = sb0[2 + k] / sp[k];
-        vb[k] = (vb0[k] - sp[2 + k]) / sp[k]; vb[2 + k] = vb0[2 + k] / sp[k];
-    }
-    float ux0 = -sp[2] / sp[0], uy0 = -sp[3] / sp[1];   /* (the surface's corner in user units) */
-    fb[0] -= ux0; sb[0] -= ux0; vb[0] -= ux0;
-    fb[1] -= uy0; sb[1] -= uy0; vb[1] -= uy0;
-    int w = (int)ceilf((float)w0 / sp[0]), h = (int)ceilf((float)h0 / sp[1]);
-    if (w <= 0 || h <= 0 || w > 8192 || h > 8192) return;
-    LayoutBox mb = *eb;
-    LayoutStyle ms = *eb->s;
-    mb.s = &ms;
-    mb.x = sb[0]; mb.y = sb[1]; mb.width = sb[2]; mb.height = sb[3];
-    ms.border_left = fb[0] - sb[0] > 0.0f ? fb[0] - sb[0] : 0.0;
-    ms.border_top = fb[1] - sb[1] > 0.0f ? fb[1] - sb[1] : 0.0;
-    ms.border_right = sb[0] + sb[2] - fb[0] - fb[2] > 0.0f ? sb[0] + sb[2] - fb[0] - fb[2] : 0.0;
-    ms.border_bottom = sb[1] + sb[3] - fb[1] - fb[3] > 0.0f ? sb[1] + sb[3] - fb[1] - fb[3] : 0.0;
-    mb.padding_left = mb.padding_top = mb.padding_right = mb.padding_bottom = 0.0;
-    mb.margin_left = sb[0] - vb[0]; mb.margin_top = sb[1] - vb[1];
-    mb.margin_right = vb[0] + vb[2] - sb[0] - sb[2]; mb.margin_bottom = vb[1] + vb[3] - sb[1] - sb[3];
-    DisplayList dl;
-    display_list_init(&dl);
-    t_mk_svg = true;
-    int hi = dl_layered_mask(ctx, &dl, &mb);
-    t_mk_svg = false;
-    /* (no layer with an image, failed or loading: the mask ignored) */
-    bool any_img = false;
-    for (int k = 0; hi >= 0 && k < dl.masks[hi].nstops && hi + 1 + k < dl.mask_count; k++) any_img |= dl.masks[hi + 1 + k].image_handle >= 0;
-    if (hi >= 0 && !any_img) { if (image_cache_has_pending(g_image_cache)) t_flt_img_pend = true; display_list_free(&dl); return; }
-    if (hi < 0) { display_list_free(&dl); return; }
-    uint8_t *rgb = (uint8_t *)calloc((size_t)w * h, 3);
-    /* (black under it, white through it: what shows is its coverage) */
-    if (rgb && display_list_add_rect(&dl, 0.0f, 0.0f, (float)w, (float)h, 0.0f, 0.0f, 0.0f, 1.0f) && dl_add_mask_cmd(&dl, DL_MASK_BEGIN, hi, &dl.masks[hi])) {
-        DisplayMask hm = dl.masks[hi];
-        display_list_add_rect(&dl, 0.0f, 0.0f, (float)w, (float)h, 1.0f, 1.0f, 1.0f, 1.0f);
-        dl_add_mask_cmd(&dl, DL_MASK_END, hi, &hm);
-        raster_display_list(&dl, rgb, w, h);
-        for (int y = 0; y < h0; y++)
-            for (int x = 0; x < w0; x++) {
-                int ux = (int)floorf((x + 0.5f) / sp[0]), uy = (int)floorf((y + 0.5f) / sp[1]);
-                unsigned c = ux >= 0 && uy >= 0 && ux < w && uy < h ? rgb[((size_t)uy * w + ux) * 3] : 0;
-                unsigned char *a = &rgba[((size_t)y * w0 + x) * 4 + 3];
-                *a = (unsigned char)((*a * c + 127) / 255);
-            }
-    }
-    free(rgb);
-    /* (an image of its layers still on its way: this render not kept) */
-    if (image_cache_has_pending(g_image_cache)) t_flt_img_pend = true;
-    display_list_free(&dl);
+    (void)value; (void)fb0; (void)sb0; (void)vb0; (void)sp; (void)rgba; (void)w0; (void)h0;
 }
 
 /* (recording an inline SVG: an element's filter, as the GPU's ops over the image of it) */

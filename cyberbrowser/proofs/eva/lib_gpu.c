@@ -1,54 +1,22 @@
-/* lib_gpu.c - models of what cb_gpu.exe links outside M9 (SANDBOX_DESIGN.md
- * 8.7.1): the CPU rasterizer (raster_cpu.c) and the Vulkan backend
- * (gpu_vk.c).  TRUSTED, like the Windows contracts: each states what the
- * code needs from the shim (valid buffers of the stated sizes, as
- * preconditions Eva checks at the calls) and does what the shim may
- * observe of it (calls the shim's resource callbacks and reads the pixels
- * they return, writes the buffers it is given, allocates its targets and
- * textures), and nothing about how it draws. */
+/* lib_gpu.c - a model of what cb_gpu.exe links outside M9 (SANDBOX_DESIGN.md
+ * 8.7.1): the Vulkan backend (gpu_vk.c), the only one there is.  TRUSTED,
+ * like the Windows contracts: each operation states what the code needs
+ * from the shim (valid buffers of the stated sizes, as preconditions Eva
+ * checks at the calls) and does what the shim may observe of it (reads the
+ * pixels and records it is given, writes the buffers it is given,
+ * allocates its targets and textures), and nothing about how it draws. */
 #include <stdlib.h>
 #include <windows.h>
 #include "gpu_backend.h"
 #include "__fc_builtin.h"
 
-/* Reads the pixels a callback hands out: w * h * channels bytes. */
+/* Reads w * h * ch bytes. */
 static void read_pixels(const uint8_t *px, int w, int h, int ch) {
     if (!px || w <= 0 || h <= 0) return;
     uint8_t first = px[0], last = px[(size_t)w * h * ch - 1];
     (void)first;
     (void)last;
 }
-
-/* Asks the shim for any atlas and image the list names (each slot or id
- * the display list carries, as the rasterizer does), reads them, and
- * writes rgb (width * height * 3 bytes). */
-/*@ requires dl: \valid_read(dl) && 0 <= dl->count && 0 <= dl->mask_count;
-    requires cmds: dl->count > 0 ==> \valid_read(dl->cmds + (0 .. dl->count - 1));
-    requires masks: dl->mask_count > 0 ==> \valid_read(dl->masks + (0 .. dl->mask_count - 1));
-    requires res: \valid_read(res);
-    requires size: 0 < width && 0 < height;
-    requires rgb: \valid(rgb + (0 .. (size_t)width * height * 3 - 1)); */
-void raster_display_list_with(const DisplayList *dl, const RasterResources *res, uint8_t *rgb, int width,
-                              int height) {
-    for (int i = 0; i < dl->count; i++) {
-        const DisplayListCmd *c = &dl->cmds[i];
-        const uint8_t *px = NULL;
-        int w = 0, h = 0, ch = 0;
-        if (c->type == DL_GLYPH && res->atlas(res->user, c->u.glyph.font_slot, &px, &w, &h)) read_pixels(px, w, h, 1);
-        if (c->type == DL_IMAGE && res->image(res->user, c->u.image.image_handle, &px, &w, &h, &ch))
-            read_pixels(px, w, h, ch);
-    }
-    for (int i = 0; i < dl->mask_count; i++) {
-        const uint8_t *px = NULL;
-        int w = 0, h = 0, ch = 0;
-        if (dl->masks[i].image_handle >= 0 && res->image(res->user, dl->masks[i].image_handle, &px, &w, &h, &ch))
-            read_pixels(px, w, h, ch);
-    }
-    rgb[0] = (uint8_t)Frama_C_interval(0, 255);
-    rgb[(size_t)width * height * 3 - 1] = (uint8_t)Frama_C_interval(0, 255);
-}
-
-/* ---- the Vulkan backend --------------------------------------------------------- */
 
 typedef struct FcTexture { bool rgba; uint32_t w, h; } FcTexture;
 typedef struct FcTarget { uint32_t w, h; } FcTarget;
@@ -79,18 +47,64 @@ static void vk_texture_update(GpuTexture *t, uint32_t y0, uint32_t rows, const u
 /*@ requires tex: t == \null || \freeable(t); */
 static void vk_texture_free(GpuTexture *t) { free(t); }
 
-/* Makes or resizes *target to w x h; draws the list with the textures
- * (and res for what has none). */
+/* (*t made or resized to w x h, an image's) */
+static bool texture_make(GpuTexture **t, uint32_t w, uint32_t h) {
+    FcTexture *x = (FcTexture *)(void *)*t;
+    if (!x || x->w != w || x->h != h) {
+        free(x);
+        *t = vk_texture_new(true, w, h);
+    }
+    return *t != NULL && Frama_C_nondet(0, 1);
+}
+
+/*@ requires t: \valid(t);
+    requires size: 0 < w <= 16384 && 0 < h <= 16384;
+    requires dl: \valid_read(dl);
+    requires textures: \valid_read(atlases) && \valid_read(images); */
+static bool vk_texture_draw(GpuTexture **t, uint32_t w, uint32_t h, const DisplayList *dl, GpuTexture *const *atlases,
+                            GpuTexture *const *images) {
+    (void)dl; (void)atlases; (void)images;
+    return texture_make(t, w, h);
+}
+
+/* Reads the ops and the table. */
+/*@ requires t: \valid(t);
+    requires size: 0 < w <= 16384 && 0 < h <= 16384;
+    requires ops: 0 < nops && \valid_read(ops + (0 .. nops - 1));
+    requires tab: ntab > 0 ==> \valid_read(tab + (0 .. ntab - 1));
+    requires images: \valid_read(images); */
+static bool vk_texture_fx(GpuTexture **t, uint32_t w, uint32_t h, const TgFxOp *ops, uint32_t nops, const float *tab, uint32_t ntab,
+                          GpuTexture *source, GpuTexture *const *images, uint32_t flags) {
+    TgFxOp first = ops[0], last = ops[nops - 1];
+    (void)first; (void)last; (void)source; (void)images; (void)flags;
+    if (ntab) { float a = tab[0], b = tab[ntab - 1]; (void)a; (void)b; }
+    return texture_make(t, w, h);
+}
+
+/*@ requires t: \valid(t);
+    requires size: 0 < w <= 16384 && 0 < h <= 16384;
+    requires layers: 0 < nlayers && \valid_read(layers + (0 .. nlayers - 1));
+    requires ops: 0 < nops && \valid_read(ops + (0 .. nops - 1));
+    requires tab: ntab > 0 ==> \valid_read(tab + (0 .. ntab - 1));
+    requires images: \valid_read(images); */
+static bool vk_texture_vec(GpuTexture **t, uint32_t w, uint32_t h, const uint32_t (*layers)[2], uint32_t nlayers, uint32_t nclips,
+                           const TgVecOp *ops, uint32_t nops, const float *tab, uint32_t ntab, GpuTexture *const *images) {
+    uint32_t lw = layers[nlayers - 1][0];
+    TgVecOp first = ops[0], last = ops[nops - 1];
+    (void)lw; (void)first; (void)last; (void)nclips; (void)images;
+    if (ntab) { float a = tab[0], b = tab[ntab - 1]; (void)a; (void)b; }
+    return texture_make(t, w, h);
+}
+
+/* Makes or resizes *target to w x h; draws the list with the textures. */
 /*@ requires target: \valid(target);
     requires size: 0 < w && 0 < h;
     requires dl: \valid_read(dl);
-    requires textures: \valid_read(atlases) && \valid_read(images);
-    requires res: \valid_read(res); */
+    requires textures: \valid_read(atlases) && \valid_read(images); */
 static bool vk_render(GpuTarget **target, uint32_t w, uint32_t h, const DisplayList *dl, GpuTexture *const *atlases,
-                      GpuTexture *const *images, const RasterResources *res) {
+                      GpuTexture *const *images) {
     (void)atlases;
     (void)images;
-    (void)res;
     (void)dl;
     FcTarget *t = (FcTarget *)(void *)*target;
     if (!t || t->w != w || t->h != h) {
@@ -105,22 +119,55 @@ static bool vk_render(GpuTarget **target, uint32_t w, uint32_t h, const DisplayL
     return Frama_C_nondet(0, 1);
 }
 
+/*@ requires target: \valid(target);
+    requires size: 0 < w && 0 < h;
+    requires dl: \valid_read(dl);
+    requires textures: \valid_read(atlases) && \valid_read(images); */
+static bool vk_render_layer(GpuTarget **target, uint32_t w, uint32_t h, const DisplayList *dl, GpuTexture *const *atlases,
+                            GpuTexture *const *images) {
+    return vk_render(target, w, h, dl, atlases, images);
+}
+
 /*@ requires t: t == \null || \freeable(t); */
 static void vk_target_free(GpuTarget *t) { free(t); }
 
-/*@ requires t: \valid_read((FcTarget *)(void *)t); */
-static bool vk_present(HWND hwnd, uint32_t w, uint32_t h, GpuTarget *t, int32_t src_y) {
-    (void)hwnd; (void)w; (void)h; (void)t; (void)src_y;
+/*@ requires t: \valid_read((FcTarget *)(void *)t);
+    requires ov: nov > 0 ==> \valid_read(ov + (0 .. nov - 1)); */
+static bool vk_present(HWND hwnd, uint32_t w, uint32_t h, GpuTarget *t, int32_t src_y, const GpuOverlay *ov, uint32_t nov) {
+    (void)hwnd; (void)w; (void)h; (void)t; (void)src_y; (void)ov; (void)nov;
     return Frama_C_nondet(0, 1);
 }
 
-/* The target's pixels into out: its w * h * 4 bytes. */
+/*@ requires out: \valid(out);
+    requires size: 0 < w && 0 < h;
+    requires t: \valid_read((FcTarget *)(void *)t);
+    requires ov: nov > 0 ==> \valid_read(ov + (0 .. nov - 1)); */
+static bool vk_composite(GpuTarget **out, uint32_t w, uint32_t h, GpuTarget *t, int32_t src_y, const GpuOverlay *ov, uint32_t nov) {
+    (void)src_y; (void)ov; (void)nov;
+    FcTarget *x = (FcTarget *)(void *)t;
+    if (!w) w = x->w;
+    FcTarget *o = (FcTarget *)(void *)*out;
+    if (!o || o->w != w || o->h != h) {
+        free(o);
+        *out = NULL;
+        o = (FcTarget *)malloc(sizeof(FcTarget));
+        if (!o) return false;
+        o->w = w;
+        o->h = h;
+        *out = (GpuTarget *)(void *)o;
+    }
+    return Frama_C_nondet(0, 1);
+}
+
+/* The target's pixels into out, its w * h * 4 bytes if cap holds them. */
 /*@ requires t: \valid_read((FcTarget *)(void *)t);
-    requires out: \valid(out + (0 .. (size_t)((FcTarget *)(void *)t)->w * ((FcTarget *)(void *)t)->h * 4 - 1));
+    requires out: cap > 0 ==> \valid(out + (0 .. cap - 1));
     requires wh: \valid(w) && \valid(h); */
-static bool vk_readback(GpuTarget *t, uint8_t *out, uint32_t *w, uint32_t *h) {
+static bool vk_readback(GpuTarget *t, uint8_t *out, size_t cap, uint32_t *w, uint32_t *h, bool alpha) {
+    (void)alpha;
     FcTarget *x = (FcTarget *)(void *)t;
     size_t n = (size_t)x->w * x->h * 4;
+    if (n > cap) return false;
     if (n) {
         out[0] = 0;
         out[n - 1] = 0;
@@ -132,9 +179,19 @@ static bool vk_readback(GpuTarget *t, uint8_t *out, uint32_t *w, uint32_t *h) {
 
 static void vk_window_gone(HWND hwnd) { (void)hwnd; }
 
+/*@ requires r: r == \null || \valid_read(r + (0 .. 3)); */
+static void vk_set_damage(const int32_t *r) {
+    if (r) { int32_t a = r[0], b = r[3]; (void)a; (void)b; }
+}
+
+static bool vk_wait_presented(double timeout_ms) {
+    (void)timeout_ms;
+    return Frama_C_nondet(0, 1);
+}
+
 static const GpuBackend g_vk = {
-    "vulkan", vk_texture_new, vk_texture_update, vk_texture_free, vk_render, vk_target_free, vk_present,
-    vk_readback, vk_window_gone,
+    "Vulkan", vk_texture_new, vk_texture_update, vk_texture_free, vk_texture_draw, vk_texture_fx, vk_texture_vec, vk_render,
+    vk_render_layer, vk_target_free, vk_present, vk_composite, vk_readback, vk_window_gone, vk_set_damage, vk_wait_presented,
 };
 
 /* NULL when there is no usable Vulkan. */

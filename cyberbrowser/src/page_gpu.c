@@ -90,7 +90,7 @@ static bool pg_image(int handle, int depth) {
                     for (int q = 0; q < 2; q++)
                         if (ins[q] >= TG_FX_IN_IMAGE && (int)(ins[q] - TG_FX_IN_IMAGE) != handle) pg_image((int)(ins[q] - TG_FX_IN_IMAGE), depth + 1);
                 }
-                ok = g_be->texture_fx(&g_img[handle], (uint32_t)w, (uint32_t)h, ops, f.nops, tab, f.ntab, g_img[f.source], g_img, f.flags & TG_FX_STRAIGHT);
+                ok = g_be->texture_fx(&g_img[handle], (uint32_t)w, (uint32_t)h, ops, f.nops, tab, f.ntab, g_img[f.source], g_img, f.flags & (TG_FX_STRAIGHT | TG_FX_TIES_UP));
             }
             free(ops);
             free(tab);
@@ -179,7 +179,13 @@ bool page_gpu_render(const DisplayList *dl, int w, int h, uint8_t *rgb) {
 bool page_gpu_jpg(const DisplayList *dl, const char *path, int w, int h) {
     uint8_t *rgb = (uint8_t *)malloc((size_t)w * h * 3);
     if (!rgb) return false;
+    /* (CYBER_SHOT_PNG: as a PNG beside it, every pixel as drawn) */
     bool ok = page_gpu_render(dl, w, h, rgb) && stbi_write_jpg(path, w, h, 3, rgb, 95) != 0;
+    if (ok && getenv("CYBER_SHOT_PNG")) {
+        char png[1024];
+        snprintf(png, sizeof png, "%s.png", path);
+        stbi_write_png(png, w, h, 3, rgb, w * 3);
+    }
     free(rgb);
     return ok;
 }

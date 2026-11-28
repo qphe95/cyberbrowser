@@ -163,7 +163,8 @@ void main() {
     if (pc.mode == 2) {
         // (the image made: layer 0's colors unpremultiplied, as an image's are kept)
         vec4 c = texelFetch(paint_tex, p, 0);
-        o_color = c.a > 0.0 ? vec4(clamp(c.rgb / c.a, 0.0, 1.0), c.a) : vec4(0.0);
+        // (rounded here to 255ths, as plutovg's (c * 255 + a / 2) / a: the store into 8 bits need not round to nearest)
+        o_color = c.a > 0.0 ? floor(vec4(clamp(c.rgb / c.a, 0.0, 1.0), clamp(c.a, 0.0, 1.0)) * 255.0 + 0.5) / 255.0 : vec4(0.0);
         return;
     }
     g_base = pc.op * 32;

@@ -1,6 +1,6 @@
 /* drv_gpu.c - Eva's driver for cb_gpu.exe (gpu_main.c): its main, with any
- * command line.  One thread.  The rasterizer and Vulkan are lib_gpu.c's
- * models; CYBER_GPU picks either (getenv: any value or none). */
+ * command line.  One thread.  Vulkan, the only backend, is lib_gpu.c's model
+ * (none, or one that fails, at any call). */
 #define main gpu_main
 #include "gpu_main.c"
 #undef main

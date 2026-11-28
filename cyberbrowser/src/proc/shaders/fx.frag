@@ -161,7 +161,12 @@ void main() {
     if (op == COPY) {
         r = inp(1, p);
         // (the image's last op, p0 1: its colors unpremultiplied, rounded as grad_raster's are)
-        if (P(0) >= 0.5) { o_color = r.a > 0.0 ? vec4(min(r.rgb / r.a + 0.01 / 255.0, 1.0), min(r.a, 1.0)) : vec4(0.0); return; }
+        if (P(0) >= 0.5) {
+            // (rounded here, to the nearest of 255ths: the store into 8 bits need not round to nearest)
+            vec3 u = r.a > 0.0 ? min(r.rgb / r.a * 255.0 + (P(1) >= 0.5 ? 0.01 : 0.0), 255.0) : vec3(0.0);
+            o_color = vec4(floor(u + 0.5), floor(clamp(r.a, 0.0, 1.0) * 255.0 + 0.5)) / 255.0;
+            return;
+        }
     } else if (op == FLOOD) {
         r = vec4(P(0), P(1), P(2), P(3));
     } else if (op == OFFSET) {

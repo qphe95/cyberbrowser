@@ -352,6 +352,7 @@ typedef struct TgFx {
     uint32_t flags;             /* TG_FX_STRAIGHT: the image's colors kept unpremultiplied (as a decoded image's) */
 } TgFx;
 #define TG_FX_STRAIGHT 1u
+#define TG_FX_TIES_UP 2u        /* (and straight colors' ties rounded up, as a color method's gradient's are) */
 typedef struct TgFxOp {
     uint32_t op, in1, in2;
     uint32_t lin;               /* 1: in linearRGB (its inputs taken to it, its result in it) */

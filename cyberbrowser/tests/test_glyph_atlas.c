@@ -5,7 +5,6 @@
 #include "text_shaper.h"
 #include "font_registry.h"
 #include "display_list.h"
-#include "raster_cpu.h"
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -197,19 +196,43 @@ static uint64_t image_hash(const uint8_t *px, size_t n)
     return h;
 }
 
+/* What a list of glyphs draws: each glyph's place and size on the page and
+ * the coverage its atlas cell holds (not where in the atlas it is). */
+static uint64_t glyphs_hash(const DisplayList *dl, uint8_t *scratch)
+{
+    GlyphAtlas *atlas = text_shaper_glyph_atlas();
+    int sz = glyph_atlas_page_size(atlas);
+    size_t n = 0;
+    for (int i = 0; i < dl->count; i++) {
+        const DisplayListCmd *c = &dl->cmds[i];
+        if (c->type != DL_GLYPH || c->w <= 0) continue;
+        const uint8_t *page = glyph_atlas_page_pixels(atlas, c->u.glyph.font_slot);
+        float place[4] = { c->x, c->y, c->w, c->h };
+        memcpy(scratch + n, place, sizeof place);
+        n += sizeof place;
+        if (!page || sz <= 0) continue;
+        int x0 = (int)floorf(c->u.glyph.u0 * sz + 0.5f), y0 = (int)floorf(c->u.glyph.v0 * sz + 0.5f);
+        int x1 = (int)floorf(c->u.glyph.u1 * sz + 0.5f), y1 = (int)floorf(c->u.glyph.v1 * sz + 0.5f);
+        for (int y = y0; y < y1; y++)
+            for (int x = x0; x < x1; x++) scratch[n++] = page[(size_t)y * sz + x];
+    }
+    return image_hash(scratch, n);
+}
+
 #define STRESS_SIZES 200
 #define STRESS_W 900
 #define STRESS_H 140
 
-/* Text at `px` (the shaper's size times a scale) painted alone. */
+/* Text at `px` (the shaper's size times a scale) painted alone, in a frame of its own. */
 static uint64_t paint_size(TextShaper *f, float px, uint8_t *rgb)
 {
     DisplayList dl;
     display_list_init(&dl);
     text_shaper_shape_to_display_list_scaled(f, "Hamburgefonstiv", 2.0f, 2.0f, px / 16.0f, 0, 0, 0, 1, &dl);
-    raster_display_list(&dl, rgb, STRESS_W, STRESS_H);   /* (a frame: text_shaper_frame_sent) */
+    uint64_t h = glyphs_hash(&dl, rgb);
+    text_shaper_frame_sent(&dl);
     display_list_free(&dl);
-    return image_hash(rgb, (size_t)STRESS_W * STRESS_H * 3);
+    return h;
 }
 
 TEST(test_strikes_many_sizes_draw_the_same) {
@@ -241,7 +264,7 @@ TEST(test_strikes_many_sizes_draw_the_same) {
     int glyphs = 0;
     for (int i = 0; i < dl.count; i++) glyphs += dl.cmds[i].type == DL_GLYPH && dl.cmds[i].w > 0;
     ASSERT_TRUE(glyphs >= STRESS_SIZES * 14);
-    raster_display_list(&dl, rgb, STRESS_W, STRESS_H);
+    text_shaper_frame_sent(&dl);
     display_list_free(&dl);
     paint_size(f, 60.0f, rgb);                        /* (in the last frame sent: no eviction yet) */
     for (int i = 0; i < STRESS_SIZES; i += 37)

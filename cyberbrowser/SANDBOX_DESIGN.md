@@ -1457,7 +1457,8 @@ every milestone, so the YouTube replay benchmark keeps measuring the engine alon
 ### 11.1 Progress
 
 **M0 (done):** the page engine is a library (`src/page_engine.h`); `src/cyberbrowser_main.c` is
-the single-process harness on top of it; the CPU rasterizer is `src/raster_cpu.c`.
+the single-process harness on top of it; the CPU rasterizer was `src/raster_cpu.c` (removed
+2026-11-27: the harness draws its screenshots with the Vulkan backend, `src/page_gpu.c`).
 
 **M1 (done):** `cb_coord.exe [url ...]` opens a browser window.
 

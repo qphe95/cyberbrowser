@@ -193,7 +193,8 @@ That is sound because WP proves the real functions meet those contracts
   classifier with any address and the relay's functions through
   `TlsLoopback`), `http_last_url`, `http_free_buffer`, `tls_*`,
   `wurl_parse`/`wurl_origin`/`wurl_free`.
-- `lib_gpu.c`: the CPU rasterizer (`raster_display_list_with`: requires the
+- `lib_gpu.c` (2026-11-27: the CPU rasterizer's model removed with it; the
+  backend's brought to its current operations): the CPU rasterizer (`raster_display_list_with`: requires the
   list's arrays and `rgb` of `w*h*3` bytes; calls the shim's `atlas` and
   `image` callbacks for each glyph, image and mask the list names and reads
   the `w*h*channels` bytes each returns) and the Vulkan backend (`gpu_vk_backend`

@@ -77,7 +77,7 @@ ref = k), with k < 16 well inside `GPU_FONT_SLOTS`.  So `gpu_input` / `gpu_decod
 proofs (`tools/prove.sh gpu gpu_input`) are unchanged at first.  Step 4 renames slot -> page and
 narrows the bound, with the proofs redone.
 
-CPU rasterization (src/raster_cpu.c, raster_page.c) reads the same pages.
+The harness's screenshots (src/page_gpu.c, the same Vulkan backend in its process) read the same pages.
 
 ## Steps (each lands on its own, tested)
 
@@ -106,7 +106,7 @@ CPU rasterization (src/raster_cpu.c, raster_page.c) reads the same pages.
 - Allocation failing: evict the least recently used shelf stamped before the last frame sent
   (cleared, marked dirty, merged with free neighbours), repeat; then add a page (budget 4); then
   fail, and `ts_draw_glyph` draws the glyph from the font's loaded-size strike, scaled.
-- Frames: `text_shaper_frame_sent(dl)` (gpu_client_send after the frame goes, raster_display_list
+- Frames: `text_shaper_frame_sent(dl)` (gpu_client_send after the frame goes, page_gpu_render
   after painting) stamps the shelves the display list's glyphs sit in and starts the next frame.
   A display list sent again (tab_main shifts the kept one on scroll) names glyphs only by page and
   rows, so stamping is by shelf (`glyph_atlas_touch`); tab_main also stamps the whole kept list,
@@ -116,7 +116,7 @@ CPU rasterization (src/raster_cpu.c, raster_page.c) reads the same pages.
   draw the loaded size's strike scaled, as before; everything else draws at its exact (quarter
   pixel) size.  Metrics, kerning and pen positions are unchanged: advances still come from the
   lock-free metric tables.
-- raster_cpu.c samples a glyph in its own texels (its corner plus floor(u * w)) rather than through
+- The rasterizers sampled a glyph in its own texels (its corner plus floor(u * w)) rather than through
   a texture coordinate, so the same glyph draws the same anywhere in the atlas.
 - Result: css/CSS2 reftests 4206 -> 4235 pages passing, none lost (visudet/inline-block-baseline-011
   and -012 among those gained); the unit tests draw 200 sizes twice, in opposite orders, and get

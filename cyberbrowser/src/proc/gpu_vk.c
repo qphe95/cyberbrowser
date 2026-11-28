@@ -1,10 +1,9 @@
 /* gpu_vk.c - the GPU process's Vulkan backend (gpu_backend.h).
  *
- * Vulkan is loaded at run time (vulkan-1.dll, from System32), so the GPU
- * process starts without it and falls back to the CPU rasterizer.  Every
- * record of a decoded display list is one instanced quad over the pixels
- * raster_cpu.c would paint for it; gpu.frag computes the same coverage and
- * the hardware blends it.  A mask's begin copies the region under it aside;
+ * Vulkan is loaded at run time (vulkan-1.dll, from System32); without it
+ * the GPU process draws nothing (there is no other rasterizer).  Every
+ * record of a decoded display list is one instanced quad over the pixels it
+ * covers; gpu.frag computes its coverage and the hardware blends it.  A mask's begin copies the region under it aside;
  * its end draws mask.frag over the region, mixing what was saved with what
  * was drawn since by the mask's alpha.  Each tab has its own target image;
  * presenting copies the viewport's part of it into the swap chain of each
@@ -1284,6 +1283,7 @@ static bool vk_texture_fx(GpuTexture **tp, uint32_t w, uint32_t h, const TgFxOp 
     last->sub[2] = (float)w;
     last->sub[3] = (float)h;
     if (straight) last->p[0] = 1.0f;   /* (fx.frag: the colors unpremultiplied) */
+    if (straight && (flags & TG_FX_TIES_UP)) last->p[1] = 1.0f;
     uint32_t n = nops + 1;
     VkDeviceSize ob = (VkDeviceSize)n * sizeof(TgFxOp), tb = (VkDeviceSize)(ntab ? ntab : 1) * sizeof(float);
     if (!buf_need(&g_fx_ops, ob, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) || !buf_need(&g_fx_tab, tb, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT))

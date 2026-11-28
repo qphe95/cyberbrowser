@@ -84,7 +84,7 @@ is drawn through a new mask kind, so its diagonal joins are antialiased as in Bl
   of the width it covers as two fractions, rx/ry for rounded boxes): coverage is the side's
   trapezoid (outer edge, inner edge, cut by the lines from each outer corner to the matching inner
   corner), intersected with the ring of kind 4 when the box is rounded.  Implemented in the CPU
-  raster (raster_cpu.c mask_alpha_at), the GPU mask shader (mask.frag) and its upload
+  raster (raster_cpu.c mask_alpha_at, since removed), the GPU mask shader (mask.frag) and its upload
   (gpu_vk.c), with the wire mask (ipc/gpu_wire.h), its validation (gpu_input / gpu_decode) and
   their proofs (`tools/prove.sh gpu gpu_input`) extended for the new kind.
 - **Uniform border** (all sides one color and style, the common case): drawn as today.

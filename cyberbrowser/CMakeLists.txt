@@ -1,5 +1,5 @@
 # CyberBrowser
-# A browser built from HTML parsing, CSS layout, QuickJS, and a software rasterizer.
+# A browser built from HTML parsing, CSS layout, QuickJS, and a Vulkan renderer.
 
 cmake_minimum_required(VERSION 3.16)
 project(cyberbrowser VERSION 1.0.0 LANGUAGES C)
@@ -147,10 +147,8 @@ set(BE_SOURCES
     src/cyber_sampler.c
     src/session_state.c
     src/page_engine.c
-    src/raster_cpu.c
     src/svg_filter.c
     src/hyphen.c
-    src/raster_page.c
     src/tls_client.c
     src/proc/net_policy.c
     src/http_download.c
