@@ -149,6 +149,35 @@ static bool pg_image(int handle, int depth) {
     return true;
 }
 
+static bool pg_init(void) {
+    if (!g_tried) {
+        g_tried = true;
+        g_be = gpu_vk_backend();
+        g_img = (GpuTexture **)calloc(GPU_MAX_IMAGES, sizeof(*g_img));
+        g_gen = (uint64_t *)calloc(GPU_MAX_IMAGES, sizeof(*g_gen));
+        if (!g_be) fprintf(stderr, "[harness] no usable Vulkan device: no screenshot\n");
+    }
+    return g_be && g_img && g_gen;
+}
+
+bool page_gpu_read_image(int handle, int *w, int *h, uint8_t **rgba) {
+    *rgba = NULL;
+    if (!pg_init() || handle < 0 || handle >= GPU_MAX_IMAGES) return false;
+    pg_image(handle, 0);
+    if (!g_img[handle]) return false;
+    ImageCache *cache = display_list_get_image_cache();
+    int iw = 0, ih = 0;
+    if (!cache || !image_cache_ready(cache, handle, &iw, &ih) || iw <= 0 || ih <= 0) return false;
+    size_t cap = (size_t)iw * ih * 4;
+    uint8_t *px = (uint8_t *)malloc(cap);
+    uint32_t rw = 0, rh = 0;
+    if (!px || !g_be->texture_read(g_img[handle], px, cap, &rw, &rh)) { free(px); return false; }
+    *w = (int)rw;
+    *h = (int)rh;
+    *rgba = px;
+    return true;
+}
+
 bool page_gpu_render(const DisplayList *dl, int w, int h, uint8_t *rgb) {
     if (!g_tried) {
         g_tried = true;

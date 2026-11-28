@@ -35,6 +35,12 @@ bool gpu_client_send_anim(const TgAnim *a, const float (*samples)[7], const Disp
  * (yet), -1 the channel broke. */
 int gpu_client_poll(uint32_t *frame);
 
+/* Image handle's pixels from the GPU process (straight RGBA, malloc'ed into
+ * *rgba, the caller frees): sent there first if it hasn't it, then read back
+ * (TG_READ); waits up to timeout_ms.  What the page reads of an image the
+ * GPU draws (an SVG, a filter's, a gradient). */
+bool gpu_client_read_image(int handle, int *w, int *h, uint8_t **rgba, int timeout_ms);
+
 /* The channel's event, to wait on. */
 HANDLE gpu_client_event(void);
 bool gpu_client_arm(void);

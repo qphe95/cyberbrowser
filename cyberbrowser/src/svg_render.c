@@ -219,47 +219,16 @@ static const char *img_flt_prop(void *ud, HtmlNode *n, const char *name, char *b
     return v;
 }
 static bool img_flt_color(void *ud, const char *text, double *rgba) { (void)ud; return css_layout_parse_color_text(text, rgba); }
-static void img_filter_hook(const char *value, const float box[4], unsigned char *rgba, int w, int h)
+/* (an SVG image's own filters: its document, parsed for them, the margin a filtered
+ * element's layer gets; none when whoever records has its own, an inline SVG's) */
+__thread svg_vec_filter_fn svg_vec_filter_hook;
+__thread svg_vec_mask_fn svg_vec_mask_hook;
+static void flt_begin(const char *data, size_t len, HtmlDocument **fdoc_out)
 {
-    if (!t_img_doc) return;
-    SvgFilterEnv env = { t_img_doc, img_flt_prop, img_flt_color, NULL, NULL, NULL, { 0, 0, 0, 1 }, true, NULL, { plutosvg_filter_origin[0], plutosvg_filter_origin[1] } };
-    svg_filter_apply(&env, value, box, 16.0f, rgba, w, h);
-}
-
-static plutosvg_filter_hook_t flt_begin(const char *data, size_t len, HtmlDocument **fdoc_out);
-static void flt_end(plutosvg_filter_hook_t keep_hook, HtmlDocument *fdoc);
-static bool surface_rgba(const char *data, size_t len, plutovg_surface_t *s, uint8_t **out, int *out_w, int *out_h);
-bool svg_render_rgba(const char *data, size_t len, int w, int h, uint32_t current_color,
-                     uint8_t **out, int *out_w, int *out_h)
-{
-    *out = NULL;
-    *out_w = *out_h = 0;
-    if (root_viewbox_empty(data, len)) return false;
-    /* (drawn at a size: its root's percentages of that) */
-    plutosvg_document_t *doc = w > 0 && h > 0 ? load_in(data, len, (float)w, (float)h) : load(data, len);
-    if (!doc) return false;
-    plutovg_color_t cc;
-    plutovg_color_init_rgba8(&cc, (int)(current_color >> 24), (int)(current_color >> 16 & 0xFF),
-                             (int)(current_color >> 8 & 0xFF), (int)(current_color & 0xFF));
     HtmlDocument *fdoc = NULL;
-    plutosvg_filter_hook_t keep_hook = flt_begin(data, len, &fdoc);
-    plutovg_surface_t *s = plutosvg_document_render_to_surface(doc, NULL, w > 0 ? w : -1, h > 0 ? h : -1,
-                                                               &cc, NULL, NULL);
-    flt_end(keep_hook, fdoc);
-    plutosvg_document_destroy(doc);
-    if (!s) return false;
-    return surface_rgba(data, len, s, out, out_w, out_h);
-}
-
-/* (filters: the hook runs them against the image's own document; the hook as it was) */
-static plutosvg_filter_hook_t flt_begin(const char *data, size_t len, HtmlDocument **fdoc_out)
-{
-    plutosvg_filter_hook_t keep_hook = plutosvg_filter_hook;
-    HtmlDocument *fdoc = NULL;
-    if (!keep_hook && len < (4u << 20) && svg_has(data, len, "<filter")) fdoc = html_parse(data, len);   /* (a hook already set: the document's own, for inline SVG) */
+    if (!svg_vec_filter_hook && len < (4u << 20) && svg_has(data, len, "<filter")) fdoc = html_parse(data, len);
     if (fdoc) {
         t_img_doc = fdoc;
-        plutosvg_filter_hook = img_filter_hook;
         plutosvg_filter_margin = 128;   /* (an image: what is drawn past its edges can blur in, as browsers draw it) */
         t_img_cif[0] = 0;
         const char *rt = NULL;
@@ -276,44 +245,10 @@ static plutosvg_filter_hook_t flt_begin(const char *data, size_t len, HtmlDocume
         }
     }
     *fdoc_out = fdoc;
-    return keep_hook;
 }
-static void flt_end(plutosvg_filter_hook_t keep_hook, HtmlDocument *fdoc)
+static void flt_end(HtmlDocument *fdoc)
 {
-    if (fdoc) { plutosvg_filter_hook = keep_hook; plutosvg_filter_margin = 0; t_img_doc = NULL; html_document_free(fdoc); }
-}
-
-/* (a surface drawn to straight RGBA, the root's background under it) */
-static bool surface_rgba(const char *data, size_t len, plutovg_surface_t *s, uint8_t **out, int *out_w, int *out_h)
-{
-    int sw = plutovg_surface_get_width(s), sh = plutovg_surface_get_height(s);
-    int stride = plutovg_surface_get_stride(s);
-    uint8_t *px = (sw > 0 && sh > 0) ? (uint8_t *)malloc((size_t)sw * (size_t)sh * 4) : NULL;
-    if (px) {
-        /* Rows to a tight RGBA buffer, then un-premultiply in place. */
-        const uint8_t *src = plutovg_surface_get_data(s);
-        for (int y = 0; y < sh; y++) memcpy(px + (size_t)y * sw * 4, src + (size_t)y * stride, (size_t)sw * 4);
-        plutovg_convert_argb_to_rgba(px, px, sw, sh, sw * 4);
-        /* (the root's background under what it draws) */
-        double bg[4];
-        if (root_background(data, len, bg)) {
-            double ba = bg[3] > 1.0 ? 1.0 : bg[3];
-            for (size_t k = 0; k < (size_t)sw * (size_t)sh; k++) {
-                uint8_t *q = px + k * 4;
-                double sa = q[3] / 255.0, oa = sa + ba * (1.0 - sa);
-                for (int ch = 0; ch < 3; ch++) {
-                    double c = oa > 0.0 ? (q[ch] * sa + bg[ch] * ba * (1.0 - sa)) / oa : 0.0;
-                    q[ch] = (uint8_t)(c < 0.0 ? 0 : c > 255.0 ? 255 : c + 0.5);
-                }
-                q[3] = (uint8_t)(oa * 255.0 + 0.5);
-            }
-        }
-        *out = px;
-        *out_w = sw;
-        *out_h = sh;
-    }
-    plutovg_surface_destroy(s);
-    return px != NULL;
+    if (fdoc) { plutosvg_filter_margin = 0; t_img_doc = NULL; html_document_free(fdoc); }
 }
 
 /* ---- the drawing recorded for the GPU (TG_IMAGE_VEC) ---- */
@@ -484,9 +419,6 @@ static uint64_t vr_hash(const uint8_t *b, size_t n)
     return hs;
 }
 
-__thread svg_vec_filter_fn svg_vec_filter_hook;
-__thread svg_vec_mask_fn svg_vec_mask_hook;
-
 int svg_render_put_fx(const SvgFxProg *P, int src, int w, int h)
 {
     ImageCache *c = display_list_get_image_cache();
@@ -560,7 +492,7 @@ static const plutosvg_rec_group_t g_rec_group = { grp_begin, grp_end };
 static int img_vec_filter(const char *value, const float box[4], int margin, int w, int h, int src)
 {
     if (!t_img_doc) return -1;
-    SvgFilterEnv env = { t_img_doc, img_flt_prop, img_flt_color, NULL, NULL, NULL, { 0, 0, 0, 1 }, true, NULL, { (float)margin, (float)margin }, NULL, NULL };
+    SvgFilterEnv env = { t_img_doc, img_flt_prop, img_flt_color, NULL, { 0, 0, 0, 1 }, true, NULL, { (float)margin, (float)margin }, NULL, NULL };
     SvgFxProg *P = (SvgFxProg *)malloc(sizeof(SvgFxProg));
     if (!P) return -1;
     int hd = svg_filter_compile(&env, value, box, 16.0f, w, h, P) ? svg_render_put_fx(P, src, w, h) : -1;
@@ -590,7 +522,7 @@ bool svg_render_vec(const char *data, size_t len, int w, int h, uint32_t current
     /* (the root's background first, under what it draws) */
     R->has_bg = root_background(data, len, R->bg);
     HtmlDocument *fdoc = NULL;
-    plutosvg_filter_hook_t keep_hook = flt_begin(data, len, &fdoc);
+    flt_begin(data, len, &fdoc);
     const plutovg_recorder_t *keep_rec = plutovg_recorder;
     plutovg_recorder = &rec;
     const plutosvg_rec_group_t *keep_grp = plutosvg_rec_group;
@@ -602,11 +534,16 @@ bool svg_render_vec(const char *data, size_t len, int w, int h, uint32_t current
     plutovg_recorder = keep_rec;
     plutosvg_rec_group = keep_grp;
     svg_vec_filter_hook = keep_vf;
-    flt_end(keep_hook, fdoc);
+    flt_end(fdoc);
     plutosvg_document_destroy(doc);
     bool ok = s && !R->bad && R->nlayers > 0 && plutovg_surface_get_layer(s) == 0;
     int sw = s ? plutovg_surface_get_width(s) : 0, sh = s ? plutovg_surface_get_height(s) : 0;
     if (s) plutovg_surface_destroy(s);
+    if (ok && R->nops == 0) {
+        /* (nothing drawn: an image all the same, transparent) */
+        TgVecOp *o = vr_op(R);
+        if (o) { o->op = TG_VEC_CLIP; o->layer = 0; o->clip = TG_VEC_NO_CLIP; o->out = (uint32_t)R->nclips++; }
+    }
     if (ok) {
         size_t n = 0;
         uint8_t *b = vr_blob(R, &n);

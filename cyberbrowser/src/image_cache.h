@@ -115,6 +115,12 @@ int image_cache_put_vec(ImageCache *cache, const char *key, int w, int h, const 
 /* handle's filter (or vector drawing) and size, if it is one the GPU makes so;
  * *type TG_IMAGE_FX or TG_IMAGE_VEC (the message its bytes go in). */
 bool image_cache_get_fx(ImageCache *cache, int handle, int *w, int *h, const uint8_t **fx, size_t *len, int *type);
+/* Where pixels come from for an image the GPU draws (an SVG, a filter's, a
+ * gradient), when something here reads them (a canvas, shape-outside): the
+ * GPU process's readback (the tab), or the harness's own GPU.  Called only
+ * on the thread that set it. */
+typedef bool (*ImageReader)(int handle, int *w, int *h, uint8_t **rgba);
+void image_cache_set_reader(ImageReader reader);
 /* Whether handle's image is there to draw (pixels, or one the GPU makes), and its size. */
 bool image_cache_ready(ImageCache *cache, int handle, int *w, int *h);
 /* (a blob: URL's bytes, copied, for images fetched from it) */

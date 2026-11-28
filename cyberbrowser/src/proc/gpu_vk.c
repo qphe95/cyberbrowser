@@ -1956,6 +1956,39 @@ static bool vk_readback(GpuTarget *t, uint8_t *out, size_t cap, uint32_t *w, uin
     return true;
 }
 
+/* (an image's texture back: its level 0, straight) */
+static bool vk_texture_read(GpuTexture *t, uint8_t *out, size_t cap, uint32_t *w, uint32_t *h) {
+    if (!t || !t->rgba) return false;
+    VkDeviceSize bytes = (VkDeviceSize)t->img.w * t->img.h * 4;
+    if (bytes > cap) return false;
+    if (!buf_need(&g_readback, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT) || !begin()) return false;
+    VkImageLayout keep = t->img.layout;
+    barrier(g_cb, t->img.img, &t->img.layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    VkBufferImageCopy c;
+    memset(&c, 0, sizeof(c));
+    c.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    c.imageSubresource.layerCount = 1;
+    c.imageExtent.width = t->img.w;
+    c.imageExtent.height = t->img.h;
+    c.imageExtent.depth = 1;
+    vkCmdCopyImageToBuffer(g_cb, t->img.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_readback.buf, 1, &c);
+    if (keep == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) barrier(g_cb, t->img.img, &t->img.layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    if (!submit(VK_NULL_HANDLE)) return false;
+    memcpy(out, g_readback.map, (size_t)bytes);
+    if (t->premul)
+        /* (its colors over its alpha, to the nearest, as an image's are kept) */
+        for (size_t i = 0; i < (size_t)bytes; i += 4) {
+            unsigned a = out[i + 3];
+            for (int k = 0; k < 3; k++) {
+                unsigned v = a ? ((unsigned)out[i + k] * 255u + a / 2) / a : 0;
+                out[i + k] = (uint8_t)(v > 255 ? 255 : v);
+            }
+        }
+    *w = t->img.w;
+    *h = t->img.h;
+    return true;
+}
+
 /* ---- setting up ---------------------------------------------------------------------------- */
 
 static VkShaderModule shader(const uint32_t *code, size_t bytes) {
@@ -2243,7 +2276,7 @@ static bool pipelines(void) {
 }
 
 static const GpuBackend g_vk = {
-    "Vulkan", vk_texture_new, vk_texture_update, vk_texture_free, vk_texture_draw, vk_texture_fx, vk_texture_vec, vk_render, vk_render_layer, vk_target_free, vk_present, vk_composite, vk_readback,
+    "Vulkan", vk_texture_new, vk_texture_update, vk_texture_free, vk_texture_draw, vk_texture_fx, vk_texture_vec, vk_texture_read, vk_render, vk_render_layer, vk_target_free, vk_present, vk_composite, vk_readback,
     vk_window_gone, vk_set_damage, vk_wait_presented,
 };
 

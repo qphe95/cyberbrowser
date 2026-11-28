@@ -46,6 +46,9 @@ typedef struct GpuBackend {
      * layers[] its layers' sizes, images[] the tab's images by id. */
     bool (*texture_vec)(GpuTexture **t, uint32_t w, uint32_t h, const uint32_t (*layers)[2], uint32_t nlayers, uint32_t nclips,
                         const TgVecOp *ops, uint32_t nops, const float *tab, uint32_t ntab, GpuTexture *const *images);
+    /* An image's texture's pixels, straight RGBA, into out (cap bytes; false
+     * if its w * h * 4 don't fit or it isn't an image's). */
+    bool (*texture_read)(GpuTexture *t, uint8_t *out, size_t cap, uint32_t *w, uint32_t *h);
     /* Draw dl into *target (made or resized to w x h): textures[] by font
      * slot and images[] by image id. */
     bool (*render)(GpuTarget **target, uint32_t w, uint32_t h, const DisplayList *dl,

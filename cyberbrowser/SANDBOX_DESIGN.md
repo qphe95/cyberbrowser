@@ -524,7 +524,14 @@ size:
   process draws on the CPU. `CYBER_GPU_CRASH_TEST=N` makes it exit after N frames, for
   tests.
 - **Screenshots for tests** ask the GPU process for the content's pixels (`UG_SHOT`), which
-  only the UI may do. A tab's channel has no message that returns pixels.
+  only the UI may do.
+- **Images the GPU makes, read back.** Images the tab has the GPU process make (an SVG's
+  recorded drawing, `TG_IMAGE_VEC`; a filter's or a gradient's ops, `TG_IMAGE_FX`; a drawn
+  list, `TG_IMAGE_DL`) have no pixels in the tab. When something there reads them (a canvas
+  drawing one, `shape-outside`), the tab asks for that image's pixels (`TG_READ`, parsed by
+  the proved `gpu_read_parse`) and waits for the answer (`GT_PIXELS`, straight RGBA). It gets
+  only its own images back, never what its frames composite to. Nothing in the tab draws: the
+  remaining CPU drawing is canvas 2D's and the glyph rasterizer's.
 
 ### 5.6 What stays in the tab
 
@@ -1681,8 +1688,8 @@ and the network process runs in LPAC, reaching loopback through the relay (secti
   - There is no CI to run the proofs on every change.
 
 **M5 (done):** tabs no longer rasterize. They send display lists to the GPU process
-(`cb_gpu.exe`), which decodes them with a proved decoder and draws them with Vulkan, or with
-the CPU rasterizer where there is no usable GPU (section 5.5.1).
+(`cb_gpu.exe`), which decodes them with a proved decoder and draws them with Vulkan (section
+5.5.1; there is no other rasterizer since 2026-11-27).
 
 - **Rendering matches the CPU path.** Each replay was screenshotted through the GPU process
   twice, on the CPU rasterizer and on Vulkan (an RTX 4070 SUPER). No pixel differs by more

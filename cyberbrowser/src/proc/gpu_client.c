@@ -37,7 +37,8 @@ void gpu_client_reset(void) {
 }
 
 HANDLE gpu_client_event(void) { return chan_event(&g_ch); }
-bool gpu_client_arm(void) { return chan_arm(&g_ch); }
+static int g_ndone;   /* (frames drawn while a read waited: gpu_client_poll gives them first) */
+bool gpu_client_arm(void) { return g_ndone == 0 && chan_arm(&g_ch); }
 void gpu_client_disarm(void) { chan_disarm(&g_ch); }
 
 /* ---- encoding ------------------------------------------------------------------ */
@@ -323,8 +324,58 @@ bool gpu_client_send_damage(const TgDamage *d) {
     return big_send(&g_ch, TG_DAMAGE, d, sizeof(*d), NULL, 0, NULL, 0, 1000);
 }
 
+/* (frames drawn while a read waited for its pixels: gpu_client_poll's next) */
+static uint32_t g_done[64];
+
+bool gpu_client_read_image(int handle, int *w, int *h, uint8_t **rgba, int timeout_ms) {
+    *rgba = NULL;
+    *w = *h = 0;
+    if (!g_attached || handle < 0 || handle >= GPU_MAX_IMAGES) return false;
+    if (!send_image(handle, 0)) return false;
+    static uint32_t next_req;
+    TgRead q = { ++next_req, (uint32_t)handle };
+    if (!big_send(&g_ch, TG_READ, &q, sizeof(q), NULL, 0, NULL, 0, 1000)) return false;
+    ULONGLONG until = GetTickCount64() + (ULONGLONG)timeout_ms;
+    for (;;) {
+        int r;
+        while ((r = big_recv(&g_ch, &g_rx)) > 0) {
+            if (g_rx.type == GT_FRAME_DONE && g_rx.total == sizeof(GtFrameDone)) {
+                GtFrameDone d;
+                memcpy(&d, g_rx.buf, sizeof(d));
+                if (g_ndone < (int)(sizeof g_done / sizeof g_done[0])) g_done[g_ndone++] = d.frame;
+                else g_done[g_ndone - 1] = d.frame;
+            } else if (g_rx.type == GT_PIXELS && g_rx.total >= sizeof(GtPixels)) {
+                GtPixels g;
+                memcpy(&g, g_rx.buf, sizeof(g));
+                if (g.req != q.req) continue;
+                uint64_t n = (uint64_t)g.width * g.height * 4;
+                if (!g.width || !g.height || g_rx.total != sizeof(g) + n) return false;
+                *rgba = (uint8_t *)malloc((size_t)n);
+                if (!*rgba) return false;
+                memcpy(*rgba, g_rx.buf + sizeof(g), (size_t)n);
+                *w = (int)g.width;
+                *h = (int)g.height;
+                return true;
+            }
+        }
+        if (r < 0) return false;
+        ULONGLONG now = GetTickCount64();
+        if (now >= until) return false;
+        if (gpu_client_arm()) {
+            WaitForSingleObject(gpu_client_event(), (DWORD)(until - now));
+            gpu_client_disarm();
+        }
+    }
+}
+
 int gpu_client_poll(uint32_t *frame) {
     if (!g_attached) return -1;
+    if (g_ndone > 0) {
+        *frame = g_done[0];
+        memmove(g_done, g_done + 1, (size_t)(g_ndone - 1) * sizeof(g_done[0]));
+        g_ndone--;
+        return 1;
+    }
     int r;
     while ((r = big_recv(&g_ch, &g_rx)) > 0) {
         if (g_rx.type == GT_FRAME_DONE && g_rx.total == sizeof(GtFrameDone)) {

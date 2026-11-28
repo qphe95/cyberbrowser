@@ -95,6 +95,17 @@ bool gpu_image_parse(const uint8_t *m, uint32_t len, TgImage *t);
  */
 bool gpu_image_dl_parse(const uint8_t *m, uint32_t len, TgImage *t);
 
+#define TG_READ_BYTES 8u
+
+/* TG_READ into *r; false unless the message is of the grammar: a request
+ * and an image id. */
+/*@ requires \valid_read(m + (0 .. len - 1)) && \valid(r) && \separated(r, m + (0 .. len - 1));
+    assigns *r;
+    ensures \result <==> len == TG_READ_BYTES && g32(m + 4) < GPU_MAX_IMAGES;
+    ensures \result ==> r->req == g32(m) && r->id == g32(m + 4) && r->id < GPU_MAX_IMAGES;
+ */
+bool gpu_read_parse(const uint8_t *m, uint32_t len, TgRead *r);
+
 #define TG_FX_BYTES 16u
 #define TG_FX_OP_BYTES 256u
 

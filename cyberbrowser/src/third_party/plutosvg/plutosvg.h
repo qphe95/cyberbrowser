@@ -188,17 +188,8 @@ PLUTOSVG_API void plutosvg_document_destroy(plutosvg_document_t* document);
  */
 PLUTOSVG_API const void* plutosvg_ft_svg_hooks(void);
 
-/* (cyberbrowser) A filter property on an element: `value` over the element's layer
- * (w x h, straight RGBA), its fill box x y w h on the layer.  This thread's renders. */
-typedef void (*plutosvg_filter_hook_t)(const char* value, const float box[4], unsigned char* rgba, int w, int h);
-extern __thread plutosvg_filter_hook_t plutosvg_filter_hook;
-/* (while the hook runs: where the SVG's surface origin is in rgba, a margin round it) */
-extern __thread float plutosvg_filter_origin[2];
 /* (the margin a filtered element's layer gets round the surface; 0 none) */
 extern __thread int plutosvg_filter_margin;
-/* (cyberbrowser: a CSS mask on an element, its cb-mask attribute's value; boxes x y w h on the surface: fill, stroke, view) */
-typedef void (*plutosvg_mask_hook_t)(const char* value, const float fill[4], const float stroke[4], const float view[4], const float space[4], unsigned char* rgba, int w, int h);
-extern __thread plutosvg_mask_hook_t plutosvg_mask_hook;
 /* (cyberbrowser) an <image>'s href that isn't a data URL: its RGBA pixels, if the host has them */
 /* (cyberbrowser: recording (plutovg_recorder), an element with a filter or a
  * mask is recorded apart: begin() puts in a recorder of its own for it, over
@@ -212,7 +203,7 @@ typedef struct {
 } plutosvg_rec_group_t;
 extern __thread const plutosvg_rec_group_t* plutosvg_rec_group;
 
-typedef bool (*plutosvg_image_hook_t)(const char* href, int len, const unsigned char** rgba, int* w, int* h);
+typedef int (*plutosvg_image_hook_t)(const char* href, int len, int* w, int* h);   /* (cyberbrowser: its image's id for the recorder, w x h; -1 none) */
 extern __thread plutosvg_image_hook_t plutosvg_image_hook;
 
 #ifdef __cplusplus

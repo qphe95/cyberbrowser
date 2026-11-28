@@ -416,6 +416,7 @@ int main(int argc, char *argv[]) {
         return 1;
     }
     printf("platform_init ok\n");
+    image_cache_set_reader(page_gpu_read_image);   /* (pixels of the images the GPU draws: from its own here) */
     if (!getenv("CYBER_SAMPLE_BENCH")) cyber_sampler_start();   /* (CYBER_SAMPLE_BENCH: the layout bench's first scenario only) */
     cyber_heapcheck_start();
     if (!platform_http_init()) {
@@ -462,6 +463,7 @@ int main(int argc, char *argv[]) {
             if (!ldoc) { printf("FATAL: html_parse failed\n"); return 1; }
             ImageCache *lcache = image_cache_create();
             display_list_set_image_cache(lcache);
+            image_cache_set_reader(page_gpu_read_image);
             render_document_to_jpg(ldoc, lcache, "layout_probe.jpg");
             /* Layout requested images (natural sizes) and paint requested
              * pixels: once they are in, lay out and paint again. */

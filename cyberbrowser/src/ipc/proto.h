@@ -305,7 +305,16 @@ enum {
                          * process makes from the tab's images through a filter's primitives (below) */
     TG_IMAGE_VEC,       /* TgImage + TgVec + uint32_t[nlayers][2] + TgVecOp[nops] + float[ntab]: an image, new
                          * or replaced, that the GPU process draws from vector paths (an SVG's, below) */
+    TG_READ,            /* TgRead: one of the tab's images' pixels, wanted back (GT_PIXELS) */
+    GT_PIXELS,          /* GtPixels + width * height * 4 bytes (RGBA, straight): an image's pixels (TG_READ's
+                         * request), width 0 when the GPU process has none of it */
 };
+typedef struct TgRead {
+    uint32_t req, id;
+} TgRead;
+typedef struct GtPixels {
+    uint32_t req, id, width, height;
+} GtPixels;
 
 /* A filter (Filter Effects 1) the GPU process runs (TG_IMAGE_FX): ops, each
  * one pass (or two) over an image of the target's size, from the source

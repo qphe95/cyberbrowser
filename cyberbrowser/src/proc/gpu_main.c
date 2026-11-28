@@ -316,6 +316,28 @@ static void upload_image_vec(Client *c, const uint8_t *m, uint32_t len) {
     c->images_changed = true;
 }
 
+/* TG_READ: an image's pixels back to the tab (GT_PIXELS), straight RGBA;
+ * none (width 0) for one it doesn't have.  (The tab's own image, its own
+ * pixels: what the page may read of them is the tab's to decide.) */
+static void read_image(Client *c, const uint8_t *m, uint32_t len) {
+    TgRead q;
+    if (!gpu_read_parse(m, len, &q)) {
+        fprintf(stderr, "[gpu] tab %u: malformed read (%u bytes)\n", c->tab, len);
+        return;
+    }
+    GtPixels g = { q.req, q.id, 0, 0 };
+    Res *r = &c->images[q.id];
+    uint8_t *px = NULL;
+    if (c->ns.image[q.id] && r->tex && r->p.w > 0 && r->p.h > 0) {
+        size_t cap = (size_t)r->p.w * r->p.h * 4;
+        px = (uint8_t *)malloc(cap);
+        uint32_t w = 0, h = 0;
+        if (px && g_be->texture_read(r->tex, px, cap, &w, &h)) { g.width = w; g.height = h; }
+    }
+    big_send(&c->chan, GT_PIXELS, &g, sizeof(g), px, g.width * g.height * 4, NULL, 0, 5000);
+    free(px);
+}
+
 /* TG_IMAGE: an image, new or replaced, the same way. */
 static void upload_image(Client *c, const uint8_t *m, uint32_t len) {
     TgImage t;
@@ -979,6 +1001,7 @@ static void client_message(Client *c) {
     case TG_IMAGE_DL: { double t0 = stat_now(); upload_image_dl(c, c->rx.buf, c->rx.total); stat_add(ST_IMAGE, t0); break; }
     case TG_IMAGE_FX: { double t0 = stat_now(); upload_image_fx(c, c->rx.buf, c->rx.total); stat_add(ST_IMAGE, t0); break; }
     case TG_IMAGE_VEC: { double t0 = stat_now(); upload_image_vec(c, c->rx.buf, c->rx.total); stat_add(ST_IMAGE, t0); break; }
+    case TG_READ: read_image(c, c->rx.buf, c->rx.total); break;
     case TG_LAYER: layer(c, c->rx.buf, c->rx.total); break;
     case TG_ANIM: anim_header(c, c->rx.buf, c->rx.total); break;
     case TG_ANIM_LIST: anim_list(c, c->rx.buf, c->rx.total); break;

@@ -109,10 +109,15 @@ TEST(test_image_cache_png_and_svg) {
     ASSERT_EQ(20, nh);
     int sh = image_cache_request(c, svg, 80, 40);
     image_cache_wait_pending(c);
-    ASSERT_TRUE(image_cache_get(c, sh, &w, &h, &ch, &px));
+    /* (drawn by the GPU: its drawing recorded, no pixels here) */
+    ASSERT_TRUE(image_cache_ready(c, sh, &w, &h));
     ASSERT_EQ(80, w);
     ASSERT_EQ(40, h);
-    ASSERT_TRUE(px[(20 * w + 40) * 4] > 200);
+    const uint8_t *vec = NULL;
+    size_t vn = 0;
+    int vt = 0;
+    ASSERT_TRUE(image_cache_get_fx(c, sh, &w, &h, &vec, &vn, &vt) && vec && vn > 0);
+    (void)ch; (void)px;
     image_cache_destroy(c);
     return true;
 }
@@ -122,11 +127,12 @@ TEST(test_image_cache_png_and_svg) {
 TEST(test_svg_parse_error_frees_once) {
     const char *bad = "not an svg <svg/>";
     float w = 1, h = 1;
-    uint8_t *px = NULL;
+    uint8_t *vec = NULL;
+    size_t vn = 0;
     int pw = 0, ph = 0;
     for (int i = 0; i < 200; i++) {
         ASSERT_TRUE(!svg_intrinsic_size(bad, strlen(bad), &w, &h));
-        ASSERT_TRUE(!svg_render_rgba(bad, strlen(bad), 10, 10, 0xff, &px, &pw, &ph));
+        ASSERT_TRUE(!svg_render_vec(bad, strlen(bad), 10, 10, 0xff, NULL, NULL, &vec, &vn, &pw, &ph));
         char *p = (char *)malloc(64);   /* heap still usable */
         ASSERT_TRUE(p != NULL);
         free(p);

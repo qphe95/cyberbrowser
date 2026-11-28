@@ -76,8 +76,7 @@ typedef struct ImagePixels {
     uint8_t *fx;        /* (image_cache_put_fx: the filter the GPU makes it with, owned; or an SVG's drawing) */
     size_t fx_len;
     int fx_type;        /* (TG_IMAGE_FX or TG_IMAGE_VEC) */
-    char *svg;          /* (an SVG drawn by the GPU: its source, for pixels here when they're asked for) */
-    size_t svg_n;
+    bool p3;            /* (one the GPU draws, decoded for a display-p3 canvas: its pixels read back taken to P3) */
 } ImagePixels;
 
 static _Atomic uint64_t g_pixels_gen;
@@ -157,27 +156,33 @@ static void pixels_free(ImagePixels *p)
     free(p->data);
     if (p->dl) { free(p->dl->cmds); free(p->dl->masks); free(p->dl); }
     free(p->fx);
-    free(p->svg);
     free(p);
 }
 
-/* (pixels here for an SVG the GPU draws, drawn on the CPU when something asks for them) */
+/* (pixels here for an image the GPU draws, read back when something asks for them) */
+static ImageReader g_reader;
+static pthread_t g_reader_thread;
+void image_cache_set_reader(ImageReader reader)
+{
+    g_reader = reader;
+    g_reader_thread = pthread_self();
+}
+static void srgb_to_p3(uint8_t *px, size_t count);
 static pthread_mutex_t g_px_mu = PTHREAD_MUTEX_INITIALIZER;
-static bool px_cpu(ImagePixels *px)
+static bool px_cpu(ImagePixels *px, int handle)
 {
     if (!px) return false;
     if (px->data) return true;
-    if (!px->svg) return false;
+    if ((!px->fx && !px->dl) || !g_reader || !pthread_equal(pthread_self(), g_reader_thread)) return false;
+    int w = 0, h = 0;
+    uint8_t *rgba = NULL;
+    if (!g_reader(handle, &w, &h, &rgba) || w != px->width || h != px->height) { free(rgba); return false; }
+    if (px->p3) srgb_to_p3(rgba, (size_t)w * h);
     pthread_mutex_lock(&g_px_mu);
-    if (!px->data) {
-        uint8_t *rgba = NULL;
-        int ow = 0, oh = 0;
-        if (svg_render_rgba(px->svg, px->svg_n, px->width, px->height, 0x000000FFu, &rgba, &ow, &oh) && ow == px->width && oh == px->height)
-            px->data = rgba;
-        else free(rgba);
-    }
+    if (!px->data) px->data = rgba;
+    else free(rgba);
     pthread_mutex_unlock(&g_px_mu);
-    return px->data != NULL;
+    return true;
 }
 
 static void cond_wait_ms(pthread_cond_t *c, pthread_mutex_t *m, int ms)
@@ -547,7 +552,7 @@ static int vec_put_image(void *ud, const uint8_t *rgba, int w, int h)
     snprintf(key, sizeof key, "cyber-svgimg:%016llx:%dx%d", (unsigned long long)hs, w, h);
     return image_cache_put_rgba(c, key, w, h, rgba);
 }
-static __thread bool t_svg_cpu;   /* (an SVG decoded to pixels here: a p3 one) */
+static __thread bool t_svg_p3;   /* (an SVG decoded for a display-p3 canvas) */
 static ImagePixels *decode_svg(const uint8_t *d, size_t n, int nw, int nh, int ww, int wh, unsigned dims)
 {
     float sw = 0.0f, sh = 0.0f;
@@ -566,30 +571,24 @@ static ImagePixels *decode_svg(const uint8_t *d, size_t n, int nw, int nh, int w
     if (ih < 1) ih = 1;
     /* (no ratio of its own: drawn into the size asked for, its viewport that) */
     if ((dims & 8u) && !(dims & 4u) && ww > 0 && wh > 0 && ww <= 4096 && wh <= 4096) { iw = ww; ih = wh; }
-    uint8_t *rgba = NULL;
     int ow = 0, oh = 0;
-    /* (drawn by the GPU: what it draws recorded, the source kept for pixels here if something asks) */
-    if (!t_svg_cpu && iw > 0 && ih > 0 && iw <= 4096 && ih <= 4096) {
+    /* (drawn by the GPU: what it draws recorded; an <img> has no color context, currentColor is black) */
+    if (iw > 0 && ih > 0 && iw <= 4096 && ih <= 4096) {
         uint8_t *blob = NULL;
         size_t bl = 0;
         ImagePixels *px = (ImagePixels *)calloc(1, sizeof(ImagePixels));
-        char *src = px ? (char *)malloc(n) : NULL;
-        if (src && svg_render_vec((const char *)d, n, iw, ih, 0x000000FFu, vec_put_image, NULL, &blob, &bl, &ow, &oh)) {
-            memcpy(src, d, n);
+        if (px && svg_render_vec((const char *)d, n, iw, ih, 0x000000FFu, vec_put_image, NULL, &blob, &bl, &ow, &oh)) {
             px->width = ow;
             px->height = oh;
             px->fx = blob;
             px->fx_len = bl;
             px->fx_type = TG_IMAGE_VEC;
-            px->svg = src;
-            px->svg_n = n;
+            px->p3 = t_svg_p3;
             return px;
         }
-        free(src);
         free(px);
     }
-    /* An <img> has no color context: currentColor is black. */
-    if (iw <= 0 || ih <= 0 || !svg_render_rgba((const char *)d, n, iw, ih, 0x000000FFu, &rgba, &ow, &oh)) {
+    {
         /* (a viewBox with no area: nothing drawn, an image all the same) */
         char head[2048];
         size_t k = n < sizeof(head) - 1 ? n : sizeof(head) - 1;
@@ -602,12 +601,6 @@ static ImagePixels *decode_svg(const uint8_t *d, size_t n, int nw, int nh, int w
         if (px0) memset(px0->data, 0, (size_t)iw * (size_t)ih * 4);
         return px0;
     }
-    ImagePixels *px = (ImagePixels *)calloc(1, sizeof(ImagePixels));
-    if (!px) { free(rgba); return NULL; }
-    px->width = ow;
-    px->height = oh;
-    px->data = rgba;
-    return px;
 }
 
 /* (an ICC profile's tone curve, one channel: an exponent, a table, or ICC parametric; Y from X in 0..1) */
@@ -912,10 +905,10 @@ static ImagePixels *decode_bytes(ImageEntry *e, int ww, int wh)
     case FMT_WEBP: px = decode_webp(e->bytes, e->nbytes, ww, wh); break;
     case FMT_SVG:
         /* (pixels here when they'll be changed here: a p3 one, an orientation, a filter() of it) */
-        t_svg_cpu = e->p3 || e->orient > 1;
+        t_svg_p3 = e->p3;
         px = decode_svg(e->bytes, e->nbytes, atomic_load(&e->nat_w),
                         atomic_load(&e->nat_h), ww, wh, atomic_load(&e->dims));
-        t_svg_cpu = false;
+        t_svg_p3 = false;
         break;
     default: break;
     }
@@ -924,12 +917,12 @@ static ImagePixels *decode_bytes(ImageEntry *e, int ww, int wh)
     bool via_stb = false;
     if (!px && e->fmt != FMT_SVG && e->fmt != FMT_WEBP) { px = decode_stb(e->bytes, e->nbytes); via_stb = px != NULL; }
     /* (a p3 decode: the profile's colors in P3, else sRGB's; the other decoders' pixels get the profile here) */
-    if (px && e->p3 && !t_icc_done) {
+    if (px && px->data && e->p3 && !t_icc_done) {
         if (!via_stb) icc_convert(e->bytes, e->nbytes, px->data, (size_t)px->width * (size_t)px->height);
         if (!t_icc_done) srgb_to_p3(px->data, (size_t)px->width * (size_t)px->height);
     }
     t_icc_p3 = 0;
-    if (px && e->orient > 1) px = pixels_orient(px, e->orient);
+    if (px && px->data && e->orient > 1) px = pixels_orient(px, e->orient);
     return px;
 }
 
@@ -1120,40 +1113,6 @@ static ImagePixels *pixels_filter_gpu(ImageCache *c, ImagePixels *px, const char
     return out;
 }
 
-/* (a filter() image, "cbfilter:<list>|<url>": the url's pixels at the size they're painted at, through the list) */
-static ImagePixels *pixels_filter(ImagePixels *px, const char *source, int tw, int th)
-{
-    const char *bar = strchr(source, '|');
-    char list[512];
-    size_t n = bar ? (size_t)(bar - source - 9) : 0;
-    if (!px || !bar || n >= sizeof list) return px;
-    for (size_t i = 0; i < n; i++) {
-        char ch = source[9 + i];
-        list[i] = ch == '[' ? '(' : ch == ']' ? ')' : ch == ';' ? ',' : ch == '_' ? ' ' : ch;
-    }
-    list[n] = 0;
-    if (strstr(list, "url(")) return px;
-    if (tw > 0 && th > 0 && (tw != px->width || th != px->height)) {
-        ImagePixels *q = pixels_new(tw, th);
-        if (q) {
-            const uint32_t *s = (const uint32_t *)px->data;
-            uint32_t *d = (uint32_t *)q->data;
-            for (int y = 0; y < th; y++) {
-                int sy = (int)(((int64_t)y * 2 + 1) * px->height / (2 * (int64_t)th));
-                for (int x = 0; x < tw; x++) d[(size_t)y * tw + x] = s[(size_t)sy * px->width + (int)(((int64_t)x * 2 + 1) * px->width / (2 * (int64_t)tw))];
-            }
-            pixels_free(px);
-            px = q;
-        }
-    }
-    SvgFilterEnv env;
-    memset(&env, 0, sizeof env);
-    env.color = flt_color;
-    env.current[3] = 1.0;
-    float box[4] = { 0, 0, (float)px->width, (float)px->height };
-    svg_filter_apply(&env, list, box, 16.0f, px->data, px->width, px->height);
-    return px;
-}
 
 /* (blob: URLs' bytes, registered by URL.createObjectURL) */
 typedef struct { char *url; uint8_t *bytes; size_t n; } BlobBytes;
@@ -1290,7 +1249,7 @@ static void work_entry(ImageCache *c, ImageEntry *e)
             flt_target(e, &tw, &th);
             ImagePixels *q = pixels_filter_gpu(c, px, e->source, tw, th);
             if (q) { pixels_free(px); px = q; }
-            else if (px_cpu(px)) px = pixels_filter(px, e->source, tw, th);
+            /* (a list with a url() in it: no document here to find it in, the image as it is) */
         }
     }
     pthread_mutex_lock(&c->mu);
@@ -1889,7 +1848,7 @@ bool image_cache_get(ImageCache *c, int handle,
     pthread_mutex_unlock(&c->mu);
     if (!e) return false;
     ImagePixels *px = atomic_load(&e->pixels);
-    if (!px || !px_cpu(px)) return false;   /* (none here for one the GPU draws, an SVG's drawn here when asked for) */
+    if (!px || !px_cpu(px, handle)) return false;   /* (none here for one the GPU draws, an SVG's drawn here when asked for) */
     if (out_width)    *out_width    = px->width;
     if (out_height)   *out_height   = px->height;
     if (out_channels) *out_channels = 4;

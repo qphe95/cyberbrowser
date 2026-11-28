@@ -96,6 +96,19 @@ static bool vk_texture_vec(GpuTexture **t, uint32_t w, uint32_t h, const uint32_
     return texture_make(t, w, h);
 }
 
+/*@ requires t: \valid_read((FcTexture *)(void *)t);
+    requires out: cap > 0 ==> \valid(out + (0 .. cap - 1));
+    requires wh: \valid(w) && \valid(h); */
+static bool vk_texture_read(GpuTexture *t, uint8_t *out, size_t cap, uint32_t *w, uint32_t *h) {
+    FcTexture *x = (FcTexture *)(void *)t;
+    size_t n = (size_t)x->w * x->h * 4;
+    if (!x->rgba || n > cap) return false;
+    if (n) { out[0] = 0; out[n - 1] = 0; }
+    *w = x->w;
+    *h = x->h;
+    return Frama_C_nondet(0, 1);
+}
+
 /* Makes or resizes *target to w x h; draws the list with the textures. */
 /*@ requires target: \valid(target);
     requires size: 0 < w && 0 < h;
@@ -190,7 +203,7 @@ static bool vk_wait_presented(double timeout_ms) {
 }
 
 static const GpuBackend g_vk = {
-    "Vulkan", vk_texture_new, vk_texture_update, vk_texture_free, vk_texture_draw, vk_texture_fx, vk_texture_vec, vk_render,
+    "Vulkan", vk_texture_new, vk_texture_update, vk_texture_free, vk_texture_draw, vk_texture_fx, vk_texture_vec, vk_texture_read, vk_render,
     vk_render_layer, vk_target_free, vk_present, vk_composite, vk_readback, vk_window_gone, vk_set_damage, vk_wait_presented,
 };
 

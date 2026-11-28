@@ -51,6 +51,15 @@ bool gpu_image_dl_parse(const uint8_t *m, uint32_t len, TgImage *t) {
     return true;
 }
 
+bool gpu_read_parse(const uint8_t *m, uint32_t len, TgRead *r) {
+    if (len != TG_READ_BYTES) return false;
+    uint32_t req = rd32(m), id = rd32(m + 4);
+    if (id >= GPU_MAX_IMAGES) return false;
+    r->req = req;
+    r->id = id;
+    return true;
+}
+
 /*@ requires \valid_read(ns);
     assigns \nothing;
     ensures \result <==> fx_in_ok(v, k, ns, id);
