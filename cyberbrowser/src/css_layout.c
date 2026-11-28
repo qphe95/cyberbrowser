@@ -512,6 +512,26 @@ static void layout_style_set(LayoutContext *ctx, LayoutBox *dst, const LayoutSty
     if (d != st) memcpy(d, st, sizeof(*d));
 }
 
+/* CYBER_STYLE_CHECK=1: every box's style a live one, and a shared one its
+ * slot's (the slot holds the reference); the first box that isn't, said. */
+static void layout_style_check(LayoutContext *ctx, const char *where)
+{
+    static int on = -1;
+    if (on < 0) on = cyber_getenv("CYBER_STYLE_CHECK") != NULL;
+    if (!on || !ctx->slot) return;
+    for (int i = 0; i < ctx->tree.count; i++) {
+        const LayoutStyle *st = ctx->boxes[i].s, *o = ctx->slot[i];
+        const char *bad = NULL;
+        if (st && style_share_is(st) && !style_share_live(st)) bad = "its style freed";
+        else if (o && style_share_is(o) && !style_share_live(o)) bad = "its slot's style freed";
+        else if (st && style_share_is(st) && st != o) bad = "a shared style its slot does not hold";
+        if (!bad) continue;
+        fprintf(stderr, "[style-check] %s: box %d of %d (dom %d): %s\n", where, i, ctx->tree.count, ctx->tree.nodes[i].dom_node_idx, bad);
+        fflush(stderr);
+        return;
+    }
+}
+
 /* The initial style, shared (a box not styled yet points at it). */
 static const LayoutBox *layout_box_template(void);
 static LayoutStyle *layout_style_initial(void)
@@ -850,6 +870,7 @@ static void layout_text_frags_free(LayoutContext *ctx);
 void css_layout_tree_free(LayoutContext *ctx)
 {
     if (!ctx) return;
+    if (g_layout_ctx == ctx) g_layout_ctx = NULL;
     free((void *)ctx->custom_props);
     frame_arena_reset(&ctx->arena);
     free(ctx->float_stack);
@@ -2135,13 +2156,13 @@ static void layout_blockify(LayoutContext *ctx)
     for (int i = 0; i < ctx->tree.count; i++) {
         BLK_SKIP_(HOT_TABLE);
         LayoutStyle *os_ = ctx->boxes[i].s;
-        if (os_ && os_->overflow && (os_->table_role == 2 || os_->table_role == 3 || os_->table_role == 6)) { os_->overflow = 0; os_->overflow_clip = 0; }
+        if (os_ && os_->overflow && (os_->table_role == 2 || os_->table_role == 3 || os_->table_role == 6)) { os_ = layout_style_own(ctx, &ctx->boxes[i], true); os_->overflow = 0; os_->overflow_clip = 0; }
     }
     /* (out of flow: blockified, no vertical-align for its static place) */
     for (int i = 0; i < ctx->tree.count; i++) {
         BLK_SKIP_(HOT_ABS);
         LayoutStyle *as_ = ctx->boxes[i].s;
-        if (as_ && as_->vertical_align != 0 && (as_->position == CSS_POSITION_ABSOLUTE || as_->position == CSS_POSITION_FIXED) && !as_->table_role) as_->vertical_align = 0;
+        if (as_ && as_->vertical_align != 0 && (as_->position == CSS_POSITION_ABSOLUTE || as_->position == CSS_POSITION_FIXED) && !as_->table_role) layout_style_own(ctx, &ctx->boxes[i], true)->vertical_align = 0;
     }
     /* (a replaced element with a table-internal display: an atomic inline, in an anonymous cell as any) */
     for (int i = 0; i < ctx->tree.count; i++) {
@@ -2154,6 +2175,7 @@ static void layout_blockify(LayoutContext *ctx)
         bool r_ = false;
         for (int k = 0; rep_[k] && !r_; k++) r_ = !strcasecmp(rn_->tag_name, rep_[k]);
         if (!r_) continue;
+        rs_ = layout_style_own(ctx, &ctx->boxes[i], true);
         rs_->display = CSS_DISPLAY_INLINE;
         rs_->table_role = 0;
         rs_->table_caption = 0;
@@ -2164,8 +2186,9 @@ static void layout_blockify(LayoutContext *ctx)
         BLK_SKIP_(HOT_FG);
         LayoutStyle *gs = ctx->boxes[i].s;
         if (!gs || !(gs->contain_layout || gs->contain_paint) || gs->display != CSS_DISPLAY_GRID) continue;
-        if (gs->grid_cols && grid_is_subgrid(gs->grid_cols)) gs->grid_cols = NULL;
-        if (gs->grid_rows && grid_is_subgrid(gs->grid_rows)) gs->grid_rows = NULL;
+        if (gs->grid_cols && grid_is_subgrid(gs->grid_cols)) layout_style_own(ctx, &ctx->boxes[i], true)->grid_cols = NULL;
+        gs = ctx->boxes[i].s;
+        if (gs->grid_rows && grid_is_subgrid(gs->grid_rows)) layout_style_own(ctx, &ctx->boxes[i], true)->grid_rows = NULL;
     }
     /* (no grid item, its parent no grid: a subgrid axis is none, CSS Grid 2 9) */
     for (int i = 0; i < ctx->tree.count; i++) {
@@ -2178,6 +2201,7 @@ static void layout_blockify(LayoutContext *ctx)
         int p = ctx->tree.nodes[i].parent_idx;
         while (p >= 0 && ctx->boxes[p].s && ctx->boxes[p].s->disp_contents) p = ctx->tree.nodes[p].parent_idx;
         if (p >= 0 && ctx->boxes[p].s && ctx->boxes[p].s->display == CSS_DISPLAY_GRID) continue;
+        gs = layout_style_own(ctx, &ctx->boxes[i], true);
         if (sc) gs->grid_cols = NULL;
         if (sr) gs->grid_rows = NULL;
     }
@@ -2206,12 +2230,12 @@ static void layout_blockify(LayoutContext *ctx)
                 LayoutStyle *rs = layout_box(ctx, r)->s;
                 LayoutStyle *bs = layout_box(ctx, c)->s;
                 /* (a left-to-right block flow only: a right-to-left root flow is not laid out from the right) */
-                if (rs != bs && rs->writing_mode != bs->writing_mode && !rs->contain_any && !bs->contain_any && bs->display != CSS_DISPLAY_NONE) {
+                if (r != c && rs->writing_mode != bs->writing_mode && !rs->contain_any && !bs->contain_any && bs->display != CSS_DISPLAY_NONE) {
                     unsigned char was = rs->writing_mode;
                     rs = layout_style_own(ctx, &ctx->boxes[ctx->tree.root_idx], true);
                     rs->writing_mode = bs->writing_mode;
                     /* (the body no longer across the root's flow: no formatting context for that) */
-                    if (bs->flow_orth) bs->flow_root = bs->flow_orth = 0;
+                    if (bs->flow_orth) { bs = layout_style_own(ctx, layout_box(ctx, c), true); bs->flow_root = bs->flow_orth = 0; }
                     /* (what inherited the root's, outside the body (its ::before, ::after): the used one too) */
                     int stk[256], ns = 0;
                     for (int q = ctx->tree.nodes[r].first_child_idx; q >= 0 && ns < 256; q = ctx->tree.nodes[q].next_sibling_idx)
@@ -2219,7 +2243,7 @@ static void layout_blockify(LayoutContext *ctx)
                     while (ns > 0) {
                         int q = stk[--ns];
                         LayoutStyle *qs = layout_box(ctx, q)->s;
-                        if (qs == rs || qs->writing_mode != was || qs->writing_mode_set) continue;
+                        if (q == r || qs->writing_mode != was || qs->writing_mode_set) continue;
                         if (qs->display != CSS_DISPLAY_INLINE && qs->display != CSS_DISPLAY_NONE && ctx->tree.nodes[q].parent_idx == r) {
                             /* (a block of the root's: as it computed, across the root's flow now) */
                             if ((was != 0) != (bs->writing_mode != 0) && !qs->flow_root) { qs = layout_style_own(ctx, layout_box(ctx, q), true); qs->flow_root = qs->flow_orth = 1; }
@@ -2258,8 +2282,8 @@ static void layout_blockify(LayoutContext *ctx)
             const char *gr = box->s->grid_rows, *gc = box->s->grid_cols;
             while (gr && isspace((unsigned char)*gr)) gr++;
             while (gc && isspace((unsigned char)*gc)) gc++;
-            if (gr && !strncasecmp(gr, "subgrid", 7)) box->s->grid_rows = NULL;
-            if (gc && !strncasecmp(gc, "subgrid", 7)) box->s->grid_cols = NULL;
+            if (gr && !strncasecmp(gr, "subgrid", 7)) layout_style_own(ctx, box, true)->grid_rows = NULL;
+            if (gc && !strncasecmp(gc, "subgrid", 7)) layout_style_own(ctx, box, true)->grid_cols = NULL;
         }
         if (box->block_in_inline) box->block_in_inline = 0;   /* (the last pass's) */
         if (box->s->display != CSS_DISPLAY_INLINE) continue;
@@ -2270,7 +2294,7 @@ static void layout_blockify(LayoutContext *ctx)
             const char *od = layout_node_attribute(node, "data"), *oty = layout_node_attribute(node, "type");
             size_t ol = od ? strcspn(od, "?#") : 0;
             if (od && ((oty && !strncasecmp(oty, "text/html", 9)) || (!oty && ol > 4 && (!strncasecmp(od + ol - 5, ".html", 5) || !strncasecmp(od + ol - 4, ".htm", 4) || !strncasecmp(od + ol - 4, ".xht", 4))))) {
-                box->s->display = CSS_DISPLAY_INLINE_BLOCK;
+                layout_style_own(ctx, box, true)->display = CSS_DISPLAY_INLINE_BLOCK;
                 continue;
             }
         }
@@ -2309,7 +2333,7 @@ static void layout_blockify(LayoutContext *ctx)
             box->block_in_inline = 2;
             split = true;
         }
-        if (promote) box->s->display = CSS_DISPLAY_BLOCK;
+        if (promote) layout_style_own(ctx, box, true)->display = CSS_DISPLAY_BLOCK;
     }
     if (split) {
         ctx->pieces = (LayoutPieceList *)calloc((size_t)ctx->tree.count, sizeof(LayoutPieceList));
@@ -14234,6 +14258,8 @@ typedef struct StyleThread {
     int share_n, share_next;
     uint64_t *bits;             /* revalidation results of the current element */
     uint64_t shared, share_misses;
+    const LayoutStyle *last_src;   /* (the style it shared last, a text style in the arena or a slot, and its shared copy) */
+    LayoutStyle *last_sh;
 } StyleThread;
 
 /* A context feature of an element: the key, and for attributes the value. */
@@ -18777,6 +18803,19 @@ static LayoutStyle *mathml_ws_style(void)
     return &ws_none;
 }
 
+/* Whether boxes' styles are shared as the style pass finishes each (style_share_box). */
+static bool style_share_early_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = cyber_getenv("CYBER_STYLE_SHARE_EARLY"), *f = cyber_getenv("CYBER_STYLE_SHARE");
+        on = !(e && e[0] == '0') && !(f && f[0] == '0');
+    }
+    return on != 0;
+}
+
+static void style_share_box(StylePass *P, StyleThread *T, int idx);
+
 static void style_node(StylePass *P, StyleThread *T, int pos, int idx)
 {
     LayoutContext *ctx = P->ctx;
@@ -18913,15 +18952,18 @@ static void style_node(StylePass *P, StyleThread *T, int pos, int idx)
                 if (memcmp(ts, box->s, sizeof(LayoutStyle)) != 0)
                     atomic_fetch_add(&P->text_style_mismatches, 1);
             } else {
-                LayoutStyle *mine = (LayoutStyle *)frame_arena_alloc(&T->arena, sizeof(LayoutStyle));
+                bool shared_ = style_share_early_on();   /* (shared: no copy per parent left over the pass) */
+                LayoutStyle *mine = shared_ ? style_share_intern(box->s) : (LayoutStyle *)frame_arena_alloc(&T->arena, sizeof(LayoutStyle));
                 if (mine) {
                     LayoutStyle *expected = NULL;
-                    *mine = *box->s;
+                    if (!shared_) *mine = *box->s;
                     if (atomic_compare_exchange_strong_explicit(&P->text_styles[p], &expected, mine,
                                                                 memory_order_acq_rel, memory_order_acquire))
-                        ts = mine;
-                    else
+                        ts = mine;   /* (its reference the array's, dropped at the end of the pass) */
+                    else {
+                        if (shared_) style_share_unref(mine);
                         ts = expected;
+                    }
                 }
             }
             if (ts) box->s = ts;
@@ -20224,6 +20266,7 @@ static void style_copy_subtree(StylePass *P, StyleThread *T, int pos)
             }
             P->out_changed[idx] = 1;
         }
+        style_share_box(P, T, idx);
     }
     atomic_fetch_add(&P->reused, n);
     atomic_fetch_add(&P->copied, n);
@@ -20263,6 +20306,33 @@ static void style_skip_descendants(StylePass *P, int pos, bool clean)
 
 static void style_job(Job *j);
 
+/* Box idx's style, just computed, shared (style_share.h) at once: its slot
+ * goes back to the pool for the next box this thread styles, so a pass
+ * holds a slot per thread rather than one per box.  What later passes
+ * write into a box's style they make its own first (layout_style_own).
+ * CYBER_STYLE_SHARE_EARLY=0: shared only at the end of the pass. */
+static void style_share_box(StylePass *P, StyleThread *T, int idx)
+{
+    LayoutContext *ctx = P->ctx;
+    if (!style_share_early_on() || !ctx->slot) return;
+    LayoutBox *b = &ctx->boxes[idx];
+    LayoutStyle *st = b->s, *old = ctx->slot[idx], *sh;
+    if (!st) return;
+    if (style_share_is(st)) {
+        /* (kept as it was; or a shared text style, the slot it was styled in still its own) */
+        if (old != st) { style_share_ref(st); layout_slot_give(ctx, old); ctx->slot[idx] = st; }
+        return;
+    }
+    if (st != old && st == T->last_src && T->last_sh) { sh = T->last_sh; style_share_ref(sh); }   /* (a text style: one per parent, in the arena; never a slot, which the pool hands out again) */
+    else {
+        sh = style_share_intern(st);
+        if (!sh) return;
+        if (st != old) { T->last_src = st; T->last_sh = sh; }
+    }
+    layout_slot_give(ctx, old);
+    ctx->slot[idx] = b->s = sh;
+}
+
 /* Style the subtree at preorder position `pos`; child subtrees with more
  * work than the grain become jobs of their own (their parent is already
  * styled).  With the restyle cache, work is the elements to restyle, and a
@@ -20272,6 +20342,7 @@ static void style_subtree(StylePass *P, StyleThread *T, Job *self, int pos)
     const int *pre = P->ctx->tree.preorder;
     int idx = pre[pos];
     style_node(P, T, pos, idx);
+    style_share_box(P, T, idx);
     int end = P->pre_end[pos];
     if (P->skip_hidden && layout_box(P->ctx, idx)->s->display == CSS_DISPLAY_NONE) {
         if (pos + 1 < end) style_skip_descendants(P, pos, P->inc && !P->out_changed[idx]);
@@ -21006,6 +21077,7 @@ static bool layout_grow_box_arrays(LayoutContext *ctx, int old_n, int n)
            layout_grow((void **)&ctx->custom_props, old_n, n, sizeof(CssCustomProps *), 0) &&
            layout_grow((void **)&ctx->style_ok, old_n, n, 1, 0) &&
            layout_grow((void **)&ctx->style_left, old_n, n, 1, 0) &&
+           layout_grow((void **)&ctx->style_same, old_n, n, 1, 0) &&   /* (read for every box by the flow pass: a pseudo box past its end crashed) */
            layout_grow((void **)&ctx->pruned, old_n, n, 1, 0) &&
            layout_grow((void **)&ctx->has_flags, old_n, n, 1, 0) &&
            layout_grow((void **)&ctx->sc_key, old_n, n, sizeof(uint64_t), 0) &&
@@ -25146,6 +25218,8 @@ static void layout_apply_stylesheet(LayoutContext *ctx, CssStylesheet *sheet)
     if (P.text_style_check && atomic_load(&P.text_style_mismatches))
         fprintf(stderr, "[text-style-check] %u text boxes differ from their shared style\n",
                 (unsigned)atomic_load(&P.text_style_mismatches));
+    for (int i = 0; P.text_styles && i <= n; i++)
+        if (P.text_styles[i]) style_share_unref(atomic_load(&P.text_styles[i]));   /* (an arena one: not shared, nothing) */
     free((void *)P.text_styles);
     STAGE("style (parallel)");
 
@@ -25357,6 +25431,7 @@ static void layout_apply_stylesheet(LayoutContext *ctx, CssStylesheet *sheet)
     }
 
     layout_styles_share(ctx);
+    layout_style_check(ctx, "styles shared");
     STAGE("share styles");
 
     uint64_t jobs = 0, steals = 0;
@@ -47355,7 +47430,10 @@ static void layout_anim_opacity_down(LayoutContext *ctx, int idx, const LayoutSt
     for (int c = ctx->tree.nodes[idx].first_child_idx; c >= 0; c = ctx->tree.nodes[c].next_sibling_idx) {
         LayoutStyle *cs = ctx->boxes[c].s;
         if (!cs || cs == from || !cs->opacity_inh) continue;
-        cs->opacity = from->opacity; cs->opacity_set = from->opacity_set;
+        if (cs->opacity != from->opacity || cs->opacity_set != from->opacity_set) {
+            cs = layout_style_own(ctx, &ctx->boxes[c], true);
+            cs->opacity = from->opacity; cs->opacity_set = from->opacity_set;
+        }
         if (ctx->slot_ver && c < ctx->base_count) ctx->slot_ver[c] = 0;
         layout_anim_opacity_down(ctx, c, cs);
     }
@@ -47369,8 +47447,11 @@ static void layout_anim_lst_down(LayoutContext *ctx, int idx, unsigned char was_
     for (int c = ctx->tree.nodes[idx].first_child_idx; c >= 0; c = ctx->tree.nodes[c].next_sibling_idx) {
         LayoutStyle *cs = ctx->boxes[c].s;
         if (!cs || cs->list_style_type_set || cs->list_style_type != was_t || cs->list_style != was_s) continue;
-        cs->list_style_type = ps->list_style_type;
-        cs->list_style = ps->list_style;
+        if (cs->list_style_type != ps->list_style_type || cs->list_style != ps->list_style) {
+            cs = layout_style_own(ctx, &ctx->boxes[c], true);
+            cs->list_style_type = ps->list_style_type;
+            cs->list_style = ps->list_style;
+        }
         layout_anim_lst_down(ctx, c, was_t, was_s);
     }
 }
@@ -48652,6 +48733,7 @@ bool g_flow_reuse_off;
 
 static void layout_flow_begin(LayoutContext *ctx)
 {
+    layout_style_check(ctx, "flow begin");
     static int env = -1;
     if (env < 0) {
         const char *e = cyber_getenv("CYBER_FLOW_REUSE");
@@ -53903,8 +53985,22 @@ static void grid_lines_clear(void)
 }
 static void gap_rec_compact(void);
 
+static bool css_layout_run_in(LayoutContext *ctx, HtmlDocument *doc, CssStylesheet *sheet,
+                              double viewport_width, double viewport_height);
+/* (g_layout_ctx the layout in progress while it runs, and what it was after:
+ * never a context freed since, an iframe's or one on a caller's stack) */
 bool css_layout_run(LayoutContext *ctx, HtmlDocument *doc, CssStylesheet *sheet,
                     double viewport_width, double viewport_height)
+{
+    LayoutContext *was = g_layout_ctx;
+    g_layout_ctx = ctx;
+    bool ok = css_layout_run_in(ctx, doc, sheet, viewport_width, viewport_height);
+    g_layout_ctx = was;
+    return ok;
+}
+
+static bool css_layout_run_in(LayoutContext *ctx, HtmlDocument *doc, CssStylesheet *sheet,
+                              double viewport_width, double viewport_height)
 {
     /* (print mode: the page area is the viewport) */
     if (g_css_print.on) { viewport_width = g_css_print.w; viewport_height = g_css_print.h; }
@@ -53929,6 +54025,7 @@ again:
     if (kept_tree) g_tree_kept++;
     else if (layout_tree_build(ctx, doc, prune)) g_tree_built++;
     else return false;
+    layout_style_check(ctx, kept_tree ? "tree kept" : "tree built");
     GC_SET(ctx->js_ctx, saved_js_ctx);
     ctx->dump_path = saved_dump_path;
     ctx->style_all = saved_style_all;

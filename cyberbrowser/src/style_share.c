@@ -241,15 +241,17 @@ void style_share_begin(void)
 #ifdef _WIN32
     if (g_ro) all_protect(false);
 #endif
-    int z = atomic_exchange(&g_zero, 0);
-    if (z >= 64 && 4 * z >= g_live) sweep();
-    else atomic_fetch_add(&g_zero, z);
     pthread_mutex_unlock(&g_mu);
 }
 
 void style_share_end(void)
 {
     pthread_mutex_lock(&g_mu);
+    /* (swept here, once the pass's boxes all hold their styles: before, a text style's only
+     * holder can be the pass's array, already let go, with boxes pointing at it still) */
+    int z = atomic_exchange(&g_zero, 0);
+    if (z >= 64 && 4 * z >= g_live) sweep();
+    else atomic_fetch_add(&g_zero, z);
     g_open = false;
 #ifdef _WIN32
     if (g_ro) all_protect(true);
@@ -257,20 +259,20 @@ void style_share_end(void)
     pthread_mutex_unlock(&g_mu);
 }
 
-static LayoutStyle *intern_locked(const LayoutStyle *s);
+static LayoutStyle *intern_locked(const LayoutStyle *s, uint64_t h);
 LayoutStyle *style_share_intern(const LayoutStyle *s)
 {
     if (!s) return NULL;
     if (style_share_is(s)) { style_share_ref(s); return (LayoutStyle *)s; }
+    uint64_t h = style_hash((const unsigned char *)s);   /* (outside the lock: the style pass's threads intern at once) */
     pthread_mutex_lock(&g_mu);
-    LayoutStyle *r = intern_locked(s);
+    LayoutStyle *r = intern_locked(s, h);
     pthread_mutex_unlock(&g_mu);
     return r;
 }
 
-static LayoutStyle *intern_locked(const LayoutStyle *s)
+static LayoutStyle *intern_locked(const LayoutStyle *s, uint64_t h)
 {
-    uint64_t h = style_hash((const unsigned char *)s);
     if (g_tabcap) {
         for (uint32_t at = (uint32_t)h & (g_tabcap - 1); g_tab[at]; at = (at + 1) & (g_tabcap - 1)) {
             uint32_t id = g_tab[at] - 1;
@@ -322,6 +324,14 @@ void style_share_unref(const LayoutStyle *s)
         static _Atomic int warned;
         if (!atomic_exchange(&warned, 1)) fprintf(stderr, "[style-share] a shared style dropped more often than held\n");
     }
+}
+
+bool style_share_live(const void *p)
+{
+    int64_t id = entry_of(p);
+    if (id < 0) return false;
+    Chunk *c = g_ch[id / CH];
+    return c->used[id % CH] && atomic_load_explicit(&c->ref[id % CH], memory_order_relaxed) > 0;
 }
 
 void style_share_stats(size_t *live, size_t *bytes)
