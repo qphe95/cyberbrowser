@@ -186,10 +186,8 @@ typedef struct LayoutStyle {    /* Parsed CSS width/height values before box-siz
     unsigned char ovf_from_body;   /* (a root's overflow that is the body's, moved: undone before moving again) */
     const char *color_cc_expr;   /* (color with currentColor in a function: worked out with the inherited color) */   /* (a body's overflow moved to the viewport: the value + 1, its clip bit 8) */   /* (overflow: visible said: a canvas drawing past its box shown) */
     /* (position-visibility: bit 0 always, 1 anchors-visible, 2 no-overflow; 0 as initially, anchors-visible;
-     * pv_anchor its anchor box + 1 (0 none); pv_hidden: it overflowed, no-overflow hides it) */
-    unsigned char pos_vis, pv_hidden;
-    int pv_anchor;
-    int anc_used;   /* (an anchor it was placed against + 1: it moves with that anchor's scrolling) */
+     * what layout found is the box's: LayoutBox pv_anchor, pv_hidden) */
+    unsigned char pos_vis;
     const char *bg_cc_expr;   /* (background-color with currentColor inside a function: worked out with the box's color) */   /* (an HTML th: centred while the text-align it inherits is start) */
     /* How text_align was given: 0 start (as initially), 1 left / right /
      * center (as it is), 2 end; start and end follow direction (1: rtl,
@@ -319,9 +317,6 @@ typedef struct LayoutStyle {    /* Parsed CSS width/height values before box-siz
     float font_oblique_deg;
     float font_stretch;              /* percent */
     unsigned char font_stretch_set;
-    /* Font-registry slot for the family / weight / style (resolved after
-     * the cascade, before layout; -1 = not resolved). */
-    int    font_slot;
     unsigned char font_weight_set;
     unsigned char fw_rel;           /* (font-weight: 1 bolder, 2 lighter, of the parent's) */
     unsigned char font_italic_set;
@@ -731,13 +726,6 @@ typedef struct LayoutStyle {    /* Parsed CSS width/height values before box-siz
      * blockification: its static position is where it would be on its line
      * (CSS 2.1 section 10.3.7), not below it. */
     unsigned char abs_inline;
-    /* Block-in-inline, set by blockification: 2 for an inline element
-     * with block-level children, split around them (its parent's flow lays
-     * out the inline content between them as pieces of it, the blocks as
-     * its own children: LayoutContext.pieces); 1 for one laid out as a
-     * block instead (one holding such an inline), where percentages
-     * resolve against the block around it. */
-    unsigned char block_in_inline;
     /* display: table-caption (sized at min-content in a shrink-to-fit table). */
     unsigned char table_caption;
     /* Margins specified as `auto`: 1=top 2=right 4=bottom 8=left. */
@@ -956,6 +944,22 @@ typedef struct LayoutBox {
     double opacity_eff;
     double ell_start;           /* (right to left: how far before the content edge the furthest would have begun; negative, 0 none) */
     double ell_end;             /* (text-overflow cut its lines: where the furthest would have ended, for its scroll range; 0 none) */
+    /* What layout works out per box that styles, shared between boxes
+     * (layout_style_intern), cannot hold.  Font-registry slot for the
+     * family / weight / style (resolved after the cascade, before layout;
+     * -1 = not resolved). */
+    int font_slot;
+    /* (position-visibility: its anchor box + 1 (0 none); pv_hidden: it overflowed, no-overflow hides it) */
+    int pv_anchor;
+    int anc_used;   /* (an anchor it was placed against + 1: it moves with that anchor's scrolling) */
+    unsigned char pv_hidden;
+    /* Block-in-inline, set by blockification (kept across layout_box_start): 2 for an inline element
+     * with block-level children, split around them (its parent's flow lays
+     * out the inline content between them as pieces of it, the blocks as
+     * its own children: LayoutContext.pieces); 1 for one laid out as a
+     * block instead (one holding such an inline), where percentages
+     * resolve against the block around it. */
+    unsigned char block_in_inline;
 } LayoutBox;
 struct LayoutContext;
 bool css_layout_shadow_item(const struct LayoutContext *ctx, const LayoutBox *box, int k, LayoutStyle *out);

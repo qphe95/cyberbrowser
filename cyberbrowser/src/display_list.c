@@ -3309,7 +3309,7 @@ static bool svg_font_len_attr(LayoutContext *ctx, int idx, const char *name, con
             if (!fb || !fb->s) return false;
         }
         double z = fb->s->zoom > 0.0f ? fb->s->zoom : 1.0, em = fb->s->font_size / z;
-        TextShaper *f = display_list_get_font(fb->s->font_slot >= 0 ? fb->s->font_slot : 0);
+        TextShaper *f = display_list_get_font(fb->font_slot >= 0 ? fb->font_slot : 0);
         double m = 1.0;
         if (k == 1) { m = f ? text_shaper_x_height(f) : 0.0; if (!(m > 0.0)) m = 0.5; }
         else if (k == 2) { m = f ? text_shaper_cap_height(f) : 0.0; if (!(m > 0.0)) m = 0.7; }
@@ -3584,7 +3584,7 @@ static bool svg_text_paths(PreOrderCompactionArray *arr, int idx, SvgBuf *b)
     }
     while (tl > 0 && txt[tl - 1] == ' ') tl--;
     txt[tl] = 0;
-    TextShaper *f = display_list_get_font(eb->s->font_slot >= 0 ? eb->s->font_slot : 0);
+    TextShaper *f = display_list_get_font(eb->font_slot >= 0 ? eb->font_slot : 0);
     if (!f) f = display_list_get_default_font();
     double px = eb->s->font_size > 0.0 ? eb->s->font_size : 16.0;
     if (eb->s->zoom > 0.0f) px /= eb->s->zoom;   /* (in user units: the root's viewBox zooms them) */
@@ -7892,14 +7892,14 @@ static int bs_shape_points(const LayoutBox *box, const char *shape, size_t sl, i
     if (sl >= sizeof buf - 16) return 0;
     memcpy(buf, shape, sl);
     memcpy(buf + sl, " border-box", 12);
-    const char *held = s->clip_path;
-    box->s->clip_path = buf;
+    LayoutStyle cs_ = *box->s;   /* (the shape as a clip-path, on a copy: styles are shared) */
+    cs_.clip_path = buf;
+    tb.s = &cs_;
     DisplayMask m;
     t_cp_n = 0;
     t_cp_rect_swap = true;
     bool ok = box_clip_mask(&tb, &m);
     t_cp_rect_swap = false;
-    box->s->clip_path = held;
     if (!ok) return 0;
     *mo = m;
     int n = 0;
@@ -8013,11 +8013,11 @@ static bool bs_clip_mask(const LayoutBox *box, DisplayMask *m)
     char buf[1024];
     memcpy(buf, last, ll);
     memcpy(buf + ll, " padding-box", 13);
-    const char *held = box->s->clip_path;
-    box->s->clip_path = buf;
-    bool ok = box_clip_mask(box, m);
-    box->s->clip_path = held;
-    return ok;
+    LayoutBox tb2 = *box;   /* (on copies: styles are shared) */
+    LayoutStyle cs2 = *box->s;
+    cs2.clip_path = buf;
+    tb2.s = &cs2;
+    return box_clip_mask(&tb2, m);
 }
 
 static __thread bool t_bs_query;           /* (the outer edge alone, a rounded rectangle, into t_bs_edge: no drawing) */
@@ -9262,7 +9262,7 @@ static bool build_display_list_once(LayoutContext *ctx, DisplayList *dl)
     float (*clip)[4] = (float (*)[4])malloc(((size_t)n + 1) * sizeof(*clip));
     /* (offsets: while something is scrolled, or a sticky box is there to place) */
     bool any_sticky = false;
-    for (int k = 0; k < n && !any_sticky; k++) any_sticky = ctx->boxes[k].s && (ctx->boxes[k].s->position == CSS_POSITION_STICKY || ctx->boxes[k].s->anc_used);
+    for (int k = 0; k < n && !any_sticky; k++) any_sticky = ctx->boxes[k].s && (ctx->boxes[k].s->position == CSS_POSITION_STICKY || ctx->boxes[k].anc_used);
     float (*off)[2] = g_dom_scrolls.n || any_sticky ? (float (*)[2])calloc((size_t)n + 1, sizeof(*off)) : NULL;
     float view_x = 0.0f, view_y = 0.0f;
     if (off) dl_viewport_scroll(ctx, &view_x, &view_y);
@@ -9443,8 +9443,8 @@ static bool build_display_list_once(LayoutContext *ctx, DisplayList *dl)
                 if (t_vfix && (dy != 0.0f || t_sticky_held_top) && dl_sticky_on_viewport(ctx, i)) t_vfix[i] = 1;
             }
             /* (placed against an anchor before the scrolling: where the anchor's scrolling takes it) */
-            if (off && b->s->anc_used > 0 && b->s->anc_used - 1 < n && ctx->boxes[b->s->anc_used - 1].s) {   /* (an anchor later in the tree too: its shift needs nothing of what is after) */
-                int an = b->s->anc_used - 1;
+            if (off && b->anc_used > 0 && b->anc_used - 1 < n && ctx->boxes[b->anc_used - 1].s) {   /* (an anchor later in the tree too: its shift needs nothing of what is after) */
+                int an = b->anc_used - 1;
                 /* (layout has an anchor's element scrollers in its rect, not these) */
                 if (b->s->position == CSS_POSITION_FIXED) {
                     bool an_fixed = false;
@@ -9515,8 +9515,8 @@ static bool build_display_list_once(LayoutContext *ctx, DisplayList *dl)
              * with its anchor scrolled or clipped out of sight) */
             {
                 const LayoutStyle *ps = ctx->boxes[i].s;
-                int an = ps->pv_anchor - 1;
-                bool gone = ps->pv_hidden != 0;
+                int an = ctx->boxes[i].pv_anchor - 1;
+                bool gone = ctx->boxes[i].pv_hidden != 0;
                 if (!gone && an >= 0 && an < n && CDONE(an) && !(ps->pos_vis & 1) && (ps->pos_vis == 0 || (ps->pos_vis & 2))) {
                     const LayoutBox *ab = &ctx->boxes[an];
                     float ox = off ? off[an][0] : 0.0f, oy = off ? off[an][1] : 0.0f;
@@ -9671,7 +9671,7 @@ static void paint_file_input(LayoutContext *ctx, DisplayList *dl, int i, HtmlNod
     if (box->width <= 0.0 || box->height <= 0.0 || s->writing_mode != 0 || s->appearance_none) return;
     double fs = s->font_size > 0.0 ? s->font_size : 16.0;
     float scale = (float)(fs / 16.0);
-    int fslot = s->font_slot >= 0 ? s->font_slot : display_list_resolve_font_slot(s->font_family, s->font_weight, s->font_italic ? 1 : 0);
+    int fslot = box->font_slot >= 0 ? box->font_slot : display_list_resolve_font_slot(s->font_family, s->font_weight, s->font_italic ? 1 : 0);
     TextShaper *font = display_list_get_font(fslot);
     if (!font) font = display_list_get_default_font();
     if (!font) return;
@@ -9757,7 +9757,7 @@ static void paint_input_text(LayoutContext *ctx, DisplayList *dl, int i, HtmlNod
     if (!n) return;
     double fs = s->font_size > 0.0 ? s->font_size : 16.0;
     float scale = (float)(fs / 16.0);
-    int fslot = s->font_slot >= 0 ? s->font_slot : display_list_resolve_font_slot(s->font_family, s->font_weight, s->font_italic ? 1 : 0);
+    int fslot = box->font_slot >= 0 ? box->font_slot : display_list_resolve_font_slot(s->font_family, s->font_weight, s->font_italic ? 1 : 0);
     TextShaper *font = display_list_get_font(fslot);
     if (!font) font = display_list_get_default_font();
     if (!font) return;
@@ -11267,7 +11267,7 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
         /* (split inlines one in another: the outer ones' pieces anchored here too, outermost first) */
         {
             int chain_[16], nc_ = 0;
-            for (int par = ctx->tree.nodes[i].parent_idx; par >= 0 && nc_ < 16 && ctx->pieces && par < ctx->pieces_n && ctx->boxes[par].s->block_in_inline == 2 &&
+            for (int par = ctx->tree.nodes[i].parent_idx; par >= 0 && nc_ < 16 && ctx->pieces && par < ctx->pieces_n && ctx->boxes[par].block_in_inline == 2 &&
                  ctx->boxes[par].s->display == CSS_DISPLAY_INLINE; par = ctx->tree.nodes[par].parent_idx)
                 chain_[nc_++] = par;
             for (int c_ = nc_ - 1; c_ >= 0; c_--) {
@@ -11504,7 +11504,7 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
             t_cp_vh = ctx->viewport_height;
             {
                 /* (ch and ex of its font) */
-                TextShaper *cf = box->s->font_slot >= 0 ? display_list_get_font(box->s->font_slot) : NULL;
+                TextShaper *cf = box->font_slot >= 0 ? display_list_get_font(box->font_slot) : NULL;
                 t_cp_ch = 0.5; t_cp_ex = 0.5;
                 t_cp_rem = ctx->tree.root_idx >= 0 && ctx->boxes[ctx->tree.root_idx].s->font_size > 0.0 ? ctx->boxes[ctx->tree.root_idx].s->font_size : 16.0;
                 if (cf) {
@@ -11828,7 +11828,7 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
          * reordering: its pieces' backgrounds and borders, not its own box's
          * (those with a child paint before it). */
         const LayoutPieceList *pieces = ctx->pieces && i < ctx->pieces_n &&
-                                        (box->s->block_in_inline == 2 || ctx->pieces[i].n > 0)
+                                        (box->block_in_inline == 2 || ctx->pieces[i].n > 0)
                                         ? &ctx->pieces[i] : NULL;
         if (pieces) paint_pieces(ctx, dl, i, -1, op);
 
@@ -12508,7 +12508,7 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
                     float scale = (float)(fs / 16.0);
                     /* Pick the font variant matching the box's typography
                      * (sans/serif/mono x bold x italic). */
-                    int fslot = box->s->font_slot >= 0 ? box->s->font_slot : display_list_resolve_font_slot(
+                    int fslot = box->font_slot >= 0 ? box->font_slot : display_list_resolve_font_slot(
                         box->s->font_family, box->s->font_weight, box->s->font_italic ? 1 : 0);
                     TextShaper *font = display_list_get_font(fslot);
                     if (!font) font = default_font;
@@ -12940,7 +12940,7 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
                                 }
                                 const LayoutStyle *es = ctx->boxes[eb].s;
                                 if (eb != i && es) {
-                                    int eslot = es->font_slot >= 0 ? es->font_slot : display_list_resolve_font_slot(es->font_family, es->font_weight, es->font_italic ? 1 : 0);
+                                    int eslot = ctx->boxes[eb].font_slot >= 0 ? ctx->boxes[eb].font_slot : display_list_resolve_font_slot(es->font_family, es->font_weight, es->font_italic ? 1 : 0);
                                     TextShaper *ef = display_list_get_font(eslot);
                                     if (!ef) ef = default_font;
                                     double efs = es->font_size > 0.0 ? es->font_size : 16.0;
@@ -13208,7 +13208,7 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
                 double rgba[4] = { box->s->color_r, box->s->color_g, box->s->color_b, box->s->color_a };
                 if (box->s->caret_color) css_layout_parse_color_text(box->s->caret_color, rgba);
                 double fs = box->s->font_size > 0.0 ? box->s->font_size : 16.0;
-                TextShaper *cf = display_list_get_font(box->s->font_slot >= 0 ? box->s->font_slot : 0);
+                TextShaper *cf = display_list_get_font(box->font_slot >= 0 ? box->font_slot : 0);
                 float za = cf ? text_shaper_zero_advance(cf) : -1.0f;
                 double cw = (za > 0.0f ? za : 0.5) * fs;
                 double cx = box->x + box->s->border_left + box->padding_left, cy = box->y + box->s->border_top + box->padding_top;
@@ -13276,7 +13276,7 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
                     }
                     else if (box->s->caret_shape == 2) rgba[3] *= 0.5;   /* (auto: a block caret lets what it covers show) */
                     double fs = tb->s->font_size > 0.0 ? tb->s->font_size : 16.0;
-                    TextShaper *cf = display_list_get_font(tb->s->font_slot >= 0 ? tb->s->font_slot : 0);
+                    TextShaper *cf = display_list_get_font(tb->font_slot >= 0 ? tb->font_slot : 0);
                     float adv = eol ? (cf ? text_shaper_zero_advance(cf) : 0.5f) : cf ? text_shaper_cp_advance(cf, cp, false) : 0.5f;
                     /* (past the characters before it on its line) */
                     double pre = at > fr->start && cf ? text_shaper_span_width(cf, tx, fr->start, at, (float)(fs / 16.0)) : 0.0;
@@ -13375,8 +13375,8 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
             const char *mfam = NULL;
             css_layout_marker_font(ctx, i, &mfs, &mwt, &mit, &mfam);
             float mscale = (float)(mfs / 16.0);
-            int mfslot = !mfam && mwt == box->s->font_weight && mit == (box->s->font_italic ? 1 : 0) && box->s->font_slot >= 0
-                             ? box->s->font_slot
+            int mfslot = !mfam && mwt == box->s->font_weight && mit == (box->s->font_italic ? 1 : 0) && box->font_slot >= 0
+                             ? box->font_slot
                              : display_list_resolve_font_slot(mfam ? mfam : box->s->font_family, mwt, mit);
             TextShaper *mfont = display_list_get_font(mfslot);
             if (!mfont) mfont = default_font;

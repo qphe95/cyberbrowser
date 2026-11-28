@@ -32,6 +32,7 @@
 #include "gc_platform.h"
 #include "url_whatwg.h"
 #include "css_charset.h"
+#include "style_share.h"
 NodeId frame_container_of_document(NodeId doc);   /* (frame_api.c) */
 
 #include <pthread.h>
@@ -231,13 +232,7 @@ static inline LayoutNodeRef* layout_node_ref(LayoutContext *ctx, int idx)
     return &ctx->tree.nodes[idx];
 }
 
-/* Style st into box dst, which keeps its own style slot (a box never
- * shares the style it is styled into).  The style pass leaves geometry
- * alone: layout starts each box from its style (layout_box_start). */
-static inline void layout_style_set(LayoutBox *dst, const LayoutStyle *st)
-{
-    if (dst->s != st) *dst->s = *st;
-}
+static void layout_style_set(LayoutContext *ctx, LayoutBox *dst, const LayoutStyle *st);
 
 /* Whether box b has style st. */
 static inline bool layout_style_same(const LayoutBox *b, const LayoutStyle *st)
@@ -376,7 +371,18 @@ typedef struct LayoutSlots {
     int nfree, free_cap;
 } LayoutSlots;
 
+static pthread_mutex_t g_slot_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static LayoutStyle *layout_slot_take_locked(LayoutContext *ctx);
 static LayoutStyle *layout_slot_take(LayoutContext *ctx)
+{
+    pthread_mutex_lock(&g_slot_mu);
+    LayoutStyle *r = layout_slot_take_locked(ctx);
+    pthread_mutex_unlock(&g_slot_mu);
+    return r;
+}
+
+static LayoutStyle *layout_slot_take_locked(LayoutContext *ctx)
 {
     LayoutSlots *p = ctx->slot_pool;
     if (!p) {
@@ -408,21 +414,111 @@ static LayoutStyle *layout_slot_take(LayoutContext *ctx)
     return p->free[--p->nfree];
 }
 
+/* A slot back to the pool; a shared style's reference dropped. */
 static void layout_slot_give(LayoutContext *ctx, LayoutStyle *slot)
 {
+    if (!slot) return;
+    if (style_share_is(slot)) { style_share_unref(slot); return; }
+    pthread_mutex_lock(&g_slot_mu);
     LayoutSlots *p = ctx->slot_pool;
-    if (!p) {
-        p = ctx->slot_pool = (LayoutSlots *)calloc(1, sizeof(LayoutSlots));
-        if (!p) return;   /* (the block it is in lives as long as the tree) */
-    }
-    if (p->nfree == p->free_cap) {
+    if (!p) p = ctx->slot_pool = (LayoutSlots *)calloc(1, sizeof(LayoutSlots));
+    if (p && p->nfree == p->free_cap) {
         int nc = p->free_cap ? 2 * p->free_cap : 256;
         LayoutStyle **nf = (LayoutStyle **)realloc(p->free, (size_t)nc * sizeof(*nf));
-        if (!nf) return;
-        p->free = nf;
-        p->free_cap = nc;
+        if (nf) { p->free = nf; p->free_cap = nc; }
     }
-    p->free[p->nfree++] = slot;
+    if (p && p->nfree < p->free_cap) p->free[p->nfree++] = slot;   /* (else the block it is in lives as long as the tree) */
+    pthread_mutex_unlock(&g_slot_mu);
+}
+
+/* The pool's blocks freed when every slot is back (after the styles were
+ * shared, nothing holds one). */
+static void layout_slots_trim(LayoutContext *ctx)
+{
+    LayoutSlots *p = ctx->slot_pool;
+    if (!p || p->nblocks == 0 || p->nfree != p->nblocks * 256) return;
+    for (int i = 0; i < p->nblocks; i++) free(p->blocks[i]);
+    p->nblocks = 0;
+    p->nfree = 0;
+}
+
+/* Box b's style, its own to write into: a shared one (style_share.h)
+ * copied into a slot of its own first (copy false: the caller writes all
+ * of it). */
+static LayoutStyle *layout_style_own(LayoutContext *ctx, LayoutBox *b, bool copy)
+{
+    LayoutStyle *s = b->s;
+    if (!style_share_is(s)) return s;
+    int idx = (int)(b - ctx->boxes);
+    bool mine = ctx->slot && idx >= 0 && idx < ctx->tree.count;
+    LayoutStyle *old = mine ? ctx->slot[idx] : NULL;
+    LayoutStyle *ns = old && old != s && !style_share_is(old) ? old : layout_slot_take(ctx);
+    if (!ns) return s;
+    if (copy) memcpy(ns, s, sizeof(*ns));
+    if (mine) {
+        if (old && old != ns) style_share_unref(old);
+        ctx->slot[idx] = ns;
+    }
+    b->s = ns;
+    return ns;
+}
+
+/* Box b's style its own (layout_style_own) where only the layout in
+ * progress is at hand (g_layout_ctx); a box of no layout in progress keeps
+ * what it has. */
+static LayoutContext *g_layout_ctx;
+static LayoutStyle *layout_style_mut(LayoutBox *b)
+{
+    LayoutContext *c = g_layout_ctx;
+    if (!style_share_is(b->s) || !c || b < c->boxes || b >= c->boxes + c->tree.count) return b->s;
+    return layout_style_own(c, b, true);
+}
+
+/* field of box b's style set to v, the style its own first if that changes it. */
+#define LAYOUT_STYLE_PUT(ctx_, b_, field_, v_) do { \
+        __typeof__((b_)->s->field_) put_v_ = (v_); \
+        if ((b_)->s->field_ != put_v_) layout_style_own((ctx_), (b_), true)->field_ = put_v_; \
+    } while (0)
+
+/* A change to box b's style for one measurement, undone after it: made
+ * on a copy of its own when the style is shared, so that the boxes
+ * sharing it (a nested one with the same style, one another thread lays
+ * out) don't see it. */
+typedef struct { LayoutStyle *held, *tmp; } LayoutStyleTmp;
+static inline LayoutStyleTmp layout_style_tmp(LayoutBox *b)
+{
+    LayoutStyleTmp t = { b->s, NULL };
+    if (style_share_is(b->s) && (t.tmp = (LayoutStyle *)malloc(sizeof(LayoutStyle)))) {
+        memcpy(t.tmp, b->s, sizeof(LayoutStyle));
+        b->s = t.tmp;
+    }
+    return t;
+}
+static inline void layout_style_tmp_end(LayoutBox *b, LayoutStyleTmp *t)
+{
+    if (!t->tmp) return;
+    b->s = t->held;
+    free(t->tmp);
+    t->tmp = NULL;
+}
+
+/* Style st into box dst, which keeps its own style slot (a box never
+ * writes into a style it shares).  The style pass leaves geometry
+ * alone: layout starts each box from its style (layout_box_start). */
+static void layout_style_set(LayoutContext *ctx, LayoutBox *dst, const LayoutStyle *st)
+{
+    if (dst->s == st) return;
+    LayoutStyle *d = layout_style_own(ctx, dst, false);
+    if (d != st) memcpy(d, st, sizeof(*d));
+}
+
+/* The initial style, shared (a box not styled yet points at it). */
+static const LayoutBox *layout_box_template(void);
+static LayoutStyle *layout_style_initial(void)
+{
+    static LayoutStyle *ini;
+    if (!ini) ini = style_share_intern(layout_box_template()->s);   /* (its reference never dropped) */
+    return ini;
 }
 
 static void layout_slots_free(LayoutSlots *p)
@@ -447,12 +543,20 @@ static bool layout_build_nodes(LayoutContext *ctx, const int *map, int active, b
     ctx->boxes = (LayoutBox*)layout_spare_take(&g_spare_boxes, (size_t)active * sizeof(LayoutBox));
     ctx->ids = (uint32_t *)malloc(((size_t)active + 1) * sizeof(uint32_t));
     if (!ctx->tree.nodes || !ctx->boxes || !ctx->ids) return false;
+    /* (what a box keeps across layout_box_start: none yet; the boxes are a recycled buffer) */
+    for (int i = 0; i < active; i++) {
+        ctx->boxes[i].block_in_inline = 0;
+        ctx->boxes[i].font_slot = -1;
+        ctx->boxes[i].pv_anchor = ctx->boxes[i].anc_used = 0;
+        ctx->boxes[i].pv_hidden = 0;
+    }
     if (!carry) {
-        ctx->styles = (LayoutStyle*)layout_spare_take(&g_spare_styles, (size_t)active * sizeof(LayoutStyle));
-        ctx->styles_n = active;
+        ctx->styles = NULL;
+        ctx->styles_n = 0;
         ctx->slot = (LayoutStyle **)malloc(((size_t)active + 1) * sizeof(LayoutStyle *));
-        if (!ctx->styles || !ctx->slot) return false;
-        for (int i = 0; i < active; i++) ctx->boxes[i].s = ctx->slot[i] = &ctx->styles[i];
+        LayoutStyle *ini = layout_style_initial();
+        if (!ctx->slot || !ini) return false;
+        for (int i = 0; i < active; i++) { ctx->boxes[i].s = ctx->slot[i] = ini; style_share_ref(ini); }
     }
 
     for (int i = 0; i < dom_count; i++) {
@@ -556,7 +660,7 @@ static const LayoutBox *layout_box_template(void)
         box->s->flex_basis = -1.0;
         box->s->flex_basis_percent = 0.0;
         box->s->flex_grow = 0.0;
-        box->s->font_slot = -1;
+        box->font_slot = -1;
         box->s->margin_em[0] = box->s->margin_em[1] = box->s->margin_em[2] = box->s->margin_em[3] = 0.0;
         box->s->padding_em[0] = box->s->padding_em[1] = box->s->padding_em[2] = box->s->padding_em[3] = 0.0;
         box->s->em_deferred = 0;
@@ -601,7 +705,7 @@ static bool ruby_text_of(LayoutContext *ctx, int i, bool skip_annot, char *o, si
 static void layout_box_init(LayoutContext *ctx, int idx)
 {
     LayoutBox *box = &ctx->boxes[idx];
-    layout_style_set(box, layout_box_template()->s);
+    layout_style_set(ctx, box, layout_box_template()->s);
     /* (a recycled buffer's leftovers: the style pass reads a parent's content width; never NaN) */
     if (!isfinite(box->content_width)) box->content_width = 0.0;
     if (!isfinite(box->content_height)) box->content_height = 0.0;
@@ -754,6 +858,13 @@ void css_layout_tree_free(LayoutContext *ctx)
     free(ctx->tree.postorder);
     layout_spare_give(&g_spare_boxes, ctx->boxes, (size_t)ctx->tree.count * sizeof(LayoutBox));
     layout_spare_give(&g_spare_styles, ctx->styles, (size_t)ctx->styles_n * sizeof(LayoutStyle));
+    for (int i = 0; ctx->slot && i < ctx->tree.count; i++)
+        if (style_share_is(ctx->slot[i])) style_share_unref(ctx->slot[i]);
+    for (int j = 0; j < ctx->parked_n; j++) {
+        if (ctx->parked[j].used) continue;
+        if (style_share_is(ctx->parked[j].slot_e)) style_share_unref(ctx->parked[j].slot_e);
+        if (style_share_is(ctx->parked[j].slot_t)) style_share_unref(ctx->parked[j].slot_t);
+    }
     layout_slots_free(ctx->slot_pool);
     free(ctx->slot);
     free(ctx->ids);
@@ -1652,8 +1763,11 @@ static void layout_note_side_pcts(LayoutBox *box, const char *value, bool paddin
 static void layout_box_start(LayoutBox *box)
 {
     const LayoutStyle *s = box->s;
-    if (s->skipped) { box->flags = LAYOUT_STYLE_SKIPPED; return; }
+    if (s->skipped) { box->flags = LAYOUT_STYLE_SKIPPED; box->font_slot = -1; return; }
+    unsigned char bii = box->block_in_inline;   /* (blockification's, kept) */
     memset((char *)box + sizeof(LayoutStyle *), 0, sizeof(LayoutBox) - sizeof(LayoutStyle *));
+    box->block_in_inline = bii;
+    box->font_slot = -1;   /* (the fonts pass gives it one) */
     box->margin_top = s->margin_top;
     box->margin_right = s->margin_right;
     box->margin_bottom = s->margin_bottom;
@@ -1670,7 +1784,10 @@ static void layout_box_start(LayoutBox *box)
     if (s->max_h_lh > 0.0f) box->max_height = s->max_h_lh * layout_line_advance_box(box);
     if (s->table_role == 4 && s->writing_mode == 0) box->max_height = -1.0;   /* (a table cell: its height a minimum, no maximum) */
     if ((s->mm_kw_h & 1) && !s->height_set && !s->h_kw && !(s->height_percent > 0.0)) box->max_height = -1.0;   /* (min-height by its content, its height auto: no max below that) */
-    if (s->h_lh > 0.0f) box->s->css_height = s->h_lh * layout_line_advance_box(box);
+    if (s->h_lh > 0.0f) {
+        double hv_ = s->h_lh * layout_line_advance_box(box);
+        if (s->css_height != hv_) layout_style_mut(box)->css_height = hv_;
+    }
     box->top = s->top;
     box->left = s->left;
     box->right = s->right;
@@ -2007,8 +2124,12 @@ static void layout_blockify(LayoutContext *ctx)
     for (int i = 0; i < ctx->tree.count; i++) {
         BLK_SKIP_(HOT_TABLE);
         LayoutStyle *ts = ctx->boxes[i].s;
-        if (ts && ts->border_collapse && ts->table_role && ts->table_role != 5 && !ts->table_caption)
-            { ts->radius[0] = ts->radius[1] = ts->radius[2] = ts->radius[3] = 0.0f; ts->radius_v_set = 0; }
+        if (ts && ts->border_collapse && ts->table_role && ts->table_role != 5 && !ts->table_caption &&
+            (ts->radius[0] != 0.0f || ts->radius[1] != 0.0f || ts->radius[2] != 0.0f || ts->radius[3] != 0.0f || ts->radius_v_set)) {
+            ts = layout_style_own(ctx, &ctx->boxes[i], true);
+            ts->radius[0] = ts->radius[1] = ts->radius[2] = ts->radius[3] = 0.0f;
+            ts->radius_v_set = 0;
+        }
     }
     /* (a table row, row group or column: overflow doesn't apply) */
     for (int i = 0; i < ctx->tree.count; i++) {
@@ -2064,6 +2185,7 @@ static void layout_blockify(LayoutContext *ctx)
     if (g_css_print.on && ctx->tree.count > 0 && ctx->tree.root_idx >= 0) {
         LayoutStyle *rs = layout_box(ctx, ctx->tree.root_idx)->s;
         if (rs && rs->display == CSS_DISPLAY_BLOCK) {
+            rs = layout_style_own(ctx, &ctx->boxes[ctx->tree.root_idx], true);
             rs->column_count = 1;
             rs->column_height = rs->writing_mode != 0 ? g_css_print.w : g_css_print.h;   /* (vertical: pages across, the page's width its block size) */
             rs->column_wrap = 2;
@@ -2086,6 +2208,7 @@ static void layout_blockify(LayoutContext *ctx)
                 /* (a left-to-right block flow only: a right-to-left root flow is not laid out from the right) */
                 if (rs != bs && rs->writing_mode != bs->writing_mode && !rs->contain_any && !bs->contain_any && bs->display != CSS_DISPLAY_NONE) {
                     unsigned char was = rs->writing_mode;
+                    rs = layout_style_own(ctx, &ctx->boxes[ctx->tree.root_idx], true);
                     rs->writing_mode = bs->writing_mode;
                     /* (the body no longer across the root's flow: no formatting context for that) */
                     if (bs->flow_orth) bs->flow_root = bs->flow_orth = 0;
@@ -2099,9 +2222,10 @@ static void layout_blockify(LayoutContext *ctx)
                         if (qs == rs || qs->writing_mode != was || qs->writing_mode_set) continue;
                         if (qs->display != CSS_DISPLAY_INLINE && qs->display != CSS_DISPLAY_NONE && ctx->tree.nodes[q].parent_idx == r) {
                             /* (a block of the root's: as it computed, across the root's flow now) */
-                            if ((was != 0) != (bs->writing_mode != 0) && !qs->flow_root) qs->flow_root = qs->flow_orth = 1;
+                            if ((was != 0) != (bs->writing_mode != 0) && !qs->flow_root) { qs = layout_style_own(ctx, layout_box(ctx, q), true); qs->flow_root = qs->flow_orth = 1; }
                             continue;
                         }
+                        qs = layout_style_own(ctx, layout_box(ctx, q), true);
                         qs->writing_mode = bs->writing_mode;
                         for (int k = ctx->tree.nodes[q].first_child_idx; k >= 0 && ns < 256; k = ctx->tree.nodes[k].next_sibling_idx) stk[ns++] = k;
                     }
@@ -2121,7 +2245,10 @@ static void layout_blockify(LayoutContext *ctx)
     bool split = false;
     for (int k = 0; k < ctx->tree.count; k++) {
         int i = post[k];
-        if (hot_ && i < ctx->hot_n && !(ctx->hot[i] & (HOT_INL | HOT_FG))) continue;
+        if (hot_ && i < ctx->hot_n && !(ctx->hot[i] & (HOT_INL | HOT_FG))) {
+            if (ctx->boxes[i].block_in_inline) ctx->boxes[i].block_in_inline = 0;   /* (not an inline now) */
+            continue;
+        }
         LayoutBox *box = layout_box(ctx, i);
         /* (a grid that is a formatting context apart (out of flow, layout or
          * paint containment, a query container): no subgrid, its tracks none) */
@@ -2134,10 +2261,10 @@ static void layout_blockify(LayoutContext *ctx)
             if (gr && !strncasecmp(gr, "subgrid", 7)) box->s->grid_rows = NULL;
             if (gc && !strncasecmp(gc, "subgrid", 7)) box->s->grid_cols = NULL;
         }
+        if (box->block_in_inline) box->block_in_inline = 0;   /* (the last pass's) */
         if (box->s->display != CSS_DISPLAY_INLINE) continue;
         HtmlNode *node = layout_node_dom(ctx, ctx->tree.nodes[i].dom_node_idx);
         if (!node || node->type != HTML_NODE_ELEMENT) continue;
-        if (box->s->block_in_inline == 2) box->s->block_in_inline = 0;   /* (a kept style) */
         /* (an object of an HTML document: a box of its own size, as an iframe) */
         if (node->tag_name && !strcasecmp(node->tag_name, "object")) {
             const char *od = layout_node_attribute(node, "data"), *oty = layout_node_attribute(node, "type");
@@ -2160,7 +2287,7 @@ static void layout_blockify(LayoutContext *ctx)
         for (int c = ctx->tree.nodes[i].first_child_idx; !promote && c >= 0;
              c = ctx->tree.nodes[c].next_sibling_idx) {
             LayoutBox *cb = layout_box(ctx, c);
-            if (cb->s->display == CSS_DISPLAY_INLINE && cb->s->block_in_inline == 2) nested = true;
+            if (cb->s->display == CSS_DISPLAY_INLINE && cb->block_in_inline == 2) nested = true;
             if (layout_display_is_block_level(cb->s->display) && !cb->s->inline_level &&
                 cb->s->position != CSS_POSITION_ABSOLUTE && cb->s->position != CSS_POSITION_FIXED &&
                 cb->s->float_side == 0)
@@ -2174,12 +2301,12 @@ static void layout_blockify(LayoutContext *ctx)
          * pieces too, one per line, so its children break where the <br>
          * is and its edges go on its first and last lines) */
         if (br && !nested && !blocks && !promote && p >= 0 && layout_box(ctx, p)->s->display != CSS_DISPLAY_INLINE) {
-            box->s->block_in_inline = 2;
+            box->block_in_inline = 2;
             split = true;
         }
         if (nested || blocks) {
             /* (an inline holding a split inline: split as well, its pieces around the blocks inside) */
-            box->s->block_in_inline = 2;
+            box->block_in_inline = 2;
             split = true;
         }
         if (promote) box->s->display = CSS_DISPLAY_BLOCK;
@@ -14237,7 +14364,7 @@ typedef struct StyleCache {
     uint64_t global;            /* style set generation, viewport, base URL (0 = empty) */
     bool has_has;               /* the style set uses :has() */
     StyleCacheEntry *e;
-    LayoutStyle *st;
+    LayoutStyle **st;           /* (each entry's style, shared: style_share.h; NULL none yet) */
     char (*after)[256];
     int n, cap;
     uint32_t *row;              /* per node-store slot: its row + 1 (0: none) */
@@ -14282,7 +14409,12 @@ static void style_maps_flip(void)
     if (++g_cp_gen == 0) g_cp_gen = 1;
 }
 
-static inline LayoutStyle *sc_style(const StyleCacheEntry *e) { return &g_sc.st[e - g_sc.e]; }
+static LayoutStyle *layout_style_initial(void);
+static inline LayoutStyle *sc_style(const StyleCacheEntry *e)
+{
+    LayoutStyle *st = g_sc.st[e - g_sc.e];
+    return st ? st : layout_style_initial();
+}
 static inline char *sc_after(const StyleCacheEntry *e) { return g_sc.after[e - g_sc.e]; }
 static inline StyleCacheEntry *sc_cached(const StylePass *P, int idx)
 {
@@ -14332,8 +14464,9 @@ static StyleCacheEntry *style_cache_row(NodeId id)
             StyleCacheEntry *ne = (StyleCacheEntry *)realloc(g_sc.e, (size_t)nc * sizeof(StyleCacheEntry));
             if (!ne) return NULL;
             g_sc.e = ne;
-            LayoutStyle *ns = (LayoutStyle *)realloc(g_sc.st, (size_t)nc * sizeof(LayoutStyle));
+            LayoutStyle **ns = (LayoutStyle **)realloc(g_sc.st, (size_t)nc * sizeof(LayoutStyle *));
             if (!ns) return NULL;
+            memset(ns + g_sc.cap, 0, (size_t)(nc - g_sc.cap) * sizeof(LayoutStyle *));
             g_sc.st = ns;
             char (*na)[256] = (char (*)[256])realloc(g_sc.after, (size_t)nc * 256);
             if (!na) return NULL;
@@ -16669,7 +16802,14 @@ static void style_cache_set(StyleCacheEntry *e, StylePass *P, int idx, const cha
     e->has_after = after != NULL;
     if (after) memcpy(sc_after(e), after, 256);
     e->pseudo = pseudo_rec_own(ctx->pseudo_rec[idx]);
-    *sc_style(e) = *ctx->boxes[idx].s;
+    {
+        LayoutStyle **at = &g_sc.st[e - g_sc.e];
+        LayoutStyle *sh = style_share_intern(ctx->boxes[idx].s);   /* (its reference the entry's) */
+        if (sh) {
+            if (*at) style_share_unref(*at);
+            *at = sh;
+        }
+    }
     e->none = sc_style(e)->display == CSS_DISPLAY_NONE;
     e->ver = style_cache_next_ver();
     HtmlNode *hn = layout_node_dom(ctx, ctx->tree.nodes[idx].dom_node_idx);
@@ -18677,7 +18817,7 @@ static void style_node(StylePass *P, StyleThread *T, int pos, int idx)
         /* Incremental restyle: the cached box is this element's style. */
         if (can_reuse && !P->verify) {
             if (P->retain && ctx->slot_ver[idx] == ce->ver) { P->kept[idx] = 1; atomic_fetch_add(&P->kept_n, 1); }
-            else layout_style_set(box, sc_style(ce));
+            else layout_style_set(ctx, box, sc_style(ce));
             ctx->custom_props[idx] = ce->props;
             P->match_hash[idx] = ce->match_hash;
             ctx->pseudo_rec[idx] = ce->pseudo;
@@ -18731,7 +18871,7 @@ static void style_node(StylePass *P, StyleThread *T, int pos, int idx)
                 if (P->reval_words &&
                     memcmp(e->bits, T->bits, (size_t)P->reval_words * sizeof(uint64_t)) != 0) continue;
                 /* (a slot left as it was is past the last pass's blockification: its entry) */
-                layout_style_set(box, P->kept && P->kept[e->idx] ? sc_style(sc_cached(P, e->idx)) : layout_box(ctx, e->idx)->s);
+                layout_style_set(ctx, box, P->kept && P->kept[e->idx] ? sc_style(sc_cached(P, e->idx)) : layout_box(ctx, e->idx)->s);
                 ctx->custom_props[idx] = ctx->custom_props[e->idx];
                 ctx->pseudo_rec[idx] = e->pseudo;
                 P->cls[idx] = P->cls[e->idx];
@@ -19023,7 +19163,7 @@ static void style_node(StylePass *P, StyleThread *T, int pos, int idx)
             if (take && P->verify) mpc_would = true;   /* checked against the full result */
             if (take && !P->verify) {
                 for (int b = 0; b < ninl; b++) css_declarations_free(inl[b].decls, inl[b].count);
-                layout_style_set(box, sc_style(ce));
+                layout_style_set(ctx, box, sc_style(ce));
                 ctx->custom_props[idx] = ce->props;
                 if (!parent && box->s->font_size > 0.0) g_unit_rem = box->s->font_size;
                 if (after_set && after_content[0] != '\0') {
@@ -20048,7 +20188,7 @@ static void style_copy_subtree(StylePass *P, StyleThread *T, int pos)
         if (ce) {
             /* An element (one without an entry would need restyling). */
             if (P->retain && ctx->slot_ver[idx] == ce->ver) { P->kept[idx] = 1; P->kept_n++; }
-            else layout_style_set(box, sc_style(ce));
+            else layout_style_set(ctx, box, sc_style(ce));
             ctx->custom_props[idx] = ce->props;
             P->match_hash[idx] = ce->match_hash;
             ctx->pseudo_rec[idx] = ce->pseudo;
@@ -20110,10 +20250,10 @@ static void style_skip_descendants(StylePass *P, int pos, bool clean)
          * display or LAYOUT_STYLE_SKIPPED (s->skipped) first (a full box would be a
          * kilobyte per hidden node per layout). */
         LayoutBox *box = layout_box(ctx, idx);
-        box->s->display = CSS_DISPLAY_NONE;
-        box->s->skipped = 1;
-        box->s->render_features = 0;
-        if (!keep) box->s->ruby_sv = 0;   /* (not a style kept from a pass before: stale bytes) */
+        LAYOUT_STYLE_PUT(ctx, box, display, CSS_DISPLAY_NONE);
+        LAYOUT_STYLE_PUT(ctx, box, skipped, 1);
+        LAYOUT_STYLE_PUT(ctx, box, render_features, 0);
+        if (!keep) LAYOUT_STYLE_PUT(ctx, box, ruby_sv, 0);   /* (not a style kept from a pass before: stale bytes) */
         ctx->custom_props[idx] = ctx->custom_props[p];
         P->cls[idx] = idx;
         if (P->inc) P->out_changed[idx] = 1;
@@ -20226,7 +20366,7 @@ bool css_layout_style_unchanged(LayoutContext *ctx, int idx, int dom_now)
     if (p >= 0) {
         parent_kept_style = *ctx->boxes[p].s;
         parent_props = ctx->custom_props[p];
-        layout_style_set(&ctx->boxes[p], sc_style(pe));
+        layout_style_set(ctx, &ctx->boxes[p], sc_style(pe));
         ctx->custom_props[p] = pe->props;
     }
     ctx->tree.nodes[idx].dom_node_idx = dom_now;
@@ -20243,10 +20383,10 @@ bool css_layout_style_unchanged(LayoutContext *ctx, int idx, int dom_now)
     memcpy(g_root_units_prev, rprev_, sizeof rprev_);
     g_root_units_moved = rmoved_;
     ctx->tree.nodes[idx].dom_node_idx = kept_dom;
-    layout_style_set(box, &kept_style);
+    layout_style_set(ctx, box, &kept_style);
     ctx->custom_props[idx] = kept_props;
     if (p >= 0) {
-        layout_style_set(&ctx->boxes[p], &parent_kept_style);
+        layout_style_set(ctx, &ctx->boxes[p], &parent_kept_style);
         ctx->custom_props[p] = parent_props;
     }
     free(T->gen);
@@ -21010,8 +21150,12 @@ static void layout_zoom_walk(LayoutContext *ctx, int i, double parent, int depth
     LayoutStyle *s = ctx->boxes[i].s;
     double eff = parent * (s->zoom_own > 0.0f ? (double)s->zoom_own : 1.0);
     double was = s->zoom > 0.0f ? (double)s->zoom : 1.0;
-    if (eff != was) layout_zoom_scale(s, eff / was);
-    s->zoom = eff != 1.0 ? (float)eff : 0.0f;
+    float zv = eff != 1.0 ? (float)eff : 0.0f;
+    if (eff != was || s->zoom != zv) {
+        s = layout_style_own(ctx, &ctx->boxes[i], true);
+        if (eff != was) layout_zoom_scale(s, eff / was);
+        s->zoom = zv;
+    }
     for (int c = ctx->tree.nodes[i].first_child_idx; c >= 0; c = ctx->tree.nodes[c].next_sibling_idx)
         layout_zoom_walk(ctx, c, eff, depth + 1);
 }
@@ -21095,6 +21239,7 @@ static int layout_scroll_pseudo_add(LayoutContext *ctx, LayoutPseudoPair *pairs,
     for (int x = pe; x <= pt; x++) {
         ctx->slot[x] = layout_slot_take(ctx);
         memset(&ctx->boxes[x], 0, sizeof(LayoutBox));
+        ctx->boxes[x].font_slot = -1;   /* (none yet: its style's) */
         ctx->boxes[x].s = ctx->slot[x];
         ctx->custom_props[x] = ctx->custom_props[owner];
     }
@@ -21109,11 +21254,13 @@ static int layout_scroll_pseudo_add(LayoutContext *ctx, LayoutPseudoPair *pairs,
     /* (a marker: in its group, its owner's display none of its business) */
     LayoutStyle *os = ctx->boxes[owner].s;
     CssDisplay held_d = os->display;
-    if ((side == SIDE_MARKER || side == SIDE_COLMARK) && (held_d == CSS_DISPLAY_FLEX || held_d == CSS_DISPLAY_GRID)) os->display = CSS_DISPLAY_BLOCK;
+    LayoutStyleTmp otq_ = { NULL, NULL };
+    bool ot_ = (side == SIDE_MARKER || side == SIDE_COLMARK) && (held_d == CSS_DISPLAY_FLEX || held_d == CSS_DISPLAY_GRID);
+    if (ot_) { otq_ = layout_style_tmp(&ctx->boxes[owner]); ctx->boxes[owner].s->display = CSS_DISPLAY_BLOCK; }
     t_contents_block = side == SIDE_BACKDROP;   /* (a backdrop: contents computes to block) */
     layout_pseudo_style(ctx, pe, owner, &merged, em_defer);
     t_contents_block = false;
-    os->display = held_d;
+    if (ot_) { ctx->boxes[owner].s->display = held_d; layout_style_tmp_end(&ctx->boxes[owner], &otq_); }
     /* (a backdrop: a position other than absolute or fixed computes to absolute) */
     if (side == SIDE_BACKDROP && ctx->boxes[pe].s->position != CSS_POSITION_ABSOLUTE && ctx->boxes[pe].s->position != CSS_POSITION_FIXED) ctx->boxes[pe].s->position = CSS_POSITION_ABSOLUTE;
     /* (a ::checkmark a script animates (Element.animate with pseudoElement ::checkmark): that style over its rules) */
@@ -21881,6 +22028,7 @@ static void layout_pseudo_attach(LayoutContext *ctx, bool em_defer)
                 for (int x = pe; x <= pt; x++) {
                     ctx->slot[x] = layout_slot_take(ctx);
                     memset(&ctx->boxes[x], 0, sizeof(LayoutBox));
+                    ctx->boxes[x].font_slot = -1;   /* (none yet: its style's) */
                     ctx->boxes[x].s = ctx->slot[x];
                     ctx->custom_props[x] = ctx->custom_props[par];
                 }
@@ -21973,6 +22121,7 @@ static void layout_pseudo_attach(LayoutContext *ctx, bool em_defer)
                 for (int x = pe; x <= pt; x++) {
                     ctx->slot[x] = layout_slot_take(ctx);
                     memset(&ctx->boxes[x], 0, sizeof(LayoutBox));
+                    ctx->boxes[x].font_slot = -1;   /* (none yet: its style's) */
                     ctx->boxes[x].s = ctx->slot[x];
                     ctx->custom_props[x] = ctx->custom_props[par];
                 }
@@ -21990,6 +22139,8 @@ static void layout_pseudo_attach(LayoutContext *ctx, bool em_defer)
                      * top down to the size-th line's baseline, sunk as asked) */
                     LayoutStyle *ls = ctx->boxes[pe].s;
                     if (ls->il_size >= 1.0f && ls->writing_mode == b->s->writing_mode) {
+                        ls = layout_style_own(ctx, &ctx->boxes[pe], true);   /* (both written below) */
+                        layout_style_own(ctx, b, true);
                         double fsp = b->s->font_size > 0.0 ? b->s->font_size : 16.0;
                         /* (by their families: the styles are not finished, their font_slot not to be trusted yet) */
                         TextShaper *fp = display_list_get_font(style_font_slot(b->s));
@@ -22159,6 +22310,7 @@ static void layout_pseudo_attach(LayoutContext *ctx, bool em_defer)
             for (int x = pe; x <= pt; x++) {
                 ctx->slot[x] = pk ? (x == pe ? pk->slot_e : pk->slot_t) : layout_slot_take(ctx);
                 memset(&ctx->boxes[x], 0, sizeof(LayoutBox));
+                ctx->boxes[x].font_slot = -1;   /* (none yet: its style's) */
                 ctx->boxes[x].s = ctx->slot[x];
                 ctx->custom_props[x] = ctx->custom_props[owner];
             }
@@ -22276,6 +22428,7 @@ static void layout_pseudo_attach(LayoutContext *ctx, bool em_defer)
         for (int x = pe; x <= pt; x++) {
             ctx->slot[x] = layout_slot_take(ctx);
             memset(&ctx->boxes[x], 0, sizeof(LayoutBox));
+            ctx->boxes[x].font_slot = -1;   /* (none yet: its style's) */
             ctx->boxes[x].s = ctx->slot[x];
             ctx->custom_props[x] = ctx->custom_props[owner];
         }
@@ -22350,6 +22503,7 @@ static void layout_pseudo_attach(LayoutContext *ctx, bool em_defer)
         for (int x = pe; x <= pt; x++) {
             ctx->slot[x] = layout_slot_take(ctx);
             memset(&ctx->boxes[x], 0, sizeof(LayoutBox));
+            ctx->boxes[x].font_slot = -1;   /* (none yet: its style's) */
             ctx->boxes[x].s = ctx->slot[x];
             ctx->custom_props[x] = ctx->custom_props[owner];
         }
@@ -23789,7 +23943,7 @@ static void layout_fvp_synth(LayoutContext *ctx)
         const char *t = css_layout_node_text(ctx, hn);
         if (!t || layout_text_is_whitespace(t)) continue;
         /* (its first font, by its family: the slot isn't resolved yet here) */
-        int fsl_ = b->s->font_slot >= 0 ? b->s->font_slot : display_list_resolve_font_slot(b->s->font_family, b->s->font_weight, b->s->font_italic ? 1 : 0);
+        int fsl_ = b->font_slot >= 0 ? b->font_slot : display_list_resolve_font_slot(b->s->font_family, b->s->font_weight, b->s->font_italic ? 1 : 0);
         TextShaper *f = fsl_ >= 0 ? display_list_get_font(fsl_) : NULL;
         uint32_t tag = sup ? 0x73757073u : 0x73756273u;   /* (sups, subs) */
         if (!f || text_shaper_feature_covers(f, tag, t, strlen(t))) continue;
@@ -23964,7 +24118,7 @@ static void layout_arabic_joining(LayoutContext *ctx)
                 if (g) {
                     /* (its own font: the letter, but not the form) */
                     const LayoutBox *ob_ = &ctx->boxes[own[a]];
-                    int fsl_ = ob_->s->font_slot >= 0 ? ob_->s->font_slot : display_list_resolve_font_slot(ob_->s->font_family, ob_->s->font_weight, ob_->s->font_italic ? 1 : 0);
+                    int fsl_ = ob_->font_slot >= 0 ? ob_->font_slot : display_list_resolve_font_slot(ob_->s->font_family, ob_->s->font_weight, ob_->s->font_italic ? 1 : 0);
                     TextShaper *ff_ = fsl_ >= 0 ? display_list_get_font(fsl_) : NULL;
                     if (ff_ && text_shaper_has_glyph(ff_, cps[a]) && !text_shaper_has_glyph(ff_, g)) continue;
                     out[a] = g; any_change = true;
@@ -24308,6 +24462,7 @@ static int anon_wrap(LayoutContext *ctx, AnonFix *F, int p, int first, int last,
     ctx->tree.count = w + 1;
     ctx->slot[w] = layout_slot_take(ctx);
     memset(&ctx->boxes[w], 0, sizeof(LayoutBox));
+    ctx->boxes[w].font_slot = -1;   /* (none yet: its style's) */
     ctx->boxes[w].s = ctx->slot[w];
     ctx->custom_props[w] = ctx->custom_props[p];
     layout_box_init(ctx, w);
@@ -24405,6 +24560,7 @@ static void ruby_inlinize(LayoutContext *ctx, int p, int depth)
         HtmlNode *n = layout_node_dom(ctx, ctx->tree.nodes[c].dom_node_idx);
         if (!n || n->type != HTML_NODE_ELEMENT) continue;
         if (s->display == CSS_DISPLAY_NONE || s->position == CSS_POSITION_ABSOLUTE || s->position == CSS_POSITION_FIXED || s->float_side) continue;
+        s = layout_style_own(ctx, &ctx->boxes[c], true);   /* (what follows may change it) */
         if (s->ruby_role == 1 && s->display == CSS_DISPLAY_BLOCK) ruby_set(s, CSS_DISPLAY_INLINE, 0, false);
         if (s->ruby_role > 1) s->contain_size = 0;   /* (an internal ruby box: no size containment) */
         if (s->ruby_role || (s->display == CSS_DISPLAY_INLINE && !s->inline_level)) {
@@ -24420,7 +24576,7 @@ static void ruby_inlinize(LayoutContext *ctx, int p, int depth)
 /* (annotation a goes with column box w, at its level) */
 static void ruby_pair(LayoutContext *ctx, int a, int w, int lvl)
 {
-    LayoutStyle *sa = ctx->boxes[a].s, *sw = ctx->boxes[w].s;
+    LayoutStyle *sa = layout_style_own(ctx, &ctx->boxes[a], true), *sw = layout_style_own(ctx, &ctx->boxes[w], true);
     ruby_set(sa, CSS_DISPLAY_BLOCK, 0, true);
     sa->ruby_col = w + 1;
     sa->ruby_lvl = (unsigned char)lvl;
@@ -24428,7 +24584,7 @@ static void ruby_pair(LayoutContext *ctx, int a, int w, int lvl)
     if (!sw->ruby_first) { sw->ruby_first = a + 1; return; }
     int q = sw->ruby_first - 1;
     for (int g = 0; g < 16 && q != a && ctx->boxes[q].s->ruby_next; g++) q = ctx->boxes[q].s->ruby_next - 1;
-    if (q != a) ctx->boxes[q].s->ruby_next = a + 1;
+    if (q != a) layout_style_own(ctx, &ctx->boxes[q], true)->ruby_next = a + 1;
 }
 
 /* (white space between a ruby's parts: kept between bases, between annotations and
@@ -24669,6 +24825,45 @@ static void layout_anon_tables(LayoutContext *ctx, bool em_defer)
     ctx->has_target_first = n;
     for (int k = 0; target >= 0 && ctx->tree.preorder && k < n; k++)
         if (ctx->tree.preorder[k] == target) { ctx->has_target_first = k; break; }
+}
+
+/* Every box's style shared (style_share.h): one copy of each distinct
+ * style, which the boxes with it point at; the slots they styled into go
+ * back to the pool, and its blocks are freed.  CYBER_STYLE_SHARE=0: each
+ * box keeps a slot of its own. */
+static void layout_styles_share(LayoutContext *ctx)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = cyber_getenv("CYBER_STYLE_SHARE"); on = !(e && e[0] == '0'); }
+    if (!on || !ctx->slot) return;
+    style_share_begin();
+    const LayoutStyle *last_src = NULL;
+    LayoutStyle *last_sh = NULL;
+    for (int i = 0; i < ctx->tree.count; i++) {
+        LayoutBox *b = &ctx->boxes[i];
+        LayoutStyle *st = b->s, *old = ctx->slot[i], *sh;
+        if (!st) continue;
+        if (style_share_is(st)) { sh = st; style_share_ref(sh); }
+        else if (st == last_src) { sh = last_sh; style_share_ref(sh); }   /* (text boxes with their parent's text style) */
+        else {
+            sh = style_share_intern(st);
+            if (!sh) continue;
+            last_src = st;
+            last_sh = sh;
+        }
+        layout_slot_give(ctx, old);   /* (a shared one: its reference dropped) */
+        ctx->slot[i] = b->s = sh;
+    }
+    style_share_end();
+    layout_slots_trim(ctx);
+    if (g_css_log > 0) {
+        size_t live = 0, bytes = 0;
+        style_share_stats(&live, &bytes);
+        const LayoutSlots *sp = ctx->slot_pool;
+        fprintf(stderr, "[css] shared styles: %d boxes, %zu styles (%.1f MB in chunks), %d own slots left (%.1f MB in blocks)\n",
+                ctx->tree.count, live, bytes / 1048576.0, sp ? sp->nblocks * 256 - sp->nfree : 0,
+                sp ? sp->nblocks * 256.0 * sizeof(LayoutStyle) / 1048576.0 : 0.0);
+    }
 }
 
 static void layout_apply_stylesheet(LayoutContext *ctx, CssStylesheet *sheet)
@@ -25077,20 +25272,22 @@ static void layout_apply_stylesheet(LayoutContext *ctx, CssStylesheet *sheet)
             !layout_is_img(cn) && !layout_is_svg_box(cn) && !layout_is_replaced_form_element(cn->tag_name) &&
             strcasecmp(cn->tag_name, "canvas") && strcasecmp(cn->tag_name, "video") && strcasecmp(cn->tag_name, "iframe") &&
             strcasecmp(cn->tag_name, "embed") && strcasecmp(cn->tag_name, "object") && cn->tag_name[0] != ':') {
+            cs = layout_style_own(ctx, &ctx->boxes[i], true);
             cs->tf_text = NULL; cs->tf_rotate = NULL; cs->tf_scale = NULL; cs->tf_raw = NULL;
             cs->translate_x = cs->translate_y = cs->translate_xpct = cs->translate_ypct = 0.0;
             cs->tft_x = cs->tft_y = cs->tft_xpct = cs->tft_ypct = cs->tpr_x = cs->tpr_y = cs->tpr_xpct = cs->tpr_ypct = 0.0;
             cs->has_translate = 0;
         }
-        if (cs && !cs->skipped && cs->repl_disp) { cs->display = cs->repl_disp - 1; cs->repl_disp = 0; }
+        if (cs && !cs->skipped && cs->repl_disp) { cs = layout_style_own(ctx, &ctx->boxes[i], true); cs->display = cs->repl_disp - 1; cs->repl_disp = 0; }
         /* (what ruby box generation made of it: as it was styled) */
         if (cs && cs->ruby_sv) {
+            cs = layout_style_own(ctx, &ctx->boxes[i], true);
             cs->display = (CssDisplay)((cs->ruby_sv >> 1) & 63);
             cs->inline_level = (unsigned char)((cs->ruby_sv >> 8) & 15);
             cs->position = (CssPosition)(cs->ruby_sv >> 12);
             cs->ruby_sv = 0;
         }
-        if (cs && (cs->ruby_col | cs->ruby_next | cs->ruby_first)) cs->ruby_col = cs->ruby_next = cs->ruby_first = 0;
+        if (cs && (cs->ruby_col | cs->ruby_next | cs->ruby_first)) { cs = layout_style_own(ctx, &ctx->boxes[i], true); cs->ruby_col = cs->ruby_next = cs->ruby_first = 0; }
         if (hot_ok_ && !(hot_keep_env_ && i < hot_was_ && (ctx->hot[i] & HOT_VALID) && ctx->style_left && ctx->style_left[i]))
             ctx->hot[i] = hot_bits(ctx, i, true);
     }
@@ -25106,6 +25303,7 @@ static void layout_apply_stylesheet(LayoutContext *ctx, CssStylesheet *sheet)
         while (c >= 0) {
             LayoutStyle *ds = ctx->boxes[c].s;
             if (ds && !ds->skipped && ds->display != CSS_DISPLAY_NONE) {
+                ds = layout_style_own(ctx, &ctx->boxes[c], true);
                 ds->repl_disp = (int)ds->display + 1;
                 ds->display = CSS_DISPLAY_NONE;
             }
@@ -25135,11 +25333,11 @@ static void layout_apply_stylesheet(LayoutContext *ctx, CssStylesheet *sheet)
         int r = ctx->tree.root_idx;
         HtmlNode *rn = r >= 0 ? css_layout_box_node(ctx, r) : NULL;
         if (rn && rn->type == HTML_NODE_ELEMENT && rn->tag_name && !strcasecmp(rn->tag_name, "html")) {
-            LayoutStyle *rs = ctx->boxes[r].s;
+            LayoutStyle *rs = layout_style_own(ctx, &ctx->boxes[r], true);   /* (the two are seldom shared, and the pass may write either) */
             for (int c = ctx->tree.nodes[r].first_child_idx; c >= 0; c = ctx->tree.nodes[c].next_sibling_idx) {
                 HtmlNode *cn = css_layout_box_node(ctx, c);
                 if (!cn || cn->type != HTML_NODE_ELEMENT || !cn->tag_name || strcasecmp(cn->tag_name, "body")) continue;
-                LayoutStyle *bs = ctx->boxes[c].s;
+                LayoutStyle *bs = layout_style_own(ctx, &ctx->boxes[c], true);
                 if (bs->display == CSS_DISPLAY_NONE) break;
                 if (rs->ovf_from_body) { rs->overflow = 0; rs->overflow_clip = 0; rs->ovf_from_body = 0; }
                 if (rs->contain_any || bs->contain_any) break;   /* (containment on either: none) */
@@ -25157,6 +25355,9 @@ static void layout_apply_stylesheet(LayoutContext *ctx, CssStylesheet *sheet)
             }
         }
     }
+
+    layout_styles_share(ctx);
+    STAGE("share styles");
 
     uint64_t jobs = 0, steals = 0;
     job_last_stats(&jobs, &steals);
@@ -25521,6 +25722,7 @@ static void layout_mm_kw_widths(LayoutBox *box, double parent_content_width)
         box < g_layout_ctx->boxes || box >= g_layout_ctx->boxes + g_layout_ctx->tree.count) return;
     int bx = (int)(box - g_layout_ctx->boxes);
     /* (its content's, whatever its own width and its own limits say) */
+    LayoutStyleTmp tq_ = layout_style_tmp(box);
     unsigned char held_set = box->s->width_set;
     double held_min = box->min_width, held_max = box->max_width;
     box->s->width_set = 0;
@@ -25544,6 +25746,7 @@ static void layout_mm_kw_widths(LayoutBox *box, double parent_content_width)
     /* (inline-size containment: its contents count for nothing) */
     if ((CSS_CONTAIN_SIZE_OF(box->s) & 1) && box->s->writing_mode == 0) mx = mn = cis_size(g_layout_ctx, bx, false) + layout_horizontal_border_padding(box);
     box->s->width_set = held_set;
+    layout_style_tmp_end(box, &tq_);
     box->min_width = held_min;
     box->max_width = held_max;
     double avail = parent_content_width - box->margin_left - box->margin_right;
@@ -25584,9 +25787,13 @@ static void layout_resolve_used_sizes(LayoutBox *box, HtmlNode *node,
         g_calc_pct_hint = parent_content_width;
         CssLen l = css_parse_len(box->s->w_mm, box->s->font_size);
         g_calc_pct_hint = hint0;
-        box->s->width_percent = l.pct > 0.0 ? l.pct : 0.0;
-        box->s->width_pct_px = l.pct > 0.0 ? l.px : 0.0;
-        box->s->css_width = l.pct > 0.0 ? 0.0 : l.px;
+        double wp_ = l.pct > 0.0 ? l.pct : 0.0, wpx_ = l.pct > 0.0 ? l.px : 0.0, wcss_ = l.pct > 0.0 ? 0.0 : l.px;
+        if (box->s->width_percent != wp_ || box->s->width_pct_px != wpx_ || box->s->css_width != wcss_) {
+            LayoutStyle *ws_ = layout_style_mut(box);
+            ws_->width_percent = wp_;
+            ws_->width_pct_px = wpx_;
+            ws_->css_width = wcss_;
+        }
     }
 
     /* ---------- width ---------- */
@@ -26093,7 +26300,7 @@ static int layout_clamp_lines(const LayoutBox *b)
 static int layout_font_slot(const LayoutBox *box)
 {
     if (!box) return font_registry_default_slot();
-    if (box->s->font_slot >= 0) return box->s->font_slot;
+    if (box->font_slot >= 0) return box->font_slot;
     return style_font_slot(box->s);
 }
 
@@ -26309,11 +26516,11 @@ static void layout_ot_tags(LayoutStyle *s)
 }
 
 /* (font-size-adjust: the used font size, the font's aspect the value) */
-static void layout_font_size_adjust(LayoutStyle *s)
+static void layout_font_size_adjust(LayoutStyle *s, int font_slot)
 {
-    if (!(s->fsa > 0.0f) || s->font_slot < 0) return;
+    if (!(s->fsa > 0.0f) || font_slot < 0) return;
     if (!(s->fs_unadj > 0.0)) s->fs_unadj = s->font_size;
-    TextShaper *f = font_registry_slot(s->font_slot);
+    TextShaper *f = font_registry_slot(font_slot);
     if (!f) return;
     /* (a stand-in's aspect while the face loads: styled again once it's in) */
     if (font_registry_any_queued()) g_unit_font_stale = 1;
@@ -26333,28 +26540,28 @@ static void layout_resolve_fonts_pass(LayoutContext *ctx)
             int p = ctx->tree.nodes[i].parent_idx;
             while (p >= 0 && ctx->boxes[p].s->display == CSS_DISPLAY_INLINE && ctx->tree.nodes[p].parent_idx >= 0) p = ctx->tree.nodes[p].parent_idx;
             bool rtl_ = p >= 0 ? ctx->boxes[p].s->direction == 1 : b->s->direction == 1;
-            if (b->s->float_logical && b->s->float_side) b->s->float_side = (b->s->float_logical == 1) != rtl_ ? 1 : 2;
-            if (b->s->clear_logical && b->s->clear) b->s->clear = (b->s->clear_logical == 1) != rtl_ ? 1 : 2;
+            if (b->s->float_logical && b->s->float_side) LAYOUT_STYLE_PUT(ctx, b, float_side, (b->s->float_logical == 1) != rtl_ ? 1 : 2);
+            if (b->s->clear_logical && b->s->clear) LAYOUT_STYLE_PUT(ctx, b, clear, (b->s->clear_logical == 1) != rtl_ ? 1 : 2);
         }
         if (b->s->fsa > 0.0f) {
-            b->s->font_slot = style_font_slot(b->s);
-            layout_font_size_adjust(b->s);
+            b->font_slot = style_font_slot(b->s);
+            layout_font_size_adjust(layout_style_own(ctx, b, true), b->font_slot);
             continue;
         }
         if (last && b->s->font_weight == last->s->font_weight && b->s->font_italic == last->s->font_italic &&
             b->s->font_is_oblique == last->s->font_is_oblique && b->s->font_oblique_deg == last->s->font_oblique_deg &&
             b->s->font_stretch == last->s->font_stretch && b->s->fvs == last->s->fvs && b->s->font_size == last->s->font_size && b->s->fos_none == last->s->fos_none && strcmp(b->s->font_family, last->s->font_family) == 0) {
-            b->s->font_slot = last->s->font_slot;
+            b->font_slot = last->font_slot;
             continue;
         }
-        b->s->font_slot = style_font_slot(b->s);
+        b->font_slot = style_font_slot(b->s);
         last = b;
     }
     /* (word-spacing percentages: of each box's own font size) */
     for (int i = 0; i < ctx->tree.count; i++) {
         LayoutBox *b = &ctx->boxes[i];
         if ((b->flags & LAYOUT_STYLE_SKIPPED) || !b->s->ws_pct_set) continue;
-        b->s->word_spacing = (float)(b->s->ws_px + b->s->ws_pct * b->s->font_size);   /* (of the font size, as browsers have it) */
+        LAYOUT_STYLE_PUT(ctx, b, word_spacing, (float)(b->s->ws_px + b->s->ws_pct * b->s->font_size));   /* (of the font size, as browsers have it) */
     }
 }
 
@@ -26824,7 +27031,7 @@ static void layout_float_shape(LayoutContext *ctx, int c, FloatRec *rec)
     rec->nrows = 0;
     LayoutBox *b = layout_box(ctx, c);
     if (b->s->shape_margin_pct > 0.0f && ctx->tree.nodes[c].parent_idx >= 0)
-        b->s->shape_margin = b->s->shape_margin_pct * layout_box(ctx, ctx->tree.nodes[c].parent_idx)->content_width;
+        LAYOUT_STYLE_PUT(ctx, b, shape_margin, b->s->shape_margin_pct * layout_box(ctx, ctx->tree.nodes[c].parent_idx)->content_width);
     if (b->s->shape_grad) {
         /* (over the margin box, as the reference box) */
         double mx = b->x - b->margin_left, my = b->y - b->margin_top;
@@ -27496,7 +27703,7 @@ static void layout_sig_split(LayoutContext *ctx, int c, int *out_first, int *out
     for (int k = ctx->tree.nodes[c].first_child_idx; k >= 0; k = ctx->tree.nodes[k].next_sibling_idx) {
         LayoutBox *kb = layout_box(ctx, k);
         if (!layout_is_in_flow(kb) || kb->s->float_side != 0) continue;
-        if (depth < 32 && kb->s->display == CSS_DISPLAY_INLINE && kb->s->block_in_inline == 2) { layout_sig_split(ctx, k, out_first, out_last, depth + 1); continue; }
+        if (depth < 32 && kb->s->display == CSS_DISPLAY_INLINE && kb->block_in_inline == 2) { layout_sig_split(ctx, k, out_first, out_last, depth + 1); continue; }
         if (!layout_box_is_block_level(kb) && layout_inline_range_empty(ctx, k, k)) continue;
         if (*out_first < 0) *out_first = k;
         *out_last = k;
@@ -27511,7 +27718,7 @@ static void layout_sig_children(LayoutContext *ctx, int idx, int *out_first, int
          c = ctx->tree.nodes[c].next_sibling_idx) {
         LayoutBox *ch = layout_box(ctx, c);
         if (!layout_is_in_flow(ch) || ch->s->float_side != 0) continue;
-        if (ch->s->display == CSS_DISPLAY_INLINE && ch->s->block_in_inline == 2) {
+        if (ch->s->display == CSS_DISPLAY_INLINE && ch->block_in_inline == 2) {
             layout_sig_split(ctx, c, out_first, out_last, 0);
             continue;
         }
@@ -27606,7 +27813,7 @@ static int layout_sig_sibling(LayoutContext *ctx, int c, int dir)
          k = dir > 0 ? ctx->tree.nodes[k].next_sibling_idx : ctx->tree.nodes[k].prev_sibling_idx) {
         LayoutBox *kb = layout_box(ctx, k);
         if (!layout_is_in_flow(kb) || kb->s->float_side != 0) continue;
-        if (kb->s->display == CSS_DISPLAY_INLINE && kb->s->block_in_inline == 2) return -2;
+        if (kb->s->display == CSS_DISPLAY_INLINE && kb->block_in_inline == 2) return -2;
         HtmlNode *dn = layout_node_dom(ctx, ctx->tree.nodes[k].dom_node_idx);
         if (dn && dn->type == HTML_NODE_TEXT && layout_text_is_whitespace(css_layout_node_text(ctx, dn))) continue;
         return k;
@@ -28542,6 +28749,7 @@ static double layout_intrinsic_width(LayoutContext *ctx, int idx, bool want_max)
         if (!ck || ck > 3 || b->s->width_keyword || b->s->writing_mode != 0 || b->s->display == CSS_DISPLAY_INLINE || b->s->table_role) continue;   /* (fit-content too: its contribution of the kind asked) */
         if (ck == 3 && (b->s->mm_fc_set & (1 << lim))) continue;   /* (fit-content(L): as it was) */
         LayoutBox *mb = layout_box(ctx, idx);
+        LayoutStyleTmp tq_ = layout_style_tmp(mb);
         unsigned char held_set = mb->s->width_set;
         double held_min = mb->min_width, held_max = mb->max_width;
         mb->s->width_set = 0;
@@ -28553,9 +28761,10 @@ static double layout_intrinsic_width(LayoutContext *ctx, int idx, bool want_max)
         /* (a ratio and a height: the width they give) */
         if (mb->s->aspect_ratio_prop && mb->s->aspect_ratio > 0.0 && mb->s->height_set && mb->s->height_percent <= 0.0 && !mb->s->h_kw &&
             !layout_is_img(css_layout_box_node(ctx, idx)))
-            { cw = layout_ratio_w_of_h(mb, mb->s->css_height); ctx->intrinsic_cache = held_cache; mb->s->width_set = held_set; mb->min_width = held_min; mb->max_width = held_max; w = cw; continue; }
+            { cw = layout_ratio_w_of_h(mb, mb->s->css_height); ctx->intrinsic_cache = held_cache; mb->s->width_set = held_set; layout_style_tmp_end(mb, &tq_); mb->min_width = held_min; mb->max_width = held_max; w = cw; continue; }
         ctx->intrinsic_cache = held_cache;
         mb->s->width_set = held_set;
+        layout_style_tmp_end(mb, &tq_);
         mb->min_width = held_min;
         mb->max_width = held_max;
         if (lim == 0 ? cw > w : cw < w) w = cw;
@@ -28905,6 +29114,7 @@ static double layout_intrinsic_width0(LayoutContext *ctx, int idx, bool want_max
         bool mfc = (fs->mm_fc_set & 1) != 0, xfc = (fs->mm_fc_set & 2) && fs->mm_fc_pct[1] == 0.0f;
         bool xpc = (fs->mm_fc_set & 2) && fs->mm_fc_pct[1] != 0.0f && fs->width_set && !fs->width_keyword;   /* (of what's being found: as none, so max-content) */
         if (wfc || mfc || xfc || xpc) {
+            LayoutStyleTmp tq_ = layout_style_tmp(fb);
             unsigned char held_set = fs->width_set;
             double held_min = fb->min_width, held_max = fb->max_width;
             fb->s->width_set = 0;
@@ -28915,6 +29125,7 @@ static double layout_intrinsic_width0(LayoutContext *ctx, int idx, bool want_max
             double mx = layout_intrinsic_compute(ctx, idx, true), mn = layout_intrinsic_compute(ctx, idx, false);
             fb->s->width_keyword = hk;
             fb->s->width_set = held_set;
+            layout_style_tmp_end(fb, &tq_);
             fb->min_width = held_min;
             fb->max_width = held_max;
             double hb = fs->box_sizing == CSS_BOX_SIZING_BORDER_BOX ? 0.0 : layout_horizontal_border_padding(fb);
@@ -29149,7 +29360,7 @@ static double layout_pct_base_height(LayoutContext *ctx, int idx)
         LayoutBox *b = layout_box(ctx, i);
         /* (quirks mode: an auto-height block looked through, to the nearest
          * box with a height, a table cell or a positioned box stopping it) */
-        if (layout_height_auto(b) && !b->s->block_in_inline && b->s->position != CSS_POSITION_ABSOLUTE && b->s->position != CSS_POSITION_FIXED &&
+        if (layout_height_auto(b) && !b->block_in_inline && b->s->position != CSS_POSITION_ABSOLUTE && b->s->position != CSS_POSITION_FIXED &&
             (b->s->display == CSS_DISPLAY_BLOCK || b->s->display == CSS_DISPLAY_LIST_ITEM || b->s->display == CSS_DISPLAY_INLINE_BLOCK) && !b->s->table_role &&
             ctx->tree.nodes[i].parent_idx >= 0) {
             if (quirks < 0) quirks = layout_quirks(ctx);
@@ -29171,7 +29382,7 @@ static double layout_pct_base_height(LayoutContext *ctx, int idx)
         }
         if (b->pct_indef) return 0.0;
         /* (a specified height is the base before the box's own is set) */
-        if (!b->s->block_in_inline || !layout_height_auto(b))
+        if (!b->block_in_inline || !layout_height_auto(b))
             return b->content_height > 0.0 ? b->content_height : layout_pct_height_base(b);
     }
     return 0.0;
@@ -29228,7 +29439,7 @@ static int split_count(LayoutContext *ctx, int el, int depth)
     if (depth > 32) return n;
     for (int q = ctx->tree.nodes[el].first_child_idx; q >= 0; q = ctx->tree.nodes[q].next_sibling_idx) {
         const LayoutBox *qb = layout_box(ctx, q);
-        if (qb->s->block_in_inline == 2 && qb->s->display == CSS_DISPLAY_INLINE) n += 4 * split_count(ctx, q, depth + 1);
+        if (qb->block_in_inline == 2 && qb->s->display == CSS_DISPLAY_INLINE) n += 4 * split_count(ctx, q, depth + 1);
     }
     return n;
 }
@@ -29293,7 +29504,7 @@ static void split_walk(LayoutContext *ctx, int el, SplitOpen *st, int *sp, int *
         FlowPiece *p = &fp[st[me].piece];
         if (p->first < 0) p->first = q;
         p->last = q;
-        if (qb->s->block_in_inline == 2 && qb->s->display == CSS_DISPLAY_INLINE) {
+        if (qb->block_in_inline == 2 && qb->s->display == CSS_DISPLAY_INLINE) {
             split_walk(ctx, q, st, sp, items, piece_of, fp, n, nfp, cap, fcap, aw, ah, depth + 1);
             continue;
         }
@@ -29938,7 +30149,7 @@ static bool mc_block_kids(LayoutContext *ctx, int idx)
         if (n && n->type == HTML_NODE_TEXT) continue;
         if (b->s->display == CSS_DISPLAY_NONE || b->s->position == CSS_POSITION_ABSOLUTE || b->s->position == CSS_POSITION_FIXED) continue;
         if (b->s->display != CSS_DISPLAY_INLINE && b->s->display != CSS_DISPLAY_INLINE_BLOCK && !b->s->inline_level) return true;
-        if (b->s->block_in_inline) return true;
+        if (b->block_in_inline) return true;
     }
     return false;
 }
@@ -30491,7 +30702,7 @@ static double mc_push_walk(LayoutContext *ctx, int idx, double top, double H, in
                     bool txt = hq && hq->type == HTML_NODE_TEXT;
                     if (!txt && qb->s->display != CSS_DISPLAY_NONE && qb->s->position != CSS_POSITION_ABSOLUTE && qb->s->position != CSS_POSITION_FIXED &&
                         !qb->s->float_side && qb->s->display != CSS_DISPLAY_INLINE && qb->s->display != CSS_DISPLAY_INLINE_BLOCK && !qb->s->inline_level) { nb = q; break; }
-                    if (!txt && qb->s->block_in_inline) ok = false;
+                    if (!txt && qb->block_in_inline) ok = false;
                     last = q;
                 }
                 int k1 = wl->n;
@@ -30528,11 +30739,11 @@ static double mc_push_walk(LayoutContext *ctx, int idx, double top, double H, in
         if (n && n->type == HTML_NODE_TEXT) continue;
         /* (an inline split around blocks: its blocks broken as this box's would be) */
         bool inblk_ = false;
-        if (cb->s->display == CSS_DISPLAY_INLINE && cb->s->block_in_inline == 2)
+        if (cb->s->display == CSS_DISPLAY_INLINE && cb->block_in_inline == 2)
             for (int q = ctx->tree.nodes[c].first_child_idx; q >= 0 && !inblk_; q = ctx->tree.nodes[q].next_sibling_idx) {
                 const LayoutBox *qb = layout_box(ctx, q);
                 inblk_ = (layout_is_in_flow(qb) && layout_box_is_block_level(qb) && !qb->s->float_side) ||
-                         (qb->s->display == CSS_DISPLAY_INLINE && qb->s->block_in_inline == 2);   /* (or a split inline: its blocks) */
+                         (qb->s->display == CSS_DISPLAY_INLINE && qb->block_in_inline == 2);   /* (or a split inline: its blocks) */
             }
         if (inblk_) {
             if (shift != 0.0) layout_move_box(ctx, c, cb->x, cb->y + shift);
@@ -31685,7 +31896,7 @@ static void mc_nested_collect(LayoutContext *ctx, int idx, McNested *L, int dept
             L->v[L->n++] = c;
             continue;
         }
-        if (st->display != CSS_DISPLAY_BLOCK && st->display != CSS_DISPLAY_LIST_ITEM && !(st->display == CSS_DISPLAY_INLINE && st->block_in_inline)) continue;   /* (or an inline split around blocks) */
+        if (st->display != CSS_DISPLAY_BLOCK && st->display != CSS_DISPLAY_LIST_ITEM && !(st->display == CSS_DISPLAY_INLINE && b->block_in_inline)) continue;   /* (or an inline split around blocks) */
         if (b->mc_n > 0 || st->column_count || st->column_width_set) continue;
         if (st->overflow != 0 || st->flow_root || st->contain_any || st->tf_text) continue;
         mc_nested_collect(ctx, c, L, depth + 1, false);
@@ -32536,7 +32747,7 @@ static void layout_text_box_trim(LayoutContext *ctx, int idx)
                 for (int c = ctx->tree.nodes[idx].first_child_idx; c >= 0; c = ctx->tree.nodes[c].next_sibling_idx) {
                     const LayoutBox *cb = layout_box(ctx, c);
                     if (!layout_is_in_flow(cb)) continue;
-                    if (cb->s->display == CSS_DISPLAY_INLINE && cb->s->block_in_inline) { froot = NAN; break; }
+                    if (cb->s->display == CSS_DISPLAY_INLINE && cb->block_in_inline) { froot = NAN; break; }
                     const HtmlNode *tn = css_layout_box_node(ctx, c);
                     if (tn && tn->type == HTML_NODE_TEXT && layout_text_is_whitespace(css_layout_node_text(ctx, tn))) continue;
                     if (side == 0 && edge < 0) edge = c;
@@ -32670,9 +32881,10 @@ static void mt_trim_edge(LayoutContext *ctx, int idx, bool start, int depth)
     /* (an inline split around blocks: the trim reaches through it to them) */
     if (ps->display == CSS_DISPLAY_INLINE) {
         HtmlNode *pn = css_layout_box_node(ctx, pick);
-        if (ps->block_in_inline && pn && pn->type == HTML_NODE_ELEMENT) mt_trim_edge(ctx, pick, start, depth + 1);
+        if (pb->block_in_inline && pn && pn->type == HTML_NODE_ELEMENT) mt_trim_edge(ctx, pick, start, depth + 1);
         return;
     }
+    ps = layout_style_own(ctx, pb, true);
     if (start) {
         ps->margin_top = 0.0;
         pb->margin_top = 0.0;
@@ -32683,6 +32895,7 @@ static void mt_trim_edge(LayoutContext *ctx, int idx, bool start, int depth)
         /* (empty ones at the start: their bottom margins too, and the box after them then) */
         for (int c = pick; c >= 0 && mt_self_collapsing(ctx, c);) {
             LayoutBox *cb = layout_box(ctx, c);
+            layout_style_own(ctx, cb, true);
             cb->s->margin_bottom = 0.0; cb->margin_bottom = 0.0;
             cb->s->margin_auto &= (unsigned char)~4; cb->s->em_deferred &= (unsigned char)~0x04; cb->s->pct_sides &= (unsigned char)~4;
             int nx = ctx->tree.nodes[c].next_sibling_idx;
@@ -32695,6 +32908,7 @@ static void mt_trim_edge(LayoutContext *ctx, int idx, bool start, int depth)
             }
             if (nx < 0 || layout_box(ctx, nx)->s->display != CSS_DISPLAY_BLOCK) break;
             LayoutBox *xb = layout_box(ctx, nx);
+            layout_style_own(ctx, xb, true);
             xb->s->margin_top = 0.0; xb->margin_top = 0.0;
             xb->s->margin_auto &= (unsigned char)~1; xb->s->em_deferred &= (unsigned char)~0x01; xb->s->pct_sides &= (unsigned char)~1;
             c = nx;
@@ -32710,6 +32924,7 @@ static void mt_trim_edge(LayoutContext *ctx, int idx, bool start, int depth)
         /* (empty ones at the end: their top margins too, and the box before them then) */
         for (int c = pick; c >= 0 && depth == 0 && mt_self_collapsing(ctx, c);) {
             LayoutBox *cb = layout_box(ctx, c);
+            layout_style_own(ctx, cb, true);
             cb->s->margin_top = 0.0; cb->margin_top = 0.0;
             cb->s->margin_auto &= (unsigned char)~1; cb->s->em_deferred &= (unsigned char)~0x01; cb->s->pct_sides &= (unsigned char)~1;
             int pv = ctx->tree.nodes[c].prev_sibling_idx;
@@ -32722,6 +32937,7 @@ static void mt_trim_edge(LayoutContext *ctx, int idx, bool start, int depth)
             }
             if (pv < 0 || layout_box(ctx, pv)->s->display != CSS_DISPLAY_BLOCK) break;
             LayoutBox *vb = layout_box(ctx, pv);
+            layout_style_own(ctx, vb, true);
             vb->s->margin_bottom = 0.0; vb->margin_bottom = 0.0;
             vb->s->margin_auto &= (unsigned char)~4; vb->s->em_deferred &= (unsigned char)~0x04; vb->s->pct_sides &= (unsigned char)~4;
             c = pv;
@@ -33760,7 +33976,7 @@ static bool ifc_child_ok(LayoutContext *ctx, int c)
     if (!n || (n->type != HTML_NODE_TEXT && n->type != HTML_NODE_ELEMENT)) return true;   /* (nothing to lay out) */
     if (ifc_is_atom(cb, n)) return true;   /* (what it holds is its own) */
     if (n->type == HTML_NODE_TEXT) return true;
-    if (cb->s->display != CSS_DISPLAY_INLINE || cb->s->block_in_inline == 1) return false;
+    if (cb->s->display != CSS_DISPLAY_INLINE || cb->block_in_inline == 1) return false;
     return ifc_inline_ok(ctx, c);
 }
 
@@ -34627,7 +34843,7 @@ static void ifc_collect(LayoutContext *ctx, int p, int c0, int stop, IfcItems *I
         } else {
             /* (an inline split around a line break by layout_blockify: this
              * path lays it out, its pieces are this path's) */
-            if (cb->s->block_in_inline == 2) cb->s->block_in_inline = 0;
+            if (cb->block_in_inline == 2) cb->block_in_inline = 0;
             if (ctx->pieces && c < ctx->pieces_n) ctx->pieces[c].n = 0;
             int e = I->nel;
             if (I->nel == I->elcap) {
@@ -38751,7 +38967,7 @@ static void ifc_layout(LayoutContext *ctx, int idx, int c0, int stop, const IfcR
                 /* (the child holding it, or the child of a split inline inside: a split inline's own box is placed later) */
                 while (a >= 0 && ctx->tree.nodes[a].parent_idx != el->box) {
                     int pa = ctx->tree.nodes[a].parent_idx;
-                    if (pa >= 0 && layout_box(ctx, pa)->s->block_in_inline == 2 && layout_box(ctx, pa)->s->display == CSS_DISPLAY_INLINE) break;
+                    if (pa >= 0 && layout_box(ctx, pa)->block_in_inline == 2 && layout_box(ctx, pa)->s->display == CSS_DISPLAY_INLINE) break;
                     a = pa;
                 }
                 if (a < 0) break;
@@ -38981,7 +39197,7 @@ static void layout_block_flow_inner(LayoutContext *ctx, int idx)
     int *piece_of = NULL, nfp = 0, extra = 0;
     for (int i = 0; !ifc_done && ctx->pieces && i < nkids; i++) {
         LayoutBox *kb = layout_box(ctx, kids[i]);
-        if (kb->s->block_in_inline == 2 && kb->s->display == CSS_DISPLAY_INLINE)
+        if (kb->block_in_inline == 2 && kb->s->display == CSS_DISPLAY_INLINE)
             extra += split_count(ctx, kids[i], 0);
     }
     if (extra > 0) {
@@ -39000,14 +39216,14 @@ static void layout_block_flow_inner(LayoutContext *ctx, int idx)
             for (int i = 0; i < nkids; i++) {
                 int el = kids[i];
                 LayoutBox *eb = layout_box(ctx, el);
-                if (!(eb->s->block_in_inline == 2 && eb->s->display == CSS_DISPLAY_INLINE)) {
+                if (!(eb->block_in_inline == 2 && eb->s->display == CSS_DISPLAY_INLINE)) {
                     items[n] = el;
                     piece_of[n++] = -1;
                     continue;
                 }
                 bool nested_ = false;
                 for (int q = ctx->tree.nodes[el].first_child_idx; q >= 0 && !nested_; q = ctx->tree.nodes[q].next_sibling_idx)
-                    nested_ = layout_box(ctx, q)->s->block_in_inline == 2 && layout_box(ctx, q)->s->display == CSS_DISPLAY_INLINE;
+                    nested_ = layout_box(ctx, q)->block_in_inline == 2 && layout_box(ctx, q)->s->display == CSS_DISPLAY_INLINE;
                 if (nested_) {
                     split_emit(ctx, el, items, piece_of, fpieces, &n, &nfp, cap, extra, avail_width, layout_pct_base_height(ctx, idx));
                     continue;
@@ -39540,7 +39756,7 @@ static void layout_block_flow_inner(LayoutContext *ctx, int idx)
             if (b < 0) { b = bstk_[--bsp_]; continue; }
             const LayoutBox *bb = layout_box(ctx, b);
             /* (a split inline in it: the blocks in that too) */
-            if (bb->s->block_in_inline == 2 && bb->s->display == CSS_DISPLAY_INLINE && ctx->tree.nodes[b].first_child_idx >= 0 && bsp_ < 64) {
+            if (bb->block_in_inline == 2 && bb->s->display == CSS_DISPLAY_INLINE && ctx->tree.nodes[b].first_child_idx >= 0 && bsp_ < 64) {
                 bstk_[bsp_++] = b;
                 b = ctx->tree.nodes[b].first_child_idx;
                 bb = layout_box(ctx, b);
@@ -40220,7 +40436,7 @@ static bool layout_height_sensitive(LayoutContext *ctx, int idx)
         if (cb->s->display == CSS_DISPLAY_NONE) continue;
         if (cb->s->height_percent > 0.0 || (cb->s->minmax_pct_bits & 12)) return true;
         /* (a block inside an inline: its percentage is of this box too) */
-        if (cb->s->display == CSS_DISPLAY_INLINE && cb->s->block_in_inline && layout_height_sensitive(ctx, c)) return true;
+        if (cb->s->display == CSS_DISPLAY_INLINE && cb->block_in_inline && layout_height_sensitive(ctx, c)) return true;
     }
     return false;
 }
@@ -40509,6 +40725,7 @@ static void layout_flex_container(LayoutContext *ctx, int idx)
         }
         /* (by its content, whatever its width says) */
         else if (child->s->fb_kw && is_row) {
+            LayoutStyleTmp tq_ = layout_style_tmp(child);
             unsigned char held_set = child->s->width_set;
             double held_mn = child->min_width, held_mx = child->max_width;
             child->s->width_set = 0;
@@ -40516,6 +40733,7 @@ static void layout_flex_container(LayoutContext *ctx, int idx)
             child->max_width = -1.0;
             double mn = layout_intrinsic_compute(ctx, c, false), mx = layout_intrinsic_compute(ctx, c, true);
             child->s->width_set = held_set;
+            layout_style_tmp_end(child, &tq_);
             child->min_width = held_mn;
             child->max_width = held_mx;
             int k = child->s->fb_kw;
@@ -40801,11 +41019,13 @@ static void layout_flex_container(LayoutContext *ctx, int idx)
             }
             if ((child->s->overflow == 0 || child->s->overflow_clip) && is_row) {
                 /* (its content's, not its width as both its intrinsic sizes) */
+                LayoutStyleTmp tq_ = layout_style_tmp(child);
                 unsigned char held_w = child->s->width_set;
                 bool replaced = layout_is_img(dom) || layout_is_svg_box(dom) || (dom && dom->tag_name && layout_is_replaced_form_element(dom->tag_name));
                 if (!replaced) child->s->width_set = 0;
                 double mc = layout_intrinsic_width(ctx, c, false);
                 child->s->width_set = held_w;
+                layout_style_tmp_end(child, &tq_);
                 /* (replaced, its height definite: its content size the one its ratio carries across) */
                 if (replaced && ratio_main >= 0.0) mc = ratio_main;
                 else if (replaced && it->cross_def && child->s->height_set && layout_is_img(dom)) {
@@ -40872,12 +41092,14 @@ static void layout_flex_container(LayoutContext *ctx, int idx)
         }
         /* (a table: never narrower than its columns' least, whatever min- and max-width say) */
         if (is_row && table_is_table(child) && !t_wm_across_ext) {
+            LayoutStyleTmp tq_ = layout_style_tmp(child);
             unsigned char held_w = child->s->width_set;
             double held_mx = child->max_width;
             child->s->width_set = 0;
             child->max_width = -1.0;
             double mc = layout_intrinsic_compute(ctx, c, false);
             child->s->width_set = held_w;
+            layout_style_tmp_end(child, &tq_);
             child->max_width = held_mx;
             if (it->min_main < mc) it->min_main = mc;
             if (it->max_main > 0.0 && it->max_main < mc) it->max_main = mc;
@@ -40889,10 +41111,13 @@ static void layout_flex_container(LayoutContext *ctx, int idx)
         /* (flex-basis: content, in a column: the content's height, whatever height says) */
         unsigned char *fbh = (unsigned char *)calloc((size_t)nmeasure, 1);
         double *fbp = (double *)calloc((size_t)nmeasure, sizeof(double));
-        for (int k = 0; k < nmeasure && fbh && fbp; k++) {
+        LayoutStyleTmp *fbt = (LayoutStyleTmp *)calloc((size_t)nmeasure, sizeof(LayoutStyleTmp));
+        for (int k = 0; k < nmeasure && fbh && fbp && fbt; k++) {
             LayoutStyle *fs_ = layout_box(ctx, list[k])->s;
             FlexItem *fi_ = &items[measure[k]];
             if (!(fs_->fb_kw >= 1 && fs_->fb_kw <= 4) && !(fi_->spec_min > 0.0)) continue;   /* (down a column the content keywords are all its content's height) */
+            fbt[k] = layout_style_tmp(layout_box(ctx, list[k]));
+            fs_ = layout_box(ctx, list[k])->s;
             fbh[k] = 1 + fs_->height_set; fbp[k] = fs_->height_percent;
             fs_->height_set = 0; fs_->height_percent = 0.0;
         }
@@ -40900,10 +41125,12 @@ static void layout_flex_container(LayoutContext *ctx, int idx)
         for (int k = 0; k < nmeasure; k++) if (table_is_table(layout_box(ctx, list[k]))) layout_box(ctx, list[k])->flex_given = 4;
         layout_units(ctx, list, nmeasure);
         for (int k = 0; k < nmeasure; k++) layout_box(ctx, list[k])->flex_given = 0;
-        for (int k = 0; k < nmeasure && fbh && fbp; k++) {
+        for (int k = 0; k < nmeasure && fbh && fbp && fbt; k++) {
             LayoutStyle *fs_ = layout_box(ctx, list[k])->s;
             if (fbh[k]) { fs_->height_set = fbh[k] - 1; fs_->height_percent = fbp[k]; }
+            layout_style_tmp_end(layout_box(ctx, list[k]), &fbt[k]);
         }
+        free(fbt);
         /* (what it was given back, its content's size noted) */
         for (int k = 0; k < nmeasure; k++) {
             FlexItem *fi_ = &items[measure[k]];
@@ -43735,6 +43962,7 @@ static double layout_grid_intrinsic(LayoutContext *ctx, int idx, bool want_max)
     char sgb[4096];
     double gr = gb->s->gap_row;
     t_sg_rows = grid_subgrid_cols(ctx, idx, gb, sgb, sizeof sgb, &gr, true);
+    LayoutStyleTmp tq_ = layout_style_tmp(gb);
     double held = gb->s->gap_row;
     if (t_sg_rows) { t_sg_clamp |= 2; gb->s->gap_row = gr; }
     /* (and their extent, for its items' sizes through it) */
@@ -43753,6 +43981,7 @@ static double layout_grid_intrinsic(LayoutContext *ctx, int idx, bool want_max)
     double w = layout_grid_intrinsic_impl(ctx, idx, want_max);
     t_sgr_idx = held_si; t_sgr_n = held_sn; t_sgr_h = held_sh;
     gb->s->gap_row = held;
+    layout_style_tmp_end(gb, &tq_);
     if (t_sg_rows) t_sg_clamp &= ~2;
     t_sg_rows = NULL;
     return w;
@@ -44401,6 +44630,7 @@ static void layout_grid_container(LayoutContext *ctx, int idx)
     bool height_def = !layout_height_auto(ct) || ct->height > 0.0;
     double chh = height_def ? ct->content_height : -1.0;
     /* (percentage gaps: of its own content box; a height not yet known, none till it is) */
+    LayoutStyleTmp tq_ = layout_style_tmp(ct);
     double held_gc = ct->s->gap_col, held_gr = ct->s->gap_row;
     float gpr = ct->s->gap_row_pct;
     /* (and a calc()'s length part on top) */
@@ -44468,6 +44698,7 @@ static void layout_grid_container(LayoutContext *ctx, int idx)
     t_grid_gpr = 0.0f;
     ct->s->gap_col = held_gc;
     ct->s->gap_row = held_gr;
+    layout_style_tmp_end(ct, &tq_);
 }
 
 /* (grid lanes' gap decorations: one stretch [a, b) of the gap after lane g,
@@ -46305,6 +46536,7 @@ typedef struct { int *idx; uint64_t *sig; int n, cap; } CollTouched;
 static void coll_note(LayoutContext *ctx, CollTouched *t, int i)
 {
     if (i < 0) return;
+    layout_style_own(ctx, layout_box(ctx, i), true);   /* (what the pass writes is the box's own) */
     if (t->n == t->cap) {
         int nc = t->cap ? t->cap * 2 : 32;
         int *ni = (int *)realloc(t->idx, (size_t)nc * sizeof(int));
@@ -46336,6 +46568,7 @@ static void layout_collapse_table(LayoutContext *ctx, int idx)
     }
     if (!table_place(ctx, idx, tb, &T) || T.ncols <= 0 || T.nrows <= 0) {
         /* (no cells: no borders to resolve, still no padding) */
+        layout_style_own(ctx, tb, true);
         tb->s->padding_top = tb->s->padding_right = tb->s->padding_bottom = tb->s->padding_left = 0.0;
         tb->s->em_deferred &= 0x0F;
         tb->s->pct_sides &= 0x0F;
@@ -47107,7 +47340,10 @@ static void layout_anim_color_down(LayoutContext *ctx, int idx, const LayoutStyl
     for (int c = ctx->tree.nodes[idx].first_child_idx; c >= 0; c = ctx->tree.nodes[c].next_sibling_idx) {
         LayoutStyle *cs = ctx->boxes[c].s;
         if (!cs || cs == from || cs->color_set) continue;
-        cs->color_r = from->color_r; cs->color_g = from->color_g; cs->color_b = from->color_b; cs->color_a = from->color_a;
+        if (cs->color_r != from->color_r || cs->color_g != from->color_g || cs->color_b != from->color_b || cs->color_a != from->color_a) {
+            cs = layout_style_own(ctx, &ctx->boxes[c], true);
+            cs->color_r = from->color_r; cs->color_g = from->color_g; cs->color_b = from->color_b; cs->color_a = from->color_a;
+        }
         if (ctx->slot_ver && c < ctx->base_count) ctx->slot_ver[c] = 0;
         layout_anim_color_down(ctx, c, from);
     }
@@ -47144,6 +47380,7 @@ static void layout_anim_fs_down(LayoutContext *ctx, int idx, double was, double 
     for (int c = ctx->tree.nodes[idx].first_child_idx; c >= 0; c = ctx->tree.nodes[c].next_sibling_idx) {
         LayoutStyle *cs = ctx->boxes[c].s;
         if (!cs || cs->font_size_set || fabs(cs->font_size - was) > 0.001) continue;
+        if (cs->font_size != now_fs) cs = layout_style_own(ctx, &ctx->boxes[c], true);
         cs->font_size = now_fs;
         if (ctx->slot_ver && c < ctx->base_count) ctx->slot_ver[c] = 0;
         layout_anim_fs_down(ctx, c, was, now_fs);
@@ -47211,6 +47448,7 @@ bool css_layout_comp_sample(LayoutContext *ctx, int k, double t, float out[7]) {
     LayoutBox *b = &ctx->boxes[bi];
     double m0[6] = { 1, 0, 0, 1, 0, 0 }, m1[6] = { 1, 0, 0, 1, 0, 0 };
     if (!css_layout_box_map(ctx, bi, -1, m0)) { m0[0] = m0[3] = 1; m0[1] = m0[2] = m0[4] = m0[5] = 0; }
+    LayoutStyleTmp ktq_ = layout_style_tmp(b);
     LayoutStyle keep = *b->s;
     double x = b->x, y = b->y;
     double tx0 = b->s->translate_x + b->s->translate_xpct * b->width, ty0 = b->s->translate_y + b->s->translate_ypct * b->height;
@@ -47223,6 +47461,7 @@ bool css_layout_comp_sample(LayoutContext *ctx, int k, double t, float out[7]) {
     b->y += b->s->translate_y + b->s->translate_ypct * b->height - ty0;
     if (!css_layout_box_map(ctx, bi, -1, m1)) { m1[0] = m1[3] = 1; m1[1] = m1[2] = m1[4] = m1[5] = 0; }
     *b->s = keep;
+    layout_style_tmp_end(b, &ktq_);
     b->x = x;
     b->y = y;
     /* (m1 after the inverse of m0) */
@@ -47317,7 +47556,7 @@ static void layout_animate(LayoutContext *ctx, const CssStyleSet *set)
         /* (its first style, or the first since display: none: its transitions from its starting style) */
         if (g_css_saw_starting && g_starting_doc == ctx->doc && !rows && spec && ps == 0 && i < base && !ctx->cache_readonly) layout_starting_seed(ctx, i, el);
         anim_box(el, ps, spec, was, !ctx->cache_readonly, now, layout_anim_keyframes, layout_anim_frame, &u, cur, set_p);
-        if (!unrendered && !box->s->wc_sc && anim_makes_context(el, ps)) box->s->wc_sc = 3;   /* (a transform or opacity animation, waiting too: a stacking context) */
+        if (!unrendered && !box->s->wc_sc && anim_makes_context(el, ps)) LAYOUT_STYLE_PUT(ctx, box, wc_sc, 3);   /* (a transform or opacity animation, waiting too: a stacking context) */
         /* (what its rules say !important: kept, animations under it) */
         {
             bool any_set = false;
@@ -47379,6 +47618,7 @@ static void layout_animate(LayoutContext *ctx, const CssStyleSet *set)
             }
         }
         bool wrote = false;
+        for (int p = 0; p < ANIM_NPROP; p++) if (set_p[p]) { layout_style_own(ctx, box, true); break; }   /* (the values written on its own) */
         double fs_was_ = box->s->font_size;
         unsigned char lst_was_t = box->s->list_style_type;
         const char *lst_was_s = box->s->list_style;
@@ -47552,10 +47792,12 @@ static bool table_build(LayoutContext *ctx, int idx, const LayoutBox *tb, TableG
                 /* (its width is its most; its least is still what its content needs, CSS Tables 3;
                  * a fixed table goes by the widths alone) */
                 if (!tb->s->table_layout_fixed) {
+                    LayoutStyleTmp tq_ = layout_style_tmp(cb);
                     unsigned char held = cb->s->width_set;
                     cb->s->width_set = 0;
                     double cmn = layout_intrinsic_compute(ctx, c->idx, false);
                     cb->s->width_set = held;
+                    layout_style_tmp_end(cb, &tq_);
                     if (cmn >= 0.0) c->minw = cmn;
                 }
                 if (c->maxw < c->minw) c->maxw = c->minw;
@@ -49034,8 +49276,10 @@ static void layout_node_serial(LayoutContext *ctx, int idx)
                 if (ns->line_height_ratio > 0.0) ns->line_height = ns->line_height_ratio * ns->font_size;   /* (a ratio or em line-height with it) */
                 else if (ns->line_height_em > 0.0) ns->line_height = ns->line_height_em * ns->font_size;
                 ns->text_fit = 0;
+                LayoutStyle *old_ = ctx->slot[x];
                 ctx->slot[x] = ns;
                 xb->s = ns;
+                if (old_ && old_ != ns) layout_slot_give(ctx, old_);   /* (its old slot back; a shared one's reference dropped) */
             }
             b = &ctx->boxes[idx];
             b->x = fit_x;
@@ -49322,10 +49566,10 @@ static void wm_enter_subtree(LayoutContext *ctx, int idx, bool to, bool rl, bool
     for (int c = ctx->tree.nodes[idx].first_child_idx; c >= 0; c = ctx->tree.nodes[c].next_sibling_idx) {
         LayoutBox *b = layout_box(ctx, c);
         /* (out of the axes of a right to left flow: its flip off first) */
-        if (out_rl && b->s->wm_flipped) { wm_flip_style(b->s, false); wm_flip_box(b); }
-        wm_swap_style(b->s, to);
+        if (out_rl && b->s->wm_flipped) { wm_flip_style(layout_style_own(ctx, b, true), false); wm_flip_box(b); }
+        wm_swap_style(layout_style_own(ctx, b, true), to);
         wm_swap_box(b);
-        if (rl) { wm_flip_style(b->s, true); wm_flip_box(b); }
+        if (rl) { wm_flip_style(layout_style_own(ctx, b, true), true); wm_flip_box(b); }
         wm_enter_subtree(ctx, c, to, rl, out_rl);
     }
 }
@@ -49352,10 +49596,10 @@ static void wm_leave_subtree(LayoutContext *ctx, int idx, double ox, double oy, 
         /* (back in a right to left flow: the far side, which its mapping back turns round) */
         b->x = ox + (rl ? across - ly - b->height : ly);
         b->y = oy + (out_rl ? along - lx - b->width : lx);
-        if (rl) { wm_flip_style(b->s, false); wm_flip_box(b); }
-        wm_swap_style(b->s, to);
+        if (rl) { wm_flip_style(layout_style_own(ctx, b, true), false); wm_flip_box(b); }
+        wm_swap_style(layout_style_own(ctx, b, true), to);
         wm_swap_box(b);
-        if (out_rl) { wm_flip_style(b->s, true); wm_flip_box(b); }
+        if (out_rl) { wm_flip_style(layout_style_own(ctx, b, true), true); wm_flip_box(b); }
         wm_leave_subtree(ctx, c, ox, oy, across, along, rl, to, out_rl);
         for (int q = 0; pr_ && q < pl_->n; q++) {
             LayoutPiece *pc = &pl_->p[q];
@@ -49507,10 +49751,10 @@ static void layout_flow_across(LayoutContext *ctx, int idx)
     t_fx_idx = idx; t_fx_x = b->x; t_fx_w = assigned_w;
     t_fx_il = b->s->border_left + b->padding_left; t_fx_ir = b->s->border_right + b->padding_right;
     t_fx_ml = b->margin_left; t_fx_mr = b->margin_right;
-    if (out_rl) { wm_flip_style(b->s, false); wm_flip_box(b); }
-    wm_swap_style(b->s, to);
+    if (out_rl) { wm_flip_style(layout_style_own(ctx, b, true), false); wm_flip_box(b); }
+    wm_swap_style(layout_style_own(ctx, b, true), to);
     wm_swap_box(b);
-    if (rl) { wm_flip_style(b->s, true); wm_flip_box(b); }
+    if (rl) { wm_flip_style(layout_style_own(ctx, b, true), true); wm_flip_box(b); }
     wm_enter_subtree(ctx, idx, to, rl, out_rl);
     bool was = t_wm_across;
     t_wm_across = !was;
@@ -49579,6 +49823,7 @@ static void layout_flow_across(LayoutContext *ctx, int idx)
         }
     }
     /* (a flow across the one it is in is a formatting context of its own) */
+    LayoutStyleTmp tq_ = layout_style_tmp(b);
     unsigned char held_root = b->s->flow_root;
     b->s->flow_root = 1;
     unsigned char held_set = b->s->height_set;
@@ -49607,6 +49852,7 @@ static void layout_flow_across(LayoutContext *ctx, int idx)
     b->s->height_set = held_set;
     if (w_given) b->height_pct_unresolved = held_unres;
     b->s->flow_root = held_root;
+    layout_style_tmp_end(b, &tq_);
     t_fx_idx = held_fx;
     t_fx_x = hfx[0]; t_fx_w = hfx[1]; t_fx_il = hfx[2]; t_fx_ir = hfx[3]; t_fx_ml = hfx[4]; t_fx_mr = hfx[5];
 
@@ -49615,10 +49861,10 @@ static void layout_flow_across(LayoutContext *ctx, int idx)
     t_wm_nest--;
     wm_mc_mark(ctx, idx, b, rl);
     wm_leave_subtree(ctx, idx, ox, oy, across, along_final, rl, !to, out_rl);
-    if (rl) { wm_flip_style(b->s, false); wm_flip_box(b); }
-    wm_swap_style(b->s, !to);
+    if (rl) { wm_flip_style(layout_style_own(ctx, b, true), false); wm_flip_box(b); }
+    wm_swap_style(layout_style_own(ctx, b, true), !to);
     wm_swap_box(b);
-    if (out_rl) { wm_flip_style(b->s, true); wm_flip_box(b); }
+    if (out_rl) { wm_flip_style(layout_style_own(ctx, b, true), true); wm_flip_box(b); }
     b->x = ox;
     b->y = oy;
     if (!was && b->s->writing_mode != 0) wm_mirror_nested(ctx, idx, 0);
@@ -49713,6 +49959,7 @@ static void layout_run_ins(LayoutContext *ctx)
     for (int i = 0; i < ctx->tree.count; i++) {
         LayoutBox *b = &ctx->boxes[i];
         if (!b->s->run_in || (b->flags & LAYOUT_STYLE_SKIPPED)) continue;
+        layout_style_own(ctx, b, true);
         b->s->run_in_merge = 0;
         b->s->display = CSS_DISPLAY_BLOCK;
         if (b->s->position == CSS_POSITION_ABSOLUTE || b->s->position == CSS_POSITION_FIXED || b->s->float_side) continue;
@@ -49740,7 +49987,7 @@ static void layout_run_ins(LayoutContext *ctx)
         b->s->display = CSS_DISPLAY_INLINE;
         b->s->inline_level = 0;
         b->s->run_in_merge = 1;
-        if (b->s->clear && !nb->s->clear) nb->s->clear = b->s->clear;   /* (its clearance the block it runs into) */
+        if (b->s->clear && !nb->s->clear) layout_style_own(ctx, nb, true)->clear = b->s->clear;   /* (its clearance the block it runs into) */
         nb->run_in_prev = i + 1;
     }
 }
@@ -50144,7 +50391,7 @@ static void layout_static_position0(LayoutContext *ctx, int idx, double *sx, dou
                     break;
                 }
             }
-        } else if (!B->s->abs_inline && P->s->display == CSS_DISPLAY_INLINE && P->s->block_in_inline) {
+        } else if (!B->s->abs_inline && P->s->display == CSS_DISPLAY_INLINE && P->block_in_inline) {
             /* (a block-level box after a split inline's line: the start of
              * the next one, at its block container's content edge) */
             int a = p;
@@ -50550,7 +50797,7 @@ static bool anchor_fn_value(const AnchorQuery *q, const char *a, const char *e, 
     int an = -1;
     if (name) an = layout_anchor_find(q->ctx, q->self, name, nl);
     else an = layout_default_anchor(q->ctx, q->self);
-    if (an >= 0 && !layout_box(q->ctx, q->self)->s->anc_used) layout_box(q->ctx, q->self)->s->anc_used = an + 1;
+    if (an >= 0 && !layout_box(q->ctx, q->self)->anc_used) layout_box(q->ctx, q->self)->anc_used = an + 1;
     bool horizontal = side == 1 || side == 3 || side == 4;
     /* (start and end: of the containing block's flow, or with self-, its own; along this axis) */
     const LayoutStyle *cbs = q->cb >= 0 ? q->ctx->boxes[q->cb].s : q->ctx->boxes[q->ctx->tree.root_idx].s;
@@ -50860,6 +51107,12 @@ static bool inl_cb_rtl(LayoutContext *ctx, int anc)
 static void layout_place_absolute(LayoutContext *ctx, int idx)
 {
     LayoutBox *box = layout_box(ctx, idx);
+    {
+        /* (anchored: what the anchors give is written on its style) */
+        bool anch_ = box->s->position_area || box->s->self_anchor;
+        for (int k = 0; k < 14 && !anch_; k++) anch_ = box->s->anchor_expr[k] != NULL;
+        if (anch_) layout_style_own(ctx, box, true);
+    }
     double static_x, static_y;
     layout_static_position(ctx, idx, &static_x, &static_y);
     /* (an inline-level box's static position from its line: in a right to
@@ -50969,7 +51222,7 @@ static void layout_place_absolute(LayoutContext *ctx, int idx)
     }
     /* (an inline split around blocks: from its first piece's top to its last one's bottom, padding edges) */
     if (anc >= 0 && layout_box(ctx, anc)->s->display == CSS_DISPLAY_INLINE && layout_box(ctx, anc)->s->writing_mode == 0 &&
-        layout_box(ctx, anc)->s->block_in_inline == 2 && ctx->pieces && anc < ctx->tree.count && ctx->pieces[anc].n > 1) {
+        layout_box(ctx, anc)->block_in_inline == 2 && ctx->pieces && anc < ctx->tree.count && ctx->pieces[anc].n > 1) {
         const LayoutBox *a = layout_box(ctx, anc);
         const LayoutPieceList *pl = &ctx->pieces[anc];
         const LayoutPiece *p0 = &pl->p[0], *p1 = &pl->p[pl->n - 1];
@@ -50985,7 +51238,7 @@ static void layout_place_absolute(LayoutContext *ctx, int idx)
     }
     /* (split, its pieces empty: their start edges, nothing across) */
     if (anc >= 0 && layout_box(ctx, anc)->s->display == CSS_DISPLAY_INLINE && layout_box(ctx, anc)->s->writing_mode == 0 &&
-        layout_box(ctx, anc)->s->direction != 1 && layout_box(ctx, anc)->s->block_in_inline == 2 && ctx->pieces && anc < ctx->tree.count && ctx->pieces[anc].n == 0)
+        layout_box(ctx, anc)->s->direction != 1 && layout_box(ctx, anc)->block_in_inline == 2 && ctx->pieces && anc < ctx->tree.count && ctx->pieces[anc].n == 0)
         cb_w = 0.0;
     /* (a grid's: the area its lines say) */
     if (anc >= 0 && layout_box(ctx, anc)->s->display == CSS_DISPLAY_GRID)
@@ -51045,14 +51298,14 @@ static void layout_place_absolute(LayoutContext *ctx, int idx)
         }
         if (ry1 > sy1) sy1 = ry1;
     }
-    box->s->pv_anchor = 0;
-    box->s->anc_used = 0;
-    box->s->pv_hidden = 0;
+    box->pv_anchor = 0;
+    box->anc_used = 0;
+    box->pv_hidden = 0;
     bool has_center_x = false, has_center_y = false;
     if (g_layout_anchor_any) {
         const LayoutStyle *as = box->s;
         int an = layout_default_anchor(ctx, idx);
-        box->s->pv_anchor = an + 1;
+        box->pv_anchor = an + 1;
         /* (anchor-valid: its default anchor used and not there: hidden) */
         if ((as->pos_vis & 8) && an < 0) {
             bool uses = as->position_area || as->self_anchor;
@@ -51067,9 +51320,9 @@ static void layout_place_absolute(LayoutContext *ctx, int idx)
                     if (strncmp(o, "--", 2)) uses = true;   /* (no name of its own: the default) */
                 }
             }
-            if (uses) box->s->pv_hidden = 1;
+            if (uses) box->pv_hidden = 1;
         }
-        if (as->position_area && an >= 0) box->s->anc_used = an + 1;
+        if (as->position_area && an >= 0) box->anc_used = an + 1;
         if (as->position_area && an >= 0) {
             double r[4];
             layout_anchor_rect(ctx, an, anc, cb_x, cb_y, r);
@@ -51199,7 +51452,7 @@ static void layout_place_absolute(LayoutContext *ctx, int idx)
     }
 
     /* (auto margins: nothing where position-area or anchor-center places it) */
-    if (box->s->position_area && box->s->anc_used) box->s->margin_auto = 0;
+    if (box->s->position_area && box->anc_used) box->s->margin_auto = 0;
     else {
         if (has_center_x) box->s->margin_auto &= (unsigned char)~0xA;
         if (has_center_y) box->s->margin_auto &= (unsigned char)~0x5;
@@ -51648,7 +51901,7 @@ static void layout_place_absolute(LayoutContext *ctx, int idx)
     }
     /* Its static position in a flex or grid container: as if it were the only
      * item, by the container's alignment and its own. */
-    if (spb && !box->has_static && (spb->s->display == CSS_DISPLAY_FLEX || spb->s->display == CSS_DISPLAY_GRID) && !(box->s->position_area && box->s->anc_used) &&   /* (placed in a position-area: there) */
+    if (spb && !box->has_static && (spb->s->display == CSS_DISPLAY_FLEX || spb->s->display == CSS_DISPLAY_GRID) && !(box->s->position_area && box->anc_used) &&   /* (placed in a position-area: there) */
         ((!has_left && !has_right) || (!has_top && !has_bottom))) {
         double ox = spb->x + spb->s->border_left + spb->padding_left, oy = spb->y + spb->s->border_top + spb->padding_top;
         double fx = spb->content_width - box->width - ml - mr, fy = spb->content_height - box->height - mt - mb;
@@ -51830,7 +52083,7 @@ static void layout_place_absolute(LayoutContext *ctx, int idx)
     if (box->s->pos_vis & 4) {
         double x0 = box->x - box->margin_left, y0 = box->y - box->margin_top;
         double x1 = box->x + box->width + box->margin_right, y1 = box->y + box->height + box->margin_bottom;
-        if (x0 < ocb_x - 0.5 || y0 < ocb_y - 0.5 || x1 > ocb_x + ocb_w + 0.5 || y1 > ocb_y + ocb_h + 0.5) box->s->pv_hidden = 1;
+        if (x0 < ocb_x - 0.5 || y0 < ocb_y - 0.5 || x1 > ocb_x + ocb_w + 0.5 || y1 > ocb_y + ocb_h + 0.5) box->pv_hidden = 1;
     }
 }
 
@@ -52072,6 +52325,7 @@ static void layout_position_absolute_box(LayoutContext *ctx, int idx)
     LayoutBox *box = layout_box(ctx, idx);
     const char *list = box->s->try_list;
     if (!list || !strcasecmp(list, "none")) { layout_place_absolute(ctx, idx); return; }
+    layout_style_own(ctx, box, true);   /* (the options are tried on its style) */
     LayoutStyle base_style = *box->s;
     LayoutBox base_box = *box;
     layout_place_absolute(ctx, idx);
@@ -52287,6 +52541,7 @@ static void layout_tcy_pass(LayoutContext *ctx)
             uint32_t tag = nch == 2 ? 0x68776964u : nch == 3 ? 0x74776964u : nch == 4 ? 0x71776964u : 0;   /* (hwid twid qwid) */
             LayoutBox *kb = tc >= 0 ? &ctx->boxes[tc] : NULL;
             if (nt == 1 && tag && kb && kb->s->ot_n < 16) {
+                layout_style_own(ctx, kb, true);
                 kb->s->ot_tags[kb->s->ot_n++] = tag;
                 double w2 = ifc_width(ctx, tc, t, 0, tl);
                 if (w2 > 0.0 && w2 <= cell + 0.01) {
@@ -52296,12 +52551,13 @@ static void layout_tcy_pass(LayoutContext *ctx)
                     kb->width = w2;
                     continue;
                 }
-                kb->s->ot_n--;
+                layout_style_own(ctx, kb, true)->ot_n--;
             }
         }
         /* (the line starts at the cell's left: squeezed towards it) */
         char tf[64];
         snprintf(tf, sizeof tf, "scaleX(%.5f)", cell / W);
+        layout_style_own(ctx, b, true);
         b->s->tf_text = layout_intern(tf, strlen(tf));
         /* (its text from the cell's left: the origin at the left, or, right to left, where it maps there) */
         /* (right to left: the text moved to start at the cell's left first, so it squeezes from there as left to right does) */
@@ -52543,6 +52799,7 @@ bool css_layout_document(LayoutContext *ctx, CssStylesheet *sheet)
     STAGE("setup");
     if (ctx->viewport_width > 0.0) g_calc_pct_hint = ctx->viewport_width;
     layout_apply_stylesheet(ctx, sheet);
+    g_layout_ctx = ctx;   /* (layout_style_mut: the layout in progress) */
     /* A display:none guess that came out shown, or :has() rules other than
      * those the guesses were checked against: css_layout_run builds again. */
     if (ctx->pruned_n) {
@@ -52579,7 +52836,10 @@ bool css_layout_document(LayoutContext *ctx, CssStylesheet *sheet)
             LayoutBox *box = &ctx->boxes[i];
             double *v = hot_ ? ctx->bstart + (size_t)i * 16 : NULL;
             if (hot_ && (ctx->hot[i] & HOT_BS) && !verify) {
+                unsigned char bii = box->block_in_inline;
                 memset((char *)box + sizeof(LayoutStyle *), 0, sizeof(LayoutBox) - sizeof(LayoutStyle *));
+                box->block_in_inline = bii;
+                box->font_slot = -1;
                 box->margin_top = v[0]; box->margin_right = v[1]; box->margin_bottom = v[2]; box->margin_left = v[3];
                 box->padding_top = v[4]; box->padding_right = v[5]; box->padding_bottom = v[6]; box->padding_left = v[7];
                 box->min_width = v[8]; box->max_width = v[9]; box->min_height = v[10]; box->max_height = v[11];
@@ -53359,7 +53619,10 @@ static bool layout_tree_carry(LayoutContext *ctx, HtmlDocument *doc, bool prune)
         if (o >= 0 && !used[o]) {
             used[o] = 1;
             ctx->slot[i] = old.slot[o];
+            old.slot[o] = NULL;   /* (its reference moves over) */
             ctx->boxes[i].s = old.boxes[o].s;
+            ctx->boxes[i].block_in_inline = old.boxes[o].block_in_inline;
+            ctx->boxes[i].font_slot = old.boxes[o].font_slot;
             ctx->custom_props[i] = old.custom_props[o];
             ctx->style_ok[i] = old.style_ok ? old.style_ok[o] : 0;
             if (ctx->sc_entry) {
@@ -53384,7 +53647,7 @@ static bool layout_tree_carry(LayoutContext *ctx, HtmlDocument *doc, bool prune)
         }
     }
     for (int o = 0; ok && o < on; o++)
-        if (!used[o]) layout_slot_give(ctx, old.slot[o]);
+        if (!used[o]) { layout_slot_give(ctx, old.slot[o]); old.slot[o] = NULL; }
     free(tab);
     free(used);
     css_layout_tree_free(&old);
