@@ -3186,6 +3186,7 @@ __thread plutosvg_filter_hook_t plutosvg_filter_hook;
 __thread float plutosvg_filter_origin[2];
 __thread int plutosvg_filter_margin;
 __thread plutosvg_mask_hook_t plutosvg_mask_hook;
+__thread const plutosvg_rec_group_t* plutosvg_rec_group;
 static __thread const element_t* t_filter_noclip;
 static void render_element0(const element_t* element, render_context_t* context, render_state_t* state);
 static void render_element(const element_t* element, render_context_t* context, render_state_t* state)
@@ -3210,10 +3211,17 @@ static void render_element(const element_t* element, render_context_t* context, 
     int M = fv && !mv ? plutosvg_filter_margin : 0;
     if((long long)(w0 + 2 * M) * (h0 + 2 * M) > 16LL * 1024 * 1024) M = 0;
     int w = w0 + 2 * M, h = h0 + 2 * M;
+    /* (cyberbrowser: recording, this one is drawn here, its filter and mask run on it, and recorded as an image) */
+    const plutovg_recorder_t* keep_rec = plutovg_recorder;
+    /* (recording with a group hook: this one recorded apart, its filter and mask run by the GPU) */
+    void* rec_tok = keep_rec && plutosvg_rec_group ? plutosvg_rec_group->begin(w, h) : NULL;
+    if(!rec_tok) plutovg_recorder = NULL;
     plutovg_surface_t* layer = plutovg_surface_create(w, h);
     plutovg_canvas_t* lc = layer ? plutovg_canvas_create(layer) : NULL;
     if(!lc) {
         if(layer) plutovg_surface_destroy(layer);
+        if(rec_tok) plutosvg_rec_group->end(rec_tok, NULL, NULL, 0, NULL, NULL, NULL, NULL, NULL, 0, 0);
+        plutovg_recorder = keep_rec;
         render_element0(element, context, state);
         return;
     }
@@ -3237,9 +3245,37 @@ static void render_element(const element_t* element, render_context_t* context, 
         plutovg_matrix_map_rect(&state->matrix, &bb, &dev);
         box[0] = dev.x + M; box[1] = dev.y + M; box[2] = dev.w; box[3] = dev.h;
     }
-    unsigned char* data = plutovg_surface_get_data(layer);
+    unsigned char* rgba = NULL;
+    if(rec_tok) {
+        plutovg_canvas_destroy(lc);
+        lc = NULL;
+        char* text = fv ? (char*)malloc(fv->length + 1) : NULL;
+        if(text) { memcpy(text, fv->data, fv->length); text[fv->length] = 0; }
+        char* mtext = mv ? (char*)malloc(mv->length + 1) : NULL;
+        float fbx[4] = {box[0], box[1], box[2], box[3]}, sbx[4] = {box[0], box[1], box[2], box[3]}, vbx[4] = {0, 0, 0, 0};
+        float sp[4] = {1.f, 1.f, 0.f, 0.f};
+        if(mtext) {
+            memcpy(mtext, mv->data, mv->length);
+            mtext[mv->length] = 0;
+            plutovg_rect_t sb = {0, 0, 0, 0}, sdev, vb = {0, 0, state->view_width, state->view_height}, vdev;
+            if(element_box(element, state, false, &sb)) {
+                plutovg_matrix_map_rect(&state->matrix, &sb, &sdev);
+                sbx[0] = sdev.x; sbx[1] = sdev.y; sbx[2] = sdev.w; sbx[3] = sdev.h;
+            }
+            plutovg_matrix_map_rect(&state->matrix, &vb, &vdev);
+            vbx[0] = vdev.x; vbx[1] = vdev.y; vbx[2] = vdev.w; vbx[3] = vdev.h;
+            const plutovg_matrix_t* SM = &state->matrix;
+            if(fabsf(SM->b) < 1e-6f && fabsf(SM->c) < 1e-6f && SM->a > 1e-6f && SM->d > 1e-6f) { sp[0] = SM->a; sp[1] = SM->d; sp[2] = SM->e; sp[3] = SM->f; }
+        }
+        int hd = plutosvg_rec_group->end(rec_tok, text, box, M, mtext, fbx, sbx, vbx, sp, w, h);
+        free(text);
+        free(mtext);
+        plutovg_recorder = keep_rec;
+        plutovg_surface_set_image(layer, hd);
+    }
+    unsigned char* data = rec_tok ? NULL : plutovg_surface_get_data(layer);
     int stride = plutovg_surface_get_stride(layer);
-    unsigned char* rgba = (unsigned char*)malloc((size_t)w * h * 4);
+    if(!rec_tok) rgba = (unsigned char*)malloc((size_t)w * h * 4);
     if(rgba) {
         /* (the surface: premultiplied B G R A in a 32 bit word; straight R G B A for the hook) */
         for(int y = 0; y < h; y++) {
@@ -3293,7 +3329,8 @@ static void render_element(const element_t* element, render_context_t* context, 
         }
         free(rgba);
     }
-    plutovg_canvas_destroy(lc);
+    if(lc) plutovg_canvas_destroy(lc);
+    plutovg_recorder = keep_rec;
     /* (the clip after the filter) */
     bool fclip = apply_clip_path(element, context, state);
     plutovg_canvas_save(keep);

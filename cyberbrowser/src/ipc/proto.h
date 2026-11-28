@@ -303,6 +303,8 @@ enum {
                          * the list may name the tab's other images, not this one */
     TG_IMAGE_FX,        /* TgImage + TgFx + TgFxOp[nops] + float[ntab]: an image, new or replaced, that the GPU
                          * process makes from the tab's images through a filter's primitives (below) */
+    TG_IMAGE_VEC,       /* TgImage + TgVec + uint32_t[nlayers][2] + TgVecOp[nops] + float[ntab]: an image, new
+                         * or replaced, that the GPU process draws from vector paths (an SVG's, below) */
 };
 
 /* A filter (Filter Effects 1) the GPU process runs (TG_IMAGE_FX): ops, each
@@ -353,6 +355,46 @@ typedef struct TgFxOp {
     float sub[4];               /* its subregion, x0 y0 x1 y1: transparent past it */
     float p[TG_FX_PARAMS];
 } TgFxOp;
+
+/* Vector drawing (TG_IMAGE_VEC): what an SVG painted, recorded (svg_render.c
+ * over plutovg's canvas) as fills of paths, each its outline as line
+ * segments in a layer's pixels.  Layers are images of their own sizes (the
+ * list after TgVec), all transparent at first; layer 0 is the image made.
+ * Clips are coverage masks, each over a layer's area, made by TG_VEC_CLIP. */
+enum {
+    TG_VEC_FILL,        /* the path (segments seg_off.. in the table, 4 floats each: x0 y0 x1 y1), its
+                         * fill rule, in the paint, over layer `layer`, inside clip `clip` */
+    TG_VEC_CLIP,        /* clip `out`: clip `clip` (or all of layer `layer`) and the path's coverage */
+    TG_VEC_NOPS
+};
+enum {
+    TG_VEC_SOLID,       /* p0..p3: the color, premultiplied */
+    TG_VEC_LINEAR,      /* p0..p5: the device to gradient matrix (a b c d e f), p6 dx, p7 dy, p8 off, p9 l;
+                         * the color table: 1024 premultiplied A R G B words from src (as float bits) */
+    TG_VEC_RADIAL,      /* p0..p5 the matrix, p6 dx, p7 dy, p8 dr, p9 sqrfr, p10 a, p11 fx, p12 fy, p13 fr */
+    TG_VEC_TEXTURE      /* src a layer (TG_VEC_SRC_LAYER | k, drawn before) or an image of the tab's; p0..p5
+                         * the device to texture matrix, p6 the opacity (of 256) */
+};
+#define TG_VEC_NO_CLIP 0xffffffffu
+#define TG_VEC_SRC_LAYER 0x80000000u
+#define TG_VEC_TILED 1u         /* flags: a texture repeated */
+#define TG_VEC_EXTENDED 4u      /* flags: a radial gradient's focus outside it (plutovg's extended) */
+#define TG_VEC_MAX_OPS 65536
+#define TG_VEC_MAX_TAB (16u << 20)
+#define TG_VEC_MAX_LAYERS 256
+#define TG_VEC_MAX_CLIPS 4096
+typedef struct TgVec {
+    uint32_t nops, ntab, nlayers, nclips;
+} TgVec;
+typedef struct TgVecOp {
+    uint32_t op, layer, clip, rule;     /* rule: 0 nonzero, 1 even-odd */
+    uint32_t seg_off, seg_n;
+    uint32_t paint, src, flags;         /* flags: the gradient's spread (0 pad, 1 reflect, 2 repeat) | TG_VEC_TILED | TG_VEC_EXTENDED */
+    uint32_t out;                       /* TG_VEC_CLIP: the clip made */
+    uint32_t pad[2];
+    float box[4];                       /* where its coverage may be, x0 y0 x1 y1 in the layer's pixels */
+    float p[16];
+} TgVecOp;
 
 /* Animations the compositor runs (Chrome's way with transform and opacity
  * animations): before the frame of its number, for each, TG_ANIM (where its

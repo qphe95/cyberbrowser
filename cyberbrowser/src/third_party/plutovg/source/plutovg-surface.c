@@ -23,6 +23,7 @@ static plutovg_surface_t* plutovg_surface_create_uninitialized(size_t width, siz
     surface->height = height;
     surface->stride = width * 4;
     surface->data = (uint8_t*)(surface + 1);
+    surface->rec_layer = surface->rec_image = -1;
     return surface;
 }
 
@@ -42,6 +43,7 @@ plutovg_surface_t* plutovg_surface_create_for_data(unsigned char* data, int widt
     surface->height = height;
     surface->stride = stride;
     surface->data = data;
+    surface->rec_layer = surface->rec_image = -1;
     return surface;
 }
 

@@ -200,6 +200,18 @@ extern __thread int plutosvg_filter_margin;
 typedef void (*plutosvg_mask_hook_t)(const char* value, const float fill[4], const float stroke[4], const float view[4], const float space[4], unsigned char* rgba, int w, int h);
 extern __thread plutosvg_mask_hook_t plutosvg_mask_hook;
 /* (cyberbrowser) an <image>'s href that isn't a data URL: its RGBA pixels, if the host has them */
+/* (cyberbrowser: recording (plutovg_recorder), an element with a filter or a
+ * mask is recorded apart: begin() puts in a recorder of its own for it, over
+ * w x h, made current; end() takes what it recorded, the filter and the mask
+ * as the hooks' arguments, and gives the image of it filtered and masked (-1
+ * none), drawn then as a texture; the outer recorder made current again after) */
+typedef struct {
+    void* (*begin)(int w, int h);
+    int (*end)(void* token, const char* filter, const float box[4], int margin, const char* mask, const float fill[4],
+               const float stroke[4], const float view[4], const float space[4], int w, int h);
+} plutosvg_rec_group_t;
+extern __thread const plutosvg_rec_group_t* plutosvg_rec_group;
+
 typedef bool (*plutosvg_image_hook_t)(const char* href, int len, const unsigned char** rgba, int* w, int* h);
 extern __thread plutosvg_image_hook_t plutosvg_image_hook;
 

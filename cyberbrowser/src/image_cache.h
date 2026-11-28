@@ -110,8 +110,13 @@ bool image_cache_get_dl(ImageCache *cache, int handle, int *w, int *h, const str
 /* Insert or replace an image the GPU process makes through a filter
  * (TG_IMAGE_FX): fx is a TgFx and its ops and table, copied. */
 int image_cache_put_fx(ImageCache *cache, const char *key, int w, int h, const void *fx, size_t len);
-/* handle's filter and size, if it is one the GPU makes so. */
-bool image_cache_get_fx(ImageCache *cache, int handle, int *w, int *h, const uint8_t **fx, size_t *len);
+/* (and one the GPU draws from vector paths, TG_IMAGE_VEC's bytes after its TgImage: svg_render_vec's) */
+int image_cache_put_vec(ImageCache *cache, const char *key, int w, int h, const void *vec, size_t len);
+/* handle's filter (or vector drawing) and size, if it is one the GPU makes so;
+ * *type TG_IMAGE_FX or TG_IMAGE_VEC (the message its bytes go in). */
+bool image_cache_get_fx(ImageCache *cache, int handle, int *w, int *h, const uint8_t **fx, size_t *len, int *type);
+/* Whether handle's image is there to draw (pixels, or one the GPU makes), and its size. */
+bool image_cache_ready(ImageCache *cache, int handle, int *w, int *h);
 /* (a blob: URL's bytes, copied, for images fetched from it) */
 void image_cache_blob_register(const char *url, const uint8_t *bytes, size_t n);
 

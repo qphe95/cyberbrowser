@@ -225,7 +225,29 @@ static bool send_image(int handle, int depth) {
      * ops name first, then the ops as TG_IMAGE_FX) */
     const uint8_t *fx = NULL;
     size_t fxn = 0;
-    if (image_cache_get_fx(cache, handle, &dw, &dh, &fx, &fxn)) {
+    int fxt = 0;
+    if (image_cache_get_fx(cache, handle, &dw, &dh, &fx, &fxn, &fxt) && fxt == TG_IMAGE_VEC) {
+        /* (one the GPU draws from vector paths: the images it draws from first) */
+        g_image_gen[handle] = gen;
+        TgVec v;
+        if (depth > 8 || dw > GPU_MAX_W || dh > GPU_MAX_H || fxn < sizeof(v)) return true;
+        memcpy(&v, fx, sizeof(v));
+        size_t opo = sizeof(v) + (size_t)v.nlayers * 8;
+        if (v.nops == 0 || v.nops > TG_VEC_MAX_OPS || v.nlayers == 0 || v.nlayers > TG_VEC_MAX_LAYERS ||
+            fxn != opo + (size_t)v.nops * sizeof(TgVecOp) + (size_t)v.ntab * sizeof(float))
+            return true;
+        for (uint32_t k = 0; k < v.nops; k++) {
+            TgVecOp o;
+            memcpy(&o, fx + opo + (size_t)k * sizeof(TgVecOp), sizeof(o));
+            if (o.op == TG_VEC_FILL && o.paint == TG_VEC_TEXTURE && o.src < TG_VEC_SRC_LAYER && (int)o.src != handle &&
+                !send_image((int)o.src, depth + 1))
+                return false;
+        }
+        TgImage t = { (uint32_t)handle, (uint32_t)dw, (uint32_t)dh };
+        if (!big_send(&g_ch, TG_IMAGE_VEC, &t, sizeof(t), fx, (uint32_t)fxn, NULL, 0, 5000)) { g_image_gen[handle] = 0; return false; }
+        return true;
+    }
+    if (fx && fxt == TG_IMAGE_FX) {
         g_image_gen[handle] = gen;
         TgFx f;
         if (depth > 8 || dw > GPU_MAX_W || dh > GPU_MAX_H || fxn < sizeof(f)) return true;

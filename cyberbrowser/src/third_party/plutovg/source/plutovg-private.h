@@ -42,6 +42,8 @@ struct plutovg_surface {
     int height;
     int stride;
     unsigned char* data;
+    int rec_layer;      /* (recording: its layer, -1 none) */
+    int rec_image;      /* (recording: its pixels as the recorder's image, -1 not yet) */
 };
 
 struct plutovg_path {
@@ -149,6 +151,7 @@ typedef struct plutovg_state {
     float font_size;
     float opacity;
     bool clipping;
+    int rec_clip;       /* (recording: the clip, when clipping) */
     struct plutovg_state* next;
 } plutovg_state_t;
 
@@ -176,5 +179,9 @@ void plutovg_span_buffer_intersect(plutovg_span_buffer_t* span_buffer, const plu
 void plutovg_rasterize(plutovg_span_buffer_t* span_buffer, const plutovg_path_t* path, const plutovg_matrix_t* matrix, const plutovg_rect_t* clip_rect, const plutovg_stroke_data_t* stroke_data, plutovg_fill_rule_t winding);
 void plutovg_blend(plutovg_canvas_t* canvas, const plutovg_span_buffer_t* span_buffer);
 void plutovg_memfill32(unsigned int* dest, int length, unsigned int value);
+/* (recording: the outline as line segments, *segs grown as needed; their count) */
+int plutovg_rec_segments(const plutovg_path_t* path, const plutovg_matrix_t* matrix, const plutovg_stroke_data_t* stroke_data, float** segs, int* cap, float box[4]);
+/* (recording: the canvas's paint; false when it paints nothing) */
+bool plutovg_rec_paint(plutovg_canvas_t* canvas, plutovg_rec_paint_t* paint, uint32_t* table);
 
 #endif // PLUTOVG_PRIVATE_H

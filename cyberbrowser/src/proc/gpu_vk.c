@@ -34,6 +34,9 @@ static const uint32_t g_fxv_spv[] =
 static const uint32_t g_fxf_spv[] =
 #include "fx.frag.inc"
 ;
+static const uint32_t g_vecf_spv[] =
+#include "vec.frag.inc"
+;
 static const uint32_t g_mask_spv[] =
 #include "mask.frag.inc"
 ;
@@ -571,7 +574,7 @@ static bool vk_render(GpuTarget **tp, uint32_t w, uint32_t h, const DisplayList 
         o->misc[3] = (float)m->nstops;
         o->kind[0] = m->kind;
         o->kind[1] = (m->kind == 1 || m->kind == 13) && m->image_handle >= 0 && m->image_handle < GPU_MAX_IMAGES &&
-                     images[m->image_handle] ? 1 : 0;
+                     images[m->image_handle] ? (images[m->image_handle]->premul ? 2 : 1) : 0;
     }
     Item *it = (Item *)g_items.map;
     int level = 0;
@@ -1129,10 +1132,10 @@ static bool vk_texture_draw(GpuTexture **tp, uint32_t w, uint32_t h, const Displ
 
 static VkShaderModule shader(const uint32_t *code, size_t bytes);
 static VkPipeline pipeline_in(VkPipelineLayout layout, VkShaderModule vs, VkShaderModule fs, bool blend, VkRenderPass rp);
-#define FX_FMT VK_FORMAT_R16G16B16A16_SFLOAT
+#define FX_FMT VK_FORMAT_R32G32B32A32_SFLOAT   /* (float as the CPU's filters were: a 16-bit one rounds a result toward zero) */
 static VkRenderPass g_rp_fx;
 static VkPipelineLayout g_fx_layout;
-static VkPipeline g_fx_pipe;
+static VkPipeline g_fx_pipe, g_fx_pipe8;   /* (8: into an RGBA8 image, the last op's: its colors rounded as a render pass rounds them) */
 static VkDescriptorPool g_fx_dpool;
 static Buf g_fx_ops, g_fx_tab;
 typedef struct FxImg { Img img; VkFramebuffer fb; } FxImg;
@@ -1250,6 +1253,9 @@ static void fx_sanitize(TgFxOp *o, uint32_t ntab) {
     }
 }
 
+static VkRenderPass g_rp_vec8;
+static FxImg g_fx_out8;
+static FxImg *vec_img(FxImg *f, uint32_t w, uint32_t h, bool eight);
 static bool vk_texture_fx(GpuTexture **tp, uint32_t w, uint32_t h, const TgFxOp *ops_in, uint32_t nops, const float *tab, uint32_t ntab,
                           GpuTexture *source, GpuTexture *const *images) {
     if (!source || nops == 0 || nops > TG_FX_MAX_OPS) return false;
@@ -1283,6 +1289,7 @@ static bool vk_texture_fx(GpuTexture **tp, uint32_t w, uint32_t h, const TgFxOp 
         *tp = t;
     }
     for (uint32_t k = 0; k < n; k++) if (!fx_img((int)k, w, h)) return false;
+    if (!vec_img(&g_fx_out8, w, h, true)) return false;
     FxImg *mid = fx_img(TG_FX_MAX_OPS + 1, w, h);
     if (!mid) return false;
     vkResetDescriptorPool(g_dev, g_fx_dpool, 0);
@@ -1310,7 +1317,8 @@ static bool vk_texture_fx(GpuTexture **tp, uint32_t w, uint32_t h, const TgFxOp 
         TgFxOp *o = &ops[k];
         bool two = o->op == TG_FX_BLUR || o->op == TG_FX_MORPH;
         for (int pass = 0; pass < (two ? 2 : 1); pass++) {
-            FxImg *out = two && pass == 0 ? mid : &g_fx_img[k];
+            bool last = k == n - 1;
+            FxImg *out = two && pass == 0 ? mid : last ? &g_fx_out8 : &g_fx_img[k];
             FxPush pu;
             memset(&pu, 0, sizeof(pu));
             pu.op = (int32_t)k;
@@ -1363,12 +1371,12 @@ static bool vk_texture_fx(GpuTexture **tp, uint32_t w, uint32_t h, const TgFxOp 
             vkUpdateDescriptorSets(g_dev, 1, &wr, 0, NULL);
             barrier(g_cb, out->img.img, &out->img.layout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
             VkRenderPassBeginInfo rb = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
-            rb.renderPass = g_rp_fx;
+            rb.renderPass = last ? g_rp_vec8 : g_rp_fx;
             rb.framebuffer = out->fb;
             rb.renderArea.extent.width = w;
             rb.renderArea.extent.height = h;
             vkCmdBeginRenderPass(g_cb, &rb, VK_SUBPASS_CONTENTS_INLINE);
-            vkCmdBindPipeline(g_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_fx_pipe);
+            vkCmdBindPipeline(g_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, last ? g_fx_pipe8 : g_fx_pipe);
             VkDescriptorSet sets[2] = { s0, s1 };
             vkCmdBindDescriptorSets(g_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_fx_layout, 0, 2, sets, 0, NULL);
             vkCmdPushConstants(g_cb, g_fx_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pu), &pu);
@@ -1380,7 +1388,7 @@ static bool vk_texture_fx(GpuTexture **tp, uint32_t w, uint32_t h, const TgFxOp 
         }
     }
     /* (the last, in sRGB, into the image's texture and its mipmaps) */
-    Img *src = &g_fx_img[n - 1].img;
+    Img *src = &g_fx_out8.img;
     barrier(g_cb, src->img, &src->layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     VkImageBlit b;
     memset(&b, 0, sizeof(b));
@@ -1415,6 +1423,353 @@ static bool vk_texture_fx(GpuTexture **tp, uint32_t w, uint32_t h, const TgFxOp 
         t->mips.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     }
     barrier(g_cb, src->img, &src->layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    return submit(VK_NULL_HANDLE);
+}
+
+/* ---- vector drawing (TG_IMAGE_VEC) ------------------------------------------------------- */
+
+#define VEC_FMT VK_FORMAT_R16G16B16A16_SFLOAT   /* (layers and clips: an edge's colors kept, unpremultiplied exactly at the end) */
+#define VEC_FMT8 VK_FORMAT_R8G8B8A8_UNORM
+#define VEC_CHUNK 256   /* (ops a submit: the descriptor sets one pool holds) */
+static VkRenderPass g_rp_vec, g_rp_vec8;
+static VkPipelineLayout g_vec_layout;
+static VkPipeline g_vec_fill_pipe, g_vec_clip_pipe, g_vec_out_pipe;
+static VkDescriptorPool g_vec_dpool;
+static Buf g_vec_ops, g_vec_tab;
+static FxImg g_vec_lay[TG_VEC_MAX_LAYERS];
+static FxImg *g_vec_clip;   /* (TG_VEC_MAX_CLIPS of them, made as they are used) */
+static FxImg g_vec_out;     /* (the image made, its colors unpremultiplied) */
+static FxImg g_fx_out8;     /* (a filter's image made, RGBA8) */
+typedef struct VecPush { int32_t op, tex, clip, mode; } VecPush;
+
+static bool vec_rp(VkFormat fmt, VkRenderPass *rp) {
+    VkAttachmentDescription a;
+    memset(&a, 0, sizeof(a));
+    a.format = fmt;
+    a.samples = VK_SAMPLE_COUNT_1_BIT;
+    a.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    a.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    a.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    a.initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    a.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    VkAttachmentReference ref = { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+    VkSubpassDescription sp;
+    memset(&sp, 0, sizeof(sp));
+    sp.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    sp.colorAttachmentCount = 1;
+    sp.pColorAttachments = &ref;
+    VkRenderPassCreateInfo ci = { VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO };
+    ci.attachmentCount = 1;
+    ci.pAttachments = &a;
+    ci.subpassCount = 1;
+    ci.pSubpasses = &sp;
+    return ok(vkCreateRenderPass(g_dev, &ci, NULL, rp), "vkCreateRenderPass (vec)");
+}
+static bool vec_setup(void) {
+    if (!vec_rp(VEC_FMT, &g_rp_vec) || !vec_rp(VEC_FMT8, &g_rp_vec8)) return false;
+    VkDescriptorSetLayout sets[2] = { g_l0, g_l2 };
+    VkPushConstantRange pr = { VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(VecPush) };
+    VkPipelineLayoutCreateInfo li = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+    li.setLayoutCount = 2;
+    li.pSetLayouts = sets;
+    li.pushConstantRangeCount = 1;
+    li.pPushConstantRanges = &pr;
+    if (!ok(vkCreatePipelineLayout(g_dev, &li, NULL, &g_vec_layout), "vkCreatePipelineLayout (vec)")) return false;
+    VkShaderModule vs = shader(g_fxv_spv, sizeof(g_fxv_spv)), fs = shader(g_vecf_spv, sizeof(g_vecf_spv));
+    if (!vs || !fs) return false;
+    g_vec_fill_pipe = pipeline_in(g_vec_layout, vs, fs, true, g_rp_vec);
+    g_vec_clip_pipe = pipeline_in(g_vec_layout, vs, fs, false, g_rp_vec);
+    g_vec_out_pipe = pipeline_in(g_vec_layout, vs, fs, false, g_rp_vec8);
+    {
+        VkShaderModule fxv = shader(g_fxv_spv, sizeof(g_fxv_spv)), fxf = shader(g_fxf_spv, sizeof(g_fxf_spv));
+        if (!fxv || !fxf) return false;
+        g_fx_pipe8 = pipeline_in(g_fx_layout, fxv, fxf, false, g_rp_vec8);
+    }
+    VkDescriptorPoolSize sizes[2] = { { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4 },
+                                      { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 * VEC_CHUNK + 4 } };
+    VkDescriptorPoolCreateInfo dp = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+    dp.maxSets = VEC_CHUNK + 2;
+    dp.poolSizeCount = 2;
+    dp.pPoolSizes = sizes;
+    g_vec_clip = (FxImg *)calloc(TG_VEC_MAX_CLIPS, sizeof(FxImg));
+    return g_vec_fill_pipe && g_vec_clip_pipe && g_vec_out_pipe && g_fx_pipe8 && g_vec_clip && ok(vkCreateDescriptorPool(g_dev, &dp, NULL, &g_vec_dpool), "descriptor pool (vec)");
+}
+
+/* (a pool image, w x h, VEC_FMT (RGBA8: eight): made again if its size differs) */
+static FxImg *vec_img(FxImg *f, uint32_t w, uint32_t h, bool eight) {
+    if (f->img.img && f->img.w == w && f->img.h == h) return f;
+    if (f->img.img) {
+        vkDeviceWaitIdle(g_dev);
+        if (f->fb) vkDestroyFramebuffer(g_dev, f->fb, NULL);
+        img_free(&f->img);
+        memset(f, 0, sizeof(*f));
+    }
+    if (!img_new(&f->img, eight ? VEC_FMT8 : VEC_FMT, w, h, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                 VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT))
+        return NULL;
+    VkFramebufferCreateInfo fi = { VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO };
+    fi.renderPass = eight ? g_rp_vec8 : g_rp_vec;
+    fi.attachmentCount = 1;
+    fi.pAttachments = &f->img.view;
+    fi.width = w;
+    fi.height = h;
+    fi.layers = 1;
+    if (!ok(vkCreateFramebuffer(g_dev, &fi, NULL, &f->fb), "vkCreateFramebuffer (vec)")) { img_free(&f->img); memset(f, 0, sizeof(*f)); return NULL; }
+    return f;
+}
+static void vec_clear(FxImg *f) {
+    barrier(g_cb, f->img.img, &f->img.layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    VkClearColorValue z;
+    memset(&z, 0, sizeof(z));
+    VkImageSubresourceRange r = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+    vkCmdClearColorImage(g_cb, f->img.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &z, 1, &r);
+}
+static VkDescriptorSet vec_set0(VkDeviceSize ob, VkDeviceSize tb) {
+    VkDescriptorSetAllocateInfo ai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+    ai.descriptorPool = g_vec_dpool;
+    ai.descriptorSetCount = 1;
+    ai.pSetLayouts = &g_l0;
+    VkDescriptorSet s0 = VK_NULL_HANDLE;
+    if (vkAllocateDescriptorSets(g_dev, &ai, &s0) != VK_SUCCESS) return VK_NULL_HANDLE;
+    VkDescriptorBufferInfo bi[2] = { { g_vec_ops.buf, 0, ob }, { g_vec_tab.buf, 0, tb } };
+    VkWriteDescriptorSet wr = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+    wr.dstSet = s0;
+    wr.descriptorCount = 2;
+    wr.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    wr.pBufferInfo = bi;
+    vkUpdateDescriptorSets(g_dev, 1, &wr, 0, NULL);
+    return s0;
+}
+
+/* (src's w x h into the texture t, msrc's into its mipmaps; in the command buffer begun) */
+static void vec_blit_into(Img *src, Img *msrc, GpuTexture *t, uint32_t w, uint32_t h) {
+    barrier(g_cb, src->img, &src->layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    VkImageBlit b;
+    memset(&b, 0, sizeof(b));
+    b.srcSubresource.aspectMask = b.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    b.srcSubresource.layerCount = b.dstSubresource.layerCount = 1;
+    b.srcOffsets[1].x = b.dstOffsets[1].x = (int32_t)w;
+    b.srcOffsets[1].y = b.dstOffsets[1].y = (int32_t)h;
+    b.srcOffsets[1].z = b.dstOffsets[1].z = 1;
+    barrier(g_cb, t->img.img, &t->img.layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    vkCmdBlitImage(g_cb, src->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t->img.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, VK_FILTER_NEAREST);
+    barrier(g_cb, t->img.img, &t->img.layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    if (t->levels) {
+        barrier(g_cb, msrc->img, &msrc->layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        barrier(g_cb, t->mips.img, &t->mips.layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        vkCmdBlitImage(g_cb, msrc->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t->mips.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, VK_FILTER_NEAREST);
+        int32_t mw = (int32_t)w, mh = (int32_t)h;
+        for (uint32_t l = 1; l < t->levels; l++) {
+            level_barrier(t->mips.img, l - 1, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            VkImageBlit m;
+            memset(&m, 0, sizeof(m));
+            m.srcSubresource.aspectMask = m.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            m.srcSubresource.mipLevel = l - 1;
+            m.dstSubresource.mipLevel = l;
+            m.srcSubresource.layerCount = m.dstSubresource.layerCount = 1;
+            m.srcOffsets[1].x = mw; m.srcOffsets[1].y = mh; m.srcOffsets[1].z = 1;
+            mw = mw > 1 ? mw / 2 : 1;
+            mh = mh > 1 ? mh / 2 : 1;
+            m.dstOffsets[1].x = mw; m.dstOffsets[1].y = mh; m.dstOffsets[1].z = 1;
+            vkCmdBlitImage(g_cb, t->mips.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t->mips.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &m, VK_FILTER_LINEAR);
+        }
+        level_barrier(t->mips.img, 0, t->levels - 1, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        level_barrier(t->mips.img, t->levels - 1, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        t->mips.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    }
+}
+
+static float vec_fin(float v, float lo, float hi) { return !isfinite(v) ? lo : v < lo ? lo : v > hi ? hi : v; }
+
+static bool vk_texture_vec(GpuTexture **tp, uint32_t w, uint32_t h, const uint32_t (*layers)[2], uint32_t nlayers, uint32_t nclips,
+                           const TgVecOp *ops_in, uint32_t nops, const float *tab, uint32_t ntab, GpuTexture *const *images) {
+    if (nops == 0 || nops > TG_VEC_MAX_OPS || nlayers == 0 || nlayers > TG_VEC_MAX_LAYERS || nclips > TG_VEC_MAX_CLIPS ||
+        layers[0][0] != w || layers[0][1] != h)
+        return false;
+    VkDeviceSize ob = (VkDeviceSize)nops * sizeof(TgVecOp), tb = (VkDeviceSize)(ntab ? ntab : 1) * sizeof(float);
+    if (!buf_need(&g_vec_ops, ob, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) || !buf_need(&g_vec_tab, tb, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT))
+        return false;
+    TgVecOp *ops = (TgVecOp *)g_vec_ops.map;
+    memcpy(ops, ops_in, (size_t)ob);
+    if (ntab) memcpy(g_vec_tab.map, tab, (size_t)ntab * sizeof(float));
+    else memset(g_vec_tab.map, 0, sizeof(float));
+    /* (numbers in range, boxes in their layers) */
+    for (uint32_t k = 0; k < nops; k++) {
+        TgVecOp *o = &ops[k];
+        float lw = (float)layers[o->layer][0], lh = (float)layers[o->layer][1];
+        o->box[0] = floorf(vec_fin(o->box[0], 0.0f, lw));
+        o->box[1] = floorf(vec_fin(o->box[1], 0.0f, lh));
+        o->box[2] = ceilf(vec_fin(o->box[2], 0.0f, lw));
+        o->box[3] = ceilf(vec_fin(o->box[3], 0.0f, lh));
+        for (int i = 0; i < 16; i++) o->p[i] = vec_fin(o->p[i], -1e9f, 1e9f);
+    }
+    /* (its texture straight, as a decoded image's (its mipmaps premultiplied): drawn over
+     * the page as one, the colors at its edges the same as the CPU's drawing of it gave) */
+    GpuTexture *t = *tp;
+    if (t && (t->img.w != w || t->img.h != h || t->premul)) { vk_texture_free(t); t = *tp = NULL; }
+    if (!t) {
+        t = vk_texture_new(true, w, h);
+        if (!t) return false;
+        t->premul = false;
+        *tp = t;
+    }
+    for (uint32_t k = 0; k < nlayers; k++) if (!vec_img(&g_vec_lay[k], layers[k][0], layers[k][1], false)) return false;
+    if (!vec_img(&g_vec_out, w, h, true)) return false;
+    static uint8_t made[TG_VEC_MAX_CLIPS];
+    static uint16_t clip_layer[TG_VEC_MAX_CLIPS];
+    memset(made, 0, nclips ? nclips : 1);
+    /* (clips' images, each its layer's size, made first: not while the command buffer is recorded) */
+    for (uint32_t k = 0; k < nops; k++) {
+        const TgVecOp *o = &ops[k];
+        if (o->op == TG_VEC_CLIP && o->out < nclips && !vec_img(&g_vec_clip[o->out], layers[o->layer][0], layers[o->layer][1], false)) return false;
+    }
+    if (!begin()) return false;
+    for (uint32_t k = 0; k < nlayers; k++) {
+        vec_clear(&g_vec_lay[k]);
+        barrier(g_cb, g_vec_lay[k].img.img, &g_vec_lay[k].img.layout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    }
+    vkResetDescriptorPool(g_dev, g_vec_dpool, 0);
+    VkDescriptorSet s0 = vec_set0(ob, tb);
+    if (!s0) { submit(VK_NULL_HANDLE); return false; }
+    uint32_t in_chunk = 0;
+    for (uint32_t k = 0; k < nops; k++) {
+        const TgVecOp *o = &ops[k];
+        FxImg *target;
+        VecPush pu = { (int32_t)k, 0, 0, o->op == TG_VEC_CLIP ? 1 : 0 };
+        VkImageView v[2] = { g_dummy_view, g_dummy_view };
+        uint32_t L = o->layer;
+        uint32_t lw = layers[L][0], lh = layers[L][1];
+        /* (the clip read: one made before, over a layer of this size) */
+        if (o->clip != TG_VEC_NO_CLIP && o->clip < nclips && made[o->clip] && layers[clip_layer[o->clip]][0] == lw &&
+            layers[clip_layer[o->clip]][1] == lh) {
+            FxImg *c = &g_vec_clip[o->clip];
+            barrier(g_cb, c->img.img, &c->img.layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            v[1] = c->img.view;
+            pu.clip = 1;
+        } else if (o->clip != TG_VEC_NO_CLIP) {
+            /* (one not made, or of another size: nothing drawn through it) */
+            if (o->op == TG_VEC_FILL) continue;
+        }
+        if (o->op == TG_VEC_CLIP) {
+            if (o->out >= nclips) continue;
+            target = &g_vec_clip[o->out];
+            made[o->out] = 1;
+            clip_layer[o->out] = (uint16_t)L;
+        } else {
+            target = &g_vec_lay[L];
+            if (o->box[2] <= o->box[0] || o->box[3] <= o->box[1]) continue;
+            if (o->paint == TG_VEC_TEXTURE) {
+                GpuTexture *im = NULL;
+                Img *si = NULL;
+                if (o->src >= TG_VEC_SRC_LAYER) {
+                    uint32_t sl = o->src - TG_VEC_SRC_LAYER;
+                    if (sl >= nlayers || sl == L) continue;
+                    si = &g_vec_lay[sl].img;
+                    pu.tex = 1;
+                } else {
+                    im = o->src < GPU_MAX_IMAGES ? images[o->src] : NULL;
+                    if (!im || !im->rgba) continue;
+                    si = &im->img;
+                    pu.tex = im->premul ? 1 : 2;
+                }
+                barrier(g_cb, si->img, &si->layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                v[0] = si->view;
+            }
+        }
+        if (in_chunk == VEC_CHUNK) {
+            /* (the pool's sets used: what is recorded so far run, a new pool's worth) */
+            if (!submit(VK_NULL_HANDLE) || !begin()) return false;
+            vkResetDescriptorPool(g_dev, g_vec_dpool, 0);
+            s0 = vec_set0(ob, tb);
+            if (!s0) { submit(VK_NULL_HANDLE); return false; }
+            in_chunk = 0;
+        }
+        in_chunk++;
+        VkDescriptorSetAllocateInfo ai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+        ai.descriptorPool = g_vec_dpool;
+        ai.descriptorSetCount = 1;
+        ai.pSetLayouts = &g_l2;
+        VkDescriptorSet s1;
+        if (vkAllocateDescriptorSets(g_dev, &ai, &s1) != VK_SUCCESS) { submit(VK_NULL_HANDLE); return false; }
+        VkDescriptorImageInfo ii[2] = { { g_sampler, v[0], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+                                        { g_sampler, v[1], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } };
+        VkWriteDescriptorSet wr = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+        wr.dstSet = s1;
+        wr.descriptorCount = 2;
+        wr.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        wr.pImageInfo = ii;
+        vkUpdateDescriptorSets(g_dev, 1, &wr, 0, NULL);
+        barrier(g_cb, target->img.img, &target->img.layout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        VkRenderPassBeginInfo rb = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
+        rb.renderPass = g_rp_vec;
+        rb.framebuffer = target->fb;
+        rb.renderArea.extent.width = lw;
+        rb.renderArea.extent.height = lh;
+        vkCmdBeginRenderPass(g_cb, &rb, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdBindPipeline(g_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, o->op == TG_VEC_CLIP ? g_vec_clip_pipe : g_vec_fill_pipe);
+        VkDescriptorSet sets[2] = { s0, s1 };
+        vkCmdBindDescriptorSets(g_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_vec_layout, 0, 2, sets, 0, NULL);
+        vkCmdPushConstants(g_cb, g_vec_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pu), &pu);
+        VkViewport vp = { 0, 0, (float)lw, (float)lh, 0, 1 };
+        VkRect2D sc = { { 0, 0 }, { lw, lh } };
+        if (o->op == TG_VEC_FILL) {
+            sc.offset.x = (int32_t)o->box[0];
+            sc.offset.y = (int32_t)o->box[1];
+            sc.extent.width = (uint32_t)(o->box[2] - o->box[0]);
+            sc.extent.height = (uint32_t)(o->box[3] - o->box[1]);
+        }
+        vkCmdSetViewport(g_cb, 0, 1, &vp);
+        vkCmdSetScissor(g_cb, 0, 1, &sc);
+        vkCmdDraw(g_cb, 3, 1, 0, 0);
+        vkCmdEndRenderPass(g_cb);
+    }
+    /* (layer 0 unpremultiplied into the image made) */
+    if (in_chunk == VEC_CHUNK) {
+        if (!submit(VK_NULL_HANDLE) || !begin()) return false;
+        vkResetDescriptorPool(g_dev, g_vec_dpool, 0);
+        s0 = vec_set0(ob, tb);
+        if (!s0) { submit(VK_NULL_HANDLE); return false; }
+    }
+    {
+        Img *l0 = &g_vec_lay[0].img;
+        barrier(g_cb, l0->img, &l0->layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        VkDescriptorSetAllocateInfo ai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+        ai.descriptorPool = g_vec_dpool;
+        ai.descriptorSetCount = 1;
+        ai.pSetLayouts = &g_l2;
+        VkDescriptorSet s1;
+        if (vkAllocateDescriptorSets(g_dev, &ai, &s1) != VK_SUCCESS) { submit(VK_NULL_HANDLE); return false; }
+        VkDescriptorImageInfo ii[2] = { { g_sampler, l0->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+                                        { g_sampler, g_dummy_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } };
+        VkWriteDescriptorSet wr = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+        wr.dstSet = s1;
+        wr.descriptorCount = 2;
+        wr.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        wr.pImageInfo = ii;
+        vkUpdateDescriptorSets(g_dev, 1, &wr, 0, NULL);
+        barrier(g_cb, g_vec_out.img.img, &g_vec_out.img.layout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        VkRenderPassBeginInfo rb = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
+        rb.renderPass = g_rp_vec8;
+        rb.framebuffer = g_vec_out.fb;
+        rb.renderArea.extent.width = w;
+        rb.renderArea.extent.height = h;
+        vkCmdBeginRenderPass(g_cb, &rb, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdBindPipeline(g_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_vec_out_pipe);
+        VkDescriptorSet sets[2] = { s0, s1 };
+        vkCmdBindDescriptorSets(g_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_vec_layout, 0, 2, sets, 0, NULL);
+        VecPush pu = { 0, 1, 0, 2 };
+        vkCmdPushConstants(g_cb, g_vec_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pu), &pu);
+        VkViewport vp = { 0, 0, (float)w, (float)h, 0, 1 };
+        VkRect2D sc = { { 0, 0 }, { w, h } };
+        vkCmdSetViewport(g_cb, 0, 1, &vp);
+        vkCmdSetScissor(g_cb, 0, 1, &sc);
+        vkCmdDraw(g_cb, 3, 1, 0, 0);
+        vkCmdEndRenderPass(g_cb);
+    }
+    vec_blit_into(&g_vec_out.img, &g_vec_lay[0].img, t, w, h);
+    barrier(g_cb, g_vec_lay[0].img.img, &g_vec_lay[0].img.layout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    barrier(g_cb, g_vec_out.img.img, &g_vec_out.img.layout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     return submit(VK_NULL_HANDLE);
 }
 
@@ -1852,7 +2207,7 @@ static bool pipelines(void) {
     dp.pPoolSizes = sizes;
     if (!g_draw_pipe || !g_mask_pipe || !ok(vkCreateDescriptorPool(g_dev, &dp, NULL, &g_dpool), "descriptor pool"))
         return false;
-    if (!fx_setup()) return false;
+    if (!fx_setup() || !vec_setup()) return false;
     /* The stand-in texture for records that sample none. */
     Img dummy;
     if (!img_new(&dummy, VK_FORMAT_R8G8B8A8_UNORM, 1, 1, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT) ||
@@ -1870,7 +2225,7 @@ static bool pipelines(void) {
 }
 
 static const GpuBackend g_vk = {
-    "Vulkan", vk_texture_new, vk_texture_update, vk_texture_free, vk_texture_draw, vk_texture_fx, vk_render, vk_render_layer, vk_target_free, vk_present, vk_composite, vk_readback,
+    "Vulkan", vk_texture_new, vk_texture_update, vk_texture_free, vk_texture_draw, vk_texture_fx, vk_texture_vec, vk_render, vk_render_layer, vk_target_free, vk_present, vk_composite, vk_readback,
     vk_window_gone, vk_set_damage, vk_wait_presented,
 };
 

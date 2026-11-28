@@ -29,6 +29,7 @@ static plutovg_state_t* plutovg_state_create(void)
     state->font_size = 12.f;
     state->opacity = 1.f;
     state->clipping = false;
+    state->rec_clip = -1;
     state->next = NULL;
     return state;
 }
@@ -50,6 +51,7 @@ static void plutovg_state_reset(plutovg_state_t* state)
     state->font_size = 12.f;
     state->opacity = 1.f;
     state->clipping = false;
+    state->rec_clip = -1;
 }
 
 static void plutovg_state_copy(plutovg_state_t* state, const plutovg_state_t* source)
@@ -68,6 +70,7 @@ static void plutovg_state_copy(plutovg_state_t* state, const plutovg_state_t* so
     state->font_size = source->font_size;
     state->opacity = source->opacity;
     state->clipping = source->clipping;
+    state->rec_clip = source->rec_clip;
 }
 
 static void plutovg_state_destroy(plutovg_state_t* state)
@@ -79,8 +82,38 @@ static void plutovg_state_destroy(plutovg_state_t* state)
     free(state);
 }
 
+__thread const plutovg_recorder_t* plutovg_recorder;
+int plutovg_surface_get_layer(const plutovg_surface_t* surface) { return surface ? surface->rec_layer : -1; }
+void plutovg_surface_set_image(plutovg_surface_t* surface, int image) { if(surface) { surface->rec_layer = -1; surface->rec_image = image < 0 ? -2 : image; } }
+
+/* (recording: this canvas's drawing goes to the recorder) */
+static bool rec_on(const plutovg_canvas_t* canvas) { return plutovg_recorder && canvas->surface->rec_layer >= 0; }
+static __thread float* t_rec_segs;
+static __thread int t_rec_cap;
+static void rec_fill(plutovg_canvas_t* canvas, const plutovg_stroke_data_t* stroke, int even_odd)
+{
+    float box[4];
+    int n = plutovg_rec_segments(canvas->path, &canvas->state->matrix, stroke, &t_rec_segs, &t_rec_cap, box);
+    if(n <= 0)
+        return;
+    static __thread uint32_t table[1024];
+    plutovg_rec_paint_t paint;
+    if(!plutovg_rec_paint(canvas, &paint, table))
+        return;
+    plutovg_recorder->fill(plutovg_recorder->ud, canvas->surface->rec_layer, canvas->state->clipping ? canvas->state->rec_clip : -1, t_rec_segs, n, even_odd, &paint, box);
+}
+static void rec_clip(plutovg_canvas_t* canvas)
+{
+    float box[4] = {0, 0, 0, 0};
+    int n = plutovg_rec_segments(canvas->path, &canvas->state->matrix, NULL, &t_rec_segs, &t_rec_cap, box);
+    canvas->state->rec_clip = plutovg_recorder->clip(plutovg_recorder->ud, canvas->surface->rec_layer, canvas->state->clipping ? canvas->state->rec_clip : -1, t_rec_segs, n < 0 ? 0 : n, canvas->state->winding == PLUTOVG_FILL_RULE_EVEN_ODD, box);
+    canvas->state->clipping = true;
+}
+
 plutovg_canvas_t* plutovg_canvas_create(plutovg_surface_t* surface)
 {
+    if(plutovg_recorder && surface->rec_layer < 0)
+        surface->rec_layer = plutovg_recorder->layer(plutovg_recorder->ud, surface->width, surface->height);
     plutovg_canvas_t* canvas = malloc(sizeof(plutovg_canvas_t));
     plutovg_init_reference(canvas);
     canvas->surface = plutovg_surface_reference(surface);
@@ -572,6 +605,18 @@ void plutovg_canvas_clip(plutovg_canvas_t* canvas)
 
 void plutovg_canvas_paint(plutovg_canvas_t* canvas)
 {
+    if(rec_on(canvas)) {
+        plutovg_path_t* keep = canvas->path;
+        canvas->path = plutovg_path_create();
+        plutovg_matrix_t m = canvas->state->matrix;
+        canvas->state->matrix = PLUTOVG_IDENTITY_MATRIX;
+        plutovg_path_add_rect(canvas->path, 0, 0, canvas->surface->width, canvas->surface->height);
+        rec_fill(canvas, NULL, 0);
+        canvas->state->matrix = m;
+        plutovg_path_destroy(canvas->path);
+        canvas->path = keep;
+        return;
+    }
     if(canvas->state->clipping) {
         plutovg_blend(canvas, &canvas->state->clip_spans);
     } else {
@@ -582,6 +627,10 @@ void plutovg_canvas_paint(plutovg_canvas_t* canvas)
 
 void plutovg_canvas_fill_preserve(plutovg_canvas_t* canvas)
 {
+    if(rec_on(canvas)) {
+        rec_fill(canvas, NULL, canvas->state->winding == PLUTOVG_FILL_RULE_EVEN_ODD);
+        return;
+    }
     plutovg_rasterize(&canvas->fill_spans, canvas->path, &canvas->state->matrix, &canvas->clip_rect, NULL, canvas->state->winding);
     if(canvas->state->clipping) {
         plutovg_span_buffer_intersect(&canvas->clip_spans, &canvas->fill_spans, &canvas->state->clip_spans);
@@ -593,6 +642,10 @@ void plutovg_canvas_fill_preserve(plutovg_canvas_t* canvas)
 
 void plutovg_canvas_stroke_preserve(plutovg_canvas_t* canvas)
 {
+    if(rec_on(canvas)) {
+        rec_fill(canvas, &canvas->state->stroke, 0);
+        return;
+    }
     plutovg_rasterize(&canvas->fill_spans, canvas->path, &canvas->state->matrix, &canvas->clip_rect, &canvas->state->stroke, PLUTOVG_FILL_RULE_NON_ZERO);
     if(canvas->state->clipping) {
         plutovg_span_buffer_intersect(&canvas->clip_spans, &canvas->fill_spans, &canvas->state->clip_spans);
@@ -604,6 +657,10 @@ void plutovg_canvas_stroke_preserve(plutovg_canvas_t* canvas)
 
 void plutovg_canvas_clip_preserve(plutovg_canvas_t* canvas)
 {
+    if(rec_on(canvas)) {
+        rec_clip(canvas);
+        return;
+    }
     if(canvas->state->clipping) {
         plutovg_rasterize(&canvas->fill_spans, canvas->path, &canvas->state->matrix, &canvas->clip_rect, NULL, canvas->state->winding);
         plutovg_span_buffer_intersect(&canvas->clip_spans, &canvas->fill_spans, &canvas->state->clip_spans);

@@ -1511,6 +1511,20 @@ static bool dl_flt_image(void *ud, const char *href, const uint8_t **px, int *w,
 }
 /* (feImage of an element: it serialized into an svg of its own) */
 static bool dl_flt_element(void *ud, const char *id, int w, int h, const uint8_t **px, int *ch);
+static int dl_vec_filter(const char *value, const float box[4], int margin, int w, int h, int src);
+static int dl_vec_mask(const char *value, const float fb0[4], const float sb0[4], const float vb0[4], const float sp[4], int w0, int h0, int src);
+/* (an image an inline SVG draws from, for the GPU's drawing of it: into the cache) */
+static int dl_svg_put_image(void *ud, const uint8_t *rgba, int w, int h)
+{
+    (void)ud;
+    if (!g_image_cache) return -1;
+    uint64_t hs = 1469598103934665603ull;
+    size_t n = (size_t)w * h * 4;
+    for (size_t i = 0; i < n; i++) { hs ^= rgba[i]; hs *= 1099511628211ull; }
+    char key[80];
+    snprintf(key, sizeof key, "cyber-svgimg:%016llx:%dx%d", (unsigned long long)hs, w, h);
+    return image_cache_put_rgba(g_image_cache, key, w, h, rgba);
+}
 /* (for the GPU's filters: an feImage's image by its handle) */
 static int dl_flt_image_handle(void *ud, const char *href, int *w, int *h)
 {
@@ -1519,23 +1533,37 @@ static int dl_flt_image_handle(void *ud, const char *href, int *w, int *h)
     char *abs = dl_resolve_url(fc ? fc->base_url : NULL, href);
     int hd = image_cache_request(g_image_cache, abs ? abs : href, 0, 0);
     free(abs);
-    bool got = hd >= 0 && (image_cache_get(g_image_cache, hd, w, h, NULL, NULL) || image_cache_get_dl(g_image_cache, hd, w, h, NULL));
+    bool got = hd >= 0 && image_cache_ready(g_image_cache, hd, w, h);
     if (!got) { t_flt_img_pend = true; return -1; }
     return hd;
 }
 /* (and an element, drawn as an image of the cache's) */
+static char *dl_flt_element_svg(void *ud, const char *id, int w, int h, size_t *n);
+static int dl_svg_put_image(void *ud, const uint8_t *rgba, int w, int h);
 static int dl_flt_element_handle(void *ud, const char *id, int w, int h)
 {
-    const uint8_t *px = NULL;
-    int ch = 0;
-    if (!dl_flt_element(ud, id, w, h, &px, &ch) || ch != 4) return -1;
+    /* (drawn by the GPU: the element's svg recorded, kept by what it is) */
+    size_t n = 0;
+    char *s = dl_flt_element_svg(ud, id, w, h, &n);
+    if (!s) return -1;
     uint64_t hs = 1469598103934665603ull;
-    size_t n = (size_t)w * h * 4;
-    for (size_t i = 0; i < n; i++) { hs ^= px[i]; hs *= 1099511628211ull; }
+    for (size_t i = 0; i < n; i++) { hs ^= (unsigned char)s[i]; hs *= 1099511628211ull; }
     char key[80];
     snprintf(key, sizeof key, "cyber-fimg:%016llx:%dx%d", (unsigned long long)hs, w, h);
-    int hd = image_cache_put_rgba(g_image_cache, key, w, h, px);
-    free((void *)px);
+    int hd = -1;
+    if (image_cache_status(g_image_cache, key) == 1) hd = image_cache_request(g_image_cache, key, w, h);
+    else {
+        uint8_t *vec = NULL;
+        size_t vn = 0;
+        int pw = 0, ph = 0;
+        plutosvg_filter_hook_t hk = plutosvg_filter_hook;
+        plutosvg_filter_hook = NULL;
+        bool ok = svg_render_vec(s, n, w, h, 0x000000ff, dl_svg_put_image, NULL, &vec, &vn, &pw, &ph) && pw == w && ph == h;
+        plutosvg_filter_hook = hk;
+        hd = ok ? image_cache_put_vec(g_image_cache, key, w, h, vec, vn) : -1;
+        free(vec);
+    }
+    free(s);
     return hd;
 }
 static __thread LayoutContext *t_flt_ctx;
@@ -3041,9 +3069,8 @@ static char *dl_anim_frame_url(char *url, uint32_t node, unsigned char mode)
 static void emit_image(DisplayList *dl, float x, float y, float w, float h, int handle)
 {
     if (handle < 0) return;
-    int img_w = 0, img_h = 0, ch = 0;
-    uint8_t *pix = NULL;
-    if (!image_cache_get(g_image_cache, handle, &img_w, &img_h, &ch, &pix)) return;
+    int img_w = 0, img_h = 0;
+    if (!image_cache_ready(g_image_cache, handle, &img_w, &img_h)) return;
     if (w <= 0.0f) w = (float)img_w;
     if (h <= 0.0f) h = (float)img_h;
     if (w <= 0.0f || h <= 0.0f) return;
@@ -3073,9 +3100,8 @@ static void emit_image_async(DisplayList *dl, const LayoutBox *box, const char *
     snap_rect(&cx, &cy, &cw, &ch);      /* (on whole pixels, as a background is) */
     int handle = image_cache_request(g_image_cache, url, (int)ceilf(cw), (int)ceilf(ch));
     if (handle < 0) return;
-    int img_w = 0, img_h = 0, chn = 0;
-    uint8_t *pix = NULL;
-    if (!image_cache_get(g_image_cache, handle, &img_w, &img_h, &chn, &pix)) return;
+    int img_w = 0, img_h = 0;
+    if (!image_cache_ready(g_image_cache, handle, &img_w, &img_h)) return;
     if (img_w <= 0 || img_h <= 0) return;
     int nw = img_w, nh = img_h;
     image_cache_get_natural(g_image_cache, handle, &nw, &nh);
@@ -4027,17 +4053,25 @@ static void emit_inline_svg(LayoutContext *ctx, DisplayList *dl, const LayoutBox
         t_svg_noexif = box->s->img_orient_none;
         bool was_pend = t_flt_img_pend;
         t_flt_img_pend = false;
-        bool svg_ok = svg_render_rgba(b.s, b.n, cw + 2 * Mx, ch + 2 * My, color, &px, &pw, &ph);
+        /* (drawn by the GPU, recorded; else here) */
+        uint8_t *vec = NULL;
+        size_t vn = 0;
+        svg_vec_filter_hook = dl_vec_filter;
+        svg_vec_mask_hook = dl_vec_mask;
+        bool vec_ok = svg_render_vec(b.s, b.n, cw + 2 * Mx, ch + 2 * My, color, dl_svg_put_image, NULL, &vec, &vn, &pw, &ph);
+        svg_vec_filter_hook = NULL;
+        svg_vec_mask_hook = NULL;
+        bool svg_ok = vec_ok || svg_render_rgba(b.s, b.n, cw + 2 * Mx, ch + 2 * My, color, &px, &pw, &ph);
         plutosvg_filter_hook = NULL;
         plutosvg_mask_hook = NULL;
         plutosvg_image_hook = NULL;
         t_flt_ctx = NULL;
-        if (svg_ok && t_flt_img_pend) { free(px); svg_ok = false; }   /* (an image still loading: not kept, drawn again once it is in) */
+        if (svg_ok && t_flt_img_pend) { free(px); free(vec); px = NULL; vec = NULL; svg_ok = false; }   /* (an image still loading: not kept, drawn again once it is in) */
         t_flt_img_pend = t_flt_img_pend || was_pend;
-        if (svg_ok) {
-            image_cache_put_rgba(g_image_cache, key, pw, ph, px);
-            free(px);
-        }
+        if (svg_ok && vec) image_cache_put_vec(g_image_cache, key, pw, ph, vec, vn);
+        else if (svg_ok) image_cache_put_rgba(g_image_cache, key, pw, ph, px);
+        free(px);
+        free(vec);
     }
     free(b.s);
     LayoutBox fill_box = *box;
@@ -4111,6 +4145,123 @@ static void dl_svg_mask_hook(const char *value, const float fb0[4], const float 
     display_list_free(&dl);
 }
 
+/* (recording an inline SVG: an element's filter, as the GPU's ops over the image of it) */
+static int dl_vec_filter(const char *value, const float box[4], int margin, int w, int h, int src)
+{
+    LayoutContext *ctx = t_flt_ctx;
+    if (!ctx || !ctx->doc) return -1;
+    SvgFilterEnv env = { ctx->doc, dl_flt_prop, dl_flt_color, dl_flt_image, dl_flt_element, (void *)ctx, { t_flt_color[0], t_flt_color[1], t_flt_color[2], t_flt_color[3] }, true, dl_flt_ext_doc,
+                         { (float)margin, (float)margin }, dl_flt_image_handle, dl_flt_element_handle };
+    SvgFxProg *P = (SvgFxProg *)malloc(sizeof(SvgFxProg));
+    if (!P) return -1;
+    int hd = svg_filter_compile(&env, value, box, 16.0f, w, h, P) ? svg_render_put_fx(P, src, w, h) : -1;
+    if (P->pending) t_flt_img_pend = true;
+    svg_filter_prog_free(P);
+    free(P);
+    return hd;
+}
+/* (and its CSS mask: dl_svg_mask_hook's layers drawn by the GPU, the image of it in their coverage) */
+static int dl_vec_mask(const char *value, const float fb0[4], const float sb0[4], const float vb0[4], const float sp[4], int w0, int h0, int src)
+{
+    LayoutContext *ctx = t_flt_ctx;
+    int di = atoi(value);
+    LayoutBox *eb = ctx ? css_layout_box_for_node(ctx, di) : NULL;
+    if (!eb || !eb->s || w0 <= 0 || h0 <= 0 || !g_image_cache) return -1;
+    float fb[4], sb[4], vb[4];
+    for (int k = 0; k < 2; k++) {
+        fb[k] = (fb0[k] - sp[2 + k]) / sp[k]; fb[2 + k] = fb0[2 + k] / sp[k];
+        sb[k] = (sb0[k] - sp[2 + k]) / sp[k]; sb[2 + k] = sb0[2 + k] / sp[k];
+        vb[k] = (vb0[k] - sp[2 + k]) / sp[k]; vb[2 + k] = vb0[2 + k] / sp[k];
+    }
+    float ux0 = -sp[2] / sp[0], uy0 = -sp[3] / sp[1];
+    fb[0] -= ux0; sb[0] -= ux0; vb[0] -= ux0;
+    fb[1] -= uy0; sb[1] -= uy0; vb[1] -= uy0;
+    int w = (int)ceilf((float)w0 / sp[0]), h = (int)ceilf((float)h0 / sp[1]);
+    if (w <= 0 || h <= 0 || w > 4096 || h > 4096) return -1;
+    LayoutBox mb = *eb;
+    LayoutStyle ms = *eb->s;
+    mb.s = &ms;
+    mb.x = sb[0]; mb.y = sb[1]; mb.width = sb[2]; mb.height = sb[3];
+    ms.border_left = fb[0] - sb[0] > 0.0f ? fb[0] - sb[0] : 0.0;
+    ms.border_top = fb[1] - sb[1] > 0.0f ? fb[1] - sb[1] : 0.0;
+    ms.border_right = sb[0] + sb[2] - fb[0] - fb[2] > 0.0f ? sb[0] + sb[2] - fb[0] - fb[2] : 0.0;
+    ms.border_bottom = sb[1] + sb[3] - fb[1] - fb[3] > 0.0f ? sb[1] + sb[3] - fb[1] - fb[3] : 0.0;
+    mb.padding_left = mb.padding_top = mb.padding_right = mb.padding_bottom = 0.0;
+    mb.margin_left = sb[0] - vb[0]; mb.margin_top = sb[1] - vb[1];
+    mb.margin_right = vb[0] + vb[2] - sb[0] - sb[2]; mb.margin_bottom = vb[1] + vb[3] - sb[1] - sb[3];
+    DisplayList dl;
+    display_list_init(&dl);
+    t_mk_svg = true;
+    int hi = dl_layered_mask(ctx, &dl, &mb);
+    t_mk_svg = false;
+    bool any_img = false;
+    for (int k = 0; hi >= 0 && k < dl.masks[hi].nstops && hi + 1 + k < dl.mask_count; k++) any_img |= dl.masks[hi + 1 + k].image_handle >= 0;
+    if (hi < 0 || !any_img) {
+        if (hi >= 0 && image_cache_has_pending(g_image_cache)) t_flt_img_pend = true;
+        display_list_free(&dl);
+        return -1;   /* (the mask ignored) */
+    }
+    int hd = -1;
+    /* (its coverage: white through it, over transparency, drawn by the GPU) */
+    if (dl_add_mask_cmd(&dl, DL_MASK_BEGIN, hi, &dl.masks[hi])) {
+        DisplayMask hm = dl.masks[hi];
+        display_list_add_rect(&dl, 0.0f, 0.0f, (float)w, (float)h, 1.0f, 1.0f, 1.0f, 1.0f);
+        dl_add_mask_cmd(&dl, DL_MASK_END, hi, &hm);
+        uint64_t hs = 1469598103934665603ull;
+        const unsigned char *bp = (const unsigned char *)dl.cmds;
+        for (size_t i = 0; i < (size_t)dl.count * sizeof(DisplayListCmd); i++) { hs ^= bp[i]; hs *= 1099511628211ull; }
+        bp = (const unsigned char *)dl.masks;
+        for (size_t i = 0; i < (size_t)dl.mask_count * sizeof(DisplayMask); i++) { hs ^= bp[i]; hs *= 1099511628211ull; }
+        char key[80];
+        snprintf(key, sizeof key, "cyber-svgmask:%016llx:%dx%d", (unsigned long long)hs, w, h);
+        int mh = image_cache_put_dl(g_image_cache, key, w, h, &dl);
+        if (mh >= 0) {
+            /* (the image in the mask's coverage, the mask by user unit over the image's pixels) */
+            SvgFxProg *P = (SvgFxProg *)calloc(1, sizeof(SvgFxProg));
+            if (P) {
+                P->nops = 2;
+                TgFxOp *o = &P->ops[0];
+                o->op = TG_FX_IMAGE;
+                o->in1 = TG_FX_IN_IMAGE | (uint32_t)mh;
+                o->in2 = TG_FX_IN_NONE;
+                o->sub[2] = (float)w0; o->sub[3] = (float)h0;
+                o->p[0] = 0.0f; o->p[1] = 0.0f; o->p[2] = (float)w * sp[0]; o->p[3] = (float)h * sp[1];
+                o = &P->ops[1];
+                o->op = TG_FX_COMPOSITE;
+                o->in1 = TG_FX_IN_SOURCE;
+                o->in2 = TG_FX_IN_RESULT + 0;
+                o->sub[2] = (float)w0; o->sub[3] = (float)h0;
+                o->p[0] = 1.0f;   /* (in) */
+                hd = svg_render_put_fx(P, src, w0, h0);
+                free(P);
+            }
+        }
+    }
+    if (image_cache_has_pending(g_image_cache)) t_flt_img_pend = true;
+    display_list_free(&dl);
+    return hd;
+}
+
+/* (the element `id` as an svg document of its own, in user space over w x h; malloc'ed, *n bytes) */
+static char *dl_flt_element_svg(void *ud, const char *id, int w, int h, size_t *nout)
+{
+    LayoutContext *ctx = (LayoutContext *)ud;
+    HtmlNode *n = ctx && ctx->doc ? html_document_get_element_by_id(ctx->doc, id) : NULL;
+    if (!n) return NULL;
+    int di = po_array_index_from_payload(&ctx->doc->array, n);
+    if (di < 0) return NULL;
+    SvgBuf b = { 0 };
+    char head[160];
+    snprintf(head, sizeof head, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"%d\" height=\"%d\">", w, h);
+    sb_puts(&b, head);
+    LayoutContext *keep = t_svg_ctx;
+    t_svg_ctx = ctx;
+    svg_serialize(&ctx->doc->array, di, &b, false, (double)w, (double)h, NULL);
+    t_svg_ctx = keep;
+    sb_puts(&b, "</svg>");
+    *nout = b.n;
+    return b.s;
+}
 static bool dl_flt_element(void *ud, const char *id, int w, int h, const uint8_t **px, int *ch)
 {
     LayoutContext *ctx = (LayoutContext *)ud;
@@ -4346,9 +4497,10 @@ static void mk_position(const char *t, double aw, double ah, double tw, double t
     }
     *ox = x; *oy = y;
 }
-/* A mask element's content over w x h (user space from the box's corner), straight RGBA. */
+/* A mask element's content over w x h (user space from the box's corner), straight RGBA;
+ * vec: recorded for the GPU instead (*vec, *vn: svg_render_vec's), NULL returned. */
 static __thread bool t_mk_ext;   /* (the mask element in another document) */
-static uint8_t *mk_mask_element(LayoutContext *ctx, HtmlNode *mn, const LayoutBox *box, int w, int h)
+static uint8_t *mk_mask_element(LayoutContext *ctx, HtmlNode *mn, const LayoutBox *box, int w, int h, uint8_t **vec, size_t *vn)
 {
     SvgBuf b = { 0 };
     char head[256];
@@ -4372,6 +4524,15 @@ static uint8_t *mk_mask_element(LayoutContext *ctx, HtmlNode *mn, const LayoutBo
     int pw = 0, ph = 0;
     plutosvg_filter_hook_t hk = plutosvg_filter_hook;
     plutosvg_filter_hook = NULL;
+    if (vec) {
+        bool vok = svg_render_vec(b.s, b.n, w, h, 0x000000ff, dl_svg_put_image, NULL, vec, vn, &pw, &ph) && pw == w && ph == h;
+        if (!vok) { free(*vec); *vec = NULL; }
+        else {
+            plutosvg_filter_hook = hk;
+            free(b.s);
+            return NULL;
+        }
+    }
     bool ok = svg_render_rgba(b.s, b.n, w, h, 0x000000ff, &out, &pw, &ph);
     plutosvg_filter_hook = hk;
     free(b.s);
@@ -4397,7 +4558,8 @@ static int mk_texture(const char *key, int w, int h)
     int iw = 0, ih = 0, ich = 0;
     uint8_t *px = NULL;
     int hd = image_cache_request(g_image_cache, key, w, h);
-    return hd >= 0 && image_cache_get(g_image_cache, hd, &iw, &ih, &ich, &px) && px ? hd : -1;
+    (void)ich; (void)px;
+    return hd >= 0 && image_cache_ready(g_image_cache, hd, &iw, &ih) ? hd : -1;
 }
 /* One layer as a mask of kind 13: its image's handle (-1: transparent), the first
  * tile's place in ix.., the step from tile to tile in rx[0], rx[1] (repeat: bit 1
@@ -4489,11 +4651,15 @@ static void mk_layer_mask(LayoutContext *ctx, const LayoutBox *box, const MkLaye
             if (busy) { static unsigned mk_seq; size_t kl = strlen(key); snprintf(key + kl, sizeof key - kl, "p%u", ++mk_seq); }
             if (busy || image_cache_status(g_image_cache, key) != 1) {
                 t_mk_ext = ctx->doc != doc0_;
-                uint8_t *px = mk_mask_element(ctx, mn, box, mw, mh);
+                uint8_t *vec = NULL;
+                size_t vn = 0;
+                uint8_t *px = mk_mask_element(ctx, mn, box, mw, mh, &vec, &vn);
                 t_mk_ext = false;
-                if (!px) { ctx->doc = doc0_; return; }
-                image_cache_put_rgba(g_image_cache, key, mw, mh, px);
+                if (!px && !vec) { ctx->doc = doc0_; return; }
+                if (vec) image_cache_put_vec(g_image_cache, key, mw, mh, vec, vn);
+                else image_cache_put_rgba(g_image_cache, key, mw, mh, px);
                 free(px);
+                free(vec);
             }
             const char *mt = node_attribute_value(mn, "mask-type");
             char mtc[16] = "";

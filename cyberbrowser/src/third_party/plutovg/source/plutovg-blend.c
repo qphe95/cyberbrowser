@@ -1145,3 +1145,111 @@ void plutovg_blend(plutovg_canvas_t* canvas, const plutovg_span_buffer_t* span_b
         plutovg_blend_texture(canvas, texture, span_buffer);
     }
 }
+
+/* (cyberbrowser) Recording: the paint as plutovg_blend would apply it, its
+ * numbers worked out the same way (the gradient's color table included). */
+bool plutovg_rec_paint(plutovg_canvas_t* canvas, plutovg_rec_paint_t* out, uint32_t* table)
+{
+    plutovg_state_t* state = canvas->state;
+    memset(out, 0, sizeof(*out));
+    out->layer = out->image = -1;
+    plutovg_paint_t* paint = state->paint;
+    if(paint == NULL || paint->type == PLUTOVG_PAINT_TYPE_COLOR) {
+        const plutovg_color_t* c = paint ? &((plutovg_solid_paint_t*)paint)->color : &state->color;
+        out->kind = 0;
+        out->color = premultiply_color_with_opacity(c, state->opacity);
+        return (out->color >> 24) != 0;
+    }
+    if(paint->type == PLUTOVG_PAINT_TYPE_GRADIENT) {
+        const plutovg_gradient_paint_t* gradient = (const plutovg_gradient_paint_t*)paint;
+        if(gradient->nstops == 0)
+            return false;
+        plutovg_matrix_t m = gradient->matrix;
+        plutovg_matrix_multiply(&m, &m, &state->matrix);
+        if(!plutovg_matrix_invert(&m, &m))
+            return false;
+        int i, pos = 0, nstops = gradient->nstops;
+        const plutovg_gradient_stop_t *curr, *next, *start, *last;
+        uint32_t curr_color, next_color, last_color;
+        uint32_t dist, idist;
+        float delta, t, incr, fpos;
+        float opacity = state->opacity;
+        start = gradient->stops;
+        curr = start;
+        curr_color = premultiply_color_with_opacity(&curr->color, opacity);
+        table[pos++] = curr_color;
+        incr = 1.0f / COLOR_TABLE_SIZE;
+        fpos = 1.5f * incr;
+        while(fpos <= curr->offset && pos < COLOR_TABLE_SIZE) {
+            table[pos] = table[pos - 1];
+            ++pos;
+            fpos += incr;
+        }
+        for(i = 0; i < nstops - 1; i++) {
+            curr = (start + i);
+            next = (start + i + 1);
+            if(curr->offset == next->offset) {
+                curr_color = premultiply_color_with_opacity(&next->color, opacity);
+                continue;
+            }
+            delta = 1.f / (next->offset - curr->offset);
+            next_color = premultiply_color_with_opacity(&next->color, opacity);
+            while(fpos < next->offset && pos < COLOR_TABLE_SIZE) {
+                t = (fpos - curr->offset) * delta;
+                dist = (uint32_t)(255 * t);
+                idist = 255 - dist;
+                table[pos] = INTERPOLATE_PIXEL_255(curr_color, idist, next_color, dist);
+                ++pos;
+                fpos += incr;
+            }
+            curr_color = next_color;
+        }
+        last = start + nstops - 1;
+        last_color = premultiply_color_with_opacity(&last->color, opacity);
+        for(; pos < COLOR_TABLE_SIZE; ++pos)
+            table[pos] = last_color;
+        out->table = table;
+        out->spread = gradient->spread == PLUTOVG_SPREAD_METHOD_REFLECT ? 1 : gradient->spread == PLUTOVG_SPREAD_METHOD_REPEAT ? 2 : 0;
+        out->m[0] = m.a; out->m[1] = m.b; out->m[2] = m.c; out->m[3] = m.d; out->m[4] = m.e; out->m[5] = m.f;
+        const float* gv = gradient->values;
+        if(gradient->type == PLUTOVG_GRADIENT_TYPE_LINEAR) {
+            out->kind = 1;
+            float dx = gv[2] - gv[0], dy = gv[3] - gv[1], l = dx * dx + dy * dy, off = 0.f;
+            if(l != 0.f) {
+                dx /= l;
+                dy /= l;
+                off = -dx * gv[0] - dy * gv[1];
+            }
+            out->v[0] = dx; out->v[1] = dy; out->v[2] = off; out->v[3] = l;
+        } else {
+            out->kind = 2;
+            float dx = gv[0] - gv[3], dy = gv[1] - gv[4], dr = gv[2] - gv[5];
+            float a = dr * dr - dx * dx - dy * dy;
+            out->extended = gv[5] != 0.f || a <= 0.f;
+            out->v[0] = dx; out->v[1] = dy; out->v[2] = dr; out->v[3] = gv[5] * gv[5]; out->v[4] = a;
+            out->v[5] = gv[3]; out->v[6] = gv[4]; out->v[7] = gv[5];
+        }
+        return true;
+    }
+    const plutovg_texture_paint_t* texture = (const plutovg_texture_paint_t*)paint;
+    plutovg_surface_t* sf = texture->surface;
+    if(sf == NULL)
+        return false;
+    plutovg_matrix_t m = texture->matrix;
+    plutovg_matrix_multiply(&m, &m, &state->matrix);
+    if(!plutovg_matrix_invert(&m, &m))
+        return false;
+    out->kind = 3;
+    out->m[0] = m.a; out->m[1] = m.b; out->m[2] = m.c; out->m[3] = m.d; out->m[4] = m.e; out->m[5] = m.f;
+    out->const_alpha = lroundf(state->opacity * texture->opacity * 256);
+    out->tiled = texture->type != PLUTOVG_TEXTURE_TYPE_PLAIN;
+    if(sf->rec_layer >= 0) out->layer = sf->rec_layer;
+    else {
+        if(sf->rec_image == -1 && plutovg_recorder && plutovg_recorder->image)
+            sf->rec_image = plutovg_recorder->image(plutovg_recorder->ud, sf->data, sf->width, sf->height, sf->stride);
+        out->image = sf->rec_image;
+        if(out->image < 0)
+            return false;
+    }
+    return out->const_alpha > 0;
+}

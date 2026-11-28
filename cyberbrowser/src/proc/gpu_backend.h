@@ -41,6 +41,11 @@ typedef struct GpuBackend {
      * backend keeps in range), tab its table. */
     bool (*texture_fx)(GpuTexture **t, uint32_t w, uint32_t h, const TgFxOp *ops, uint32_t nops, const float *tab, uint32_t ntab,
                        GpuTexture *source, GpuTexture *const *images);
+    /* Make *t (w x h, an image's texture) by drawing a vector recording
+     * (TG_IMAGE_VEC: checked by gpu_vec_parse; the rest the backend checks),
+     * layers[] its layers' sizes, images[] the tab's images by id. */
+    bool (*texture_vec)(GpuTexture **t, uint32_t w, uint32_t h, const uint32_t (*layers)[2], uint32_t nlayers, uint32_t nclips,
+                        const TgVecOp *ops, uint32_t nops, const float *tab, uint32_t ntab, GpuTexture *const *images);
     /* Draw dl into *target (made or resized to w x h): textures[] by font
      * slot and images[] by image id. */
     bool (*render)(GpuTarget **target, uint32_t w, uint32_t h, const DisplayList *dl,

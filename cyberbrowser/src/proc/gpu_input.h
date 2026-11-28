@@ -124,6 +124,44 @@ bool gpu_image_dl_parse(const uint8_t *m, uint32_t len, TgImage *t);
  */
 bool gpu_fx_parse(const uint8_t *m, uint32_t len, const GpuClientRes *ns, TgImage *t, TgFx *fx);
 
+#define TG_VEC_BYTES 16u
+#define TG_VEC_OP_BYTES 128u
+
+/*@ predicate vec_layer_ok{L}(uint8_t *l) = 1 <= g32(l) <= GPU_MAX_W && 1 <= g32(l + 4) <= GPU_MAX_H;
+
+    predicate vec_op_ok{L}(uint8_t *o, GpuClientRes *ns, integer id, integer ntab, integer nlayers, integer nclips) =
+        g32(o) < TG_VEC_NOPS && g32(o + 4) < nlayers &&
+        (g32(o + 8) == TG_VEC_NO_CLIP || g32(o + 8) < nclips) &&
+        g32(o + 16) <= ntab && 4 * g32(o + 20) <= ntab - g32(o + 16) &&
+        (g32(o) == TG_VEC_CLIP ==> g32(o + 36) < nclips) &&
+        (g32(o) == TG_VEC_FILL ==> g32(o + 24) <= TG_VEC_TEXTURE) &&
+        (g32(o) == TG_VEC_FILL && (g32(o + 24) == TG_VEC_LINEAR || g32(o + 24) == TG_VEC_RADIAL) ==>
+            g32(o + 28) <= ntab && 1024 <= ntab - g32(o + 28)) &&
+        (g32(o) == TG_VEC_FILL && g32(o + 24) == TG_VEC_TEXTURE && g32(o + 28) >= TG_VEC_SRC_LAYER ==>
+            g32(o + 28) - TG_VEC_SRC_LAYER < nlayers) &&
+        (g32(o) == TG_VEC_FILL && g32(o + 24) == TG_VEC_TEXTURE && g32(o + 28) < TG_VEC_SRC_LAYER ==>
+            g32(o + 28) < GPU_MAX_IMAGES && ns->image[g32(o + 28)] != 0 && g32(o + 28) != id);
+ */
+
+/* TG_IMAGE_VEC's headers into *t and *v; false unless the message is of the
+ * grammar: the image a render target's size at most, layer 0 its size and
+ * every layer one at most; every op of a kind there is, on a layer there is,
+ * its clips ones there are, its segments and color table inside the table,
+ * a texture a layer there is or an image the tab has (not the one made). */
+/*@ requires \valid_read(m + (0 .. len - 1)) && \valid_read(ns) && \valid(t) && \valid(v);
+    requires \separated(t, v, m + (0 .. len - 1), ns);
+    assigns *t, *v;
+    ensures \result ==> t->id < GPU_MAX_IMAGES && 1 <= t->width <= GPU_MAX_W && 1 <= t->height <= GPU_MAX_H &&
+        1 <= v->nops <= TG_VEC_MAX_OPS && v->ntab <= TG_VEC_MAX_TAB && 1 <= v->nlayers <= TG_VEC_MAX_LAYERS &&
+        v->nclips <= TG_VEC_MAX_CLIPS &&
+        len == TG_IMAGE_BYTES + TG_VEC_BYTES + v->nlayers * 8 + v->nops * TG_VEC_OP_BYTES + v->ntab * 4 &&
+        g32(m + TG_IMAGE_BYTES + TG_VEC_BYTES) == t->width && g32(m + TG_IMAGE_BYTES + TG_VEC_BYTES + 4) == t->height &&
+        (\forall integer k; 0 <= k < v->nlayers ==> vec_layer_ok(m + TG_IMAGE_BYTES + TG_VEC_BYTES + k * 8)) &&
+        (\forall integer k; 0 <= k < v->nops ==>
+            vec_op_ok(m + TG_IMAGE_BYTES + TG_VEC_BYTES + v->nlayers * 8 + k * TG_VEC_OP_BYTES, ns, t->id, v->ntab, v->nlayers, v->nclips));
+ */
+bool gpu_vec_parse(const uint8_t *m, uint32_t len, const GpuClientRes *ns, TgImage *t, TgVec *v);
+
 /* What to do with an upload of a w x h resource (bpp bytes a pixel) to a
  * slot or id now holding cur, whose mark in the namespace is *mark, *bytes
  * being what the tab's resources take: GPU_UP_WRITE into cur as it is;

@@ -95,6 +95,64 @@ bool gpu_fx_parse(const uint8_t *m, uint32_t len, const GpuClientRes *ns, TgImag
     return true;
 }
 
+bool gpu_vec_parse(const uint8_t *m, uint32_t len, const GpuClientRes *ns, TgImage *t, TgVec *v) {
+    if (len < TG_IMAGE_BYTES + TG_VEC_BYTES) return false;
+    uint32_t id = rd32(m), w = rd32(m + 4), h = rd32(m + 8);
+    if (id >= GPU_MAX_IMAGES || w == 0 || h == 0 || w > GPU_MAX_W || h > GPU_MAX_H) return false;
+    const uint8_t *hd = m + TG_IMAGE_BYTES;
+    uint32_t nops = rd32(hd), ntab = rd32(hd + 4), nlayers = rd32(hd + 8), nclips = rd32(hd + 12);
+    if (nops == 0 || nops > TG_VEC_MAX_OPS || ntab > TG_VEC_MAX_TAB || nlayers == 0 || nlayers > TG_VEC_MAX_LAYERS ||
+        nclips > TG_VEC_MAX_CLIPS)
+        return false;
+    uint64_t need = (uint64_t)TG_IMAGE_BYTES + TG_VEC_BYTES + (uint64_t)nlayers * 8 + (uint64_t)nops * TG_VEC_OP_BYTES +
+                    (uint64_t)ntab * 4;
+    if ((uint64_t)len != need) return false;
+    const uint8_t *lay = hd + TG_VEC_BYTES;
+    if (rd32(lay) != w || rd32(lay + 4) != h) return false;
+    /*@ loop invariant 0 <= k <= nlayers;
+        loop invariant \forall integer j; 0 <= j < k ==> vec_layer_ok(lay + j * 8);
+        loop assigns k;
+        loop variant nlayers - k;
+     */
+    for (uint32_t k = 0; k < nlayers; k++) {
+        uint32_t lw = rd32(lay + k * 8), lh = rd32(lay + k * 8 + 4);
+        if (lw == 0 || lh == 0 || lw > GPU_MAX_W || lh > GPU_MAX_H) return false;
+    }
+    const uint8_t *ops = lay + nlayers * 8;
+    /*@ loop invariant 0 <= k <= nops;
+        loop invariant \forall integer j; 0 <= j < k ==> vec_op_ok(ops + j * TG_VEC_OP_BYTES, ns, id, ntab, nlayers, nclips);
+        loop assigns k;
+        loop variant nops - k;
+     */
+    for (uint32_t k = 0; k < nops; k++) {
+        const uint8_t *o = ops + k * TG_VEC_OP_BYTES;
+        uint32_t op = rd32(o), layer = rd32(o + 4), clip = rd32(o + 8), so = rd32(o + 16), sn = rd32(o + 20);
+        uint32_t paint = rd32(o + 24), src = rd32(o + 28), out = rd32(o + 36);
+        if (op >= TG_VEC_NOPS || layer >= nlayers || (clip != TG_VEC_NO_CLIP && clip >= nclips) || so > ntab ||
+            (uint64_t)sn * 4 > ntab - so)
+            return false;
+        if (op == TG_VEC_CLIP && out >= nclips) return false;
+        if (op == TG_VEC_FILL) {
+            if (paint > TG_VEC_TEXTURE) return false;
+            if ((paint == TG_VEC_LINEAR || paint == TG_VEC_RADIAL) && (src > ntab || 1024 > ntab - src)) return false;
+            if (paint == TG_VEC_TEXTURE) {
+                if (src >= TG_VEC_SRC_LAYER) {
+                    if (src - TG_VEC_SRC_LAYER >= nlayers) return false;
+                } else if (src >= GPU_MAX_IMAGES || ns->image[src] == 0 || src == id)
+                    return false;
+            }
+        }
+    }
+    t->id = id;
+    t->width = w;
+    t->height = h;
+    v->nops = nops;
+    v->ntab = ntab;
+    v->nlayers = nlayers;
+    v->nclips = nclips;
+    return true;
+}
+
 int gpu_upload_plan(uint8_t *mark, uint64_t *bytes, const GpuPixels *cur, uint32_t w, uint32_t h, uint32_t bpp,
                     bool keep_old) {
     if (cur->px && cur->w == w && cur->h == h) return GPU_UP_WRITE;

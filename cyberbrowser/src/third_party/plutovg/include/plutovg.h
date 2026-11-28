@@ -24,6 +24,7 @@
 #define PLUTOVG_H
 
 #include <stdbool.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -2540,6 +2541,38 @@ PLUTOVG_API void plutovg_canvas_glyph_metrics(plutovg_canvas_t* canvas, plutovg_
  * @return The total advance width of the text.
  */
 PLUTOVG_API float plutovg_canvas_text_extents(plutovg_canvas_t* canvas, const void* text, int length, plutovg_text_encoding_t encoding, plutovg_rect_t* extents);
+
+/* (cyberbrowser) Recording: while plutovg_recorder is set on this thread, a
+ * canvas made over a surface gives the surface a layer of the recorder's and
+ * paints nothing into it: what it would paint goes to the recorder, each fill
+ * as its outline in line segments (x0 y0 x1 y1, the surface's pixels, after
+ * the matrix, the dashes and the stroker) and its paint as plutovg's blend
+ * would apply it.  A surface with pixels of its own (an image) used as a
+ * texture goes to the recorder's image(). */
+typedef struct {
+    int kind;                   /* 0 solid, 1 linear gradient, 2 radial gradient, 3 texture */
+    uint32_t color;             /* solid: premultiplied A R G B */
+    const uint32_t* table;      /* gradients: their 1024 premultiplied A R G B colors */
+    int spread;                 /* 0 pad, 1 reflect, 2 repeat */
+    bool extended;
+    float m[6];                 /* the surface's pixels to the paint's space */
+    float v[8];                 /* linear: dx dy off l; radial: dx dy dr sqrfr a fx fy fr */
+    int layer, image;           /* texture: a layer of the recorder's, or an image of its (-1 neither) */
+    bool tiled;
+    int const_alpha;            /* texture: opacity, of 256 */
+} plutovg_rec_paint_t;
+typedef struct {
+    void* ud;
+    int (*layer)(void* ud, int width, int height);
+    void (*fill)(void* ud, int layer, int clip, const float* segs, int nsegs, int even_odd, const plutovg_rec_paint_t* paint, const float box[4]);
+    int (*clip)(void* ud, int layer, int parent, const float* segs, int nsegs, int even_odd, const float box[4]);
+    int (*image)(void* ud, const unsigned char* argb, int width, int height, int stride);
+} plutovg_recorder_t;
+extern __thread const plutovg_recorder_t* plutovg_recorder;
+/* (a surface's layer, -1 none) */
+PLUTOVG_API int plutovg_surface_get_layer(const plutovg_surface_t* surface);
+/* (recording: the surface drawn as the recorder's image `image` from here, -2 as nothing) */
+PLUTOVG_API void plutovg_surface_set_image(plutovg_surface_t* surface, int image);
 
 #ifdef __cplusplus
 }

@@ -25,6 +25,7 @@ const int COPY = 0, FLOOD = 1, OFFSET = 2, BLUR = 3, MATRIX = 4, TRANSFER = 5, B
           MORPH = 9, TILE = 10, DISPLACE = 11, CONVOLVE = 12, TURBULENCE = 13, LIGHTING = 14, IMAGE = 15;
 
 int g_base;
+int imod(int a, int n) { return a >= 0 ? a % n : (n - ((-a) % n)) % n; }
 int g_lin;
 float P(int i) { return uintBitsToFloat(ops.w[g_base + 12 + i]); }
 int OPW(int i) { return int(ops.w[g_base + i]); }
@@ -253,7 +254,7 @@ void main() {
         for (int j = 0; j < oh; j++)
             for (int i = 0; i < ow; i++) {
                 int sx = p.x - tx + i, sy = p.y - ty + j;
-                if (edge == 1) { sx = ex0 + (((sx - ex0) % ew) + ew) % ew; sy = ey0 + (((sy - ey0) % eh) + eh) % eh; }
+                if (edge == 1) { sx = ex0 + imod(sx - ex0, ew); sy = ey0 + imod(sy - ey0, eh); }
                 else if (edge == 0) { sx = clamp(sx, ex0, ex1 - 1); sy = clamp(sy, ey0, ey1 - 1); }
                 vec4 v = inp(1, ivec2(sx, sy));
                 if (preserve && v.a > 0.0) v.rgb /= v.a;

@@ -73,8 +73,11 @@ typedef struct ImagePixels {
     uint8_t *data;      /* RGBA, top-left origin; NULL for one the GPU draws (dl) */
     uint64_t gen;       /* new for every pixels published (image_cache_generation) */
     DisplayList *dl;    /* (image_cache_put_dl: what the GPU draws, owned) */
-    uint8_t *fx;        /* (image_cache_put_fx: the filter the GPU makes it with, owned) */
+    uint8_t *fx;        /* (image_cache_put_fx: the filter the GPU makes it with, owned; or an SVG's drawing) */
     size_t fx_len;
+    int fx_type;        /* (TG_IMAGE_FX or TG_IMAGE_VEC) */
+    char *svg;          /* (an SVG drawn by the GPU: its source, for pixels here when they're asked for) */
+    size_t svg_n;
 } ImagePixels;
 
 static _Atomic uint64_t g_pixels_gen;
@@ -154,7 +157,27 @@ static void pixels_free(ImagePixels *p)
     free(p->data);
     if (p->dl) { free(p->dl->cmds); free(p->dl->masks); free(p->dl); }
     free(p->fx);
+    free(p->svg);
     free(p);
+}
+
+/* (pixels here for an SVG the GPU draws, drawn on the CPU when something asks for them) */
+static pthread_mutex_t g_px_mu = PTHREAD_MUTEX_INITIALIZER;
+static bool px_cpu(ImagePixels *px)
+{
+    if (!px) return false;
+    if (px->data) return true;
+    if (!px->svg) return false;
+    pthread_mutex_lock(&g_px_mu);
+    if (!px->data) {
+        uint8_t *rgba = NULL;
+        int ow = 0, oh = 0;
+        if (svg_render_rgba(px->svg, px->svg_n, px->width, px->height, 0x000000FFu, &rgba, &ow, &oh) && ow == px->width && oh == px->height)
+            px->data = rgba;
+        else free(rgba);
+    }
+    pthread_mutex_unlock(&g_px_mu);
+    return px->data != NULL;
 }
 
 static void cond_wait_ms(pthread_cond_t *c, pthread_mutex_t *m, int ms)
@@ -511,6 +534,20 @@ static ImagePixels *decode_webp(const uint8_t *d, size_t n, int ww, int wh)
     return px;
 }
 
+/* (an image an SVG draws from: into the cache, its handle) */
+static int vec_put_image(void *ud, const uint8_t *rgba, int w, int h)
+{
+    (void)ud;
+    ImageCache *c = display_list_get_image_cache();
+    if (!c) return -1;
+    uint64_t hs = 1469598103934665603ull;
+    size_t n = (size_t)w * h * 4;
+    for (size_t i = 0; i < n; i++) { hs ^= rgba[i]; hs *= 1099511628211ull; }
+    char key[80];
+    snprintf(key, sizeof key, "cyber-svgimg:%016llx:%dx%d", (unsigned long long)hs, w, h);
+    return image_cache_put_rgba(c, key, w, h, rgba);
+}
+static __thread bool t_svg_cpu;   /* (an SVG decoded to pixels here: a p3 one) */
 static ImagePixels *decode_svg(const uint8_t *d, size_t n, int nw, int nh, int ww, int wh, unsigned dims)
 {
     float sw = 0.0f, sh = 0.0f;
@@ -531,6 +568,26 @@ static ImagePixels *decode_svg(const uint8_t *d, size_t n, int nw, int nh, int w
     if ((dims & 8u) && !(dims & 4u) && ww > 0 && wh > 0 && ww <= 4096 && wh <= 4096) { iw = ww; ih = wh; }
     uint8_t *rgba = NULL;
     int ow = 0, oh = 0;
+    /* (drawn by the GPU: what it draws recorded, the source kept for pixels here if something asks) */
+    if (!t_svg_cpu && iw > 0 && ih > 0 && iw <= 4096 && ih <= 4096) {
+        uint8_t *blob = NULL;
+        size_t bl = 0;
+        ImagePixels *px = (ImagePixels *)calloc(1, sizeof(ImagePixels));
+        char *src = px ? (char *)malloc(n) : NULL;
+        if (src && svg_render_vec((const char *)d, n, iw, ih, 0x000000FFu, vec_put_image, NULL, &blob, &bl, &ow, &oh)) {
+            memcpy(src, d, n);
+            px->width = ow;
+            px->height = oh;
+            px->fx = blob;
+            px->fx_len = bl;
+            px->fx_type = TG_IMAGE_VEC;
+            px->svg = src;
+            px->svg_n = n;
+            return px;
+        }
+        free(src);
+        free(px);
+    }
     /* An <img> has no color context: currentColor is black. */
     if (iw <= 0 || ih <= 0 || !svg_render_rgba((const char *)d, n, iw, ih, 0x000000FFu, &rgba, &ow, &oh)) {
         /* (a viewBox with no area: nothing drawn, an image all the same) */
@@ -853,8 +910,13 @@ static ImagePixels *decode_bytes(ImageEntry *e, int ww, int wh)
     switch (e->fmt) {
     case FMT_JPEG: px = decode_jpeg(e->bytes, e->nbytes, ww, wh); break;
     case FMT_WEBP: px = decode_webp(e->bytes, e->nbytes, ww, wh); break;
-    case FMT_SVG:  px = decode_svg(e->bytes, e->nbytes, atomic_load(&e->nat_w),
-                                   atomic_load(&e->nat_h), ww, wh, atomic_load(&e->dims)); break;
+    case FMT_SVG:
+        /* (pixels here when they'll be changed here: a p3 one, an orientation, a filter() of it) */
+        t_svg_cpu = e->p3 || e->orient > 1 || (e->source && !strncmp(e->source, "cbfilter:", 9));
+        px = decode_svg(e->bytes, e->nbytes, atomic_load(&e->nat_w),
+                        atomic_load(&e->nat_h), ww, wh, atomic_load(&e->dims));
+        t_svg_cpu = false;
+        break;
     default: break;
     }
     t_icc_p3 = e->p3;
@@ -1750,7 +1812,7 @@ bool image_cache_get(ImageCache *c, int handle,
     pthread_mutex_unlock(&c->mu);
     if (!e) return false;
     ImagePixels *px = atomic_load(&e->pixels);
-    if (!px || !px->data) return false;   /* (none here for one the GPU draws) */
+    if (!px || !px_cpu(px)) return false;   /* (none here for one the GPU draws, an SVG's drawn here when asked for) */
     if (out_width)    *out_width    = px->width;
     if (out_height)   *out_height   = px->height;
     if (out_channels) *out_channels = 4;
@@ -1856,12 +1918,41 @@ int image_cache_put_fx(ImageCache *c, const char *key, int w, int h, const void 
     if (!px->fx) { free(px); return -1; }
     memcpy(px->fx, fx, len);
     px->fx_len = len;
+    px->fx_type = TG_IMAGE_FX;
     px->width = w;
     px->height = h;
     return put_pixels(c, key, w, h, px);
 }
 
-bool image_cache_get_fx(ImageCache *c, int handle, int *w, int *h, const uint8_t **fx, size_t *len)
+int image_cache_put_vec(ImageCache *c, const char *key, int w, int h, const void *vec, size_t len)
+{
+    if (!c || !key || !key[0] || w <= 0 || h <= 0 || !vec || !len) return -1;
+    ImagePixels *px = (ImagePixels *)calloc(1, sizeof(*px));
+    if (!px) return -1;
+    px->fx = (uint8_t *)malloc(len);
+    if (!px->fx) { free(px); return -1; }
+    memcpy(px->fx, vec, len);
+    px->fx_len = len;
+    px->fx_type = TG_IMAGE_VEC;
+    px->width = w;
+    px->height = h;
+    return put_pixels(c, key, w, h, px);
+}
+
+bool image_cache_ready(ImageCache *c, int handle, int *w, int *h)
+{
+    if (!c || handle < 0) return false;
+    pthread_mutex_lock(&c->mu);
+    ImageEntry *e = handle < c->count ? c->entries[handle] : NULL;
+    pthread_mutex_unlock(&c->mu);
+    ImagePixels *px = e ? atomic_load(&e->pixels) : NULL;
+    if (!px || (!px->data && !px->dl && !px->fx)) return false;
+    if (w) *w = px->width;
+    if (h) *h = px->height;
+    return true;
+}
+
+bool image_cache_get_fx(ImageCache *c, int handle, int *w, int *h, const uint8_t **fx, size_t *len, int *type)
 {
     if (!c || handle < 0) return false;
     pthread_mutex_lock(&c->mu);
@@ -1873,6 +1964,7 @@ bool image_cache_get_fx(ImageCache *c, int handle, int *w, int *h, const uint8_t
     if (h) *h = px->height;
     if (fx) *fx = px->fx;
     if (len) *len = px->fx_len;
+    if (type) *type = px->fx_type;
     return true;
 }
 

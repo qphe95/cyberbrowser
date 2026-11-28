@@ -59,7 +59,8 @@ float layer_alpha(int li, int k, vec2 p) {
     if ((rep & 2) != 0 && m.rx[1] > 0.0) uy -= floor(div_(uy, m.rx[1])) * m.rx[1];
     if (ux < 0.0 || uy < 0.0 || ux >= m.img.z || uy >= m.img.w) return 0.0;
     vec4 t = layer_fetch(k, vec2(div_(ux, m.img.z), div_(uy, m.img.w)));
-    return m.misc.x > 0.5 ? t.a * dot(t.rgb, vec3(0.2125, 0.7154, 0.0721)) : t.a;
+    // (kind.y 2: an image the GPU drew, its colors premultiplied already)
+    return m.misc.x > 0.5 ? (m.kind.y == 2 ? 1.0 : t.a) * dot(t.rgb, vec3(0.2125, 0.7154, 0.0721)) : t.a;
 }
 
 float mask_alpha(int mi, vec2 p) {

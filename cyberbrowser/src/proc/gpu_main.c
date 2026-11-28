@@ -258,6 +258,64 @@ static void upload_image_fx(Client *c, const uint8_t *m, uint32_t len) {
     c->images_changed = true;
 }
 
+/* TG_IMAGE_VEC: an image, new or replaced, that the GPU draws from vector
+ * paths (gpu_vec_parse checked the message's shape and that every image it
+ * draws from is one the tab has, not this one); counted as a drawn one. */
+static void upload_image_vec(Client *c, const uint8_t *m, uint32_t len) {
+    TgImage t;
+    TgVec v;
+    if (!gpu_vec_parse(m, len, &c->ns, &t, &v)) {
+        fprintf(stderr, "[gpu] tab %u: malformed vector image (%u bytes)\n", c->tab, len);
+        return;
+    }
+    Res *r = &c->images[t.id];
+    static uint8_t placeholder;
+    GpuPixels cur = { r->p.px ? r->p.px : r->drawn && r->tex ? &placeholder : NULL, r->p.w, r->p.h };
+    int plan = gpu_upload_plan(&c->ns.image[t.id], &c->bytes, &cur, t.width, t.height, 4, false);
+    if (plan == GPU_UP_DROP) return;
+    if (plan == GPU_UP_NEW) {
+        res_free(r);
+        r->p.w = t.width;
+        r->p.h = t.height;
+        c->bytes += (uint64_t)t.width * t.height * 4;
+    }
+    r->drawn = true;
+    c->ns.image[t.id] = 0;
+    /* (out of the message, aligned) */
+    static uint32_t (*layers)[2];
+    static TgVecOp *ops;
+    static float *tab;
+    static uint32_t ops_cap, tab_cap;
+    if (!layers && !(layers = (uint32_t (*)[2])malloc(TG_VEC_MAX_LAYERS * sizeof(*layers)))) return;
+    if (v.nops > ops_cap) {
+        TgVecOp *no = (TgVecOp *)realloc(ops, (size_t)v.nops * sizeof(TgVecOp));
+        if (!no) return;
+        ops = no;
+        ops_cap = v.nops;
+    }
+    if (v.ntab > tab_cap) {
+        float *nt = (float *)realloc(tab, (size_t)v.ntab * sizeof(float));
+        if (!nt) return;
+        tab = nt;
+        tab_cap = v.ntab;
+    }
+    const uint8_t *p = m + TG_IMAGE_BYTES + TG_VEC_BYTES;
+    memcpy(layers, p, (size_t)v.nlayers * 8);
+    p += (size_t)v.nlayers * 8;
+    memcpy(ops, p, (size_t)v.nops * TG_VEC_OP_BYTES);
+    p += (size_t)v.nops * TG_VEC_OP_BYTES;
+    if (v.ntab) memcpy(tab, p, (size_t)v.ntab * sizeof(float));
+    if (!g_images) {
+        g_atlases = (GpuTexture **)calloc(GPU_FONT_SLOTS, sizeof(*g_atlases));
+        g_images = (GpuTexture **)calloc(GPU_MAX_IMAGES, sizeof(*g_images));
+        if (!g_atlases || !g_images) return;
+    }
+    for (int i = 0; i < GPU_MAX_IMAGES; i++) g_images[i] = c->ns.image[i] ? c->images[i].tex : NULL;
+    if (!g_be->texture_vec(&r->tex, t.width, t.height, (const uint32_t (*)[2])layers, v.nlayers, v.nclips, ops, v.nops, tab, v.ntab, g_images)) return;
+    c->ns.image[t.id] = 1;
+    c->images_changed = true;
+}
+
 /* TG_IMAGE: an image, new or replaced, the same way. */
 static void upload_image(Client *c, const uint8_t *m, uint32_t len) {
     TgImage t;
@@ -920,6 +978,7 @@ static void client_message(Client *c) {
     case TG_IMAGE: { double t0 = stat_now(); upload_image(c, c->rx.buf, c->rx.total); stat_add(ST_IMAGE, t0); break; }
     case TG_IMAGE_DL: { double t0 = stat_now(); upload_image_dl(c, c->rx.buf, c->rx.total); stat_add(ST_IMAGE, t0); break; }
     case TG_IMAGE_FX: { double t0 = stat_now(); upload_image_fx(c, c->rx.buf, c->rx.total); stat_add(ST_IMAGE, t0); break; }
+    case TG_IMAGE_VEC: { double t0 = stat_now(); upload_image_vec(c, c->rx.buf, c->rx.total); stat_add(ST_IMAGE, t0); break; }
     case TG_LAYER: layer(c, c->rx.buf, c->rx.total); break;
     case TG_ANIM: anim_header(c, c->rx.buf, c->rx.total); break;
     case TG_ANIM_LIST: anim_list(c, c->rx.buf, c->rx.total); break;

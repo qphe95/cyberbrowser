@@ -392,3 +392,125 @@ void plutovg_rasterize(plutovg_span_buffer_t* span_buffer, const plutovg_path_t*
     PVG_FT_Raster_Render(&params);
     ft_outline_destroy(outline);
 }
+
+/* (cyberbrowser) Recording: the outline the rasterizer would fill, as line
+ * segments; its curves (the stroker's conics, the paths' cubics) cut into
+ * lines a twentieth of a pixel from them at most. */
+typedef struct { float** segs; int* cap; int n; float box[4]; bool ok; } rec_segs_t;
+static void rec_seg(rec_segs_t* r, float x0, float y0, float x1, float y1)
+{
+    if(!r->ok || (x0 == x1 && y0 == y1))
+        return;
+    if(r->n * 4 + 4 > *r->cap) {
+        int nc = *r->cap ? *r->cap * 2 : 1024;
+        float* ns = (float*)realloc(*r->segs, (size_t)nc * sizeof(float));
+        if(!ns) { r->ok = false; return; }
+        *r->segs = ns;
+        *r->cap = nc;
+    }
+    float* s = *r->segs + r->n * 4;
+    s[0] = x0; s[1] = y0; s[2] = x1; s[3] = y1;
+    r->n++;
+    if(x0 < r->box[0]) r->box[0] = x0;
+    if(x1 < r->box[0]) r->box[0] = x1;
+    if(y0 < r->box[1]) r->box[1] = y0;
+    if(y1 < r->box[1]) r->box[1] = y1;
+    if(x0 > r->box[2]) r->box[2] = x0;
+    if(x1 > r->box[2]) r->box[2] = x1;
+    if(y0 > r->box[3]) r->box[3] = y0;
+    if(y1 > r->box[3]) r->box[3] = y1;
+}
+static int rec_steps(float dev)
+{
+    int n = (int)ceilf(sqrtf(dev / 0.05f));
+    return n < 1 ? 1 : n > 256 ? 256 : n;
+}
+static void rec_conic(rec_segs_t* r, float x0, float y0, float x1, float y1, float x2, float y2)
+{
+    float dx = x0 - 2 * x1 + x2, dy = y0 - 2 * y1 + y2;
+    int n = rec_steps(sqrtf(dx * dx + dy * dy) * 0.25f);
+    float px = x0, py = y0;
+    for(int i = 1; i <= n; i++) {
+        float t = (float)i / n, u = 1 - t;
+        float x = u * u * x0 + 2 * u * t * x1 + t * t * x2, y = u * u * y0 + 2 * u * t * y1 + t * t * y2;
+        if(i == n) { x = x2; y = y2; }
+        rec_seg(r, px, py, x, y);
+        px = x; py = y;
+    }
+}
+static void rec_cubic(rec_segs_t* r, float x0, float y0, float x1, float y1, float x2, float y2, float x3, float y3)
+{
+    float ax = x0 - 2 * x1 + x2, ay = y0 - 2 * y1 + y2, bx = x1 - 2 * x2 + x3, by = y1 - 2 * y2 + y3;
+    float d = sqrtf(fmaxf(ax * ax + ay * ay, bx * bx + by * by)) * 0.75f;
+    int n = rec_steps(d);
+    float px = x0, py = y0;
+    for(int i = 1; i <= n; i++) {
+        float t = (float)i / n, u = 1 - t;
+        float x = u * u * u * x0 + 3 * u * u * t * x1 + 3 * u * t * t * x2 + t * t * t * x3;
+        float y = u * u * u * y0 + 3 * u * u * t * y1 + 3 * u * t * t * y2 + t * t * t * y3;
+        if(i == n) { x = x3; y = y3; }
+        rec_seg(r, px, py, x, y);
+        px = x; py = y;
+    }
+}
+int plutovg_rec_segments(const plutovg_path_t* path, const plutovg_matrix_t* matrix, const plutovg_stroke_data_t* stroke_data, float** segs, int* cap, float box[4])
+{
+    rec_segs_t r = { segs, cap, 0, { 1e30f, 1e30f, -1e30f, -1e30f }, true };
+    PVG_FT_Outline* o = ft_outline_convert(path, matrix, stroke_data);
+    if(!o)
+        return 0;
+    int first = 0;
+    for(int c = 0; c < o->n_contours; c++) {
+        int last = o->contours[c];
+        if(last < first || last >= o->n_points) break;
+#define PX(i) ((float)o->points[i].x / 64.f)
+#define PY(i) ((float)o->points[i].y / 64.f)
+#define TAG(i) PVG_FT_CURVE_TAG(o->tags[i])
+        /* (FreeType's decomposition: the start an on point, or between two conics) */
+        float sx, sy;
+        int i = first, end = last;
+        if(TAG(first) == PVG_FT_CURVE_TAG_ON) { sx = PX(first); sy = PY(first); i = first + 1; }
+        else if(TAG(last) == PVG_FT_CURVE_TAG_ON) { sx = PX(last); sy = PY(last); end = last - 1; i = first; }
+        else { sx = (PX(first) + PX(last)) / 2; sy = (PY(first) + PY(last)) / 2; i = first; }
+        float cx = sx, cy = sy;
+        while(i <= end) {
+            int t = TAG(i);
+            if(t == PVG_FT_CURVE_TAG_ON) {
+                rec_seg(&r, cx, cy, PX(i), PY(i));
+                cx = PX(i); cy = PY(i);
+                i++;
+            } else if(t == PVG_FT_CURVE_TAG_CONIC) {
+                float kx = PX(i), ky = PY(i);
+                i++;
+                for(;;) {
+                    if(i > end) { rec_conic(&r, cx, cy, kx, ky, sx, sy); cx = sx; cy = sy; break; }
+                    if(TAG(i) == PVG_FT_CURVE_TAG_ON) { rec_conic(&r, cx, cy, kx, ky, PX(i), PY(i)); cx = PX(i); cy = PY(i); i++; break; }
+                    if(TAG(i) != PVG_FT_CURVE_TAG_CONIC) break;
+                    float mx = (kx + PX(i)) / 2, my = (ky + PY(i)) / 2;
+                    rec_conic(&r, cx, cy, kx, ky, mx, my);
+                    cx = mx; cy = my;
+                    kx = PX(i); ky = PY(i);
+                    i++;
+                }
+            } else {
+                /* (a cubic: two controls, then its end, the start when the contour ends) */
+                if(i + 1 > end) break;
+                float x1 = PX(i), y1 = PY(i), x2 = PX(i + 1), y2 = PY(i + 1), x3 = sx, y3 = sy;
+                if(i + 2 <= end) { x3 = PX(i + 2); y3 = PY(i + 2); }
+                rec_cubic(&r, cx, cy, x1, y1, x2, y2, x3, y3);
+                cx = x3; cy = y3;
+                i += 3;
+            }
+        }
+        rec_seg(&r, cx, cy, sx, sy);   /* (closed, as the rasterizer closes it) */
+#undef PX
+#undef PY
+#undef TAG
+        first = last + 1;
+    }
+    ft_outline_destroy(o);
+    if(!r.ok || r.n == 0)
+        return 0;
+    memcpy(box, r.box, sizeof(r.box));
+    return r.n;
+}
