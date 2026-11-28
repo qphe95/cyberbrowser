@@ -106,6 +106,38 @@ bool gpu_image_dl_parse(const uint8_t *m, uint32_t len, TgImage *t);
  */
 bool gpu_read_parse(const uint8_t *m, uint32_t len, TgRead *r);
 
+#define TG_CANVAS_BYTES 16u
+#define TG_CAN_OP_BYTES 256u
+
+/*@ predicate can_id_ok(integer v) = v == TG_CAN_NONE || v < TG_CAN_MAX_TARGETS;
+
+    predicate can_range_ok(integer off, integer n, integer per, integer cap) = off <= cap && n * per <= cap - off;
+
+    predicate can_op_ok{L}(uint8_t *o, integer ntab, integer nbytes) =
+        g32(o) < TG_CAN_NOPS && g32(o + 4) < TG_CAN_MAX_TARGETS && can_id_ok(g32(o + 8)) &&
+        can_range_ok(g32(o + 16), g32(o + 20), 4, ntab) && can_range_ok(g32(o + 24), g32(o + 28), 2, ntab) &&
+        can_range_ok(g32(o + 40), g32(o + 44), 5, ntab) && can_range_ok(g32(o + 48), g32(o + 52), 1, ntab) &&
+        can_range_ok(g32(o + 56), g32(o + 60), 1, nbytes) &&
+        can_id_ok(g32(o + 36)) && can_id_ok(g32(o + 64)) && can_id_ok(g32(o + 68));
+ */
+
+/* TG_CANVAS's header into *cv; false unless the message is of the grammar:
+ * TgCanvas, then nops ops (1 .. TG_CAN_MAX_OPS), ntab floats and nbytes
+ * bytes, nothing after; every op of a kind there is, on a target there may
+ * be, its clip, sources and output none or such a target, its segments
+ * (four floats each), glyph groups (two), stops (five) and filter inside
+ * the table, its bytes inside the bytes.  What the table's numbers say is
+ * the backend's to keep in bounds (a glyph group's segments, the filter's
+ * entries). */
+/*@ requires \valid_read(m + (0 .. len - 1)) && \valid(cv) && \separated(cv, m + (0 .. len - 1));
+    assigns *cv;
+    ensures \result ==> 1 <= cv->nops <= TG_CAN_MAX_OPS && cv->ntab <= TG_CAN_MAX_TAB && cv->nbytes <= TG_CAN_MAX_BYTES &&
+        len == TG_CANVAS_BYTES + cv->nops * TG_CAN_OP_BYTES + cv->ntab * 4 + cv->nbytes &&
+        (\forall integer k; 0 <= k < cv->nops ==>
+            can_op_ok(m + TG_CANVAS_BYTES + k * TG_CAN_OP_BYTES, cv->ntab, cv->nbytes));
+ */
+bool gpu_canvas_parse(const uint8_t *m, uint32_t len, TgCanvas *cv);
+
 #define TG_FX_BYTES 16u
 #define TG_FX_OP_BYTES 256u
 

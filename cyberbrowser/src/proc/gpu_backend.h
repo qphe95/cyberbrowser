@@ -49,6 +49,13 @@ typedef struct GpuBackend {
     /* An image's texture's pixels, straight RGBA, into out (cap bytes; false
      * if its w * h * 4 don't fit or it isn't an image's). */
     bool (*texture_read)(GpuTexture *t, uint8_t *out, size_t cap, uint32_t *w, uint32_t *h);
+    /* 2D canvases' drawing (TG_CANVAS, the message's shape checked by gpu_canvas_parse; the rest
+     * the backend checks): targets[] the targets by id (made, replaced, dropped here), images[]
+     * the tab's images by id (what a paint draws from). */
+    bool (*canvas_run)(const TgCanOp *ops, uint32_t nops, const float *tab, uint32_t ntab, const uint8_t *bytes, uint32_t nbytes,
+                       GpuTexture **targets, GpuTexture *const *images);
+    /* A texture's size (a canvas target's, what canvas_run made it). */
+    void (*texture_size)(const GpuTexture *t, uint32_t *w, uint32_t *h);
     /* Draw dl into *target (made or resized to w x h): textures[] by font
      * slot and images[] by image id. */
     bool (*render)(GpuTarget **target, uint32_t w, uint32_t h, const DisplayList *dl,

@@ -50,6 +50,7 @@
 
 #include "page_engine.h"
 #include "page_gpu.h"
+#include "browser/canvas2d.h"
 
 void platform_sleep_ms(unsigned int ms);
 
@@ -417,6 +418,7 @@ int main(int argc, char *argv[]) {
     }
     printf("platform_init ok\n");
     image_cache_set_reader(page_gpu_read_image);   /* (pixels of the images the GPU draws: from its own here) */
+    canvas2d_set_flusher(page_gpu_canvas);         /* (what canvases draw: drawn here) */
     if (!getenv("CYBER_SAMPLE_BENCH")) cyber_sampler_start();   /* (CYBER_SAMPLE_BENCH: the layout bench's first scenario only) */
     cyber_heapcheck_start();
     if (!platform_http_init()) {
@@ -464,6 +466,7 @@ int main(int argc, char *argv[]) {
             ImageCache *lcache = image_cache_create();
             display_list_set_image_cache(lcache);
             image_cache_set_reader(page_gpu_read_image);
+            canvas2d_set_flusher(page_gpu_canvas);
             render_document_to_jpg(ldoc, lcache, "layout_probe.jpg");
             /* Layout requested images (natural sizes) and paint requested
              * pixels: once they are in, lay out and paint again. */

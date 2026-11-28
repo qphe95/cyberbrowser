@@ -154,6 +154,7 @@ typedef struct Img {
     VkImageView view;
     VkImageLayout layout;
     uint32_t w, h;
+    VkFormat fmt;                   /* (canvas scratch images: theirs; else 0) */
 } Img;
 
 static void img_free(Img *i) {
@@ -266,6 +267,8 @@ struct GpuTexture {
     uint32_t levels;                /* (mips': 0 none) */
     bool premul;                    /* (drawn by the GPU, texture_draw: its colors premultiplied, as its mips') */
     GpuTarget *target;              /* (texture_draw's: what it is drawn in first) */
+    bool canvas, opaque;            /* (a 2D canvas's bitmap (TG_CANVAS): drawn into, its framebuffer fb) */
+    VkFramebuffer fb;
 };
 
 /* (one level's barrier: a mip chain is made a level at a time) */
@@ -366,6 +369,7 @@ static void vk_texture_free(GpuTexture *t) {
     img_free(&t->img);
     if (t->levels) img_free(&t->mips);
     if (t->target) vk_target_free(t->target);
+    if (t->fb) vkDestroyFramebuffer(g_dev, t->fb, NULL);
     free(t);
 }
 
@@ -1791,6 +1795,650 @@ static bool vk_texture_vec(GpuTexture **tp, uint32_t w, uint32_t h, const uint32
     return submit(VK_NULL_HANDLE);
 }
 
+/* ---- 2D canvases (TG_CANVAS) ----------------------------------------------------------- */
+/* What browser/canvas2d.c did on the CPU, pass by pass (shaders/can.frag): a
+ * drawing operation's source image made in a float image (coverage in the
+ * paint), its filter and shadow, then composited onto the target (a canvas's
+ * bitmap, straight RGBA bytes) with the operator inside the clip.  The
+ * arithmetic is canvas2d.c's, its rounding the bitmap's. */
+
+static VkDescriptorSetLayout g_l4;
+static VkPipelineLayout g_can_layout;
+static VkPipeline g_can_f, g_can_8;
+static VkDescriptorPool g_can_dpool;
+static Buf g_can_ops, g_can_tab;
+static FxImg g_can_img[5];   /* (S, T: the source and its ping-pong; SH, SH2: a shadow's; DST: the target as it was) */
+#define CS (&g_can_img[0])
+#define CT (&g_can_img[1])
+#define CSH (&g_can_img[2])
+#define CSH2 (&g_can_img[3])
+#define CDST (&g_can_img[4])
+typedef struct CanPush { int32_t op, mode, a, b, c, d; float f0, f1, f2, f3; } CanPush;
+enum { CM_SRC, CM_PRE, CM_BLUR, CM_MATRIX, CM_TRANSFER, CM_QUANT, CM_SHADOW, CM_OVER, CM_COMPOSITE, CM_CLEAR, CM_CLIP,
+       CM_PUT, CM_COPY, CM_ZERO, CM_TWIN, CM_SCALE };
+#define CAN_SETS 1024
+static uint32_t g_can_nsets;
+static VkDescriptorSet g_can_s0;
+static VkDeviceSize g_can_ob, g_can_tb;
+static const uint32_t g_canf_spv[] =
+#include "can.frag.inc"
+;
+
+/* (the canvas executor's own begin and submit: whether a command buffer records, so a scratch image
+ * remade mid-op first runs what is recorded) */
+static bool g_can_rec;
+static bool can_begin(void) { g_can_rec = begin(); return g_can_rec; }
+static bool can_submit(void) { g_can_rec = false; return submit(VK_NULL_HANDLE); }
+static bool can_chunk(bool first);
+static FxImg *can_img_make(FxImg *f, VkFormat fmt, bool eight, uint32_t w, uint32_t h);
+
+static bool can_setup(void) {
+    VkDescriptorSetLayoutBinding b[4];
+    memset(b, 0, sizeof(b));
+    for (int i = 0; i < 4; i++) {
+        b[i].binding = (uint32_t)i;
+        b[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        b[i].descriptorCount = 1;
+        b[i].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    }
+    VkDescriptorSetLayoutCreateInfo li = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+    li.bindingCount = 4;
+    li.pBindings = b;
+    if (!ok(vkCreateDescriptorSetLayout(g_dev, &li, NULL, &g_l4), "descriptor set layout (canvas)")) return false;
+    VkDescriptorSetLayout sets[2] = { g_l0, g_l4 };
+    VkPushConstantRange pr = { VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(CanPush) };
+    VkPipelineLayoutCreateInfo pi = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+    pi.setLayoutCount = 2;
+    pi.pSetLayouts = sets;
+    pi.pushConstantRangeCount = 1;
+    pi.pPushConstantRanges = &pr;
+    if (!ok(vkCreatePipelineLayout(g_dev, &pi, NULL, &g_can_layout), "vkCreatePipelineLayout (canvas)")) return false;
+    VkShaderModule vs = shader(g_fxv_spv, sizeof(g_fxv_spv)), fs = shader(g_canf_spv, sizeof(g_canf_spv));
+    if (!vs || !fs) return false;
+    g_can_f = pipeline_in(g_can_layout, vs, fs, false, g_rp_fx);
+    g_can_8 = pipeline_in(g_can_layout, vs, fs, false, g_rp_vec8);
+    VkDescriptorPoolSize sizes[2] = { { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4 },
+                                      { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4 * CAN_SETS + 4 } };
+    VkDescriptorPoolCreateInfo dp = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+    dp.maxSets = CAN_SETS + 2;
+    dp.poolSizeCount = 2;
+    dp.pPoolSizes = sizes;
+    return g_can_f && g_can_8 && ok(vkCreateDescriptorPool(g_dev, &dp, NULL, &g_can_dpool), "descriptor pool (canvas)");
+}
+
+/* (a scratch image: float (the fx render pass's) or RGBA8 (eight), w x h, made again at another size) */
+static FxImg *can_img(FxImg *f, bool eight, uint32_t w, uint32_t h) {
+    VkFormat fmt = eight ? VEC_FMT8 : FX_FMT;
+    if (f->img.img && f->img.w == w && f->img.h == h && f->img.fmt == fmt) return f;
+    if (f->img.img && !f->img.fmt) return NULL;   /* (never: every scratch image here says its format) */
+    /* (recording: what is recorded may use it; that run first, recording again after) */
+    bool rec = g_can_rec;
+    if (rec && !can_submit()) return NULL;
+    FxImg *r = can_img_make(f, fmt, eight, w, h);
+    if (rec && (!can_begin() || !can_chunk(true))) return NULL;
+    return r;
+}
+static FxImg *can_img_make(FxImg *f, VkFormat fmt, bool eight, uint32_t w, uint32_t h) {
+    if (f->img.img) {
+        vkDeviceWaitIdle(g_dev);
+        if (f->fb) vkDestroyFramebuffer(g_dev, f->fb, NULL);
+        img_free(&f->img);
+        memset(f, 0, sizeof(*f));
+    }
+    if (!img_new(&f->img, fmt, w, h, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                 VK_IMAGE_USAGE_TRANSFER_DST_BIT))
+        return NULL;
+    f->img.fmt = fmt;
+    VkFramebufferCreateInfo fi = { VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO };
+    fi.renderPass = eight ? g_rp_vec8 : g_rp_fx;
+    fi.attachmentCount = 1;
+    fi.pAttachments = &f->img.view;
+    fi.width = w;
+    fi.height = h;
+    fi.layers = 1;
+    if (!ok(vkCreateFramebuffer(g_dev, &fi, NULL, &f->fb), "vkCreateFramebuffer (canvas)")) { img_free(&f->img); memset(f, 0, sizeof(*f)); return NULL; }
+    return f;
+}
+
+/* (a canvas's target: an image's texture that is also drawn into) */
+static GpuTexture *can_target(GpuTexture **slot, uint32_t w, uint32_t h, bool opaque) {
+    GpuTexture *t = *slot;
+    if (t && (!t->canvas || t->img.w != w || t->img.h != h)) { vk_texture_free(t); t = *slot = NULL; }
+    if (!t) {
+        t = (GpuTexture *)calloc(1, sizeof(*t));
+        if (!t) return NULL;
+        t->rgba = true;
+        t->canvas = true;
+        if (!img_new(&t->img, VEC_FMT8, w, h, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                     VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) { free(t); return NULL; }
+        VkFramebufferCreateInfo fi = { VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO };
+        fi.renderPass = g_rp_vec8;
+        fi.attachmentCount = 1;
+        fi.pAttachments = &t->img.view;
+        fi.width = w;
+        fi.height = h;
+        fi.layers = 1;
+        if (!ok(vkCreateFramebuffer(g_dev, &fi, NULL, &t->fb), "vkCreateFramebuffer (canvas target)")) { img_free(&t->img); free(t); return NULL; }
+        *slot = t;
+    }
+    t->opaque = opaque;
+    return t;
+}
+static void can_clear(Img *i, bool opaque) {
+    barrier(g_cb, i->img, &i->layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    VkClearColorValue z;
+    memset(&z, 0, sizeof(z));
+    if (opaque) z.float32[3] = 1.0f;   /* (an opaque canvas: black) */
+    VkImageSubresourceRange r = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+    vkCmdClearColorImage(g_cb, i->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &z, 1, &r);
+}
+
+typedef struct { int x0, y0, x1, y1; } CanBox;
+static int can_pack(int x, int y) { return (x < 0 ? 0 : x > 65535 ? 65535 : x) | ((y < 0 ? 0 : y > 32767 ? 32767 : y) << 16); }
+
+/* (a new chunk: the sets used up, what is recorded run, the pool reset) */
+static bool can_chunk(bool first) {
+    if (!first) {
+        if (!can_submit() || !can_begin()) return false;
+    }
+    vkResetDescriptorPool(g_dev, g_can_dpool, 0);
+    VkDescriptorSetAllocateInfo ai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+    ai.descriptorPool = g_can_dpool;
+    ai.descriptorSetCount = 1;
+    ai.pSetLayouts = &g_l0;
+    if (vkAllocateDescriptorSets(g_dev, &ai, &g_can_s0) != VK_SUCCESS) return false;
+    VkDescriptorBufferInfo bi[2] = { { g_can_ops.buf, 0, g_can_ob }, { g_can_tab.buf, 0, g_can_tb } };
+    VkWriteDescriptorSet wr = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+    wr.dstSet = g_can_s0;
+    wr.descriptorCount = 2;
+    wr.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    wr.pBufferInfo = bi;
+    vkUpdateDescriptorSets(g_dev, 1, &wr, 0, NULL);
+    g_can_nsets = 0;
+    return true;
+}
+
+/* One pass: mode over op k, into out (its framebuffer fb, RGBA8 or float), inside scissor sc; its
+ * region (packed), in0's origin, numbers; inputs in[0..3] (NULL: the stand-in). */
+/* (the table past the op's own: scratch matrices and kernels a run adds, from g_can_tab0 on) */
+static float *g_can_scr;
+static uint32_t g_can_nscr, g_can_tab0;
+static uint32_t can_scratch(const float *v, int n);
+static bool can_pass(uint32_t k, int mode, CanBox reg, int ox, int oy, float f0, float f1, float f2, float f3, Img *const in[4],
+                     Img *out, VkFramebuffer fb, bool eight, CanBox sc) {
+    if (sc.x1 <= sc.x0 || sc.y1 <= sc.y0) return true;
+    if (g_can_nsets >= CAN_SETS && !can_chunk(false)) return false;
+    /* (a blur: its kernel as c2d_blur made it, in doubles, normalized, then floats: in the table, f2 its place) */
+    if (mode == CM_BLUR && f0 > 0) {
+        double sg = f0, kd[1025], sum = 0;
+        int r = (int)ceil(sg * 3.0);
+        if (r > 512) r = 512;
+        for (int i = -r; i <= r; i++) { kd[i + r] = exp(-0.5 * i * i / (sg * sg)); sum += kd[i + r]; }
+        float kf[1025];
+        for (int i = 0; i <= 2 * r; i++) kf[i] = (float)(kd[i] / sum);
+        uint32_t before = g_can_nscr, at = can_scratch(kf, 2 * r + 1);
+        if (g_can_nscr != before) { f2 = (float)at; f3 = 1.0f; }
+    }
+    VkImageView v[4];
+    for (int i = 0; i < 4; i++) {
+        if (in[i] && in[i] != out) {
+            barrier(g_cb, in[i]->img, &in[i]->layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            v[i] = in[i]->view;
+        } else v[i] = g_dummy_view;
+    }
+    VkDescriptorSetAllocateInfo ai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+    ai.descriptorPool = g_can_dpool;
+    ai.descriptorSetCount = 1;
+    ai.pSetLayouts = &g_l4;
+    VkDescriptorSet s1;
+    if (vkAllocateDescriptorSets(g_dev, &ai, &s1) != VK_SUCCESS) return false;
+    g_can_nsets++;
+    VkDescriptorImageInfo ii[4];
+    for (int i = 0; i < 4; i++) ii[i] = (VkDescriptorImageInfo){ g_sampler, v[i], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+    VkWriteDescriptorSet wr = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+    wr.dstSet = s1;
+    wr.descriptorCount = 4;
+    wr.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    wr.pImageInfo = ii;
+    vkUpdateDescriptorSets(g_dev, 1, &wr, 0, NULL);
+    barrier(g_cb, out->img, &out->layout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    VkRenderPassBeginInfo rb = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
+    rb.renderPass = eight ? g_rp_vec8 : g_rp_fx;
+    rb.framebuffer = fb;
+    rb.renderArea.extent.width = out->w;
+    rb.renderArea.extent.height = out->h;
+    vkCmdBeginRenderPass(g_cb, &rb, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdBindPipeline(g_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, eight ? g_can_8 : g_can_f);
+    VkDescriptorSet sets[2] = { g_can_s0, s1 };
+    vkCmdBindDescriptorSets(g_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_can_layout, 0, 2, sets, 0, NULL);
+    CanPush pu = { (int32_t)k, mode, can_pack(reg.x0, reg.y0), can_pack(reg.x1, reg.y1), ox, oy, f0, f1, f2, f3 };
+    vkCmdPushConstants(g_cb, g_can_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pu), &pu);
+    VkViewport vp = { 0, 0, (float)out->w, (float)out->h, 0, 1 };
+    if (sc.x0 < 0) sc.x0 = 0;
+    if (sc.y0 < 0) sc.y0 = 0;
+    if (sc.x1 > (int)out->w) sc.x1 = (int)out->w;
+    if (sc.y1 > (int)out->h) sc.y1 = (int)out->h;
+    VkRect2D r = { { sc.x0, sc.y0 }, { (uint32_t)(sc.x1 > sc.x0 ? sc.x1 - sc.x0 : 0), (uint32_t)(sc.y1 > sc.y0 ? sc.y1 - sc.y0 : 0) } };
+    vkCmdSetViewport(g_cb, 0, 1, &vp);
+    vkCmdSetScissor(g_cb, 0, 1, &r);
+    if (r.extent.width && r.extent.height) vkCmdDraw(g_cb, 3, 1, 0, 0);
+    vkCmdEndRenderPass(g_cb);
+    return true;
+}
+static CanBox can_all(const Img *i) { CanBox b = { 0, 0, (int)i->w, (int)i->h }; return b; }
+
+/* (the region of src copied into dst at the same place) */
+static void can_copy(Img *src, Img *dst, CanBox r) {
+    if (r.x0 < 0) r.x0 = 0;
+    if (r.y0 < 0) r.y0 = 0;
+    if (r.x1 > (int)src->w) r.x1 = (int)src->w;
+    if (r.y1 > (int)src->h) r.y1 = (int)src->h;
+    if (r.x1 <= r.x0 || r.y1 <= r.y0) return;
+    barrier(g_cb, src->img, &src->layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    barrier(g_cb, dst->img, &dst->layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    VkImageCopy c;
+    memset(&c, 0, sizeof(c));
+    c.srcSubresource.aspectMask = c.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    c.srcSubresource.layerCount = c.dstSubresource.layerCount = 1;
+    c.srcOffset.x = c.dstOffset.x = r.x0;
+    c.srcOffset.y = c.dstOffset.y = r.y0;
+    c.extent.width = (uint32_t)(r.x1 - r.x0);
+    c.extent.height = (uint32_t)(r.y1 - r.y0);
+    c.extent.depth = 1;
+    vkCmdCopyImage(g_cb, src->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+}
+
+/* src (a float image, its pixel (0, 0) at (ox, oy); transparent past sreg) by op onto target t over region,
+ * inside clip (c2d_composite) */
+static bool can_composite(uint32_t k, GpuTexture *t, Img *src, int ox, int oy, CanBox sreg, int op, GpuTexture *clip, CanBox region) {
+    if (!can_img(CDST, true, t->img.w, t->img.h)) return false;
+    can_copy(&t->img, &CDST->img, region);
+    Img *in[4] = { src, &CDST->img, clip ? &clip->img : NULL, NULL };
+    return can_pass(k, CM_COMPOSITE, sreg, ox, oy, (float)op, clip ? 1.0f : 0.0f, t->opaque ? 1.0f : 0.0f, 0, in, &t->img, t->fb, true, region);
+}
+
+static bool can_unbounded(int op) { return op == 1 || op == 2 || op == 5 || op == 7 || op == 9; }
+
+/* (how far a filter list reaches: c2d_filter_reach) */
+static int can_reach(const float *f, int n) {
+    int i = 0, reach = 0;
+    while (i + 2 <= n) {
+        int kd = (int)f[i], c = (int)f[i + 1];
+        if (c < 0 || i + 2 + c > n) break;
+        const float *v = f + i + 2;
+        if (kd == 1 && c >= 1) reach += (int)ceil(v[0] * 3) + 1;
+        if (kd == 12 && c >= 2) reach += (int)ceil(fmax(v[0], v[1]) * 3) + 1;
+        if (kd == 10 && c >= 3) reach += (int)ceil(fabs(v[0]) + fabs(v[1]) + fmax(v[2], c >= 8 ? v[3] : 0) * 3) + 1;
+        i += 2 + c;
+    }
+    return reach > 4096 ? 4096 : reach;
+}
+static int can_sharp(const float *f, int n) {
+    for (int j = 0; j + 2 <= n; j += 2 + (int)f[j + 1]) {
+        int kd = (int)f[j], c = (int)f[j + 1];
+        if (c < 0 || j + 2 + c > n) break;
+        if ((kd == 1 && c >= 1 && f[j + 2] > 0) || (kd == 12 && c >= 2 && (f[j + 2] > 0 || f[j + 3] > 0)) ||
+            (kd == 10 && c >= 3 && (f[j + 4] > 0 || (c >= 8 && f[j + 5] > 0))))
+            return 0;
+    }
+    return 1;
+}
+/* (a filter function's color matrix: c2d_func_matrix) */
+static void can_func_matrix(int kind, double v, float *m) {
+    memset(m, 0, sizeof(float) * 20);
+    m[0] = m[6] = m[12] = m[18] = 1;
+    float s = (float)v;
+    switch (kind) {
+    case 2: m[0] = m[6] = m[12] = s; break;
+    case 3: m[0] = m[6] = m[12] = s; m[4] = m[9] = m[14] = 0.5f - 0.5f * s; break;
+    case 4: { if (s > 1) s = 1; float a = 1 - s;
+        m[0] = 0.2126f + 0.7874f * a; m[1] = 0.7152f - 0.7152f * a; m[2] = 0.0722f - 0.0722f * a;
+        m[5] = 0.2126f - 0.2126f * a; m[6] = 0.7152f + 0.2848f * a; m[7] = 0.0722f - 0.0722f * a;
+        m[10] = 0.2126f - 0.2126f * a; m[11] = 0.7152f - 0.7152f * a; m[12] = 0.0722f + 0.9278f * a; break; }
+    case 5: { double r = v * M_PI / 180; float c = (float)cos(r), n = (float)sin(r);
+        m[0] = 0.213f + c * 0.787f - n * 0.213f; m[1] = 0.715f - c * 0.715f - n * 0.715f; m[2] = 0.072f - c * 0.072f + n * 0.928f;
+        m[5] = 0.213f - c * 0.213f + n * 0.143f; m[6] = 0.715f + c * 0.285f + n * 0.140f; m[7] = 0.072f - c * 0.072f - n * 0.283f;
+        m[10] = 0.213f - c * 0.213f - n * 0.787f; m[11] = 0.715f - c * 0.715f + n * 0.715f; m[12] = 0.072f + c * 0.928f + n * 0.072f; break; }
+    case 6: { if (s > 1) s = 1; m[0] = m[6] = m[12] = 1 - 2 * s; m[4] = m[9] = m[14] = s; break; }
+    case 7: { if (s > 1) s = 1; m[18] = s; break; }
+    case 8: m[0] = 0.213f + 0.787f * s; m[1] = 0.715f - 0.715f * s; m[2] = 0.072f - 0.072f * s;
+        m[5] = 0.213f - 0.213f * s; m[6] = 0.715f + 0.285f * s; m[7] = 0.072f - 0.072f * s;
+        m[10] = 0.213f - 0.213f * s; m[11] = 0.715f - 0.715f * s; m[12] = 0.072f + 0.928f * s; break;
+    case 9: { if (s > 1) s = 1; float a = 1 - s;
+        m[0] = 0.393f + 0.607f * a; m[1] = 0.769f - 0.769f * a; m[2] = 0.189f - 0.189f * a;
+        m[5] = 0.349f - 0.349f * a; m[6] = 0.686f + 0.314f * a; m[7] = 0.168f - 0.168f * a;
+        m[10] = 0.272f - 0.272f * a; m[11] = 0.534f - 0.534f * a; m[12] = 0.131f + 0.869f * a; break; }
+    }
+}
+
+/* (the scratch part of the table: matrices worked out here) */
+static uint32_t can_scratch(const float *v, int n) {
+    if (g_can_nscr + (uint32_t)n > 65536) return 0;
+    memcpy(g_can_scr + g_can_nscr, v, (size_t)n * sizeof(float));
+    uint32_t at = g_can_tab0 + g_can_nscr;
+    g_can_nscr += (uint32_t)n;
+    return at;
+}
+
+/* (S <-> T) */
+static void can_swap(void) { FxImg t = *CS; *CS = *CT; *CT = t; }
+
+/* The filter list (from the table at fo, n floats) over S inside region r (c2d_filter_apply). */
+static bool can_filter(uint32_t k, uint32_t fo, int n, const float *f, CanBox r, bool layer) {
+    (void)layer;
+    int qt = can_sharp(f, n);
+    int i = 0;
+    CanBox all = can_all(&CS->img);
+    while (i + 2 <= n) {
+        int kd = (int)f[i], c = (int)f[i + 1];
+        if (c < 0 || i + 2 + c > n) break;
+        const float *v = f + i + 2;
+        uint32_t vo = fo + (uint32_t)i + 2;
+        Img *in1[4] = { &CS->img, NULL, NULL, NULL };
+        if ((kd == 1 && c >= 1) || (kd == 12 && c >= 2)) {
+            float sx = v[0], sy = kd == 12 ? v[1] : v[0];
+            if (sx > 0) { if (!can_pass(k, CM_BLUR, r, 0, 0, sx, 0, 0, 0, in1, &CT->img, CT->fb, false, all)) return false; can_swap(); in1[0] = &CS->img; }
+            if (sy > 0) { if (!can_pass(k, CM_BLUR, r, 0, 0, sy, 1, 0, 0, in1, &CT->img, CT->fb, false, all)) return false; can_swap(); }
+        } else if ((kd >= 2 && kd <= 9 && c >= 1) || (kd == 11 && c >= 20)) {
+            float m[20];
+            uint32_t mo;
+            if (kd == 11) mo = vo;
+            else { can_func_matrix(kd, v[0], m); mo = can_scratch(m, 20); }
+            if (!can_pass(k, CM_MATRIX, r, 0, 0, (float)mo, 0, 0, 0, in1, &CT->img, CT->fb, false, all)) return false;
+            can_swap();
+        } else if (kd == 13) {
+            if (!can_pass(k, CM_TRANSFER, r, 0, 0, (float)vo, (float)c, 0, 0, in1, &CT->img, CT->fb, false, all)) return false;
+            can_swap();
+        } else if (kd == 10 && c >= 7) {
+            /* (a drop shadow: the alpha moved, in its color, blurred, under) */
+            uint32_t co = c >= 8 ? vo + 4 : vo + 3;
+            float bsx = v[2], bsy = c >= 8 ? v[3] : v[2];
+            if (!can_img(CSH, false, CS->img.w, CS->img.h) || !can_img(CSH2, false, CS->img.w, CS->img.h)) return false;
+            if (!can_pass(k, CM_SHADOW, r, 0, 0, (float)lround(v[0]), (float)lround(v[1]), (float)co, 0, in1, &CSH->img, CSH->fb, false, all)) return false;
+            Img *ish[4] = { &CSH->img, NULL, NULL, NULL };
+            if (bsx > 0) {
+                if (!can_pass(k, CM_BLUR, r, 0, 0, bsx, 0, 0, 0, ish, &CSH2->img, CSH2->fb, false, all)) return false;
+                FxImg t = *CSH; *CSH = *CSH2; *CSH2 = t;
+                ish[0] = &CSH->img;
+            }
+            if (bsy > 0) {
+                if (!can_pass(k, CM_BLUR, r, 0, 0, bsy, 1, 0, 0, ish, &CSH2->img, CSH2->fb, false, all)) return false;
+                FxImg t = *CSH; *CSH = *CSH2; *CSH2 = t;
+            }
+            Img *io[4] = { &CS->img, &CSH->img, NULL, NULL };
+            if (!can_pass(k, CM_OVER, r, 0, 0, 0, 0, 0, 0, io, &CT->img, CT->fb, false, all)) return false;
+            can_swap();
+        }
+        i += 2 + c;
+    }
+    if (n > 0) {
+        Img *in1[4] = { &CS->img, NULL, NULL, NULL };
+        if (!can_pass(k, CM_QUANT, all, 0, 0, qt ? 1.0f : 0.0f, 0, 0, 0, in1, &CT->img, CT->fb, false, all)) return false;
+        can_swap();
+    }
+    return true;
+}
+
+/* c2d_finish: S (made: the source over b, or a layer's) through the filter, its shadow and onto t. */
+static bool can_finish(uint32_t k, const TgCanOp *o, GpuTexture *t, GpuTexture *clip, CanBox b, CanBox sb, const float *tab, bool part_shadow,
+                       bool part_shape, bool filtered) {
+    (void)b;
+    int op = (int)o->op_;
+    const float *f = tab + o->filt_off;
+    int nf = filtered ? (int)o->filt_n : 0;
+    bool shadow = o->sh[3] > 0 && (o->sh[4] != 0 || o->sh[5] != 0 || o->sh[6] > 0 || part_shadow);
+    if (part_shape) shadow = false;
+    CanBox all = can_all(&t->img);
+    /* (one sharp drop shadow of a color, drawn over: the shadow first, then the shape, each stored) */
+    bool split_ds = false;
+    if (nf >= 9 && (int)f[0] == 10 && (int)f[1] + 2 == nf && (int)f[1] >= 7 && f[4] == 0.0f && ((int)f[1] < 8 || f[5] == 0.0f) &&
+        op == 0 && !shadow && !part_shadow && !part_shape && o->op == TG_CAN_FILL && o->paint == 0) {
+        uint32_t co = (int)f[1] >= 8 ? o->filt_off + 6 : o->filt_off + 5;
+        if (!can_img(CSH, false, t->img.w, t->img.h)) return false;
+        Img *in1[4] = { &CS->img, NULL, NULL, NULL };
+        if (!can_pass(k, CM_SHADOW, sb, 0, 0, (float)lround(f[2]), (float)lround(f[3]), (float)co, 0, in1, &CSH->img, CSH->fb, false, all)) return false;
+        if (!can_composite(k, t, &CSH->img, 0, 0, sb, op, clip, can_unbounded(op) ? all : sb)) return false;
+        split_ds = true;
+    }
+    if (nf && !split_ds && !can_filter(k, o->filt_off, nf, f, sb, false)) return false;
+    if (shadow) {
+        double sg = o->sh[6] / 2;
+        int sox = (int)lround(o->sh[4]), soy = (int)lround(o->sh[5]), pad = (int)ceil(sg * 3) + 2;
+        CanBox hb = { sb.x0 + sox - pad, sb.y0 + soy - pad, sb.x1 + sox + pad, sb.y1 + soy + pad };
+        int hw = hb.x1 - hb.x0, hh = hb.y1 - hb.y0;
+        if (hw > 0 && hh > 0 && hw <= 16384 && hh <= 16384) {
+            if (!can_img(CSH, false, (uint32_t)hw, (uint32_t)hh) || !can_img(CSH2, false, (uint32_t)hw, (uint32_t)hh)) return false;
+            CanBox hall = { 0, 0, hw, hh };
+            Img *in1[4] = { &CS->img, NULL, NULL, NULL };
+            /* (in the shadow's image, pixel p is the target's p + hb's corner) */
+            if (!can_pass(k, CM_SHADOW, hall, -hb.x0, -hb.y0, (float)sox, (float)soy, -1.0f, 0, in1, &CSH->img, CSH->fb, false, hall)) return false;
+            if (sg > 0) {
+                Img *ish[4] = { &CSH->img, NULL, NULL, NULL };
+                if (!can_pass(k, CM_BLUR, hall, 0, 0, (float)sg, 0, 0, 0, ish, &CSH2->img, CSH2->fb, false, hall)) return false;
+                Img *ish2[4] = { &CSH2->img, NULL, NULL, NULL };
+                if (!can_pass(k, CM_BLUR, hall, 0, 0, (float)sg, 1, 0, 0, ish2, &CSH->img, CSH->fb, false, hall)) return false;
+            }
+            CanBox cb = hb;
+            if (cb.x0 < 0) cb.x0 = 0;
+            if (cb.y0 < 0) cb.y0 = 0;
+            if (cb.x1 > (int)t->img.w) cb.x1 = (int)t->img.w;
+            if (cb.y1 > (int)t->img.h) cb.y1 = (int)t->img.h;
+            if (cb.x1 > cb.x0 && cb.y1 > cb.y0 &&
+                !can_composite(k, t, &CSH->img, hb.x0, hb.y0, cb, op, clip, can_unbounded(op) ? all : cb)) return false;
+        }
+    }
+    if (part_shadow) return true;
+    return can_composite(k, t, &CS->img, 0, 0, sb, op, clip, can_unbounded(op) ? all : sb);
+}
+
+static void vk_texture_size(const GpuTexture *t, uint32_t *w, uint32_t *h) {
+    *w = t ? t->img.w : 0;
+    *h = t ? t->img.h : 0;
+}
+static GpuTexture *can_get(GpuTexture **targets, uint32_t id) { return id < TG_CAN_MAX_TARGETS ? targets[id] : NULL; }
+
+static bool vk_canvas_run(const TgCanOp *ops_in, uint32_t nops, const float *tab, uint32_t ntab, const uint8_t *bytes, uint32_t nbytes,
+                          GpuTexture **targets, GpuTexture *const *images) {
+    if (!nops || nops > TG_CAN_MAX_OPS || ntab > TG_CAN_MAX_TAB) return true;
+    g_can_rec = false;
+    g_can_ob = (VkDeviceSize)nops * sizeof(TgCanOp);
+    g_can_tab0 = ntab;
+    g_can_tb = (VkDeviceSize)(ntab + 65536) * sizeof(float);
+    if (!buf_need(&g_can_ops, g_can_ob, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) || !buf_need(&g_can_tab, g_can_tb, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT))
+        return false;
+    TgCanOp *ops = (TgCanOp *)g_can_ops.map;
+    memcpy(ops, ops_in, (size_t)g_can_ob);
+    if (ntab) memcpy(g_can_tab.map, tab, (size_t)ntab * sizeof(float));
+    g_can_scr = (float *)g_can_tab.map + ntab;
+    g_can_nscr = 0;
+    /* (sizes the scratch images need first: no images made while a command buffer records) */
+    for (uint32_t k = 0; k < nops; k++) {
+        TgCanOp *o = &ops[k];
+        for (int i = 0; i < 4; i++) if (!isfinite(o->col[i])) o->col[i] = 0;
+        for (int i = 0; i < 6; i++) { if (!isfinite(o->inv[i])) o->inv[i] = 0; if (!isfinite(o->g[i])) o->g[i] = 0; }
+        for (int i = 0; i < 7; i++) if (!isfinite(o->sh[i])) o->sh[i] = 0;
+        if (!isfinite(o->alpha)) o->alpha = 0;
+        if (o->sh[6] < 0 || o->sh[6] > 2000) o->sh[6] = o->sh[6] < 0 ? 0 : 2000;
+    }
+    if (!can_begin()) return false;
+    if (!can_chunk(true)) { can_submit(); return false; }
+    for (uint32_t k = 0; k < nops; k++) {
+        TgCanOp *o = &ops[k];
+        GpuTexture *t = can_get(targets, o->target);
+        GpuTexture *clip = o->clip != TG_CAN_NONE ? can_get(targets, o->clip) : NULL;
+        if (o->op == TG_CAN_RESET) {
+            if (o->target >= TG_CAN_MAX_TARGETS || !o->w || !o->h || o->w > 16384 || o->h > 16384 || (uint64_t)o->w * o->h > (64u << 20)) continue;
+            /* (made outside the command buffer: what is recorded so far run first) */
+            if (!targets[o->target] || targets[o->target]->img.w != o->w || targets[o->target]->img.h != o->h) {
+                if (!can_submit()) return false;
+                t = can_target(&targets[o->target], o->w, o->h, (o->flags & TG_CAN_OPAQUE) != 0);
+                if (!can_begin() || !can_chunk(true)) return false;
+            } else t = can_target(&targets[o->target], o->w, o->h, (o->flags & TG_CAN_OPAQUE) != 0);
+            if (t) can_clear(&t->img, t->opaque);
+            continue;
+        }
+        if (o->op == TG_CAN_FREE) {
+            if (o->target < TG_CAN_MAX_TARGETS && targets[o->target]) {
+                if (!can_submit()) return false;
+                vk_texture_free(targets[o->target]);
+                targets[o->target] = NULL;
+                if (!can_begin() || !can_chunk(true)) return false;
+            }
+            continue;
+        }
+        if (!t || !t->canvas) continue;
+        uint32_t W = t->img.w, H = t->img.h;
+        CanBox all = { 0, 0, (int)W, (int)H };
+        CanBox b = { o->box[0], o->box[1], o->box[2], o->box[3] };
+        if (b.x0 < 0) b.x0 = 0;
+        if (b.y0 < 0) b.y0 = 0;
+        if (b.x1 > (int)W) b.x1 = (int)W;
+        if (b.y1 > (int)H) b.y1 = (int)H;
+        /* (scratch images the size of this target: made outside the command buffer) */
+        bool need = !CS->img.img || CS->img.w != W || CS->img.h != H || !CT->img.img || CT->img.w != W || CT->img.h != H ||
+                    !CDST->img.img || CDST->img.w != W || CDST->img.h != H;
+        if (need) {
+            if (!can_submit()) return false;
+            if (!can_img(CS, false, W, H) || !can_img(CT, false, W, H) || !can_img(CDST, true, W, H)) return false;
+            if (!can_begin() || !can_chunk(true)) return false;
+        }
+        if (clip && (clip->img.w != W || clip->img.h != H)) clip = NULL;
+        if (o->op == TG_CAN_FILL) {
+            int reach = o->filt_n ? can_reach(tab + o->filt_off, (int)o->filt_n) : 0;
+            CanBox sb = { b.x0 - reach, b.y0 - reach, b.x1 + reach, b.y1 + reach };
+            if (sb.x0 < 0) sb.x0 = 0;
+            if (sb.y0 < 0) sb.y0 = 0;
+            if (sb.x1 > (int)W) sb.x1 = (int)W;
+            if (sb.y1 > (int)H) sb.y1 = (int)H;
+            if (sb.x1 <= sb.x0 || sb.y1 <= sb.y0) {
+                /* (nothing covered: an unbounded operator still clears) */
+                if (can_unbounded((int)o->op_)) {
+                    Img *in[4] = { NULL, NULL, NULL, NULL };
+                    if (!can_pass(k, CM_ZERO, all, 0, 0, 0, 0, 0, 0, in, &CS->img, CS->fb, false, all)) return false;
+                    CanBox z = { 0, 0, 0, 0 };
+                    if (!can_composite(k, t, &CS->img, 0, 0, z, (int)o->op_, clip, all)) return false;
+                }
+                continue;
+            }
+            /* (the paint's image: an image of the tab's, or a canvas's target) */
+            Img *pimg = NULL;
+            if (o->paint == 4) {
+                GpuTexture *pt = o->src < TG_CAN_MAX_TARGETS ? targets[o->src] : NULL;
+                if (!pt && o->src < GPU_MAX_IMAGES) pt = images[o->src];
+                if (!pt || !pt->rgba) continue;
+                pimg = &pt->img;
+            }
+            Img *in[4] = { NULL, pimg, NULL, NULL };
+            if (!can_pass(k, CM_SRC, all, 0, 0, 0, 0, 0, 0, in, &CS->img, CS->fb, false, all)) return false;
+            if (!can_finish(k, o, t, clip, b, sb, tab, (o->flags & TG_CAN_PART_SHADOW) != 0, (o->flags & TG_CAN_PART_SHAPE) != 0, true)) return false;
+        } else if (o->op == TG_CAN_CLIP) {
+            GpuTexture *in_clip = clip;
+            if (o->out >= TG_CAN_MAX_TARGETS || o->out == o->target || o->out == o->clip) continue;
+            if (!targets[o->out] || targets[o->out]->img.w != W || targets[o->out]->img.h != H) {
+                if (!can_submit()) return false;
+                if (!can_target(&targets[o->out], W, H, false)) return false;
+                if (!can_begin() || !can_chunk(true)) return false;
+            }
+            GpuTexture *oc = targets[o->out];
+            Img *in[4] = { NULL, NULL, in_clip ? &in_clip->img : NULL, NULL };
+            if (!can_pass(k, CM_CLIP, b, 0, 0, b.x1 > b.x0 && b.y1 > b.y0 ? 1.0f : 0.0f, in_clip ? 1.0f : 0.0f, 0, 0, in, &oc->img, oc->fb, true, can_all(&oc->img)))
+                return false;
+        } else if (o->op == TG_CAN_CLEAR) {
+            if (b.x1 <= b.x0 || b.y1 <= b.y0) continue;
+            can_copy(&t->img, &CDST->img, b);
+            Img *in[4] = { NULL, &CDST->img, clip ? &clip->img : NULL, NULL };
+            if (!can_pass(k, CM_CLEAR, b, 0, 0, 0, clip ? 1.0f : 0.0f, t->opaque ? 1.0f : 0.0f, 0, in, &t->img, t->fb, true, b)) return false;
+        } else if (o->op == TG_CAN_PUT) {
+            uint32_t iw = o->w, ih = o->h;
+            if (!iw || !ih || iw > 16384 || ih > 16384 || o->byte_off > nbytes || (uint64_t)iw * ih * 4 > nbytes - o->byte_off) continue;
+            /* (its pixels a texture of their own: made, filled, outside the command buffer) */
+            if (!can_submit()) return false;
+            GpuTexture *pi = vk_texture_new(true, iw, ih);
+            if (pi) vk_texture_update(pi, 0, ih, bytes + o->byte_off);
+            if (!can_begin() || !can_chunk(true)) { vk_texture_free(pi); return false; }
+            if (!pi) continue;
+            CanBox r = { (int)o->dx + o->box[0], (int)o->dy + o->box[1], (int)o->dx + o->box[2], (int)o->dy + o->box[3] };
+            can_copy(&t->img, &CDST->img, all);
+            Img *in[4] = { &pi->img, &CDST->img, NULL, NULL };
+            bool okp = can_pass(k, CM_PUT, all, 0, 0, 0, 0, t->opaque ? 1.0f : 0.0f, 0, in, &t->img, t->fb, true, r);
+            if (!can_submit()) { vk_texture_free(pi); return false; }
+            vk_texture_free(pi);
+            if (!okp || !can_begin() || !can_chunk(true)) return false;
+        } else if (o->op == TG_CAN_COPY) {
+            GpuTexture *st = o->src < TG_CAN_MAX_TARGETS ? targets[o->src] : NULL;
+            if (!st && o->src < GPU_MAX_IMAGES) st = images[o->src];
+            if (!st || !st->rgba || !o->w || !o->h || o->w > 16384 || o->h > 16384) continue;
+            /* (src may be the target itself: its pixels kept aside first) */
+            if (!can_submit()) return false;
+            FxImg *keep = NULL;
+            if (st == t) {
+                if (!can_img(CDST, true, st->img.w, st->img.h)) return false;
+                keep = CDST;
+            }
+            if (!can_begin() || !can_chunk(true)) return false;
+            if (keep) can_copy(&st->img, &keep->img, can_all(&st->img));
+            if (!can_submit()) return false;
+            if (!can_target(&targets[o->target], o->w, o->h, false)) return false;
+            t = targets[o->target];
+            if (!can_begin() || !can_chunk(true)) return false;
+            Img *in[4] = { keep ? &keep->img : &st->img, NULL, NULL, NULL };
+            if (!can_pass(k, CM_COPY, can_all(&t->img), 0, 0, 0, 0, 0, 0, in, &t->img, t->fb, true, can_all(&t->img))) return false;
+        } else if (o->op == TG_CAN_LAYER_END) {
+            GpuTexture *L = o->src < TG_CAN_MAX_TARGETS ? targets[o->src] : NULL;
+            if (!L || (o->flags & TG_CAN_DISCARD)) continue;
+            uint32_t LW = L->img.w, LH = L->img.h;
+            /* (the layer's own float images: its size, with its margin) */
+            if (!can_submit()) return false;
+            if (!can_img(CS, false, LW, LH) || !can_img(CT, false, LW, LH)) return false;
+            if (!can_begin() || !can_chunk(true)) return false;
+            float la = o->alpha < 0 ? 0 : o->alpha > 1 ? 1 : o->alpha;
+            bool own = (o->flags & TG_CAN_OWN_FILTER) != 0;
+            Img *in[4] = { &L->img, NULL, NULL, NULL };
+            CanBox lall = { 0, 0, (int)LW, (int)LH };
+            if (!can_pass(k, CM_PRE, lall, 0, 0, la < 1 && !own ? la : 1.0f, 0, 0, 0, in, &CS->img, CS->fb, false, lall)) return false;
+            int nf = (int)o->filt_n;
+            const float *f = tab + o->filt_off;
+            int k1 = own && o->nown >= 0 && (int)o->nown < nf ? (int)o->nown : nf;
+            GpuTexture *tw = (o->flags & TG_CAN_TWIN) && o->src2 < TG_CAN_MAX_TARGETS ? targets[o->src2] : NULL;
+            if (tw && nf >= 9) {
+                int c = (int)f[1];
+                uint32_t co = c >= 8 ? o->filt_off + 6 : o->filt_off + 5;
+                const float *cv = tab + co;
+                Img *it[4] = { &CS->img, &tw->img, NULL, NULL };
+                if (!can_pass(k, CM_TWIN, lall, (int)(co + 3), 0, la < 1 && !own ? la : 1.0f, cv[0], cv[1], cv[2], it, &CT->img, CT->fb, false, lall)) return false;
+                can_swap();
+                Img *iq[4] = { &CS->img, NULL, NULL, NULL };
+                if (!can_pass(k, CM_QUANT, lall, 0, 0, 0, 0, 0, 0, iq, &CT->img, CT->fb, false, lall)) return false;
+                can_swap();
+                k1 = 0;
+                nf = 0;
+            }
+            if (k1 && !can_filter(k, o->filt_off, k1, f, lall, true)) return false;
+            if (la < 1 && own) {
+                Img *is[4] = { &CS->img, NULL, NULL, NULL };
+                if (!can_pass(k, CM_SCALE, lall, 0, 0, la, 0, 0, 0, is, &CT->img, CT->fb, false, lall)) return false;
+                can_swap();
+            }
+            if (k1 < nf && !can_filter(k, o->filt_off + (uint32_t)k1, nf - k1, f + k1, lall, true)) return false;
+            /* (cut to the bitmap under it: the layer's pixel (mx, my) is its (0, 0)) */
+            if (!can_submit()) return false;
+            FxImg big = *CS;
+            memset(CS, 0, sizeof(*CS));
+            if (!can_img(CS, false, W, H) || !can_img(CT, false, W, H)) { *CT = big; return false; }
+            if (!can_begin() || !can_chunk(true)) return false;
+            Img *ib[4] = { &big.img, NULL, NULL, NULL };
+            if (!can_pass(k, CM_SCALE, all, -(int)o->dx, -(int)o->dy, 1.0f, 0, 0, 0, ib, &CS->img, CS->fb, false, all)) return false;
+            if (!can_finish(k, o, t, clip, all, all, tab, false, false, false)) return false;
+            if (!can_submit()) return false;
+            vkDeviceWaitIdle(g_dev);
+            if (big.fb) vkDestroyFramebuffer(g_dev, big.fb, NULL);
+            img_free(&big.img);
+            if (!can_begin() || !can_chunk(true)) return false;
+        }
+    }
+    return can_submit();
+}
+
 #define VK_OVERLAYS_MAX 8
 /* Rows [src_y, src_y + h) of t with the overlays on them, into *out (drawn
  * as images, each under its affine and at its opacity: the shader's
@@ -2258,7 +2906,7 @@ static bool pipelines(void) {
     dp.pPoolSizes = sizes;
     if (!g_draw_pipe || !g_mask_pipe || !ok(vkCreateDescriptorPool(g_dev, &dp, NULL, &g_dpool), "descriptor pool"))
         return false;
-    if (!fx_setup() || !vec_setup()) return false;
+    if (!fx_setup() || !vec_setup() || !can_setup()) return false;
     /* The stand-in texture for records that sample none. */
     Img dummy;
     if (!img_new(&dummy, VK_FORMAT_R8G8B8A8_UNORM, 1, 1, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT) ||
@@ -2276,7 +2924,7 @@ static bool pipelines(void) {
 }
 
 static const GpuBackend g_vk = {
-    "Vulkan", vk_texture_new, vk_texture_update, vk_texture_free, vk_texture_draw, vk_texture_fx, vk_texture_vec, vk_texture_read, vk_render, vk_render_layer, vk_target_free, vk_present, vk_composite, vk_readback,
+    "Vulkan", vk_texture_new, vk_texture_update, vk_texture_free, vk_texture_draw, vk_texture_fx, vk_texture_vec, vk_texture_read, vk_canvas_run, vk_texture_size, vk_render, vk_render_layer, vk_target_free, vk_present, vk_composite, vk_readback,
     vk_window_gone, vk_set_damage, vk_wait_presented,
 };
 

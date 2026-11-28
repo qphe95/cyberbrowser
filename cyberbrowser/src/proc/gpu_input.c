@@ -74,6 +74,45 @@ static bool fx_in(uint32_t v, uint32_t k, const GpuClientRes *ns, uint32_t id) {
     return false;
 }
 
+/*@ assigns \nothing;
+    ensures \result <==> can_id_ok(v);
+ */
+static bool can_id(uint32_t v) { return v == TG_CAN_NONE || v < TG_CAN_MAX_TARGETS; }
+
+/*@ assigns \nothing;
+    ensures \result <==> can_range_ok(off, n, per, cap);
+ */
+static bool can_range(uint32_t off, uint32_t n, uint32_t per, uint32_t cap) {
+    return off <= cap && (uint64_t)n * per <= cap - off;
+}
+
+bool gpu_canvas_parse(const uint8_t *m, uint32_t len, TgCanvas *cv) {
+    if (len < TG_CANVAS_BYTES) return false;
+    uint32_t nops = rd32(m), ntab = rd32(m + 4), nbytes = rd32(m + 8);
+    if (nops == 0 || nops > TG_CAN_MAX_OPS || ntab > TG_CAN_MAX_TAB || nbytes > TG_CAN_MAX_BYTES) return false;
+    uint64_t need = (uint64_t)TG_CANVAS_BYTES + (uint64_t)nops * TG_CAN_OP_BYTES + (uint64_t)ntab * 4 + nbytes;
+    if ((uint64_t)len != need) return false;
+    /*@ loop invariant 0 <= k <= nops;
+        loop invariant \forall integer j; 0 <= j < k ==> can_op_ok(m + TG_CANVAS_BYTES + j * TG_CAN_OP_BYTES, ntab, nbytes);
+        loop assigns k;
+        loop variant nops - k;
+     */
+    for (uint32_t k = 0; k < nops; k++) {
+        const uint8_t *o = m + TG_CANVAS_BYTES + k * TG_CAN_OP_BYTES;
+        if (rd32(o) >= TG_CAN_NOPS || rd32(o + 4) >= TG_CAN_MAX_TARGETS || !can_id(rd32(o + 8))) return false;
+        if (!can_range(rd32(o + 16), rd32(o + 20), 4, ntab) || !can_range(rd32(o + 24), rd32(o + 28), 2, ntab) ||
+            !can_range(rd32(o + 40), rd32(o + 44), 5, ntab) || !can_range(rd32(o + 48), rd32(o + 52), 1, ntab) ||
+            !can_range(rd32(o + 56), rd32(o + 60), 1, nbytes))
+            return false;
+        if (!can_id(rd32(o + 36)) || !can_id(rd32(o + 64)) || !can_id(rd32(o + 68))) return false;
+    }
+    cv->nops = nops;
+    cv->ntab = ntab;
+    cv->nbytes = nbytes;
+    cv->pad = 0;
+    return true;
+}
+
 bool gpu_fx_parse(const uint8_t *m, uint32_t len, const GpuClientRes *ns, TgImage *t, TgFx *fx) {
     if (len < TG_IMAGE_BYTES + TG_FX_BYTES) return false;
     uint32_t id = rd32(m), w = rd32(m + 4), h = rd32(m + 8);

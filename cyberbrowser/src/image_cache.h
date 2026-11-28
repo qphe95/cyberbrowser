@@ -112,6 +112,12 @@ bool image_cache_get_dl(ImageCache *cache, int handle, int *w, int *h, const str
 int image_cache_put_fx(ImageCache *cache, const char *key, int w, int h, const void *fx, size_t len);
 /* (and one the GPU draws from vector paths, TG_IMAGE_VEC's bytes after its TgImage: svg_render_vec's) */
 int image_cache_put_vec(ImageCache *cache, const char *key, int w, int h, const void *vec, size_t len);
+/* A 2D canvas's bitmap under key (browser/canvas2d.c): drawn and kept in the
+ * GPU process (TG_CANVAS, the handle its target), never here; w x h. */
+int image_cache_put_canvas(ImageCache *c, const char *key, int w, int h);
+/* An image's pixels as the GPU process has them now, read back (straight
+ * RGBA, malloc'ed): on the reader's thread only, false elsewhere. */
+bool image_cache_read_now(int handle, int *w, int *h, uint8_t **rgba);
 /* handle's filter (or vector drawing) and size, if it is one the GPU makes so;
  * *type TG_IMAGE_FX or TG_IMAGE_VEC (the message its bytes go in). */
 bool image_cache_get_fx(ImageCache *cache, int handle, int *w, int *h, const uint8_t **fx, size_t *len, int *type);

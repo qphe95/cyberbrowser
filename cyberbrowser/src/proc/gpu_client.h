@@ -40,6 +40,8 @@ int gpu_client_poll(uint32_t *frame);
  * (TG_READ); waits up to timeout_ms.  What the page reads of an image the
  * GPU draws (an SVG, a filter's, a gradient). */
 bool gpu_client_read_image(int handle, int *w, int *h, uint8_t **rgba, int timeout_ms);
+/* What 2D canvases drew (a TG_CANVAS message, n bytes), to the GPU process. */
+bool gpu_client_send_canvas(const uint8_t *msg, size_t n);
 
 /* The channel's event, to wait on. */
 HANDLE gpu_client_event(void);

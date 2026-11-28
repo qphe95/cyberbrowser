@@ -527,11 +527,21 @@ size:
   only the UI may do.
 - **Images the GPU makes, read back.** Images the tab has the GPU process make (an SVG's
   recorded drawing, `TG_IMAGE_VEC`; a filter's or a gradient's ops, `TG_IMAGE_FX`; a drawn
-  list, `TG_IMAGE_DL`) have no pixels in the tab. When something there reads them (a canvas
-  drawing one, `shape-outside`), the tab asks for that image's pixels (`TG_READ`, parsed by
+  list, `TG_IMAGE_DL`) have no pixels in the tab. When something there reads them
+  (`shape-outside`, `getImageData`), the tab asks for that image's pixels (`TG_READ`, parsed by
   the proved `gpu_read_parse`) and waits for the answer (`GT_PIXELS`, straight RGBA). It gets
-  only its own images back, never what its frames composite to. Nothing in the tab draws: the
-  remaining CPU drawing is canvas 2D's and the glyph rasterizer's.
+  only its own images back, never what its frames composite to.
+- **2D canvases drawn by the GPU process** (`TG_CANVAS`, parsed by the proved
+  `gpu_canvas_parse`). `browser/canvas2d.c` records what a canvas's script draws: each
+  operation's outline as line segments (plutovg flattens and strokes paths), its paint (a
+  color, a gradient's stops, or one of the tab's images), shadow, filter, alpha and operator.
+  The GPU process keeps each bitmap as a target: a canvas the page shows is one of the tab's
+  images (its handle the target's id), so frames draw it as any image and `TG_READ` reads it
+  back; layers and clips are targets of the tab's own (ids from `TG_CAN_PRIVATE`, counted
+  against its resource limit). `shaders/can.frag` covers, paints and composites with the
+  arithmetic the CPU canvas had. What is recorded is sent before a frame shows a canvas and
+  before anything reads one. Nothing in the tab draws: the remaining CPU drawing is the glyph
+  rasterizer's.
 
 ### 5.6 What stays in the tab
 

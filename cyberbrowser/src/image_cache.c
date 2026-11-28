@@ -77,6 +77,7 @@ typedef struct ImagePixels {
     size_t fx_len;
     int fx_type;        /* (TG_IMAGE_FX or TG_IMAGE_VEC) */
     bool p3;            /* (one the GPU draws, decoded for a display-p3 canvas: its pixels read back taken to P3) */
+    bool canvas;        /* (image_cache_put_canvas: a 2D canvas's bitmap, drawn in the GPU process, changing) */
 } ImagePixels;
 
 static _Atomic uint64_t g_pixels_gen;
@@ -173,7 +174,7 @@ static bool px_cpu(ImagePixels *px, int handle)
 {
     if (!px) return false;
     if (px->data) return true;
-    if ((!px->fx && !px->dl) || !g_reader || !pthread_equal(pthread_self(), g_reader_thread)) return false;
+    if (px->canvas || (!px->fx && !px->dl) || !g_reader || !pthread_equal(pthread_self(), g_reader_thread)) return false;
     int w = 0, h = 0;
     uint8_t *rgba = NULL;
     if (!g_reader(handle, &w, &h, &rgba) || w != px->width || h != px->height) { free(rgba); return false; }
@@ -1975,6 +1976,24 @@ int image_cache_put_vec(ImageCache *c, const char *key, int w, int h, const void
     return put_pixels(c, key, w, h, px);
 }
 
+int image_cache_put_canvas(ImageCache *c, const char *key, int w, int h)
+{
+    if (!c || !key || !key[0] || w <= 0 || h <= 0) return -1;
+    ImagePixels *px = (ImagePixels *)calloc(1, sizeof(*px));
+    if (!px) return -1;
+    px->canvas = true;
+    px->width = w;
+    px->height = h;
+    return put_pixels(c, key, w, h, px);
+}
+
+bool image_cache_read_now(int handle, int *w, int *h, uint8_t **rgba)
+{
+    *rgba = NULL;
+    if (!g_reader || !pthread_equal(pthread_self(), g_reader_thread)) return false;
+    return g_reader(handle, w, h, rgba);
+}
+
 bool image_cache_ready(ImageCache *c, int handle, int *w, int *h)
 {
     if (!c || handle < 0) return false;
@@ -1982,7 +2001,7 @@ bool image_cache_ready(ImageCache *c, int handle, int *w, int *h)
     ImageEntry *e = handle < c->count ? c->entries[handle] : NULL;
     pthread_mutex_unlock(&c->mu);
     ImagePixels *px = e ? atomic_load(&e->pixels) : NULL;
-    if (!px || (!px->data && !px->dl && !px->fx)) return false;
+    if (!px || (!px->data && !px->dl && !px->fx && !px->canvas)) return false;
     if (w) *w = px->width;
     if (h) *h = px->height;
     return true;

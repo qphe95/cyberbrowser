@@ -19,6 +19,11 @@ bool canvas2d_elem_fx(uint32_t canvas, uint32_t el, unsigned char *n, unsigned c
 int canvas2d_elem_op(uint32_t canvas, uint32_t el);
 /* (every bitmap dropped: a new document) */
 void canvas2d_reset_all(void);
+/* Where what canvases draw goes (a TG_CANVAS message): the GPU process's
+ * (tab_main.c), or the harness's own GPU (page_gpu.c). */
+void canvas2d_set_flusher(bool (*fn)(const uint8_t *msg, size_t n));
+/* What is recorded, sent there now. */
+void canvas2d_flush(void);
 
 #ifdef QUICKJS_H
 void canvas2d_api_install(JSContextHandle ctx);

@@ -84,6 +84,10 @@ static void plutovg_state_destroy(plutovg_state_t* state)
 
 __thread const plutovg_recorder_t* plutovg_recorder;
 int plutovg_surface_get_layer(const plutovg_surface_t* surface) { return surface ? surface->rec_layer : -1; }
+int plutovg_canvas_outline(plutovg_canvas_t* canvas, bool stroke, float** segs, int* cap, float box[4])
+{
+    return plutovg_rec_segments(canvas->path, &canvas->state->matrix, stroke ? &canvas->state->stroke : NULL, segs, cap, box);
+}
 void plutovg_surface_set_image(plutovg_surface_t* surface, int image) { if(surface) { surface->rec_layer = -1; surface->rec_image = image < 0 ? -2 : image; } }
 
 /* (recording: this canvas's drawing goes to the recorder) */

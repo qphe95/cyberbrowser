@@ -308,6 +308,7 @@ enum {
     TG_READ,            /* TgRead: one of the tab's images' pixels, wanted back (GT_PIXELS) */
     GT_PIXELS,          /* GtPixels + width * height * 4 bytes (RGBA, straight): an image's pixels (TG_READ's
                          * request), width 0 when the GPU process has none of it */
+    TG_CANVAS,          /* TgCanvas + TgCanOp[nops] + float[ntab] + uint8_t[nbytes]: canvases drawn (below) */
 };
 typedef struct TgRead {
     uint32_t req, id;
@@ -315,6 +316,66 @@ typedef struct TgRead {
 typedef struct GtPixels {
     uint32_t req, id, width, height;
 } GtPixels;
+
+/* 2D canvases (HTML 4.12.5.1) drawn by the GPU process (TG_CANVAS): TgCanvas,
+ * then TgCanOp[nops], float[ntab], uint8_t[nbytes].  What a canvas's script
+ * draws, in order, as browser/canvas2d.c records it: each op on a target, a
+ * bitmap the GPU process keeps (straight RGBA, as canvas2d.c's bitmaps
+ * were).  A target below TG_CAN_PRIVATE is one of the tab's images (a
+ * canvas the page shows, drawn and read back as any image); above it, one
+ * the tab's canvases use alone (a layer, a clip's coverage).  Clips are
+ * targets too, their coverage in alpha. */
+enum {
+    TG_CAN_RESET,       /* target made (again) w x h, transparent (opaque: black, its alpha kept 255) */
+    TG_CAN_FREE,        /* target dropped */
+    TG_CAN_FILL,        /* the path's coverage in the paint, then the filter, shadow and operator (canvas2d.c's
+                         * c2d_finish): segments seg_off.. (x0 y0 x1 y1 each), or glyph groups grp_off.. (each a
+                         * segment start and count, covered apart and together over each other) */
+    TG_CAN_CLIP,        /* target out (a clip): clip's coverage (or all) times the path's, rounded to 255ths */
+    TG_CAN_CLEAR,       /* the path's coverage cleared from target, inside clip */
+    TG_CAN_PUT,         /* bytes byte_off.. (iw x ih straight RGBA) at (dx, dy): its part x0 y0 x1 y1 written as is */
+    TG_CAN_COPY,        /* target made sw x sh, src's (sx, sy) part copied in (c2d_store's rounding) */
+    TG_CAN_LAYER_END,   /* layer src (and its twin) composited onto target: filter, alpha, shadow, operator */
+    TG_CAN_NOPS
+};
+#define TG_CAN_PRIVATE 16384u       /* (targets from here: the tab's canvases' own) */
+#define TG_CAN_MAX_TARGETS 65536u
+#define TG_CAN_NONE 0xffffffffu
+#define TG_CAN_MAX_OPS 65536u
+#define TG_CAN_MAX_TAB (16u << 20)
+#define TG_CAN_MAX_BYTES (64u << 20)
+/* flags */
+#define TG_CAN_OPAQUE 1u            /* (RESET: an opaque canvas's bitmap) */
+#define TG_CAN_SMOOTH 2u            /* (an image paint: bilinear) */
+#define TG_CAN_REPX 4u
+#define TG_CAN_REPY 8u
+#define TG_CAN_CLAMP 16u            /* (an image paint: samples kept in its source rectangle) */
+#define TG_CAN_EVENODD 32u
+#define TG_CAN_PART_SHADOW 64u      /* (FILL: the shadow alone) */
+#define TG_CAN_PART_SHAPE 128u      /* (FILL: the shape alone) */
+#define TG_CAN_OWN_FILTER 256u      /* (LAYER_END: the filter given to beginLayer: the alpha after it) */
+#define TG_CAN_DISCARD 512u         /* (LAYER_END: never drawn) */
+#define TG_CAN_TWIN 1024u           /* (LAYER_END: src2 its twin, the shadow's source moved) */
+typedef struct TgCanvas {
+    uint32_t nops, ntab, nbytes, pad;
+} TgCanvas;
+typedef struct TgCanOp {
+    uint32_t op, target, clip, flags;
+    uint32_t seg_off, seg_n, grp_off, grp_n;
+    uint32_t paint, src, stop_off, stop_n;      /* paint: 0 color, 1 linear, 2 radial, 3 conic, 4 image, 5 none */
+    uint32_t filt_off, filt_n, byte_off, byte_n;
+    uint32_t out, src2, w, h;                   /* (RESET: w h; COPY: the size made; PUT: iw ih; CLIP: out) */
+    int32_t box[4];                             /* x0 y0 x1 y1: the coverage's box in the target (PUT: x0 y0 x1 y1 of the data) */
+    float col[4];                               /* paint 0: premultiplied */
+    float inv[6];                               /* the target's pixels to the paint's space */
+    float g[6];                                 /* gradient geometry (canvas2d.c's) */
+    float cl[4];                                /* image paint: the source rectangle */
+    float alpha, op_, nown, pad2;               /* global alpha, the operator (canvas2d.c's OP_*), LAYER_END's own filter's length */
+    float sh[7];                                /* shadow r g b (0..255) a (0..1) dx dy blur */
+    float ox, oy;                               /* the paint's origin offset (canvas2d.c's ox, oy) */
+    float dx, dy, sx, sy;                       /* PUT: dx dy; COPY: sx sy; LAYER_END: mx my */
+    float pad3[3];
+} TgCanOp;
 
 /* A filter (Filter Effects 1) the GPU process runs (TG_IMAGE_FX): ops, each
  * one pass (or two) over an image of the target's size, from the source

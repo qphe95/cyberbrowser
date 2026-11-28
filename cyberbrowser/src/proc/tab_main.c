@@ -43,6 +43,7 @@
 #include "dom_fetch.h"
 #include "code_cache.h"
 #include "gpu_client.h"
+#include "browser/canvas2d.h"
 #include "image_cache.h"
 /* (an image the GPU draws, its pixels back from the GPU process: image_cache_set_reader) */
 static bool tab_read_image(int handle, int *w, int *h, uint8_t **rgba) { return gpu_client_read_image(handle, w, h, rgba, 5000); }
@@ -1914,6 +1915,7 @@ int main(int argc, char **argv) {
     g_have_ctl = ctl[0] && chan_attach(&g_ctl, ctl[0], ctl[1], ctl[2], 1);
     if (!gpu_client_attach(gpu[0], gpu[1], gpu[2])) { fprintf(stderr, "cb_tab: no GPU channel\n"); return 1; }
     image_cache_set_reader(tab_read_image);   /* (pixels of the images the GPU draws, read back on this thread) */
+    canvas2d_set_flusher(gpu_client_send_canvas);   /* (what canvases draw: to the GPU process) */
     if (!chan_attach(&g_net, net[0], net[1], net[2], 0)) { fprintf(stderr, "cb_tab: no network channel\n"); return 1; }
     g_have_store = store[0] && chan_attach(&g_store, store[0], store[1], store[2], 0);
     InitializeCriticalSection(&g_net_send);

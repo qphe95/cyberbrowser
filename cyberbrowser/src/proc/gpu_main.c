@@ -54,6 +54,8 @@ typedef struct Res {
     bool drawn;                         /* (TG_IMAGE_DL: drawn by the GPU from a list, p.w x p.h, no CPU copy) */
 } Res;
 
+#define CAN_OWN (TG_CAN_MAX_TARGETS - TG_CAN_PRIVATE)   /* (a tab's canvases' own targets: layers, clips) */
+
 /* A smooth scroll's steps a tab hasn't seen, kept (eight seconds of them). */
 #define GPU_MAX_STEPS 1024
 
@@ -65,6 +67,8 @@ typedef struct Client {
     GpuClientRes ns;                    /* what it uploaded: the decoder's view */
     Res atlas[GPU_FONT_SLOTS];
     Res *images;                        /* GPU_MAX_IMAGES */
+    GpuTexture **ctex;                  /* (CAN_OWN: its canvases' own targets, by id - TG_CAN_PRIVATE) */
+    uint64_t can_bytes;                 /* (theirs, counted apart from bytes) */
     uint64_t bytes;
     GpuTarget *target;
     uint32_t width, height;
@@ -336,6 +340,104 @@ static void read_image(Client *c, const uint8_t *m, uint32_t len) {
     }
     big_send(&c->chan, GT_PIXELS, &g, sizeof(g), px, g.width * g.height * 4, NULL, 0, 5000);
     free(px);
+}
+
+/* TG_CANVAS: what a tab's 2D canvases drew (gpu_canvas_parse checked the
+ * message's shape and every id in it; the backend the rest).  A target below
+ * TG_CAN_PRIVATE is one of the tab's images: a canvas the page shows, drawn
+ * and read back as any image; made, replaced or dropped here, its Res says
+ * so after.  The tab's resources count its canvases' too: a tab past
+ * GPU_CLIENT_BYTES loses its own targets. */
+static GpuTexture **g_ct;
+static void canvas_draw(Client *c, const uint8_t *m, uint32_t len) {
+    TgCanvas cv;
+    if (!gpu_canvas_parse(m, len, &cv)) {
+        fprintf(stderr, "[gpu] tab %u: malformed canvas drawing (%u bytes)\n", c->tab, len);
+        return;
+    }
+    if (!g_be->canvas_run || !g_be->texture_size) return;
+    if (!c->ctex && !(c->ctex = (GpuTexture **)calloc(CAN_OWN, sizeof(*c->ctex)))) return;
+    if (!g_ct && !(g_ct = (GpuTexture **)calloc(TG_CAN_MAX_TARGETS, sizeof(*g_ct)))) return;
+    if (!g_images) {
+        g_atlases = (GpuTexture **)calloc(GPU_FONT_SLOTS, sizeof(*g_atlases));
+        g_images = (GpuTexture **)calloc(GPU_MAX_IMAGES, sizeof(*g_images));
+        if (!g_atlases || !g_images) return;
+    }
+    /* (out of the message, aligned) */
+    static TgCanOp *ops;
+    static float *tab;
+    static uint32_t ops_cap, tab_cap;
+    if (cv.nops > ops_cap) {
+        TgCanOp *no = (TgCanOp *)realloc(ops, (size_t)cv.nops * sizeof(TgCanOp));
+        if (!no) return;
+        ops = no;
+        ops_cap = cv.nops;
+    }
+    if (cv.ntab > tab_cap) {
+        float *nt = (float *)realloc(tab, (size_t)cv.ntab * sizeof(float));
+        if (!nt) return;
+        tab = nt;
+        tab_cap = cv.ntab;
+    }
+    const uint8_t *p = m + TG_CANVAS_BYTES;
+    memcpy(ops, p, (size_t)cv.nops * TG_CAN_OP_BYTES);
+    p += (size_t)cv.nops * TG_CAN_OP_BYTES;
+    if (cv.ntab) memcpy(tab, p, (size_t)cv.ntab * sizeof(float));
+    p += (size_t)cv.ntab * sizeof(float);
+    /* (what its bitmaps made here may take: past the tab's limit, none of it drawn) */
+    uint64_t more = 0;
+    for (uint32_t k = 0; k < cv.nops; k++)
+        if ((ops[k].op == TG_CAN_RESET || ops[k].op == TG_CAN_COPY) && ops[k].w <= 16384 && ops[k].h <= 16384)
+            more += (uint64_t)ops[k].w * ops[k].h * 4;
+    if (c->bytes + c->can_bytes + more > GPU_CLIENT_BYTES + (GPU_CLIENT_BYTES >> 1)) {
+        fprintf(stderr, "[gpu] tab %u: over its %llu MB for resources, canvas drawing dropped\n", c->tab, GPU_CLIENT_BYTES >> 20);
+        return;
+    }
+    for (int i = 0; i < GPU_MAX_IMAGES; i++) {
+        g_ct[i] = c->images[i].tex;
+        g_images[i] = c->ns.image[i] ? c->images[i].tex : NULL;
+    }
+    memcpy(g_ct + TG_CAN_PRIVATE, c->ctex, CAN_OWN * sizeof(*g_ct));
+    if (!g_be->canvas_run(ops, cv.nops, tab, cv.ntab, p, cv.nbytes, g_ct, g_images))
+        fprintf(stderr, "[gpu] tab %u: canvas drawing failed\n", c->tab);
+    /* (the tab's images the drawing made, replaced or dropped: their Res so) */
+    for (int i = 0; i < GPU_MAX_IMAGES; i++) {
+        Res *r = &c->images[i];
+        if (g_ct[i] == r->tex) continue;
+        uint64_t old = r->tex || r->p.px ? (uint64_t)r->p.w * r->p.h * 4 : 0;
+        c->bytes -= old < c->bytes ? old : c->bytes;
+        free(r->p.px);              /* (its texture the backend's to have freed) */
+        memset(r, 0, sizeof(*r));
+        c->ns.image[i] = 0;
+        if (g_ct[i]) {
+            uint32_t w = 0, h = 0;
+            g_be->texture_size(g_ct[i], &w, &h);
+            r->tex = g_ct[i];
+            r->drawn = true;
+            r->p.w = w;
+            r->p.h = h;
+            c->bytes += (uint64_t)w * h * 4;
+            c->ns.image[i] = 1;
+        }
+    }
+    uint64_t own = 0;
+    for (uint32_t i = 0; i < CAN_OWN; i++) {
+        GpuTexture *t = g_ct[TG_CAN_PRIVATE + i];
+        c->ctex[i] = t;
+        if (t) {
+            uint32_t w = 0, h = 0;
+            g_be->texture_size(t, &w, &h);
+            own += (uint64_t)w * h * 4;
+        }
+    }
+    c->can_bytes = own;
+    if (c->bytes + c->can_bytes > GPU_CLIENT_BYTES + (GPU_CLIENT_BYTES >> 1)) {
+        fprintf(stderr, "[gpu] tab %u: over its %llu MB for resources, its canvases' layers dropped\n", c->tab, GPU_CLIENT_BYTES >> 20);
+        for (uint32_t i = 0; i < CAN_OWN; i++)
+            if (c->ctex[i]) { g_be->texture_free(c->ctex[i]); c->ctex[i] = NULL; }
+        c->can_bytes = 0;
+    }
+    c->images_changed = true;
 }
 
 /* TG_IMAGE: an image, new or replaced, the same way. */
@@ -1002,6 +1104,7 @@ static void client_message(Client *c) {
     case TG_IMAGE_FX: { double t0 = stat_now(); upload_image_fx(c, c->rx.buf, c->rx.total); stat_add(ST_IMAGE, t0); break; }
     case TG_IMAGE_VEC: { double t0 = stat_now(); upload_image_vec(c, c->rx.buf, c->rx.total); stat_add(ST_IMAGE, t0); break; }
     case TG_READ: read_image(c, c->rx.buf, c->rx.total); break;
+    case TG_CANVAS: { double t0 = stat_now(); canvas_draw(c, c->rx.buf, c->rx.total); stat_add(ST_IMAGE, t0); break; }
     case TG_LAYER: layer(c, c->rx.buf, c->rx.total); break;
     case TG_ANIM: anim_header(c, c->rx.buf, c->rx.total); break;
     case TG_ANIM_LIST: anim_list(c, c->rx.buf, c->rx.total); break;
@@ -1174,8 +1277,11 @@ static void ui_message(void) {
 static void client_free(Client *c) {
     for (int i = 0; i < GPU_FONT_SLOTS; i++) res_free(&c->atlas[i]);
     for (int i = 0; c->images && i < GPU_MAX_IMAGES; i++)
-        if (c->images[i].p.px) res_free(&c->images[i]);
+        if (c->images[i].p.px || c->images[i].tex) res_free(&c->images[i]);
     free(c->images);
+    for (uint32_t i = 0; c->ctex && i < CAN_OWN; i++)
+        if (c->ctex[i]) g_be->texture_free(c->ctex[i]);
+    free(c->ctex);
     if (c->target) g_be->target_free(c->target);
     for (int k = 0; k < 2; k++)
         if (c->layer[k]) g_be->target_free(c->layer[k]);

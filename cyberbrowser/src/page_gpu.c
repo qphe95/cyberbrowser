@@ -153,11 +153,34 @@ static bool pg_init(void) {
     if (!g_tried) {
         g_tried = true;
         g_be = gpu_vk_backend();
-        g_img = (GpuTexture **)calloc(GPU_MAX_IMAGES, sizeof(*g_img));
+        g_img = (GpuTexture **)calloc(TG_CAN_MAX_TARGETS, sizeof(*g_img));   /* (past GPU_MAX_IMAGES: canvases' own targets) */
         g_gen = (uint64_t *)calloc(GPU_MAX_IMAGES, sizeof(*g_gen));
         if (!g_be) fprintf(stderr, "[harness] no usable Vulkan device: no screenshot\n");
     }
     return g_be && g_img && g_gen;
+}
+
+bool page_gpu_canvas(const uint8_t *msg, size_t n) {
+    if (!pg_init() || !g_be->canvas_run || n < sizeof(TgCanvas)) return false;
+    TgCanvas hd;
+    memcpy(&hd, msg, sizeof hd);
+    if (!hd.nops || hd.nops > TG_CAN_MAX_OPS || hd.ntab > TG_CAN_MAX_TAB || hd.nbytes > TG_CAN_MAX_BYTES ||
+        n != sizeof hd + (size_t)hd.nops * sizeof(TgCanOp) + (size_t)hd.ntab * 4 + hd.nbytes)
+        return false;
+    TgCanOp *ops = (TgCanOp *)malloc((size_t)hd.nops * sizeof(TgCanOp));
+    float *tab = (float *)malloc((size_t)hd.ntab * 4 + 4);
+    if (!ops || !tab) { free(ops); free(tab); return false; }
+    memcpy(ops, msg + sizeof hd, (size_t)hd.nops * sizeof(TgCanOp));
+    memcpy(tab, msg + sizeof hd + (size_t)hd.nops * sizeof(TgCanOp), (size_t)hd.ntab * 4);
+    const uint8_t *bytes = msg + sizeof hd + (size_t)hd.nops * sizeof(TgCanOp) + (size_t)hd.ntab * 4;
+    /* (the images it draws from, here first) */
+    for (uint32_t k = 0; k < hd.nops; k++)
+        if (((ops[k].op == TG_CAN_FILL && ops[k].paint == 4) || ops[k].op == TG_CAN_COPY) && ops[k].src < GPU_MAX_IMAGES)
+            pg_image((int)ops[k].src, 0);
+    bool ok = g_be->canvas_run(ops, hd.nops, tab, hd.ntab, bytes, hd.nbytes, g_img, g_img);
+    free(ops);
+    free(tab);
+    return ok;
 }
 
 bool page_gpu_read_image(int handle, int *w, int *h, uint8_t **rgba) {
@@ -182,7 +205,7 @@ bool page_gpu_render(const DisplayList *dl, int w, int h, uint8_t *rgb) {
     if (!g_tried) {
         g_tried = true;
         g_be = gpu_vk_backend();
-        g_img = (GpuTexture **)calloc(GPU_MAX_IMAGES, sizeof(*g_img));
+        g_img = (GpuTexture **)calloc(TG_CAN_MAX_TARGETS, sizeof(*g_img));   /* (past GPU_MAX_IMAGES: canvases' own targets) */
         g_gen = (uint64_t *)calloc(GPU_MAX_IMAGES, sizeof(*g_gen));
         if (!g_be) fprintf(stderr, "[harness] no usable Vulkan device: no screenshot\n");
     }

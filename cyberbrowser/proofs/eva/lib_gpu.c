@@ -109,6 +109,38 @@ static bool vk_texture_read(GpuTexture *t, uint8_t *out, size_t cap, uint32_t *w
     return Frama_C_nondet(0, 1);
 }
 
+/* Canvases' drawing: reads the ops, the table and the bytes it is given;
+ * makes, replaces or drops the targets its ops name (RESET, COPY, CLIP's
+ * out, FREE). */
+/*@ requires ops: 0 < nops && \valid_read(ops + (0 .. nops - 1));
+    requires tab: ntab > 0 ==> \valid_read(tab + (0 .. ntab - 1));
+    requires bytes: nbytes > 0 ==> \valid_read(bytes + (0 .. nbytes - 1));
+    requires targets: \valid(targets + (0 .. TG_CAN_MAX_TARGETS - 1));
+    requires images: \valid_read(images); */
+static bool vk_canvas_run(const TgCanOp *ops, uint32_t nops, const float *tab, uint32_t ntab, const uint8_t *bytes, uint32_t nbytes,
+                          GpuTexture **targets, GpuTexture *const *images) {
+    (void)images;
+    if (ntab) { float a = tab[0], b = tab[ntab - 1]; (void)a; (void)b; }
+    if (nbytes) { uint8_t a = bytes[0], b = bytes[nbytes - 1]; (void)a; (void)b; }
+    for (uint32_t k = 0; k < nops; k++) {
+        TgCanOp o = ops[k];
+        uint32_t id = o.op == TG_CAN_CLIP ? o.out : o.target;
+        if (id >= TG_CAN_MAX_TARGETS) continue;
+        if (o.op == TG_CAN_FREE) { free(targets[id]); targets[id] = NULL; }
+        else if ((o.op == TG_CAN_RESET || o.op == TG_CAN_COPY || o.op == TG_CAN_CLIP) && o.w && o.h && o.w <= 16384 && o.h <= 16384)
+            (void)texture_make(&targets[id], o.w, o.h);
+    }
+    return Frama_C_nondet(0, 1);
+}
+
+/*@ requires t: \valid_read((FcTexture *)(void *)t);
+    requires wh: \valid(w) && \valid(h); */
+static void vk_texture_size(const GpuTexture *t, uint32_t *w, uint32_t *h) {
+    const FcTexture *x = (const FcTexture *)(const void *)t;
+    *w = x->w;
+    *h = x->h;
+}
+
 /* Makes or resizes *target to w x h; draws the list with the textures. */
 /*@ requires target: \valid(target);
     requires size: 0 < w && 0 < h;
@@ -203,7 +235,7 @@ static bool vk_wait_presented(double timeout_ms) {
 }
 
 static const GpuBackend g_vk = {
-    "Vulkan", vk_texture_new, vk_texture_update, vk_texture_free, vk_texture_draw, vk_texture_fx, vk_texture_vec, vk_texture_read, vk_render,
+    "Vulkan", vk_texture_new, vk_texture_update, vk_texture_free, vk_texture_draw, vk_texture_fx, vk_texture_vec, vk_texture_read, vk_canvas_run, vk_texture_size, vk_render,
     vk_render_layer, vk_target_free, vk_present, vk_composite, vk_readback, vk_window_gone, vk_set_damage, vk_wait_presented,
 };
 

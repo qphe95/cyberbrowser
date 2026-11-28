@@ -2573,6 +2573,10 @@ extern __thread const plutovg_recorder_t* plutovg_recorder;
 PLUTOVG_API int plutovg_surface_get_layer(const plutovg_surface_t* surface);
 /* (recording: the surface drawn as the recorder's image `image` from here, -2 as nothing) */
 PLUTOVG_API void plutovg_surface_set_image(plutovg_surface_t* surface, int image);
+/* (cyberbrowser) The canvas's current path, filled or stroked with its line
+ * settings, through its matrix: the outline as line segments (x0 y0 x1 y1,
+ * *segs grown as needed), their bounds in box; their count (0 none). */
+PLUTOVG_API int plutovg_canvas_outline(plutovg_canvas_t* canvas, bool stroke, float** segs, int* cap, float box[4]);
 
 #ifdef __cplusplus
 }

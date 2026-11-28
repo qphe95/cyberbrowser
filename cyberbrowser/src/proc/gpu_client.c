@@ -324,6 +324,22 @@ bool gpu_client_send_damage(const TgDamage *d) {
     return big_send(&g_ch, TG_DAMAGE, d, sizeof(*d), NULL, 0, NULL, 0, 1000);
 }
 
+/* What canvases drew (TG_CANVAS, browser/canvas2d.c's recording): the
+ * images it draws from first. */
+bool gpu_client_send_canvas(const uint8_t *msg, size_t n) {
+    if (!g_attached || n < sizeof(TgCanvas) || n > BIG_MAX) return false;
+    TgCanvas h;
+    memcpy(&h, msg, sizeof(h));
+    if ((uint64_t)h.nops * sizeof(TgCanOp) > n - sizeof(h)) return false;
+    for (uint32_t k = 0; k < h.nops; k++) {
+        TgCanOp o;
+        memcpy(&o, msg + sizeof(h) + (size_t)k * sizeof(TgCanOp), sizeof(o));
+        if (((o.op == TG_CAN_FILL && o.paint == 4) || o.op == TG_CAN_COPY) && o.src < GPU_MAX_IMAGES && !send_image((int)o.src, 0))
+            return false;
+    }
+    return big_send(&g_ch, TG_CANVAS, msg, (uint32_t)n, NULL, 0, NULL, 0, 5000);
+}
+
 /* (frames drawn while a read waited for its pixels: gpu_client_poll's next) */
 static uint32_t g_done[64];
 
