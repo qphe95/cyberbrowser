@@ -383,6 +383,8 @@ static void comp_extend(DisplayList *dl) {
 
 /* (the animations the page has now: sticky groups numbered on from them,
  * whatever the list was built with) */
+/* CYBER_LAYER_DEBUG=1: each frame's layers, what the sticky groups are sent as (tab log) */
+static bool layer_debug(void) { static int on = -1; if (on < 0) on = getenv("CYBER_LAYER_DEBUG") ? 1 : 0; return on; }
 static int g_nca_now;
 static unsigned char split_layers(const DisplayList *dl) {
     if (g_comp_layers) comp_extend((DisplayList *)dl);
@@ -432,6 +434,16 @@ static unsigned char split_layers(const DisplayList *dl) {
         for (int k = 0; k < depth; k++) g_route[open[k]] |= r;
     }
     while (depth) { int b = open[--depth]; if (!g_route[b]) g_route[b] = 1; }
+    if (layer_debug()) {
+        int per[9] = { 0 }, comp_cmds[16] = { 0 };
+        for (int i = 0; i < dl->count; i++) {
+            for (int b = 0; b < 8; b++) if (g_route[i] != 0xFF && (g_route[i] & (1u << b))) per[b]++;
+            if (dl->cmds[i].comp < 16) comp_cmds[dl->cmds[i].comp]++;
+        }
+        fprintf(stderr, "[layers] nca %d stk_k0 %d stk_n %d; route bits 0..7: %d %d %d %d %d %d %d %d; comp 1..6: %d %d %d %d %d %d\n",
+                g_nca_now, dl->stk_k0, dl->stk_n, per[0], per[1], per[2], per[3], per[4], per[5], per[6], per[7],
+                comp_cmds[1], comp_cmds[2], comp_cmds[3], comp_cmds[4], comp_cmds[5], comp_cmds[6]);
+    }
     return any;
 }
 
@@ -771,6 +783,25 @@ static void prepare_anim_layers(const DisplayList *dl, unsigned char *layers) {
             if (!ok) { sticky_back(dl, k, layers); continue; }
             const DisplayListSticky *g = &dl->stk[k - nca - 1];
             float d0 = display_list_sticky_at(g, dl->stk_s0), ds = g->d[0];
+            if (layer_debug()) {
+                fprintf(stderr, "[sticky] k %d s0 %.0f box %.0f,%.0f-%.0f,%.0f y0 %d d0 %.1f pts", k, dl->stk_s0, g->box[0], g->box[1],
+                        g->box[2], g->box[3], y0, d0);
+                for (int j = 0; j < g->n; j++) fprintf(stderr, " (%.0f,%.1f)", g->s[j], g->d[j]);
+                fputc('\n', stderr);
+                float tx[6] = { 1, 0, 0, 1, 0, 0 };
+                int shown = 0;
+                for (int i = 0; i < dl->count && shown < 6; i++) {
+                    const DisplayListCmd *c = &dl->cmds[i];
+                    if (c->type == DL_XFORM) { memcpy(tx, c->u.xf, sizeof(tx)); continue; }
+                    if (!(g_route[i] & bit) || g_route[i] == 0xFF) continue;
+                    float yy = tx[1] * c->x + tx[3] * c->y + tx[5];
+                    if (yy < g->box[1] - 30.0f) {
+                        fprintf(stderr, "[sticky]   cmd %d type %d x %.0f y %.0f w %.0f h %.0f xf (%.2f %.2f %.2f %.2f %.0f %.0f)\n", i, c->type,
+                                c->x, c->y, c->w, c->h, tx[0], tx[1], tx[2], tx[3], tx[4], tx[5]);
+                        shown++;
+                    }
+                }
+            }
             double at = (double)y0 - d0 + ds;
             int32_t ty = (int32_t)floor(at);
             float frac = (float)(at - ty);

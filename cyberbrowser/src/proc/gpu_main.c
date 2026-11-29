@@ -653,6 +653,11 @@ static uint32_t overlays(Client *c, double t, int64_t view_y, GpuOverlay *ov, ui
             o->xf[5] = (float)L->a.y + d - (float)view_y;
             o->alpha = 1.0f;
             o->smooth = false;
+            {
+                static int dbg = -1;
+                if (dbg < 0) dbg = getenv("CYBER_STICKY_DEBUG") ? 1 : 0;
+                if (dbg) fprintf(stderr, "[sticky] %.1f k %d view %lld y %.2f\n", stat_now(), k, (long long)view_y, o->xf[5]);
+            }
             continue;
         }
         double ph = fmod(t - L->a.t0, L->a.cycle_ms);

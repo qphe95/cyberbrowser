@@ -9374,12 +9374,6 @@ static unsigned char dl_stk_group(LayoutContext *ctx, DisplayList *dl, int a, fl
 static bool build_display_list_once(LayoutContext *ctx, DisplayList *dl)
 {
     if (!ctx || !dl) return false;
-    dl->stk_n = 0;
-    {
-        const LayoutCompAnim *ca_;
-        int nca_ = css_layout_comp_anims(ctx, &ca_);
-        dl->stk_k0 = nca_ > 0 ? nca_ : 0;
-    }
     {
         static struct { const void *ctx; unsigned gen; } bg[8];
         int k = 0;
@@ -9390,6 +9384,14 @@ static bool build_display_list_once(LayoutContext *ctx, DisplayList *dl)
         g_dl_build_ctx = ctx;
     }
     display_list_init(dl);
+    /* (the sticky groups numbered on from the page's compositor animations,
+     * after the init, which starts them at 0: numbered from 1 they took the
+     * animations' numbers, and Wikipedia's pulsing dot went into the sidebar's layer) */
+    {
+        const LayoutCompAnim *ca_;
+        int nca_ = css_layout_comp_anims(ctx, &ca_);
+        dl->stk_k0 = nca_ > 0 ? nca_ : 0;
+    }
     /* (room for what the last build of this layout made: grown by doubling, a page's list was copied whole a dozen times) */
     if (t_dl_last_ctx == ctx && t_dl_last_n > 0) display_list_reserve(dl, t_dl_last_n + t_dl_last_n / 8);
     /* overflow != visible clips descendants to the padding box, and they
@@ -11336,6 +11338,28 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
             }
             float f[6];
             for (int q = 0; q < 6; q++) f[q] = (float)m[q];
+            /* Its commands are moved by its scroll and sticky offset in its own
+             * frame (dl_scroll_range), but the offset is of the frame it came
+             * from: the parent of the nearest box where it changes (a sticky
+             * box, a scroller's child).  Turned or scaled from that frame, the
+             * translation makes up the difference, Lx.o - Lb.o.  (A rotated
+             * arrow in Wikipedia's sticky sidebar went sideways as the sidebar
+             * came down, and its sticky layer grew with it.) */
+            if (off && !any3d && (off[i][0] != 0.0f || off[i][1] != 0.0f) &&
+                (f[0] != 1.0f || f[1] != 0.0f || f[2] != 0.0f || f[3] != 1.0f)) {
+                int a = i;
+                for (int p = ctx->tree.nodes[a].parent_idx; p >= 0 && off[p][0] == off[a][0] && off[p][1] == off[a][1];
+                     p = ctx->tree.nodes[p].parent_idx)
+                    a = p;
+                int fp = ctx->tree.nodes[a].parent_idx;
+                double b[6] = { 1, 0, 0, 1, 0, 0 };
+                if (fp >= 0 && !css_layout_box_map(ctx, fp, tl_root && tl_root[i] >= 0 ? ctx->tree.nodes[tl_root[i]].parent_idx : -1, b)) {
+                    b[0] = b[3] = 1.0; b[1] = b[2] = 0.0;
+                }
+                const float *o = off[i];
+                f[4] += (float)((m[0] - b[0]) * o[0] + (m[2] - b[2]) * o[1]);
+                f[5] += (float)((m[1] - b[1]) * o[0] + (m[3] - b[3]) * o[1]);
+            }
             if (memcmp(f, cur_xf, sizeof f) && display_list_reserve(dl, 1)) {
                 DisplayListCmd *xc = &dl->cmds[dl->count++];
                 memset(xc, 0, sizeof *xc);
