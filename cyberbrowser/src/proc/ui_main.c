@@ -82,6 +82,11 @@ typedef struct Tab {
     UiGesture gesture;          /* its process's last click, for opening a tab */
     int reuses;   /* (pages its process has loaded since it started) */
     bool spare;   /* (g_spare: a process for its site's next page, in no window) */
+    /* Paint holding: the process of the page it left, kept until this one's
+     * first frame is shown, its last frame on the screen meanwhile (0: none). */
+    uint32_t hold_id;
+    double hold_ms;
+    double bar;   /* (the loading bar: how far along, 0 to 1, never back) */
     /* Smooth scrolling (scroll_curve.h): the curve it is on, in the running sum
      * of its smooth scrolls (sc_sent: how much of that the tab has been sent);
      * a box's (sc_box: over a scroller of the page's, the tab's alone to move)
@@ -181,10 +186,15 @@ static void show_content(Win *w) {
     Tab *t = active_tab(w);
     UgWindow u = { (uint64_t)(uintptr_t)w->content, t && t->started && t->has_frame ? t->id : 0,
                    (uint32_t)content_w(w), (uint32_t)content_h(w) };
+    /* (paint holding: until the new page's first frame is shown, the page
+     * it left, still in its window, as Chrome keeps the old page up rather
+     * than show a blank one) */
+    bool held = t && t->hold_id && !(u.tab && t->shown);
+    if (held && !u.tab) u.tab = t->hold_id;
     if (g_have_gpu && memcmp(&u, &w->told, sizeof(u)) != 0 &&
         big_send(&g_gpu, UG_WINDOW, &u, sizeof(u), NULL, 0, NULL, 0, 1000))
         w->told = u;
-    bool visible = u.tab && t->shown;
+    bool visible = (u.tab && t->shown) || held;
     if (visible != (IsWindowVisible(w->content) != 0)) ShowWindow(w->content, visible ? SW_SHOWNA : SW_HIDE);
 }
 
@@ -224,6 +234,7 @@ static void smooth_stop(Tab *t, bool fresh) {
 
 /* What a tab's new process starts with: no frames, no title, loading. */
 static void tab_fresh(Tab *t) {
+    t->bar = 0.0;
     t->start_ms = ui_now_ms();
     t->frame_ms = t->loaded_ms = t->last_frame_ms = 0;
     t->frames = 0;
@@ -253,12 +264,36 @@ static void start_process_as(Tab *t, uint16_t kind) {
 
 static void start_process(Tab *t) { start_process_as(t, UC_OPEN_TAB); }
 
+/* The held page's process ended (its successor's frame is shown, or won't be). */
+static void hold_drop(Tab *t) {
+    if (!t->hold_id) return;
+    UcTab c = { t->hold_id };
+    chan_send(&g_coord, UC_CLOSE_TAB, &c, sizeof(c), 1000);
+    t->hold_id = 0;
+}
+
 static void end_process(Tab *t) {
+    hold_drop(t);
     if (t->id) {
         UcTab c = { t->id };
         chan_send(&g_coord, UC_CLOSE_TAB, &c, sizeof(c), 1000);
     }
     release(t);
+    t->id = 0;
+}
+
+/* t goes to another process: its current one, if its page is on the screen,
+ * is held there until the next one's first frame is (hold_drop), else it
+ * ends now.  CYBER_PAINT_HOLD=0: always now; and in a test run's UI
+ * (CYBER_UI_QUIET), whose shots are of the page it went to. */
+static void hold_process(Tab *t) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("CYBER_PAINT_HOLD"); on = !(e && e[0] == '0') && !getenv("CYBER_UI_QUIET"); }
+    if (!(on && t->id && t->started && t->shown)) { end_process(t); return; }
+    hold_drop(t);
+    t->hold_id = t->id;
+    t->hold_ms = ui_now_ms();
+    release(t);         /* (its channel: nothing more of it is wanted, but its frame) */
     t->id = 0;
 }
 
@@ -388,7 +423,7 @@ static bool spare_take(Tab *t, const char *url) {
     if (!s->id || !s->started || s->state == ST_CRASHED || s->state == ST_FAILED || n == 0 || n > PROTO_URL_MAX ||
         !url_site(url, site) || strcmp(site, s->site) != 0 || fresh_url(url))
         return false;
-    end_process(t);
+    hold_process(t);
     t->reuses = 0;
     snprintf(t->url, sizeof(t->url), "%s", url);
     memcpy(t->site, s->site, sizeof(t->site));
@@ -421,6 +456,7 @@ static void navigate(Tab *t, const char *url) {
         t->start_ms = ui_now_ms();
         t->frame_ms = t->loaded_ms = t->last_frame_ms = 0;
         t->frames = 0;
+        t->bar = 0.0;
         t->nav_wait = true;
         t->state = ST_LOADING;
         t->title[0] = 0;
@@ -428,7 +464,7 @@ static void navigate(Tab *t, const char *url) {
         return;
     }
     if (spare_take(t, url)) { update_tab(t); return; }
-    end_process(t);
+    hold_process(t);
     t->reuses = 0;
     snprintf(t->url, sizeof(t->url), "%s", url);
     start_process(t);
@@ -678,6 +714,7 @@ static void from_coord(const ChanMsg *m) {
         Tab *t = tab_by_id(x.tab);
         if (!t) return;
         ui_log("[ui] tab %u exited with %u", x.tab, x.exit_code);
+        hold_drop(t);
         release(t);
         t->id = 0;
         t->state = ST_CRASHED;
@@ -756,6 +793,7 @@ static void from_tab(Tab *t, const ChanMsg *m) {
         t->state = u.state == TAB_LOADED ? ST_LOADED : u.state == TAB_LOAD_FAILED ? ST_FAILED : ST_LOADING;
         if (t->state == ST_LOADED && !t->loaded_ms) t->loaded_ms = ui_now_ms();
         if (t->state == ST_LOADED) spare_make(t);
+        if (t->state == ST_FAILED && t->hold_id) { hold_drop(t); show_content(&g_wins[t->win]); }
         if (!g_quiet) InvalidateRect(g_wins[t->win].wnd, NULL, FALSE);
         return;
     case TU_WANT_WEBGPU: {
@@ -793,6 +831,7 @@ static void from_gpu(void) {
         /* Shown in the window it is in now (not one it was dragged out of). */
         if (t && g_wins[t->win].content == (HWND)(uintptr_t)x.hwnd) {
             t->shown = true;
+            hold_drop(t);       /* (paint holding: the new page is up) */
             show_content(&g_wins[t->win]);
         }
     }
@@ -863,6 +902,30 @@ static void fill(HDC dc, RECT r, COLORREF c) {
     DeleteObject(b);
 }
 
+/* The loading bar under the address bar: how far tab t's page has come, as
+ * Chrome's does without knowing the page's size: most of the way with time
+ * until its first frame, more until it has loaded, then full for a moment.
+ * 0: none to draw. */
+#define BAR_H 3
+static double bar_progress(Tab *t) {
+    if (!t || !t->used || t->spare) return 0.0;
+    double now = ui_now_ms(), p;
+    if (t->state == ST_FAILED || t->state == ST_CRASHED) return 0.0;
+    if (t->state == ST_LOADED) {
+        if (!t->loaded_ms || now - t->loaded_ms > 250.0) return 0.0;
+        p = 1.0;
+    } else if (t->state == ST_STARTING || t->state == ST_LOADING) {
+        double since = now - t->start_ms;
+        p = 0.1 + 0.6 * (1.0 - exp(-since / 1200.0));
+        if (t->frame_ms) p = 0.75 + 0.2 * (1.0 - exp(-(now - t->frame_ms) / 1200.0));
+    } else {
+        return 0.0;
+    }
+    if (p < t->bar) p = t->bar;
+    t->bar = p;
+    return p;
+}
+
 static void paint_to(const Win *w, HDC dc, int cw, int ch) {
     fill(dc, (RECT){ 0, 0, cw, CONTENT_Y }, RGB(222, 225, 230));
     SelectObject(dc, g_font);
@@ -881,6 +944,11 @@ static void paint_to(const Win *w, HDC dc, int cw, int ch) {
     }
     RECT nt = new_tab_rect(w);
     DrawTextW(dc, L"+", -1, &nt, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+    {
+        const Tab *bt = active_tab(w);
+        double p = bt ? bar_progress((Tab *)bt) : 0.0;
+        if (p > 0.0) fill(dc, (RECT){ 0, CONTENT_Y - BAR_H, (int)(cw * p + 0.5), CONTENT_Y }, RGB(26, 115, 232));
+    }
 
     /* Under the content window, when it is shown: what to show until then. */
     RECT content = { 0, CONTENT_Y, cw, ch };
@@ -1476,6 +1544,19 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_TIMER:
         drain_all();            /* also during Windows' move and resize loops */
         restart_hung_tabs();
+        {
+            Tab *at = active_tab(w);
+            /* (a hold given up after 10 s: the new page shows what it has, or "Loading...") */
+            if (at && at->hold_id && ui_now_ms() - at->hold_ms > 10000.0) { hold_drop(at); show_content(w); }
+            /* (the loading bar moving, and gone once it has run out) */
+            static double drawn[MAX_WINS];
+            double p = at ? bar_progress(at) : 0.0;
+            if (!g_quiet && p != drawn[wi]) {
+                drawn[wi] = p;
+                RECT br = { 0, CONTENT_Y - BAR_H, w->cw, CONTENT_Y };
+                InvalidateRect(h, &br, FALSE);
+            }
+        }
         return 0;
     case WM_SIZE:
         w->cw = LOWORD(lp);
