@@ -132,8 +132,18 @@ static DWORD WINAPI sampler_thread(LPVOID unused)
     uintptr_t text_end = IMAGE_FIRST_SECTION(nt)->VirtualAddress + IMAGE_FIRST_SECTION(nt)->Misc.VirtualSize;
     HANDLE t = g_sample_thread;
     timeBeginPeriod(1);
+    /* (CYBER_SAMPLE=cpu: only where the thread ran since the last sample, not its waits) */
+    bool cpu_only = !strcmp(getenv("CYBER_SAMPLE"), "cpu");
+    ULONG64 cycles_was = 0;
     for (;;) {
         Sleep(1);
+        if (cpu_only) {
+            ULONG64 cy = 0;
+            QueryThreadCycleTime(t, &cy);
+            bool ran = cy - cycles_was > 200000;   /* (some 50 us of a 4 GHz core) */
+            cycles_was = cy;
+            if (!ran) continue;
+        }
         if (SuspendThread(t) == (DWORD)-1) break;
         CONTEXT c;
         memset(&c, 0, sizeof c);
@@ -2055,6 +2065,7 @@ int main(int argc, char **argv) {
     HANDLE sec = NULL, e0 = NULL, e1 = NULL;
     HANDLE net[3] = { 0 }, store[3] = { 0 }, gpu[3] = { 0 }, ctl[3] = { 0 };
     const char *url_hex = NULL;
+    bool spare = false;   /* (--spare: the engine set up, then the page the UI sends, UT_NAVIGATE) */
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--chan") && i + 3 < argc) {
             sec = spawn_handle_from_arg(argv[++i]);
@@ -2071,6 +2082,8 @@ int main(int argc, char **argv) {
             g_tab = (uint32_t)atoi(argv[++i]);
         } else if (!strcmp(argv[i], "--url") && i + 1 < argc) {
             url_hex = argv[++i];
+        } else if (!strcmp(argv[i], "--spare")) {
+            spare = true;
         }
     }
     if (!sec || !net[0] || !gpu[0] || !url_hex || g_width == 0 || g_height == 0 ||
@@ -2143,6 +2156,31 @@ int main(int argc, char **argv) {
     memory_report("engine ready");
     bool reused = false;
     sampler_start();
+    if (spare) {
+        /* A spare (UC_OPEN_SPARE): ready for its site's next page, which the
+         * UI sends when one of its tabs goes there (the URL it started on
+         * only names the site).  That page is this engine's first: no
+         * reset, nothing to tear down. */
+        trace("spare ready", 0);
+        for (;;) {
+            drain();
+            if (g_next_url[0]) break;
+            wait_input(INFINITE);   /* (the coordinator ends it when the UI has no use for it) */
+        }
+        static char first_url[PROTO_URL_MAX + 1];
+        memcpy(first_url, g_next_url, sizeof(first_url));
+        g_next_url[0] = 0;
+        url = first_url;
+        g_start_tick = GetTickCount64();
+        fprintf(stderr, "[tab %u] %s, in a spare process\n", g_tab, url);
+        /* (the connections opened as it started may have closed while it waited) */
+        if (!strncmp(url, "https://", 8) && strlen(url) < PROTO_URL_MAX) {
+            EnterCriticalSection(&g_net_send);
+            if (!g_net_broken) big_send(&g_net, TN_PRECONNECT, url, (uint32_t)strlen(url) + 1, NULL, 0, NULL, 0, 30000);
+            LeaveCriticalSection(&g_net_send);
+        }
+        send_state(TAB_LOADING);
+    }
 load:
     if (reused) fprintf(stderr, "[tab %u] %s, in the same process\n", g_tab, url);
     page_prepare(url);
@@ -2273,6 +2311,7 @@ load:
                     "%u frames built in all, %.0f ms, %.0f ms cpu; main thread cpu by then %.0f ms)\n",
                     g_tab, content_at - g_start_tick, rebuilds, frames, frames_wall, frames_cpu, content_cpu);
             settled = true;
+            sampler_report(url);   /* (a page loaded in a process of its own reports here: no next page) */
         }
         if (!reported && GetTickCount64() - loaded_at > 3000) {
             memory_report("3 s after load");

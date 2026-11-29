@@ -695,6 +695,13 @@ typedef struct PageObserver {
 } PageObserver;
 
 static void (*g_load_progress)(void);
+static double load_trace_now(void);   /* (CYBER_LOAD_TRACE's clock: the tab's [trace] one, in ms) */
+/* CYBER_LOAD_TRACE: its clock now (0 when off), for others' lines */
+double page_load_trace_clock(void) {
+    static int on = -1;
+    if (on < 0) on = cyber_getenv("CYBER_LOAD_TRACE") ? 1 : 0;
+    return on ? load_trace_now() : 0.0;
+}
 
 void page_set_load_progress(void (*fn)(void)) {
     g_load_progress = fn;
@@ -749,9 +756,18 @@ static void page_observe(void *user, const char *data, size_t len) {
     HttpRequestContext nav;
     http_request_context_get(&nav);
     http_request_context_set(o->outer.mode, o->outer.initiator);
+    /* CYBER_LOAD_TRACE=1: each chunk of the page as it comes, and what parsing it took */
+    static int trace_env = -1;
+    if (trace_env < 0) trace_env = cyber_getenv("CYBER_LOAD_TRACE") ? 1 : 0;
+    double t0_ = trace_env ? load_trace_now() : 0.0;
     if (o->scan) html_preload_scan_feed(o->scan, data, len);
     if (o->page) html_page_stream_feed(o->page, data, len);
+    double t1_ = trace_env ? load_trace_now() : 0.0;
     if (o->page) load_point();
+    if (o->page) html_page_stream_run_async(o->page);   /* (after the chunk was shown) */
+    if (trace_env)
+        fprintf(stderr, "[load-trace] %.1f chunk %zu bytes: parse+scripts %.1f ms, load point %.1f ms\n",
+                t0_, len, t1_ - t0_, load_trace_now() - t1_);
     http_request_context_set(nav.mode, nav.initiator);
 }
 
@@ -1925,6 +1941,12 @@ void gc_cleanup(void);
  * reach, as roots): a new runtime holds nothing the last page made. */
 #ifdef _WIN32
 #include <windows.h>
+static double load_trace_now(void) {
+    FILETIME ft;
+    GetSystemTimePreciseAsFileTime(&ft);
+    ULARGE_INTEGER t = { .LowPart = ft.dwLowDateTime, .HighPart = ft.dwHighDateTime };
+    return (double)(t.QuadPart % 1000000000ull) / 1e4;
+}
 /* CYBER_STATIC_DIFF=<file> (diagnostic): the image's writable sections before
  * and after a reset's init_browser_context, and the words it changed, as
  * "<rva hex> <before hex> <after hex>" lines appended to the file. */

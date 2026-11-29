@@ -1380,6 +1380,7 @@ struct HtmlPageStream {
     GCValue pending;            /* (rooted) an external script a write met: it
                                  * runs after the script that wrote it */
     ScriptQueue async, defer;
+    bool hold_async;            /* (a chunk being parsed: async scripts ready wait for its end, html_page_stream_run_async) */
     bool xml;                   /* an XML page: kept whole and parsed at the end */
     char xml_mime[64];
     char *xml_buf;
@@ -1539,9 +1540,16 @@ static void run_script(HtmlPageStream *ps, GCValue script, bool nonblocking_exte
         JS_SetPropertyUint32(ctx, ent, 1, JS_NewInt32(ctx, off));
         JS_SetPropertyStr(ctx, map, key, ent);
     }
+    extern double page_load_trace_clock(void);
+    double lt0_ = page_load_trace_clock();
     if (nonblocking_external) ps->nonblocking_external++;
     if (js_quickjs_exec_script(ctx, src, len, ps->run, 0, ps->blocking_depth <= 1, module ? module_url : NULL)) ps->ok++;
     if (nonblocking_external) ps->nonblocking_external--;
+    if (lt0_ > 0.0) {   /* (CYBER_LOAD_TRACE) */
+        const char *ssrc_ = dom_get_attr_str(node, "src");
+        fprintf(stderr, "[load-trace] %.1f script %.80s (%zu bytes%s): %.1f ms\n", lt0_, ssrc_ && ssrc_[0] ? ssrc_ : "inline", len,
+                nonblocking_external ? ", async/defer" : "", page_load_trace_clock() - lt0_);
+    }
     ps->run++;
     dom_doc_set(ctx, doc, "currentScript", JS_NULL);
     free(src);
@@ -1625,7 +1633,7 @@ static void dispatch_parser_script(HtmlPageStream *ps, GCValue script) {
 
 static void page_stream_run(HtmlPageStream *ps, bool final) {
     for (;;) {
-        run_ready_async(ps, false);
+        if (!ps->hold_async) run_ready_async(ps, false);
         if (JS_IsObject(ps->pending)) {
             GCValue s = ps->pending;
             ps->pending = JS_NULL;
@@ -1978,6 +1986,21 @@ void html_page_stream_set_bytes(HtmlPageStream *ps, const char *header_label, co
 static void page_stream_feed_utf8(HtmlPageStream *ps, const char *data, size_t len) {
     if (!len) return;
     html_doc_stream_append(ps->doc, data, len);
+    /* An async script runs when it is ready, at a time of the browser's
+     * choosing (HTML 4.12.1.1): one ready as the parser meets it (from the
+     * cache, as a site's startup script is on its next page) waits for the
+     * end of the chunk being parsed, so the page that chunk has can be shown
+     * first; html_page_stream_run_async runs it then.  CYBER_ASYNC_HOLD=0:
+     * at once, as the parser meets it. */
+    static int hold_env = -1;
+    if (hold_env < 0) { const char *e = getenv("CYBER_ASYNC_HOLD"); hold_env = !(e && e[0] == '0'); }
+    ps->hold_async = hold_env && !ps->frame;
+    page_stream_run(ps, false);
+    ps->hold_async = false;
+}
+
+void html_page_stream_run_async(HtmlPageStream *ps) {
+    if (!ps || ps->doc_ended || ps->xml || !ps->async.head) return;
     page_stream_run(ps, false);
 }
 

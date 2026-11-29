@@ -326,7 +326,7 @@ static void start_slot(CoordState *s, int i, uint32_t tab, const char *site) {
     ensures a->len == len && \forall integer k; 0 <= k < len ==> 0x20 < a->data[k] < 0x7f;
  */
 static void fill_start(CoordAction *a, int slot, uint32_t tab, uint32_t w, uint32_t h, const char *site,
-                       const uint8_t *url, uint32_t len) {
+                       const uint8_t *url, uint32_t len, bool spare) {
     a->kind = CA_START_TAB;
     a->slot = slot;
     a->webgpu = -1;
@@ -338,7 +338,7 @@ static void fill_start(CoordAction *a, int slot, uint32_t tab, uint32_t w, uint3
      * unless the site is opaque. */
     a->grant_net = a->grant_gpu = true;
     a->grant_store = site[0] != 0;
-    a->type = 0;
+    a->type = spare ? 1 : 0;   /* (1: a spare, loading nothing until the UI sends it a page of its site) */
     a->len = len;
     copy_bytes(a->data, url, len);
 }
@@ -407,7 +407,7 @@ static uint32_t clamp_size(uint32_t v, uint32_t max) {
          (out->a[0].kind == CA_START_TAB && \let i = out->a[0].slot; \at(s->slots[i].state, Old) == SLOT_FREE));
  */
 static void open_tab(CoordState *s, CoordActions *out, uint32_t tab, uint32_t w, uint32_t h, const uint8_t *url,
-                     uint32_t len) {
+                     uint32_t len, bool spare) {
     char site[SITE_MAX];
     if (!coord_url_ok(url, len) || slot_of_tab(s, tab) >= 0 || !tab_site(url, len, site)) {
         tab_failed(out, tab);
@@ -432,7 +432,7 @@ static void open_tab(CoordState *s, CoordActions *out, uint32_t tab, uint32_t w,
     start_slot(s, free_slot, tab, site);
 Started: __attribute__((unused));
     a = add(out, CA_START_TAB);                 /* the first action: there is room */
-    fill_start(a, free_slot, tab, w, h, site, url, len);
+    fill_start(a, free_slot, tab, w, h, site, url, len, spare);
     /*@ assert core_same{Started, Here}(s); */
 }
 
@@ -764,9 +764,10 @@ static void last_of_site(CoordState *s, CoordActions *out, int i) {
 static void ui_message(CoordState *s, const CoordEvent *e, CoordActions *out) {
     switch (e->type) {
     case UC_OPEN_TAB:
+    case UC_OPEN_SPARE:
         if (e->len < 12) return;                    /* sizeof(UcOpenTab) */
         open_tab(s, out, read_u32(e->data), read_u32(e->data + 4), read_u32(e->data + 8), e->data + 12,
-                 e->len - 12);
+                 e->len - 12, e->type == UC_OPEN_SPARE);
         return;
     case UC_CLOSE_TAB: {
         if (e->len != 4) return;

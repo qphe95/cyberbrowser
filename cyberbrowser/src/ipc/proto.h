@@ -18,6 +18,8 @@ enum {
     UC_CLOSE_TAB,       /* UcTab: end it */
     UC_QUIT,            /* (empty): end everything */
     UC_WEBGPU,          /* UcTab: that tab asks for a channel to its site's web-GPU process */
+    UC_OPEN_SPARE,      /* UcOpenTab + URL: start a tab process for the URL's site that loads nothing yet: the
+                         * UI's next same-site navigation goes to it (UT_NAVIGATE), its engine already set up */
 };
 
 typedef struct UcOpenTab {

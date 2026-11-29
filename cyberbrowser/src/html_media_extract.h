@@ -51,6 +51,8 @@ void html_page_stream_abandon(void);
 HtmlPageStream *html_page_stream_begin(void);
 HtmlPageStream *html_page_stream_begin_frame(JSContextHandle ctx, const char *base_url);
 void html_page_stream_feed(HtmlPageStream *ps, const char *data, size_t len);
+/* The async scripts a feed left ready (it holds them to its end): run them, after the embedder had its rendering opportunity. */
+void html_page_stream_run_async(HtmlPageStream *ps);
 /* What is fed are the page's bytes from the network, in an encoding to sniff (HTML 13.2.3): header_label the
  * transport's charset, inherit the encoding a same-origin parent's document has (either NULL). Before the first feed. */
 void html_page_stream_set_bytes(HtmlPageStream *ps, const char *header_label, const char *inherit);

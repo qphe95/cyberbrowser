@@ -81,6 +81,7 @@ typedef struct Tab {
     bool vis_told, visible;     /* what its process was last told (UT_VISIBLE) */
     UiGesture gesture;          /* its process's last click, for opening a tab */
     int reuses;   /* (pages its process has loaded since it started) */
+    bool spare;   /* (g_spare: a process for its site's next page, in no window) */
     /* Smooth scrolling (scroll_curve.h): the curve it is on, in the running sum
      * of its smooth scrolls (sc_sent: how much of that the tab has been sent);
      * a box's (sc_box: over a scroller of the page's, the tab's alone to move)
@@ -221,15 +222,12 @@ static void smooth_stop(Tab *t, bool fresh) {
     if (was && !fresh) smooth_curve_to_gpu(t);
 }
 
-static void start_process(Tab *t) {
-    static uint8_t msg[sizeof(UcOpenTab) + PROTO_URL_MAX];
-    Win *w = &g_wins[t->win];
-    if (!url_site(t->url, t->site)) t->site[0] = 0;
+/* What a tab's new process starts with: no frames, no title, loading. */
+static void tab_fresh(Tab *t) {
     t->start_ms = ui_now_ms();
     t->frame_ms = t->loaded_ms = t->last_frame_ms = 0;
     t->frames = 0;
     t->vis_told = false;
-    t->id = g_next_id++;
     t->state = ST_STARTING;
     t->has_frame = false;
     t->shown = false;
@@ -238,12 +236,22 @@ static void start_process(Tab *t) {
     t->scroll_boxes.n = 0;
     smooth_stop(t, true);
     memset(&t->gesture, 0, sizeof(t->gesture));
+}
+
+static void start_process_as(Tab *t, uint16_t kind) {
+    static uint8_t msg[sizeof(UcOpenTab) + PROTO_URL_MAX];
+    Win *w = &g_wins[t->win];
+    if (!url_site(t->url, t->site)) t->site[0] = 0;
+    tab_fresh(t);
+    t->id = g_next_id++;
     UcOpenTab o = { t->id, (uint32_t)content_w(w), (uint32_t)content_h(w) };
     size_t n = strlen(t->url);
     memcpy(msg, &o, sizeof(o));
     memcpy(msg + sizeof(o), t->url, n);
-    chan_send(&g_coord, UC_OPEN_TAB, msg, (uint32_t)(sizeof(o) + n), 1000);
+    chan_send(&g_coord, kind, msg, (uint32_t)(sizeof(o) + n), 1000);
 }
+
+static void start_process(Tab *t) { start_process_as(t, UC_OPEN_TAB); }
 
 static void end_process(Tab *t) {
     if (t->id) {
@@ -310,8 +318,7 @@ static void update_tab(Tab *t) { update_chrome(&g_wins[t->win]); }
 
 /* CYBER_TAB_REUSE=1: a page of the site a tab's process is for loads in
  * that process (UT_NAVIGATE), as a browser's same-site navigations keep
- * their renderer; another site's gets a new one. */
-static bool g_reuse;
+ * their renderer; another site's gets a new one.  (g_reuse, above) */
 static int g_reuse_max;   /* (CYBER_TAB_REUSE_MAX: a new process after that many pages; 0 none) */
 
 /* (CYBER_TAB_FRESH: comma-separated pieces of URL whose pages always get a new process: heavy ones a used process may not hold) */
@@ -324,6 +331,80 @@ static bool fresh_url(const char *url) {
         l = e ? e + 1 : NULL;
     }
     return false;
+}
+
+/* A spare tab process (UC_OPEN_SPARE), as Chrome keeps a spare renderer:
+ * started once a page of a site has loaded, for that site, with its engine
+ * set up and nothing loaded; a navigation of a tab to a page of that site
+ * that would start a process takes it instead, and is spared the ~60 ms of
+ * a process's start (its engine ready, its connections open).  One at a
+ * time; another site's load replaces it.  CYBER_SPARE=0: none. */
+static int g_spare = -1;
+static bool spare_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("CYBER_SPARE"); on = !(e && e[0] == '0'); }
+    return on;
+}
+
+static void spare_drop(void) {
+    if (g_spare < 0) return;
+    Tab *s = &g_tabs[g_spare];
+    end_process(s);
+    s->used = false;
+    g_spare = -1;
+}
+
+static bool g_reuse;
+static void spare_make(const Tab *t) {
+    if (!spare_on() || g_reuse || !t->site[0] || t->spare) return;
+    if (g_spare >= 0) {
+        const Tab *s = &g_tabs[g_spare];
+        if (s->id && s->state != ST_CRASHED && s->state != ST_FAILED && !strcmp(s->site, t->site)) return;
+        spare_drop();
+    }
+    int ti = -1;
+    for (int i = 0; i < MAX_TABS && ti < 0; i++)
+        if (!g_tabs[i].used) ti = i;
+    if (ti < 0) return;
+    Tab *s = &g_tabs[ti];
+    memset(s, 0, sizeof(*s));
+    s->used = true;
+    s->spare = true;
+    s->win = t->win;
+    snprintf(s->url, sizeof(s->url), "%s", t->url);
+    g_spare = ti;
+    start_process_as(s, UC_OPEN_SPARE);
+}
+
+/* t's next page, url, in the spare's process if that is url's site's and
+ * running: t's own process ends, and the spare's is t's from now on. */
+static bool fresh_url(const char *url);
+static void resize_tab(Tab *t);
+static bool spare_take(Tab *t, const char *url) {
+    if (g_spare < 0 || &g_tabs[g_spare] == t) return false;
+    Tab *s = &g_tabs[g_spare];
+    char site[SITE_MAX];
+    size_t n = strlen(url);
+    if (!s->id || !s->started || s->state == ST_CRASHED || s->state == ST_FAILED || n == 0 || n > PROTO_URL_MAX ||
+        !url_site(url, site) || strcmp(site, s->site) != 0 || fresh_url(url))
+        return false;
+    end_process(t);
+    t->reuses = 0;
+    snprintf(t->url, sizeof(t->url), "%s", url);
+    memcpy(t->site, s->site, sizeof(t->site));
+    tab_fresh(t);
+    t->id = s->id;
+    t->chan = s->chan;
+    t->started = true;
+    t->state = ST_LOADING;
+    s->used = false;
+    s->started = false;
+    g_spare = -1;
+    resize_tab(t);          /* (its window's size now) */
+    tell_visibility();      /* (it was told hidden, in no window) */
+    if (!chan_send(&t->chan, UT_NAVIGATE, url, (uint32_t)n, 1000)) return false;
+    ui_log("[ui] tab %u takes the spare process for %s", t->id, url);
+    return true;
 }
 
 static void navigate(Tab *t, const char *url) {
@@ -346,6 +427,7 @@ static void navigate(Tab *t, const char *url) {
         update_tab(t);
         return;
     }
+    if (spare_take(t, url)) { update_tab(t); return; }
     end_process(t);
     t->reuses = 0;
     snprintf(t->url, sizeof(t->url), "%s", url);
@@ -669,9 +751,11 @@ static void from_tab(Tab *t, const ChanMsg *m) {
         update_tab(t);
         return;
     case TU_STATE:
+        if (t->spare) return;   /* (loading nothing: its engine starting) */
         t->nav_wait = false;
         t->state = u.state == TAB_LOADED ? ST_LOADED : u.state == TAB_LOAD_FAILED ? ST_FAILED : ST_LOADING;
         if (t->state == ST_LOADED && !t->loaded_ms) t->loaded_ms = ui_now_ms();
+        if (t->state == ST_LOADED) spare_make(t);
         if (!g_quiet) InvalidateRect(g_wins[t->win].wnd, NULL, FALSE);
         return;
     case TU_WANT_WEBGPU: {

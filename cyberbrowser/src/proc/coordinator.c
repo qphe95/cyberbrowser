@@ -248,12 +248,12 @@ static bool spawn_tab(const CoordAction *a, int slot) {
                  spawn_handle_arg(store->ev[0]), spawn_handle_arg(store->ev[1]));
     snprintf(args, sizeof(args),
              "--chan %llu %llu %llu --ctl %llu %llu %llu --net %llu %llu %llu%s --gpu %llu %llu %llu "
-             "--size %u %u --tab %u --url %s",
+             "--size %u %u --tab %u --url %s%s",
              spawn_handle_arg(ui->section), spawn_handle_arg(ui->ev[0]), spawn_handle_arg(ui->ev[1]),
              spawn_handle_arg(ctl->section), spawn_handle_arg(ctl->ev[0]), spawn_handle_arg(ctl->ev[1]),
              spawn_handle_arg(net->section), spawn_handle_arg(net->ev[0]), spawn_handle_arg(net->ev[1]),
              store_arg, spawn_handle_arg(draw->section), spawn_handle_arg(draw->ev[0]),
-             spawn_handle_arg(draw->ev[1]), a->width, a->height, a->tab, url_hex);
+             spawn_handle_arg(draw->ev[1]), a->width, a->height, a->tab, url_hex, a->type == 1 ? " --spare" : "");
     HANDLE inh[15] = { ui->section, ui->ev[0], ui->ev[1], net->section, net->ev[0], net->ev[1],
                        draw->section, draw->ev[0], draw->ev[1], ctl->section, ctl->ev[0], ctl->ev[1] };
     int ninh = 12;
