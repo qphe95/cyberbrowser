@@ -2392,6 +2392,7 @@ static void mir_log(uint8_t kind, NodeId id, const HtmlAttribute *old_attrs, con
     c->old_attrs = old_attrs;
     c->new_attrs = new_attrs;
     c->empty_changed = 0;
+    c->state_changed = 0;
 }
 
 uint64_t html_mirror_change_seq(void) { return g_mir.log_base + g_mir.nlog; }
@@ -2744,7 +2745,8 @@ static bool mir_read_attrs(NodeId s, int idx, const char *tag_lower, bool in_svg
     if (same && k != n) same = false;
     /* (a state selectors see counts as a change of its attributes) */
     uint32_t el_state = dom_element_state(s);
-    if (hn->el_state != el_state) { hn->el_state = el_state; same = false; }
+    bool state_changed = hn->el_state != el_state;
+    if (state_changed) { hn->el_state = el_state; same = false; }
     if (!same) {
         old_list = hn->attributes;
         hn->attributes = NULL;      /* the old list stays in the arena */
@@ -2754,6 +2756,7 @@ static bool mir_read_attrs(NodeId s, int idx, const char *tag_lower, bool in_svg
         if (!g_mir.building) {
             hn = po_array_payload(&g_mir.doc->array, idx);
             mir_log(HTML_MIRROR_ATTRS, s, old_list, hn->attributes);
+            if (state_changed && g_mir.nlog) g_mir.log[g_mir.nlog - 1].state_changed = 1;
             if (mir_is_sheet_tag(tag_lower)) mir_log(HTML_MIRROR_SHEETS, s, NULL, NULL);
         }
     }

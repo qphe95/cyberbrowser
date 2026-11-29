@@ -686,7 +686,13 @@ static void from_tab(Tab *t, const ChanMsg *m) {
             ui_log("[ui] tab %u may not open a tab now (no click): %s", t->id, u.text);
             return;
         }
-        ui_log("[ui] tab %u navigates to %s%s", t->id, u.text, u.new_tab ? " (new tab)" : "");
+        {
+            /* (when, by the clock scripts and tab traces log: how long a click took to become this) */
+            FILETIME ft_;
+            GetSystemTimePreciseAsFileTime(&ft_);
+            ULARGE_INTEGER t_ = { .LowPart = ft_.dwLowDateTime, .HighPart = ft_.dwHighDateTime };
+            ui_log("[ui] %.1f tab %u navigates to %s%s", (double)(t_.QuadPart % 1000000000ull) / 1e4, t->id, u.text, u.new_tab ? " (new tab)" : "");
+        }
         if (u.new_tab) open_tab_in(t->win, u.text);
         else navigate(t, u.text);
         return;

@@ -1242,6 +1242,7 @@ static bool keys_scroll_viewport(void) {
  * by script): as a click on a link would. */
 extern void (*g_tab_navigate_hook)(const char *url);
 static void tab_navigate(const char *s) {
+    trace("navigate sent", 0);
     if (s && strlen(s) <= PROTO_URL_MAX) {
         static uint8_t msg[sizeof(TuNavigate) + PROTO_URL_MAX];
         TuNavigate nav = { 0 };
@@ -1307,7 +1308,9 @@ static void handle(const ChanMsg *m) {
         memcpy(&p, m->data, sizeof(p));
         if (p.x < 0 || p.y < 0 || p.x >= (int32_t)g_width || p.y >= (int32_t)g_height) return;
         flush_move();
+        trace("click in", (unsigned)p.y);
         click(p.x, p.y);
+        trace("click out", (unsigned)p.y);
         return;
     }
     case UT_MOUSE: {

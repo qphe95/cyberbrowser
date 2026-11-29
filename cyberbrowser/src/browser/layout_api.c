@@ -529,6 +529,8 @@ static int lq_change_reach(const HtmlMirrorChange *c, char *why, size_t cap, boo
             const HtmlAttribute *oa = c->old_attrs, *na = c->new_attrs;
             while (oa && na && oa->name == na->name && oa->value && na->value && !strcmp(oa->value, na->value)) { oa = oa->next; na = na->next; }
             if (!oa && !na) { other = true; snprintf(why, cap, "element state"); }
+            /* (with attributes that changed too, ones no rule reads) */
+            if (c->state_changed && !other) { other = true; snprintf(why, cap, "element state (and attributes)"); }
         }
         if (!other && reach == 0) return -2;
         if (idx < 0) return -1;
@@ -1101,6 +1103,9 @@ static bool lq_note_changes(HtmlDocument *doc, char *why, size_t cap)
         bool move, has, kept;
         int anchor, from;
         int r = lq_change_reach(&ch[i], why, cap, &move, &anchor, &from, &has, &kept);
+        if (r == -2 && g_lq_log > 2)
+            fprintf(stderr, "[LQ] no reach: <%s> kind %d hidden %d (%s)\n", ch[i].id && dom_valid(ch[i].id) ? dom_tag_name(ch[i].id) : "?",
+                    (int)ch[i].kind, lq_hidden(ch[i].id), why);
         if (r == -2) continue;
         /* (in a vertical writing mode the sizes the bounds read are the other way round) */
         for (int v = anchor >= 0 ? anchor : r; v >= 0; v = lq_parent(v))
@@ -1357,6 +1362,7 @@ static bool lq_ensure(JSContextHandle ctx)
         memcmp(cheap, g_lq_cheap, sizeof(cheap)) == 0) {
         g_lq_cheap_hits++;
         if (!lq_who_affected()) {
+            if (g_lq_log > 2) fprintf(stderr, "[LQ] cheap hit for %s\n", g_lq_who ? dom_tag_name(g_lq_who) : "?");
             if (skip_verify) lq_verify_asked(g_lq_doc, vw, vh);
             return true;
         }
@@ -1379,7 +1385,7 @@ static bool lq_ensure(JSContextHandle ctx)
         if (unchanged && g_lq_valid) {
             if (full) lq_note_full_check(now);
             else lq_cheap_key(g_lq_cheap);
-            if (!relayout && !lq_who_affected()) {
+            if (!relayout && !lq_who_affected()) { if (g_lq_log > 2) fprintf(stderr, "[LQ] unchanged for %s\n", g_lq_who ? dom_tag_name(g_lq_who) : "?");
                 if (skip_verify) lq_verify_asked(g_lq_doc, vw, vh);
                 return true;
             }
@@ -1409,7 +1415,7 @@ static bool lq_ensure(JSContextHandle ctx)
                 if (!lq_who_affected()) {
                     if (skip_verify) lq_verify_asked(doc, vw, vh);
                     html_document_free(doc);   /* the snapshot's reference: the layout holds its own */
-                    g_lq_kept++;
+                    g_lq_kept++; if (g_lq_log > 2) fprintf(stderr, "[LQ] kept for %s (%s)\n", g_lq_who ? dom_tag_name(g_lq_who) : "?", why);
                     return true;
                 }
                 html_document_free(doc);
@@ -1471,6 +1477,7 @@ static bool lq_ensure(JSContextHandle ctx)
     g_lq_doc = doc;
     g_lq_layout.js_ctx = ctx;
     g_lq_layout.style_all = g_lq_style_all;
+    g_lq_layout.flow_rec_built = true;   /* (its next run keeps the tree: the flow it can reuse) */
     /* Forced layouts run often with little to do: on this thread (waking
      * the pool for them cost more than it saved).  CYBER_LQ_PAR=1: in
      * parallel. */
@@ -2384,6 +2391,20 @@ static GCValue js_scroll_top_set(JSContextHandle ctx, GCValue this_val, int argc
 { return lq_scroll_write(ctx, this_val, argc, argv, true); }
 static GCValue js_scroll_left_set(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv)
 { return lq_scroll_write(ctx, this_val, argc, argv, false); }
+
+/* The layout elementFromPoint() hit-tests: the queries', current for every
+ * box (kept between changes, restyled where they reach, not built anew). */
+LayoutContext *layout_query_hit_layout(JSContextHandle ctx)
+{
+    NodeId who = g_lq_who;
+    LqAsk ask = g_lq_ask;
+    g_lq_who = 0;   /* (no one box: any change counts) */
+    g_lq_ask = LQ_ASK_POS;
+    bool ok = lq_ensure(ctx);
+    g_lq_who = who;
+    g_lq_ask = ask;
+    return ok && g_lq_valid ? &g_lq_layout : NULL;
+}
 
 bool layout_query_valid(void) { return g_lq_valid; }
 bool layout_query_rendered(uint32_t id) { return g_lq_valid && id && lq_rendered(lq_box_index(id)); }

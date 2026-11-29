@@ -793,7 +793,9 @@ static bool layout_build_orders(LayoutContext *ctx)
 static bool layout_tree_build_ex(LayoutContext *ctx, HtmlDocument *doc, bool prune, bool carry)
 {
     if (!ctx || !doc) return false;
+    bool rec_built = ctx->flow_rec_built;
     memset(ctx, 0, sizeof(*ctx));
+    ctx->flow_rec_built = rec_built;
     ctx->doc = doc;
 
     int *map = NULL;
@@ -939,7 +941,9 @@ void css_layout_tree_free(LayoutContext *ctx)
         if (!ctx->parked[j].used) free(ctx->parked[j].t.text_content);
     }
     free(ctx->parked);
+    bool rec_built = ctx->flow_rec_built;   /* (what the context is, not what its tree was) */
     memset(ctx, 0, sizeof(*ctx));
+    ctx->flow_rec_built = rec_built;
 }
 
 /* ============================================================================
@@ -15157,12 +15161,23 @@ typedef struct StyleInval {
     bool sibling;               /* later siblings and their subtrees */
     uint64_t *targets;          /* has_key of descendants' features */
     int n, cap;
+    uint64_t *stargets;         /* (sibling false) of later siblings' and their descendants' features */
+    int sn, scap;
 } StyleInval;
+
+/* The states that come and go under the pointer and focus (DOM_ST_HOVER ..
+ * DOM_ST_TARGET, bit i is ctx_state_names[i]): context items like attributes. */
+#define CTX_STATE_N 6
+#define CTX_STATE_BITS ((1u << CTX_STATE_N) - 1u)
+static const char *const ctx_state_names[CTX_STATE_N] = { "hover", "active", "focus", "focus-visible", "focus-within", "target" };
+_Static_assert(DOM_ST_HOVER == 1 && DOM_ST_ACTIVE == 2 && DOM_ST_FOCUS == 4 && DOM_ST_FOCUS_VISIBLE == 8 &&
+               DOM_ST_FOCUS_WITHIN == 16 && DOM_ST_TARGET == 32, "ctx_state_names follows the DOM_ST bits");
 
 typedef struct StyleCtxFeatures {
     bool all;                   /* something this does not model: every attribute */
     bool dir_any;               /* (:dir(): an auto direction comes of the children, the whole structure counts) */
-    bool states;                /* a state the browser sets (:hover, :focus-within) */
+    bool states;                /* a state the browser sets (:visited, :defined): all of them in the structure */
+    bool states_ctx;            /* :hover, :active, :focus... in context: those as items (ctx_state_names) */
     bool all_tags;
     bool sibling;               /* '+' or '~' somewhere */
     bool nth_of;                /* (:nth-child(An+B of S): a sibling's change re-matches all its siblings) */
@@ -15787,7 +15802,7 @@ bool css_layout_uses_last_of(const LayoutContext *ctx)
 static void ctx_features_free(StyleCtxFeatures *f)
 {
     free(f->keys.slot);
-    for (uint32_t i = 0; i < f->inval_n; i++) free(f->inval[i].targets);
+    for (uint32_t i = 0; i < f->inval_n; i++) { free(f->inval[i].targets); free(f->inval[i].stargets); }
     free(f->inval);
     free(f->inval_key);
     free(f->inval_idx);
@@ -15840,6 +15855,7 @@ static StyleInval *ctx_inval_get(StyleCtxFeatures *f, uint64_t k)
     return v;
 }
 
+static const char *g_ctx_sel_s, *g_ctx_sel_e;   /* (CSS_LOG=3: the selector being scanned) */
 static void ctx_add(StyleCtxFeatures *f, char kind, const char *s, size_t n)
 {
     bool fail = false;
@@ -15847,8 +15863,23 @@ static void ctx_add(StyleCtxFeatures *f, char kind, const char *s, size_t n)
     keyset_add(&f->keys, k, &fail);
     StyleInval *v = fail ? NULL : ctx_inval_get(f, k);
     if (!v) { f->all = true; return; }
+    if (g_css_log > 2 && kind == ':' && (f->nested || (!f->cur_sibling && !f->cur_target)))
+        fprintf(stderr, "[css] ctx whole :%.*s by %.*s%s\n", (int)n, s, (int)(g_ctx_sel_e - g_ctx_sel_s), g_ctx_sel_s, f->nested ? " (nested)" : "");
     if (f->nested) { v->whole = v->sibling = true; return; }
-    if (f->cur_sibling) v->sibling = true;
+    if (f->cur_sibling) {
+        /* (.a:hover ~ .b: the later siblings, and what is below them, that
+         * the rightmost compound can match) */
+        if (!f->cur_target || v->sibling) { v->sibling = true; return; }
+        for (int i = 0; i < v->sn; i++) if (v->stargets[i] == f->cur_target) return;
+        if (v->sn == v->scap) {
+            int nc = v->scap ? v->scap * 2 : 4;
+            uint64_t *nt = (uint64_t *)realloc(v->stargets, (size_t)nc * sizeof(uint64_t));
+            if (!nt) { v->sibling = true; return; }
+            v->stargets = nt;
+            v->scap = nc;
+        }
+        v->stargets[v->sn++] = f->cur_target;
+    }
     else if (!f->cur_target) v->whole = true;
     else if (!v->whole) {
         for (int i = 0; i < v->n; i++) if (v->targets[i] == f->cur_target) return;
@@ -15949,6 +15980,29 @@ static uint64_t ctx_compound_target(const char *s, const char *e)
 }
 
 static void ctx_scan_list(StyleCtxFeatures *f, const char *s, const char *e, bool ctx);
+static void ctx_scan_complex_as(StyleCtxFeatures *f, const char *s, const char *e, bool ctx, bool as, uint64_t as_target,
+                                bool as_sibling);
+
+/* Whether selector list [s, e) is compounds alone, no combinators. */
+static bool ctx_simple_list(const char *s, const char *e)
+{
+    char prev = ',';
+    for (const char *q = s; q < e;) {
+        char c = *q;
+        if (c == '(' || c == '[' || c == '"' || c == '\'') { q = ctx_skip_group(q, e); prev = 'x'; continue; }
+        if (c == '>' || c == '+' || c == '~') return false;
+        if (c == ' ' || c == '\n' || c == '\t') {
+            const char *t = q;
+            while (t < e && (*t == ' ' || *t == '\n' || *t == '\t')) t++;
+            if (prev != ',' && t < e && *t != ',') return false;
+            q = t;
+            continue;
+        }
+        prev = c;
+        q++;
+    }
+    return true;
+}
 
 static void ctx_scan_compound(StyleCtxFeatures *f, const char *s, const char *e, bool ctx)
 {
@@ -15989,7 +16043,49 @@ static void ctx_scan_compound(StyleCtxFeatures *f, const char *s, const char *e,
             if (element) continue;
 #define PN(lit) (nl == sizeof(lit) - 1 && strncasecmp(name, lit, nl) == 0)
             if (PN("not") || PN("is") || PN("where") || PN("matches") || PN("-webkit-any") || PN("-moz-any")) {
-                if (as) { f->nested++; ctx_scan_list(f, as, ae, ctx); f->nested--; }
+                if (!as) continue;
+                /* (compounds alone, :not(:active): of this element, like the
+                 * rest of this compound; with combinators, nested) */
+                uint64_t tg_ = f->cur_target;
+                bool sb_ = f->cur_sibling;
+                if (ctx_simple_list(as, ae)) {
+                    const char *p0 = as;
+                    for (const char *p = as;; ) {
+                        if (p < ae && (*p == '(' || *p == '[' || *p == '"' || *p == '\'')) { p = ctx_skip_group(p, ae); continue; }
+                        if (p >= ae || *p == ',') {
+                            const char *x = p0, *y = p;
+                            while (x < y && (*x == ' ' || *x == '\n' || *x == '\t')) x++;
+                            while (y > x && (y[-1] == ' ' || y[-1] == '\n' || y[-1] == '\t')) y--;
+                            if (y > x) ctx_scan_compound(f, x, y, ctx);
+                            f->cur_target = tg_;
+                            f->cur_sibling = sb_;
+                            if (p >= ae) break;
+                            p0 = ++p;
+                            continue;
+                        }
+                        p++;
+                    }
+                } else if (tg_ && !f->nested) {
+                    const char *p0 = as;
+                    for (const char *p = as;; ) {
+                        if (p < ae && (*p == '(' || *p == '[' || *p == '"' || *p == '\'')) { p = ctx_skip_group(p, ae); continue; }
+                        if (p >= ae || *p == ',') {
+                            if (p > p0) ctx_scan_complex_as(f, p0, p, ctx, true, tg_, sb_);
+                            f->cur_target = tg_;
+                            f->cur_sibling = sb_;
+                            if (p >= ae) break;
+                            p0 = ++p;
+                            continue;
+                        }
+                        p++;
+                    }
+                } else {
+                    f->nested++;
+                    ctx_scan_list(f, as, ae, ctx);
+                    f->nested--;
+                }
+                f->cur_target = tg_;
+                f->cur_sibling = sb_;
                 continue;
             }
             if (PN("has")) {
@@ -16000,8 +16096,9 @@ static void ctx_scan_compound(StyleCtxFeatures *f, const char *s, const char *e,
                     if (strncmp(o + 1, "lang(", 5) == 0) lg_ = true;
                     if (strncmp(o + 1, "dir(", 4) == 0) dr_ = true;
                 }
-                if (lg_) { ctx_add(f, '[', "lang", 4); ctx_add(f, '[', "-cb-xmllang", 11); f->all = true; }
-                if (dr_) { ctx_add(f, '[', "dir", 3); f->all = true; f->dir_any = true; }
+                if (lg_) { f->nested++; ctx_add(f, '[', "lang", 4); ctx_add(f, '[', "-cb-xmllang", 11); f->nested--; }
+                /* (a dir anywhere above restyles its subtree: what :dir() inherits) */
+                if (dr_) { f->nested++; ctx_add(f, '[', "dir", 3); f->nested--; f->dir_any = true; }
                 continue;
             }
             if (PN("nth-child") || PN("nth-last-child")) {
@@ -16040,11 +16137,16 @@ static void ctx_scan_compound(StyleCtxFeatures *f, const char *s, const char *e,
             }
             else if (PN("placeholder-shown")) { ctx_add(f, '[', "type", 4); ctx_add(f, '[', "placeholder", 11); ctx_add(f, '[', "value", 5); }
             else if (PN("link") || PN("any-link") || PN("-webkit-any-link")) ctx_add(f, '[', "href", 4);
-            else if (PN("lang")) { ctx_add(f, '[', "lang", 4); ctx_add(f, '[', "-cb-xmllang", 11); f->all = true; }   /* (an ancestor's lang counts too) */
-            else if (PN("dir")) { ctx_add(f, '[', "dir", 3); f->all = true; }   /* (an ancestor's dir counts: not modelled) */
+            else if (PN("lang")) { f->nested++; ctx_add(f, '[', "lang", 4); ctx_add(f, '[', "-cb-xmllang", 11); f->nested--; }   /* (an ancestor's lang counts too: its subtree restyled) */
+            else if (PN("dir")) { f->nested++; ctx_add(f, '[', "dir", 3); f->nested--; f->dir_any = true; }   /* (an ancestor's dir counts: its subtree restyled) */
             else if (PN("open") || PN("closed")) ctx_add(f, '[', "open", 4);
-            else if (PN("hover") || PN("active") || PN("focus") || PN("focus-within") || PN("focus-visible") ||
-                     PN("visited") || PN("target") || PN("target-within") || PN("scope") || PN("root") ||
+            else if (PN("hover") || PN("active") || PN("focus") || PN("focus-visible") || PN("focus-within") || PN("target")) {
+                /* (as an attribute would: a hover on <html> restyles what the
+                 * rules' rightmost compounds can match, not the page) */
+                ctx_add(f, ':', name, nl);
+                f->states_ctx = true;
+            }
+            else if (PN("visited") || PN("target") || PN("target-within") || PN("scope") || PN("root") ||
                      PN("defined") || PN("host") || PN("fullscreen") || PN("-webkit-full-screen") ||
                      PN("autofill") || PN("-webkit-autofill") || PN("popover-open") || PN("modal") ||
                      PN("playing") || PN("paused") || PN("picture-in-picture"))
@@ -16063,7 +16165,21 @@ static void ctx_scan_compound(StyleCtxFeatures *f, const char *s, const char *e,
 /* One complex selector: every compound followed by a combinator is context,
  * invalidating the rightmost compound's elements below it (or, before a
  * sibling combinator, later siblings). */
+static void ctx_scan_complex_as(StyleCtxFeatures *f, const char *s, const char *e, bool ctx, bool as, uint64_t as_target,
+                                bool as_sibling);
+
 static void ctx_scan_complex(StyleCtxFeatures *f, const char *s, const char *e, bool ctx)
+{
+    ctx_scan_complex_as(f, s, e, ctx, false, 0, false);
+}
+
+/* With as: a complex selector inside :not() / :is() of a compound whose
+ * changes invalidate as_target (as_sibling: in later siblings).  Its
+ * rightmost compound is of that same element; the compounds before it are
+ * of its ancestors or earlier siblings, which hold the targets below them
+ * too. */
+static void ctx_scan_complex_as(StyleCtxFeatures *f, const char *s, const char *e, bool ctx, bool as, uint64_t as_target,
+                                bool as_sibling)
 {
     const char *cs[CTX_MAX_COMPOUNDS], *ce[CTX_MAX_COMPOUNDS];
     bool sib_after[CTX_MAX_COMPOUNDS];
@@ -16098,14 +16214,17 @@ static void ctx_scan_complex(StyleCtxFeatures *f, const char *s, const char *e, 
         else overflow = true;
     }
     if (!nc) return;
-    uint64_t target = overflow ? 0 : ctx_compound_target(cs[nc - 1], ce[nc - 1]);
+    uint64_t target = overflow ? 0 : as ? as_target : ctx_compound_target(cs[nc - 1], ce[nc - 1]);
     if (overflow) f->nested++;
+    bool all_was = f->all;
+    if (!f->nested && !as) { g_ctx_sel_s = s; g_ctx_sel_e = e; }
     for (int i = 0; i < nc; i++) {
         bool context = i < nc - 1;
         f->cur_target = target;
-        f->cur_sibling = context && sib_after[i];
+        f->cur_sibling = context ? sib_after[i] : as && as_sibling;
         ctx_scan_compound(f, cs[i], ce[i], ctx || context);
     }
+    if (!all_was && f->all && g_css_log > 2) fprintf(stderr, "[css] ctx all by: %.*s\n", (int)(e - s), s);
     if (overflow) f->nested--;
 }
 
@@ -16232,7 +16351,11 @@ static uint64_t style_ctx_items(const StyleCtxFeatures *f, const HtmlNode *hn, c
     h = style_mix(h, &s[0], sizeof(s[0]));
     if (hn->store_id) {
         /* (the top-layer bits always: the UA sheet's popover and dialog rules look at them; the rest when a rule does) */
-        uint32_t st = dom_element_state(hn->store_id) & ((f->states ? 0xffffu : 0u) | DOM_ST_MODAL | DOM_ST_POPOVER_OPEN);
+        /* (the pointer and focus states as items below; the others, :checked
+         * set by script and the like, here as before when a rule reads states) */
+        uint32_t st = dom_element_state(hn->store_id) &
+                      ((f->states || f->states_ctx ? 0xffffu & ~CTX_STATE_BITS : 0u) | DOM_ST_MODAL | DOM_ST_POPOVER_OPEN);
+        if (f->all && f->states_ctx) st |= dom_element_state(hn->store_id) & CTX_STATE_BITS;
         if (st) h = style_mix(h, &st, sizeof st);
     }
     if (f->all) {
@@ -16256,6 +16379,14 @@ static uint64_t style_ctx_items(const StyleCtxFeatures *f, const HtmlNode *hn, c
         return style_mix(h, va, sizeof(va));
     }
     int first = b->n;
+    if (f->states_ctx && hn->store_id) {
+        uint32_t st = dom_element_state(hn->store_id) & CTX_STATE_BITS;
+        for (int i = 0; st && i < CTX_STATE_N; i++) {
+            if (!(st & (1u << i))) continue;
+            uint64_t k = has_key(':', ctx_state_names[i], strlen(ctx_state_names[i]));
+            if (keyset_has(&f->keys, k)) ctx_buf_push(b, k, 0);
+        }
+    }
     for (HtmlAttribute *a = hn->attributes; a; a = a->next) {
         if (!a->name) continue;
         const char *v = a->value ? a->value : "";
@@ -16388,13 +16519,15 @@ static void style_cache_prepare(StylePass *P, uint64_t global, const HasSubjects
     uint64_t *whole = bits_new(n);   /* subtree */
     uint64_t *sibch = bits_new(n);   /* later siblings */
     int *part = (int *)malloc(((size_t)n + 1) * sizeof(int));          /* partial invalidation */
+    uint64_t *spart = bits_new(n);                                     /* partial, of later siblings */
+    int nsparts = 0;
     int *depth = (int *)calloc((size_t)n + 1, sizeof(int));
     int *at = (int *)calloc((size_t)n + 1, sizeof(int));                /* preorder position */
     P->entry_key = key;
     if (!P->cached || !P->key_ok || !P->force || !P->out_changed || !P->cx_off || !P->cx_cnt ||
         !P->cx_struct || !key || !S || !changed || !whole || !sibch || !part || !depth || !at) {
         P->inc = false;
-        free(S); free(changed); free(whole); free(sibch); free(part); free(depth); free(at);
+        free(S); free(changed); free(whole); free(sibch); free(part); free(spart); free(depth); free(at);
         return;
     }
     for (int i = 0; i <= n; i++) P->cx_cnt[i] = -1;
@@ -16537,21 +16670,23 @@ static void style_cache_prepare(StylePass *P, uint64_t global, const HasSubjects
         /* Merge the sorted old and new items: keys on one side only. */
         const StyleCtxItem *o = e->ctx_items, *w = b->items + P->cx_off[idx];
         int on = (int)e->ctx_n, wn = P->cx_cnt[idx], i = 0, j = 0;
-        bool any_part = false;
+        bool any_part = false, any_spart = false;
         while (i < on || j < wn) {
             int c = i >= on ? 1 : j >= wn ? -1 : ctx_item_cmp(&o[i], &w[j]);
             if (c == 0) { i++; j++; continue; }
             uint64_t k = c < 0 ? o[i++].k : w[j++].k;
             const StyleInval *v = ctx_inval_find(cf, k);
+            if (v && v->sn && !v->sibling) any_spart = true;
             if (!v || v->whole) bit_set(whole, idx);
             if (!v || v->sibling) bit_set(sibch, idx);
             if (v && v->n) any_part = true;
         }
         if (any_part && !bit_get(whole, idx)) { part[idx] = nparts++; }
+        if (any_spart && !bit_get(sibch, idx) && spart) { bit_set(spart, idx); nsparts++; }
     }
     free(redo);
     if (!P->inc) {
-        free(S); free(changed); free(whole); free(sibch); free(part); free(depth); free(at);
+        free(S); free(changed); free(whole); free(sibch); free(part); free(spart); free(depth); free(at);
         return;
     }
     /* (:dir(): an element of auto direction takes it from its content, so
@@ -16618,6 +16753,38 @@ static void style_cache_prepare(StylePass *P, uint64_t global, const HasSubjects
             for (int pos = at[idx] + 1; pos < n; pos++) {
                 int d = pre[pos];
                 if (depth[d] <= depth[idx]) break;
+                if (fail) { P->force[d] = 2; continue; }
+                if (P->force[d] || !key[d]) continue;
+                HtmlNode *dn = layout_node_dom(ctx, ctx->tree.nodes[d].dom_node_idx);
+                if (dn && ctx_targets_match(&t, dn)) { P->force[d] = 1; npartial++; }
+            }
+        }
+        free(t.slot);
+    }
+    /* Later siblings (and below them) that the sibling targets match: self only. */
+    if (nsparts) {
+        StyleKeySet t = {0};
+        for (int idx = 0; idx < n; idx++) {
+            if (!bit_get(spart, idx) || P->force[idx] == 2) continue;
+            int p = ctx->tree.nodes[idx].parent_idx;
+            if (p < 0) continue;
+            const StyleCacheEntry *e = sc_cached(P, idx);
+            const StyleCtxItem *o = e->ctx_items, *w = b->items + P->cx_off[idx];
+            int on = (int)e->ctx_n, wn = P->cx_cnt[idx], i = 0, j = 0;
+            bool fail = false;
+            keyset_clear(&t);
+            while (i < on || j < wn) {
+                int c = i >= on ? 1 : j >= wn ? -1 : ctx_item_cmp(&o[i], &w[j]);
+                if (c == 0) { i++; j++; continue; }
+                const StyleInval *v = ctx_inval_find(cf, c < 0 ? o[i++].k : w[j++].k);
+                for (int k = 0; v && !v->sibling && k < v->sn; k++) keyset_add(&t, v->stargets[k], &fail);
+            }
+            /* (from past its own subtree to the end of its parent's) */
+            int pos = at[idx] + 1;
+            while (pos < n && depth[pre[pos]] > depth[idx]) pos++;
+            for (; pos < n; pos++) {
+                int d = pre[pos];
+                if (depth[d] <= depth[p]) break;
                 if (fail) { P->force[d] = 2; continue; }
                 if (P->force[d] || !key[d]) continue;
                 HtmlNode *dn = layout_node_dom(ctx, ctx->tree.nodes[d].dom_node_idx);
@@ -16704,7 +16871,7 @@ static void style_cache_prepare(StylePass *P, uint64_t global, const HasSubjects
         fprintf(stderr, "[css] restyle prepare: %d changed, %d invalidate subtree, %d partial (%d matched), "
                 "%d subtree-forced (%d cached), %d self-forced\n", nch, nw, nparts, npartial, nf, nfc, n1);
     }
-    free(S); free(changed); free(whole); free(sibch); free(part); free(depth); free(at);
+    free(S); free(changed); free(whole); free(sibch); free(part); free(spart); free(depth); free(at);
 }
 
 /* StylePass.dirty_n from what style_cache_prepare found.  With skip_hidden,
@@ -48741,7 +48908,7 @@ static void layout_flow_begin(LayoutContext *ctx)
     }
     int n = ctx->tree.count;
     /* (only on kept trees: a context that builds every time never reuses) */
-    if (!env || !ctx->tree_kept || n <= 0) return;
+    if (!env || !(ctx->tree_kept || ctx->flow_rec_built) || n <= 0) return;
     LayoutFlow *F = ctx->flow;
     if (!F) F = ctx->flow = (LayoutFlow *)calloc(1, sizeof(LayoutFlow));
     if (!F || !flow_buf_ensure(&F->cur, n)) return;
@@ -48791,7 +48958,7 @@ static void layout_flow_begin(LayoutContext *ctx)
     }
     if (ctx->flow_reused) memset(ctx->flow_reused, 0, (size_t)ctx->flow_reused_n);
     extern bool g_flow_reuse_off;
-    F->reuse = !g_flow_reuse_off && F->rec_valid && F->epoch == g_flow_epoch && F->vw == ctx->viewport_width &&
+    F->reuse = !g_flow_reuse_off && ctx->tree_kept && F->rec_valid && F->epoch == g_flow_epoch && F->vw == ctx->viewport_width &&
                F->vh == ctx->viewport_height && ctx->style_left && (ctx->flow_old || F->rec.n == n);
     /* (room in the block for every fragment the record has, none moved while the pass runs) */
     if (F->reuse && ctx->frag_pool_n == 0 && ctx->frag_pool_cap < F->rec.fpool_n) {

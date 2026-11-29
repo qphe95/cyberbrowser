@@ -6659,6 +6659,27 @@ GCValue js_document_element_from_point(JSContextHandle ctx, GCValue this_val, in
     JS_ToFloat64(ctx, &view_w, JS_GetPropertyStr(ctx, view, "innerWidth"));
     JS_ToFloat64(ctx, &view_h, JS_GetPropertyStr(ctx, view, "innerHeight"));
     if (x < 0 || y < 0 || x >= view_w || y >= view_h) return JS_NULL;
+    /* (the window's document: the queries' layout, which a hover's restyle
+     * keeps (the input layer hit-tests every move); CYBER_HIT_LQ=0: our own,
+     * built anew whenever the document changed) */
+    static int lq_env = -1;
+    if (lq_env < 0) { const char *e = cyber_getenv("CYBER_HIT_LQ"); lq_env = !(e && e[0] == '0'); }
+    if (lq_env) {
+        GCValue wdoc = JS_GetPropertyStr(ctx, view, "document");
+        if (JS_IsObject(wdoc) && dom_node_of(wdoc) == dom_node_of(this_val)) {
+            extern LayoutContext *layout_query_hit_layout(JSContextHandle ctx);
+            LayoutContext *ql = layout_query_hit_layout(ctx);
+            if (!ql) return doc_elem;
+            if (ql->tree.root_idx < 0) return doc_elem;
+            float vx = 0.0f, vy = 0.0f;
+            dom_scroll_get(dom_node_of(this_val), &vx, &vy);
+            x += vx;
+            y += vy;
+            hit_test_begin(ql, x, y);
+            GCValue hit = hit_test_layout_node(ctx, ql, ql->tree.root_idx, x, y);
+            return JS_IsNull(hit) ? doc_elem : hit;
+        }
+    }
     bool unchanged = false;
     uint64_t key = g_hit_cache.key;
     HtmlDocument *doc = html_document_from_js_dom_if_changed(ctx, this_val, &key, &unchanged);

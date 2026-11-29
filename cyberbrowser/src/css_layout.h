@@ -1167,6 +1167,9 @@ typedef struct LayoutContext {
      * keeps it when no element's children changed since. */
     bool tree_keep;
     uint64_t tree_seq;
+    /* A context whose trees are kept (layout_api's queries): its flow pass
+     * leaves a record on a tree just built too, for the next run to reuse. */
+    bool flow_rec_built;
     /* This run kept the tree, and the store ids of the elements whose
      * attributes, and whose children, changed since the last (from the
      * mirror's change log). */
