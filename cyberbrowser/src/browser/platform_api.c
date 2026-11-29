@@ -132,8 +132,14 @@ static const char *smil_js =
 static const char *importmap_js =
 #include "importmap_js.inc"
 ;
+static const char *es_extras_js =
+#include "es_extras_js.inc"
+;
 static const char *intl_js =
 #include "intl_js.inc"
+;
+static const char *temporal_js =
+#include "temporal_js.inc"
 ;
 static const char *ai_js =
 #include "ai_js.inc"
@@ -726,7 +732,12 @@ void platform_api_install(JSContextHandle ctx, GCValue global, GCValue window)
     platform_api_run(ctx, cookie_store_js, "<cookie_store>", global, window);
     platform_api_run(ctx, smil_js, "<smil>", global, window);
     platform_api_run(ctx, importmap_js, "<importmap>", global, window);
+    { extern void using_api_install(JSContextHandle ctx, GCValue global); using_api_install(ctx, global); }
+    { extern void realm_api_install(JSContextHandle ctx, GCValue global); realm_api_install(ctx, global); }
+    platform_api_run(ctx, es_extras_js, "<es_extras>", global, window);
+    { extern void icu_api_install(JSContextHandle ctx, GCValue global); icu_api_install(ctx, global); }
     platform_api_run(ctx, intl_js, "<intl>", global, window);
+    platform_api_run(ctx, temporal_js, "<temporal>", global, window);
     platform_api_run(ctx, ai_js, "<ai>", global, window);
     platform_api_run(ctx, storage_buckets_js, "<storage_buckets>", global, window);
     platform_api_run(ctx, webmcp_js, "<webmcp>", global, window);

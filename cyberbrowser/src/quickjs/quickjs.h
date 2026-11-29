@@ -1609,6 +1609,8 @@ void JS_SetModuleLoaderFunc2(JSRuntimeHandle rt,
 GCValue JS_GetImportMeta(JSContextHandle ctx, JSModuleDefHandle m);
 JSAtom JS_GetModuleName(JSContextHandle ctx, JSModuleDefHandle m);
 GCValue JS_GetModuleNamespace(JSContextHandle ctx, JSModuleDefHandle m);
+/* the realm's using-declaration helpers (es_extras.js; behind a private atom on the global object) */
+int JS_SetUsingHelpers(JSContextHandle ctx, GCValue helpers);
 
 /* JS Job support */
 /* the continuation-preserved value: carried by the promise jobs made while it is set (JS_EnqueueJob) */
@@ -1920,7 +1922,8 @@ struct JSObject {
      * properties bumps g_jit_proto_epoch (the inline caches' prototype
      * ways).  Never cleared. */
     uint8_t is_prototype : 1;
-    uint8_t _padding : 2;        /* unused padding to align weakref_count */
+    uint8_t ta_immutable : 1;    /* a TypedArray over an immutable ArrayBuffer */
+    uint8_t _padding : 1;        /* unused padding to align weakref_count */
     /* count the number of weak references to this object. The object
        structure is freed only if weakref_count = 0 */
     uint32_t weakref_count;

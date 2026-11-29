@@ -362,6 +362,7 @@ struct JSArrayBuffer {
     int max_byte_length; /* -1 if not resizable; >= byte_length otherwise */
     uint8_t detached;
     uint8_t shared; /* if shared, the array buffer cannot be detached */
+    uint8_t immutable; /* immutable ArrayBuffer: never written, detached or resized */
     uint8_t *data; /* NULL if detached */
     GCHandle data_handle; /* handle to data buffer (GC_HANDLE_NULL if using external allocator) */
     /* Typed arrays referencing this buffer - list of handles for GC safety */

@@ -98,6 +98,8 @@ set(BE_SOURCES
     src/svg_render.c
     src/browser/url_api.c
     src/browser/platform_api.c
+    src/browser/icu_api.c
+    src/browser/realm_api.c
     src/browser/live_list.c
     src/browser/dom_string_map.c
     src/browser/webgpu_api.c
@@ -488,6 +490,14 @@ if(BE_PLATFORM_WINDOWS)
     if(MINGW)
         target_link_options(cb_harness PRIVATE "-Wl,--stack,67108864")
     endif()
+endif()
+
+# test262 runner (tests/t262): the engine alone, plus browser/intl.js
+add_executable(cb_t262 tests/t262/t262_runner.c)
+target_include_directories(cb_t262 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src/quickjs)
+target_link_libraries(cb_t262 PRIVATE cyberbrowser_lib)
+if(MINGW)
+    target_link_options(cb_t262 PRIVATE "-Wl,--stack,67108864")
 endif()
 
 # =============================================================================

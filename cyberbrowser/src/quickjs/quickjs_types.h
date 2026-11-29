@@ -944,6 +944,8 @@ static inline void gc_data_array_clear_and_free(GCDataArray *arr)
  * ============================================================================ */
 
 #define JS_NATIVE_ERROR_COUNT 8  /* EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError, InternalError, AggregateError */
+/* (the index of AggregateError in native_error_proto and the native error constructors' magic: JSErrorEnum values are negative error codes) */
+#define NATIVE_ERROR_AGGREGATE 7
 
 struct JSContext {
     GCHandle rt_handle;  /* Handle to JSRuntime - must use gc_deref to access */
@@ -1113,6 +1115,7 @@ typedef struct JSReqModuleEntry {
     JSAtom module_name;
     GCHandle module_handle; /* handle to module definition, GC_HANDLE_NULL before resolution */
     GCValue attributes; /* JS_UNDEFINED or an object contains the attributes as key/value */
+    int is_defer; /* import defer: not evaluated with its importer */
 } JSReqModuleEntry;
 
 typedef enum JSExportTypeEnum {
@@ -1140,6 +1143,7 @@ typedef struct JSStarExportEntry {
 typedef struct JSImportEntry {
     int var_idx; /* closure variable index */
     BOOL is_star; /* import_name = '*' is a valid import name, so need a flag */
+    BOOL is_defer; /* import defer * as ns: binds the deferred namespace */
     JSAtom import_name;
     int req_module_idx; /* in req_module_entries */
 } JSImportEntry;
@@ -1161,6 +1165,7 @@ struct JSModuleDef {
     GCDataArray import_entries;   /* of JSImportEntry */
 
     GCValue module_ns;
+    GCValue deferred_ns; /* import defer namespace, made on first use */
     GCValue func_obj; /* only used for JS modules */
     JSModuleInitFunc *init_func; /* only used for C modules */
     BOOL has_tla : 8; /* true if func_obj contains await */
