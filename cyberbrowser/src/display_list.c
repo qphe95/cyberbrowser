@@ -3895,6 +3895,116 @@ static uint8_t to_byte(double v)
  * serialized as a standalone document (with the CSS fill it inherits, and
  * the text color for currentColor), rasterized at the painted size, and
  * kept in the image cache under a key naming the markup, size and colors. */
+/* An inline <svg>'s text as svg_serialize makes it, kept while nothing it
+ * reads has changed: the same element and size, its box's style (interned:
+ * the same pointer for the same values, what it inherits from the page
+ * included) and custom properties, nothing a selector sees changed
+ * (g_html_match_epoch: attributes, children, :hover and the like), the same
+ * rules, containers, fonts and image sizes, and the same style attributes in
+ * it. Serializing cascades each of its ancestors and its elements, every
+ * frame: on github.com most of a frame's display list. Not kept: one with
+ * animations, SMIL or <use> in it (what it shows moves, or lies elsewhere).
+ * CYBER_SVG_TEXT_CACHE=0: none. */
+typedef struct SvgTextKey {
+    uint32_t node;
+    int w, h;
+    uint32_t color;
+    const void *style, *props;
+    uint64_t epoch, style_gen, img_gen, attrs;
+    uint32_t cq_gen, font_gen;
+    uint64_t root_style;
+} SvgTextKey;
+typedef struct SvgTextEntry { SvgTextKey k; char *s; size_t n; } SvgTextEntry;
+enum { SVG_TEXT_N = 512 };
+static __thread SvgTextEntry *t_svg_text;
+
+/* (a hash of its elements' style attributes; false: not to be kept) */
+static bool svg_text_cacheable(PreOrderCompactionArray *arr, int idx, uint64_t *attrs)
+{
+    extern bool anim_has(NodeId el, int ps);
+    extern const char *anim_api_web_style(uint32_t el);
+    uint64_t h = 1469598103934665603ull;
+    int stack[512], sn = 0, guard = 0;
+    stack[sn++] = idx;
+    while (sn > 0) {
+        if (guard++ > 20000) return false;
+        int c = stack[--sn];
+        HtmlNode *n = (HtmlNode *)po_array_payload(arr, c);
+        if (n && n->type == HTML_NODE_ELEMENT) {
+            const char *t = n->tag_name ? n->tag_name : "";
+            if (!strcasecmp(t, "use") || !strcasecmp(t, "animate") || !strcasecmp(t, "set") || !strcasecmp(t, "animateTransform") ||
+                !strcasecmp(t, "animateMotion") || !strcasecmp(t, "animateColor") || !strcasecmp(t, "foreignObject"))
+                return false;
+            if (n->store_id && (anim_has(n->store_id, 0) || anim_api_web_style(n->store_id))) return false;
+            for (HtmlAttribute *a = n->attributes; a; a = a->next)
+                if (a->name && !strcasecmp(a->name, "style"))
+                    for (const char *v = a->value ? a->value : "";; v++) { h = (h ^ (unsigned char)*v) * 1099511628211ull; if (!*v) break; }
+            h = (h ^ (uint64_t)c) * 1099511628211ull;
+        }
+        for (int ch = po_array_first_child(arr, c); ch >= 0; ch = po_array_next_sibling(arr, ch)) {
+            if (sn >= 512) return false;   /* (too wide to walk: not kept) */
+            stack[sn++] = ch;
+        }
+    }
+    *attrs = h;
+    return true;
+}
+
+static void svg_serialize_kept(LayoutContext *ctx, const LayoutBox *box, int dom_idx, SvgBuf *b, int w, int h,
+                               const char *root_style, uint32_t color)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("CYBER_SVG_TEXT_CACHE"); on = !(e && e[0] == '0'); }
+    extern uint64_t g_html_match_epoch;
+    extern unsigned css_layout_cq_gen(void);
+    HtmlNode *rn = (HtmlNode *)po_array_payload(&ctx->doc->array, dom_idx);
+    SvgTextKey k;
+    memset(&k, 0, sizeof k);
+    bool can = on && rn && rn->store_id && svg_text_cacheable(&ctx->doc->array, dom_idx, &k.attrs);
+    if (can) {
+        int bi = (int)(box - ctx->boxes);
+        k.node = rn->store_id; k.w = w; k.h = h; k.color = color;
+        k.style = box->s;
+        k.props = ctx->custom_props && bi >= 0 && bi < ctx->tree.count ? ctx->custom_props[bi] : NULL;
+        k.epoch = g_html_match_epoch; k.style_gen = ctx->style_gen;
+        k.img_gen = image_cache_size_generation(); k.cq_gen = css_layout_cq_gen(); k.font_gen = font_registry_face_generation();
+        for (const char *p = root_style ? root_style : ""; *p; p++) k.root_style = (k.root_style ^ (unsigned char)*p) * 1099511628211ull;
+        if (!t_svg_text) t_svg_text = (SvgTextEntry *)calloc(SVG_TEXT_N, sizeof(SvgTextEntry));
+        if (t_svg_text) {
+            SvgTextEntry *e = &t_svg_text[(k.node * 2654435761u >> 7) % SVG_TEXT_N];
+            static int lg = -1;
+            static unsigned nh, nm[8];
+            if (lg < 0) lg = getenv("CYBER_SVG_TEXT_LOG") ? 1 : 0;
+            if (lg) {
+                int why = !e->s || e->k.node != k.node ? 1 : e->k.epoch != k.epoch ? 2 : e->k.style != k.style ? 3 : e->k.props != k.props ? 4 :
+                          e->k.attrs != k.attrs ? 5 : memcmp(&e->k, &k, sizeof k) ? 6 : 0;
+                if (why) nm[why]++; else nh++;
+                if ((nh + nm[1] + nm[2] + nm[3] + nm[4] + nm[5] + nm[6]) % 500 == 0)
+                    fprintf(stderr, "[svg-text] kept %u; new %u, epoch %u, style %u, props %u, attrs %u, other %u\n", nh, nm[1], nm[2], nm[3], nm[4], nm[5], nm[6]);
+            }
+            if (e->s && !memcmp(&e->k, &k, sizeof k)) {
+                b->s = (char *)malloc(e->n + 1);
+                if (b->s) { memcpy(b->s, e->s, e->n + 1); b->n = e->n; b->cap = e->n + 1; }
+                return;
+            }
+        }
+    }
+    t_svg_ctx = ctx;
+    svg_serialize(&ctx->doc->array, dom_idx, b, true, w, h, root_style);
+    t_svg_ctx = NULL;
+    if (can && t_svg_text && b->s) {
+        SvgTextEntry *e = &t_svg_text[(k.node * 2654435761u >> 7) % SVG_TEXT_N];
+        char *c = (char *)malloc(b->n + 1);
+        if (c) {
+            memcpy(c, b->s, b->n + 1);
+            free(e->s);
+            e->s = c;
+            e->n = b->n;
+            e->k = k;
+        }
+    }
+}
+
 static void emit_inline_svg(LayoutContext *ctx, DisplayList *dl, const LayoutBox *box, int dom_idx, float op)
 {
     int cw = (int)lround(box->width - box->s->border_left - box->s->border_right - box->padding_left - box->padding_right);
@@ -3926,9 +4036,7 @@ static void emit_inline_svg(LayoutContext *ctx, DisplayList *dl, const LayoutBox
     }
     int M = Mx > My ? Mx : My;
     SvgBuf b = { 0 };
-    t_svg_ctx = ctx;
-    svg_serialize(&ctx->doc->array, dom_idx, &b, true, cw + 2 * Mx, ch + 2 * My, style);
-    t_svg_ctx = NULL;
+    svg_serialize_kept(ctx, box, dom_idx, &b, cw + 2 * Mx, ch + 2 * My, style, color);
     if (!b.s) return;
     {
         /* (zoomed: user units as CSS pixels zoomed, a viewBox of the box over the zoom) */

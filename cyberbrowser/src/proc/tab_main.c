@@ -1272,11 +1272,19 @@ static void key_input(const UtKey *k) {
 static bool keys_scroll_viewport(void) {
     JSContextHandle ctx = page_engine_context();
     if (!SAFE_VALID(ctx)) return false;
+    /* (sent with every frame, and asking lays the page out, its scroll
+     * extents read: at most every 300 ms, the last answer between; it only
+     * matters when a key comes) */
+    static ULONGLONG at;
+    static bool last;
+    ULONGLONG now = GetTickCount64();
+    if (at && now - at < 300) return last;
+    at = now;
     GCValue fn = JS_GetPropertyStr(ctx, JS_GetGlobalObject(ctx), "__cyberKeyScrollsViewport");
     if (!JS_IsFunction(ctx, fn)) return false;
     GCValue r = JS_Call(ctx, fn, JS_UNDEFINED, 0, NULL);
-    if (JS_IsException(r)) { JS_GetException(ctx); return false; }
-    return JS_ToBool(ctx, r) > 0;
+    if (JS_IsException(r)) { JS_GetException(ctx); return last = false; }
+    return last = JS_ToBool(ctx, r) > 0;
 }
 
 /* The page's own script sends it elsewhere (location, a form, a link clicked
@@ -2179,6 +2187,7 @@ int main(int argc, char **argv) {
      * a page says it is ready after has them) */
     page_set_frame_image_wait(getenv("CYBER_FRAME_IMAGE_WAIT") != NULL);
     { extern bool g_io_per_frame; g_io_per_frame = !(getenv("CYBER_IO_PER_FRAME") && getenv("CYBER_IO_PER_FRAME")[0] == '0'); }   /* (intersection observers once a frame, misc_api.c) */
+    { extern bool (*g_video_sink)(ImageCache *, const char *, int, int, const uint8_t *); g_video_sink = gpu_client_video_frame; }   /* (playing videos' frames from a thread, media_source_api.c) */
     /* (a browser's tab, not a test run's: CYBER_NO_ANIM_THROTTLE=1 keeps every animation frame) */
     page_set_anim_throttle(!page_clock_virtual() && !getenv("CYBER_REFTEST_HOOKS") && !getenv("CYBER_NO_ANIM_THROTTLE"));
     g_fixed_layers = !page_clock_virtual() && !getenv("CYBER_REFTEST_HOOKS") && !getenv("CYBER_NO_FIXED_LAYER");

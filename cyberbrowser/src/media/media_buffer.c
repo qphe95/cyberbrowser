@@ -11,6 +11,9 @@
 
 /* ---- MIME types (no ffmpeg needed) ---- */
 
+/* (media_buffer.h: told of a buffer about to go) */
+void (*g_media_buffer_destroy_hook)(MediaBuffer *mb);
+
 static bool str_has_ci(const char *s, const char *needle)
 {
     size_t n = strlen(needle);
@@ -70,7 +73,9 @@ double media_buffer_duration(const MediaBuffer *mb) { (void)mb; return 0.0; }
 void media_buffer_video_size(const MediaBuffer *mb, int *w, int *h) { (void)mb; *w = *h = 0; }
 bool media_buffer_frame_at(MediaBuffer *mb, double t, const uint8_t **p, int *w, int *h, uint64_t *id)
 { (void)mb; (void)t; (void)p; (void)w; (void)h; (void)id; return false; }
-void media_buffer_prefetch(MediaBuffer *mb, double t) { (void)mb; (void)t; }
+bool media_buffer_frame_ready(MediaBuffer *mb, double t, const uint8_t **p, int *w, int *h, uint64_t *id)
+{ (void)mb; (void)t; (void)p; (void)w; (void)h; (void)id; return false; }
+&
 bool media_codec_supported(int video, const char *codec) { (void)video; (void)codec; return false; }
 MediaCodec *media_codec_open(int video, const char *codec, const uint8_t *extra, size_t extra_n, int rate, int channels)
 { (void)video; (void)codec; (void)extra; (void)extra_n; (void)rate; (void)channels; return NULL; }
@@ -366,6 +371,10 @@ static void take_stream_info(MediaBuffer *mb, AVFormatContext *fmt, int si)
     mb->kind = st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO ? MEDIA_KIND_VIDEO : MEDIA_KIND_AUDIO;
     mb->width = st->codecpar->width;
     mb->height = st->codecpar->height;
+    /* (CYBER_MEDIA_LOG: a video's own frame rate, as the container states it) */
+    if (mb->kind == MEDIA_KIND_VIDEO && getenv("CYBER_MEDIA_LOG"))
+        fprintf(stderr, "[media] video %dx%d %s: %.3f fps average, %.3f fps base\n", mb->width, mb->height,
+                avcodec_get_name(st->codecpar->codec_id), av_q2d(st->avg_frame_rate), av_q2d(st->r_frame_rate));
     if (fmt->duration != AV_NOPTS_VALUE && fmt->duration > 0)
         mb->duration = (double)fmt->duration / AV_TIME_BASE;
     else if (st->duration != AV_NOPTS_VALUE && st->duration > 0)
@@ -548,6 +557,7 @@ static void slots_clear(MediaBuffer *mb)
 void media_buffer_destroy(MediaBuffer *mb)
 {
     if (!mb) return;
+    if (g_media_buffer_destroy_hook) g_media_buffer_destroy_hook(mb);   /* (the video thread lets go of it first) */
     worker_stop(mb);
     for (int i = 0; i < mb->n; i++) free(mb->s[i].data);
     free(mb->s);
@@ -1019,16 +1029,33 @@ void media_buffer_prefetch(MediaBuffer *mb, double t)
     pthread_mutex_unlock(&mb->mu);
 }
 
+static bool frame_at(MediaBuffer *mb, double t, const uint8_t **rgba, int *w, int *h, uint64_t *frame_id, bool wait);
+
 bool media_buffer_frame_at(MediaBuffer *mb, double t, const uint8_t **rgba, int *w, int *h,
                            uint64_t *frame_id)
 {
+    return frame_at(mb, t, rgba, w, h, frame_id, true);
+}
+
+/* (as media_buffer_frame_at, but only a frame decoded already: false, the
+ * worker asked for it, when it isn't; the video thread's, media_source_api.c) */
+bool media_buffer_frame_ready(MediaBuffer *mb, double t, const uint8_t **rgba, int *w, int *h,
+                              uint64_t *frame_id)
+{
+    return frame_at(mb, t, rgba, w, h, frame_id, false);
+}
+
+
+static bool frame_at(MediaBuffer *mb, double t, const uint8_t **rgba, int *w, int *h, uint64_t *frame_id, bool wait)
+{
     if (!mb || mb->kind != MEDIA_KIND_VIDEO || mb->n == 0 || !worker_start(mb)) return false;
     pthread_mutex_lock(&mb->mu);
-    mb->shown = -1;
     int64_t want = request_frame(mb, t);
     if (want == INT64_MIN) { pthread_mutex_unlock(&mb->mu); return false; }
     /* Decoded ahead already, or wait for the worker. */
     int k;
+    if (!wait && slot_of(mb, want) < 0) { pthread_mutex_unlock(&mb->mu); return false; }   /* (the shown one kept) */
+    mb->shown = -1;
     while ((k = slot_of(mb, want)) < 0 && !mb->want_failed)
         pthread_cond_wait(&mb->ready, &mb->mu);
     if (k >= 0) {

@@ -1180,6 +1180,10 @@ typedef struct LayoutContext {
     int attr_n, attr_cap;
     uint32_t *child_ids;
     int child_n, child_cap;
+    /* (of attr_ids, those with a change of more than their style attributes:
+     * the others the :has() pass leaves out) */
+    uint32_t *nsattr_ids;
+    int nsattr_n, nsattr_cap;
     /* Each box's own style slot (boxes[i].s is it, or a text box's shared
      * style), from a pool that a tree rebuilt after children changed takes
      * over with the slots of the boxes it keeps (css_layout.c); styles is

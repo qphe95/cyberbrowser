@@ -3881,6 +3881,11 @@ int intersection_observers_tick(JSContextHandle ctx) {
         extern bool page_clock_virtual(void);
         static uint64_t frames_seen;
         if (g_io_per_frame && !page_clock_virtual() && !g_io_pending && g_frame_layouts == frames_seen) return 0;
+        /* (and no oftener than every 100 ms while the page changes each frame:
+         * each look forces a layout of its own beside the frame's, which an
+         * animation driven by script, as github.com's intro, paid every frame;
+         * what observers do with it (load, reveal) waits at most that long) */
+        if (g_io_per_frame && !page_clock_virtual() && !g_io_pending && now - last < 100) return 0;
         frames_seen = g_frame_layouts;
     }
     g_io_pending = false;

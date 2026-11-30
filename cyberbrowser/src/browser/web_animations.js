@@ -215,9 +215,9 @@
      * Every function as its primitive; what doesn't pair up, as matrices.
      * Matrices are column-major, as matrix3d's arguments are. ---- */
     var tfEl = null;
-    function tfBox() {
+    function tfBox(ta, tb) {
         var w = 0, h = 0;
-        if (tfEl) { try { w = tfEl.offsetWidth || 0; h = tfEl.offsetHeight || 0; } catch (e) { /* (not laid out) */ } }
+        if (tfEl && (ta === undefined || String(ta).indexOf('%') >= 0 || String(tb).indexOf('%') >= 0)) { try { w = tfEl.offsetWidth || 0; h = tfEl.offsetHeight || 0; } catch (e) { /* (not laid out) */ } }
         return { w: w, h: h };
     }
     var DEG = Math.PI / 180;
@@ -686,7 +686,8 @@
         if (tfEl) tfLast.set(tfEl, [ta, tb, t]);
         var la = tfParse(ta === 'none' ? '' : ta), lb = tfParse(tb === 'none' ? '' : tb);
         if (!la || !lb) return null;
-        var box = tfBox(), out = [], n = Math.max(la.length, lb.length);
+        /* (the box only for a percentage: offsetWidth lays the page out, each frame of an animated transform) */
+        var box = tfBox(ta, tb), out = [], n = Math.max(la.length, lb.length);
         var l = function (x, y) { return x + (y - x) * t; };
         var ml = function (A, B) { return tfLerpMatrix(A, B, t); };
         for (var i = 0; i < n; i++) {
@@ -719,7 +720,7 @@
         if (!la || !lb) return tb;
         if (!la.length) return tb;
         if (!lb.length) return ta;
-        var box = tfBox(), out = [], paired = la.length === lb.length;
+        var box = tfBox(ta, tb), out = [], paired = la.length === lb.length;
         var sum = function (x, y) { return x + y; };
         for (var i = 0; paired && i < la.length; i++) {
             var a = la[i], b = lb[i];

@@ -898,6 +898,9 @@ void css_layout_tree_free(LayoutContext *ctx)
     free(ctx->pruned);
     free(ctx->dom_map);
     free(ctx->attr_ids);
+    free(ctx->nsattr_ids);
+    ctx->nsattr_ids = NULL;
+    ctx->nsattr_n = ctx->nsattr_cap = 0;
     free(ctx->sc_key);
     free(ctx->sc_entry);
     free(ctx->slot_ver);
@@ -10779,6 +10782,7 @@ typedef struct CqBox { int dom; NodeId node; double w, h, fs; unsigned char type
 static const LayoutContext *g_cq_ctx;   /* (what's being styled) */
 static CqBox *g_cq_box;                 /* (by DOM node: a node's place in the document moves as others come and go) */
 static unsigned g_cq_gen;
+unsigned css_layout_cq_gen(void) { return g_cq_gen; }   /* (display_list.c: what kept SVG text depends on) */
 static int g_cq_n;
 static __thread int t_cq_idx = -1;
 static __thread bool t_cq_self;         /* (the first container looked for may be the element itself) */
@@ -10831,6 +10835,7 @@ static bool g_cq_deps_over;          /* (too many to keep: a new table restyles,
 static pthread_mutex_t g_cq_dep_mu = PTHREAD_MUTEX_INITIALIZER;
 static __thread bool t_cq_unit_hit;  /* (the element being styled used a container unit) */
 static __thread bool t_cq_reeval;    /* (cq_deps_same evaluating: nothing noted) */
+static __thread bool t_cq_gated;     /* (a container query gated a rule since cleared: cascade_at's memo can't keep that match) */
 static bool cq_gate_kind(const char *query, int dom, bool self);
 static bool cq_gate(const char *query, int dom);
 static void cq_unit_bases(const LayoutContext *ctx, int dom, double *w, double *h);
@@ -11455,6 +11460,7 @@ static bool cq_gate(const char *query, int dom)
 {
     const LayoutContext *ctx = g_cq_ctx;
     if (!ctx || !ctx->doc) return false;
+    t_cq_gated = true;
     if (!t_cq_reeval) {
         const HtmlNode *hn = layout_node_dom((LayoutContext *)ctx, dom);
         if (hn) cq_dep_add(hn->store_id, query, t_cq_self ? 1 : 0);
@@ -15491,6 +15497,11 @@ typedef struct StyleMentions {
     StyleKeySet subj;
     bool subj_all;
     bool unknown;               /* escapes or allocation failure: everything matters */
+    /* a [style] test not in a selector's rightmost compound (an ancestor's or
+     * sibling's inline style matters): cascade_at's memo can't key it by the
+     * element's own */
+    bool style_nonsubj;
+    bool style_in_has;          /* a [style] test inside :has(): a style attribute change can flip it */
 } StyleMentions;
 
 #define STYLE_MENTIONS_SLOTS 4
@@ -15605,8 +15616,23 @@ static void mentions_scan(StyleMentions *m, const char *s, bool layout)
         for (int i_ = 0; layout && i_ < nsubj; i_++) keyset_add(&m->subj, subj[i_], &fail); \
         nsubj = 0; \
     } while (0)
+    /* ([style] seen in this complex selector: a combinator after it puts it
+     * left of the rightmost compound; '+' in An+B counts too, as it may) */
+    bool style_pend = false;
     while (*p) {
         char c = *p;
+        if (style_pend) {
+            if (c == ',' && depth == 0) style_pend = false;
+            else if (c == '>' || c == '+' || c == '~') m->style_nonsubj = true;
+            else if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+                const char *b_ = p;
+                while (b_ > s && (b_[-1] == ' ' || b_[-1] == '\t' || b_[-1] == '\n' || b_[-1] == '\r')) b_--;
+                const char *a_ = p;
+                while (*a_ == ' ' || *a_ == '\t' || *a_ == '\n' || *a_ == '\r') a_++;
+                char pc = b_ > s ? b_[-1] : ',', nc = *a_;
+                if (!strchr(",(>+~", pc) && nc && !strchr(",)>+~", nc)) m->style_nonsubj = true;
+            }
+        }
         if (depth == 0) {
             bool space = c == ' ' || c == '\t' || c == '\n' || c == '\r';
             bool comb = c == '>' || c == '+' || c == '~';
@@ -15643,6 +15669,16 @@ static void mentions_scan(StyleMentions *m, const char *s, bool layout)
             p = mention_read_ident(p, buf, sizeof(buf), &n);
             if (*p == '|' && p[1] != '=') p = mention_read_ident(p + 1, buf, sizeof(buf), &n);
             mentions_add(m, '[', buf, n, sizeof(buf), &fail);
+            if (n == 5 && !strncasecmp(buf, "style", 5)) {
+                style_pend = true;
+                /* (inside a :has(): the text before it opens one not yet closed) */
+                int open_ = 0;
+                for (const char *q_ = s; q_ < p; q_++) {
+                    if (!strncasecmp(q_, ":has(", 5)) { open_++; q_ += 4; continue; }
+                    if (*q_ == ')' && open_ > 0) open_--;
+                }
+                if (open_ > 0) m->style_in_has = true;
+            }
             if (n && n <= sizeof(buf)) MENTION_ATTR(has_key('[', buf, n));
             if (n && n <= sizeof(buf)) MENTION_SUBJ(has_key('[', buf, n));
             /* The rest of the test: operator and (quoted) value. */
@@ -16715,6 +16751,7 @@ static void style_struct_of(LayoutContext *ctx, const uint64_t *key, int c, uint
 static inline uint64_t *bits_new(int n) { return (uint64_t *)calloc(((size_t)n >> 6) + 1, sizeof(uint64_t)); }
 static inline bool bit_get(const uint64_t *b, int i) { return (b[i >> 6] >> (i & 63)) & 1; }
 static inline void bit_set(uint64_t *b, int i) { b[i >> 6] |= (uint64_t)1 << (i & 63); }
+static inline void bit_clear(uint64_t *b, int i) { b[i >> 6] &= ~((uint64_t)1 << (i & 63)); }
 
 /* Element keys and the reuse flags for every layout node (serial, before
  * the parallel style pass). */
@@ -17013,13 +17050,33 @@ static void style_cache_prepare(StylePass *P, uint64_t global, const HasSubjects
         }
         free(t.slot);
     }
+    /* (elements whose style attributes alone changed: no :has() sees that,
+     * unless one tests [style]; the children-changed are not of them) */
+    uint64_t *so_ = NULL;
+    {
+        const StyleMentions *mn_ = mentions_of(ctx);
+        if (has && has->any && mn_ && !mn_->style_in_has && ctx->tree_kept && ctx->attr_n && ctx->dom_map && (so_ = bits_new(n))) {
+            for (int k = 0; k < ctx->attr_n; k++) {
+                int d = html_mirror_index_of(ctx->doc, ctx->attr_ids[k]);
+                int li = d >= 0 && d < ctx->dom_map_n ? ctx->dom_map[d] : -1;
+                if (li >= 0 && li < n) bit_set(so_, li);
+            }
+            for (int pass = 0; pass < 2; pass++)
+                for (int k = 0; k < (pass ? ctx->child_n : ctx->nsattr_n); k++) {
+                    int d = html_mirror_index_of(ctx->doc, pass ? ctx->child_ids[k] : ctx->nsattr_ids[k]);
+                    int li = d >= 0 && d < ctx->dom_map_n ? ctx->dom_map[d] : -1;
+                    if (li >= 0 && li < n) bit_clear(so_, li);
+                }
+        }
+    }
+#define CHANGED_HAS(i) (bit_get(changed, (i)) && !(so_ && bit_get(so_, (i))))
     if (has && has->any) {
         uint64_t *below = bits_new(n);
         if (below) {
             for (int pos = n - 1; pos >= 0; pos--) {
                 int idx = pre[pos];
                 int p = ctx->tree.nodes[idx].parent_idx;
-                if (p >= 0 && (bit_get(below, idx) || bit_get(changed, idx))) bit_set(below, p);
+                if (p >= 0 && (bit_get(below, idx) || CHANGED_HAS(idx))) bit_set(below, p);
             }
             /* :has(+ x) / :has(~ x): a change in or under a later sibling
              * can flip an earlier sibling too. */
@@ -17027,7 +17084,7 @@ static void style_cache_prepare(StylePass *P, uint64_t global, const HasSubjects
                 for (int idx = 0; idx < n; idx++) {
                     int last = -1;
                     for (int c = ctx->tree.nodes[idx].first_child_idx; c >= 0; c = ctx->tree.nodes[c].next_sibling_idx)
-                        if (key[c] && (bit_get(below, c) || bit_get(changed, c))) last = c;
+                        if (key[c] && (bit_get(below, c) || CHANGED_HAS(c))) last = c;
                     /* (No changed child: no earlier sibling to flip.  Without
                      * this every child of every element was marked.) */
                     if (last < 0) continue;
@@ -17038,7 +17095,7 @@ static void style_cache_prepare(StylePass *P, uint64_t global, const HasSubjects
             /* Only elements some :has() rule could be about. */
             bool any_change = false;
             for (int idx = 0; idx < n; idx++) {
-                if (bit_get(changed, idx) && key[idx]) any_change = true;
+                if (CHANGED_HAS(idx) && key[idx]) any_change = true;
                 if (!bit_get(below, idx) || P->force[idx] == 2 || !key[idx]) continue;
                 int m = has_may_match(has, ctx, idx);
                 if (m > P->force[idx]) P->force[idx] = (unsigned char)m;
@@ -17062,6 +17119,8 @@ static void style_cache_prepare(StylePass *P, uint64_t global, const HasSubjects
             }
         }
     }
+    free(so_);
+#undef CHANGED_HAS
     /* (an extended set: what its new rules' rightmost compounds can match, restyled) */
     if (P->ext_targets) {
         int ne = 0;
@@ -53924,7 +53983,7 @@ static void cascade_svg_hint(void *ud, const char *prop, const char *value) {
  * CYBER_MATCH_MEMO=0: none. */
 typedef struct {
     const LayoutContext *ctx; const HtmlDocument *doc; const CssStyleSet *set;
-    uint64_t epoch, style_gen; unsigned cq_gen; int dom, count;
+    uint64_t epoch, style_gen, style_h; unsigned cq_gen; int dom, count;
     CssAppliedDecl *applied;
 } MatchMemo;
 #define MATCH_MEMO_N 4096
@@ -53946,10 +54005,21 @@ static bool cascade_at(LayoutContext *ctx, int dom, const CssCustomProps *props,
     if (memo_env < 0) { const char *e = cyber_getenv("CYBER_MATCH_MEMO"); memo_env = !(e && e[0] == '0'); }
     /* (only on the thread that answers scripts, and not where a selector tests [style]) */
     MatchMemo *mm = NULL;
+    uint64_t memo_style_h = 0;
     if (memo_env && job_thread_index() < 0) {
         const StyleMentions *mn_ = mentions_of(ctx);
         uint64_t sk_ = has_key('[', "style", 5);
-        if (mn_ && !mn_->unknown && !keyset_has(&mn_->attr_any, sk_) && !keyset_has(&mn_->attr_named, sk_)) {
+        bool style_tested_ = mn_ && (keyset_has(&mn_->attr_any, sk_) || keyset_has(&mn_->attr_named, sk_));
+        /* ([style] tests only in rightmost compounds, as our UA sheet's appearance: base ones: the element's
+         * own style attributes key the memo too) */
+        if (mn_ && !mn_->unknown && (!style_tested_ || !mn_->style_nonsubj)) {
+            if (style_tested_) {
+                uint64_t h_ = 1469598103934665603ull;
+                for (HtmlAttribute *a_ = node->attributes; a_; a_ = a_->next)
+                    if (!strcasecmp(a_->name, "style"))
+                        for (const char *v_ = a_->value ? a_->value : "";; v_++) { h_ = (h_ ^ (unsigned char)*v_) * 1099511628211ull; if (!*v_) break; }
+                memo_style_h = h_;
+            }
             if (!g_match_memo) g_match_memo = (MatchMemo *)calloc(MATCH_MEMO_N, sizeof(MatchMemo));
             if (g_match_memo) mm = &g_match_memo[(unsigned)dom & (MATCH_MEMO_N - 1)];
         }
@@ -53957,22 +54027,47 @@ static bool cascade_at(LayoutContext *ctx, int dom, const CssCustomProps *props,
     CssStyleScratch *t = NULL;
     const CssAppliedDecl *applied = NULL;
     int count;
+    {
+        /* (CYBER_MATCH_MEMO_LOG: why the memo misses) */
+        static int mlog = -1;
+        static unsigned n_[8];
+        if (mlog < 0) mlog = cyber_getenv("CYBER_MATCH_MEMO_LOG") ? 1 : 0;
+        if (mlog) {
+            int why = !mm ? (job_thread_index() >= 0 ? 1 : 2) : !mm->applied || mm->dom != dom ? 3 : mm->ctx != ctx ? 4 : mm->epoch != g_html_match_epoch ? 5 :
+                      mm->set != set || mm->style_gen != ctx->style_gen ? 6 : mm->cq_gen != g_cq_gen ? 7 : 0;
+            n_[why]++;
+            unsigned tot = 0;
+            for (int k = 0; k < 8; k++) tot += n_[k];
+            if (tot % 5000 == 0) {
+                fprintf(stderr, "[memo] hit %u; miss: job thread %u, off %u, empty/other dom %u, ctx %u, epoch %u, sheets %u, cq %u\n",
+                        n_[0], n_[1], n_[2], n_[3], n_[4], n_[5], n_[6], n_[7]);
+                fprintf(stderr, "[memo] ctx style_gen %llu; mentions:", (unsigned long long)ctx->style_gen);
+                for (int i = 0; i < STYLE_MENTIONS_SLOTS; i++)
+                    fprintf(stderr, " %llu%s", (unsigned long long)g_mentions[i].gen, g_mentions[i].unknown ? "(unknown)" : "");
+                fprintf(stderr, "\n");
+            }
+        }
+    }
     if (mm && mm->applied && mm->ctx == ctx && mm->doc == ctx->doc && mm->set == set && mm->dom == dom &&
-        mm->epoch == g_html_match_epoch && mm->cq_gen == g_cq_gen && mm->style_gen == ctx->style_gen) {
+        mm->epoch == g_html_match_epoch && mm->cq_gen == g_cq_gen && mm->style_gen == ctx->style_gen && mm->style_h == memo_style_h) {
         applied = mm->applied;
         count = mm->count;
     } else {
         t = css_style_scratch_new(set);
         if (!t) return false;
         css_style_bloom_enter(t, sd, po_array_parent(&ctx->doc->array, dom));
+        t_cq_gated = false;
         count = css_style_match(set, sd, dom, t, &applied);
+        /* (a container query decided some of it: what it read (a container's custom properties, rem, zoom) is
+         * not in the memo's key) */
+        if (t_cq_gated && mm) { free(mm->applied); mm->applied = NULL; mm = NULL; }
         if (mm) {
             free(mm->applied);
             mm->applied = count > 0 ? (CssAppliedDecl *)malloc((size_t)count * sizeof(CssAppliedDecl)) : NULL;
             if (mm->applied || count == 0) {
                 if (count > 0) memcpy(mm->applied, applied, (size_t)count * sizeof(CssAppliedDecl));
                 mm->ctx = ctx; mm->doc = ctx->doc; mm->set = set; mm->dom = dom; mm->count = count;
-                mm->epoch = g_html_match_epoch; mm->cq_gen = g_cq_gen; mm->style_gen = ctx->style_gen;
+                mm->epoch = g_html_match_epoch; mm->cq_gen = g_cq_gen; mm->style_gen = ctx->style_gen; mm->style_h = memo_style_h;
                 if (count == 0) mm->applied = (CssAppliedDecl *)malloc(1);   /* (a hit with nothing matched) */
             }
         }
@@ -54151,6 +54246,9 @@ static bool layout_tree_carry(LayoutContext *ctx, HtmlDocument *doc, bool prune)
     ctx->child_ids = old.child_ids;          old.child_ids = NULL;
     ctx->child_n = old.child_n;
     ctx->child_cap = old.child_cap;
+    ctx->nsattr_ids = old.nsattr_ids;        old.nsattr_ids = NULL;
+    ctx->nsattr_n = old.nsattr_n;
+    ctx->nsattr_cap = old.nsattr_cap;
     ctx->sc_order = old.sc_order;
     ctx->sc_global = old.sc_global;
     ctx->has_bits_gen = old.has_bits_gen;
@@ -54236,7 +54334,7 @@ static bool layout_tree_keep(LayoutContext *ctx, HtmlDocument *doc, bool prune)
 
     /* The elements whose attributes, and whose children, changed: where a
      * style pass on the kept tree starts (layout_apply_stylesheet). */
-    ctx->attr_n = ctx->child_n = 0;
+    ctx->attr_n = ctx->child_n = ctx->nsattr_n = 0;
     bool children = false;
     for (size_t k = 0; k < nch; k++) {
         if (ch[k].kind == HTML_MIRROR_CHILDREN) children = true;
@@ -54252,6 +54350,16 @@ static bool layout_tree_keep(LayoutContext *ctx, HtmlDocument *doc, bool prune)
             *cap = nc;
         }
         (*ids)[(*nn)++] = ch[k].id;
+        if (attrs && !ch[k].style_only) {
+            if (ctx->nsattr_n == ctx->nsattr_cap) {
+                int nc = ctx->nsattr_cap ? 2 * ctx->nsattr_cap : 64;
+                uint32_t *na = (uint32_t *)realloc(ctx->nsattr_ids, (size_t)nc * sizeof(uint32_t));
+                if (!na) { css_layout_tree_free(ctx); return false; }
+                ctx->nsattr_ids = na;
+                ctx->nsattr_cap = nc;
+            }
+            ctx->nsattr_ids[ctx->nsattr_n++] = ch[k].id;
+        }
     }
     /* Children changed: the tree is built again, keeping what its boxes
      * carry over. */

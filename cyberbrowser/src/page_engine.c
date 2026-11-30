@@ -2350,6 +2350,19 @@ void page_turn(bool run_timers, bool wait, int width, int height, PageTurn *out)
         }
     }
     if (g_dom_needs_layout) g_dom_anim_layout = false;   /* (any layout samples them) */
+    {
+        /* (CYBER_ANIM_LIVE_LOG: the running animations, once a second) */
+        static int alog = -1;
+        static unsigned long long alog_at;
+        if (alog < 0) alog = cyber_getenv("CYBER_ANIM_LIVE_LOG") ? 1 : 0;
+        unsigned long long now_ = gc_os_now_ns() / 1000000ull;
+        if (alog && now_ - alog_at >= 1000) {
+            alog_at = now_;
+            extern void anim_debug_live(void);
+            fprintf(stderr, "[anim-live] %llu\n", now_);
+            anim_debug_live();
+        }
+    }
     if (g_dom_needs_layout && !g_rendering) {
         /* Not rendered (a hidden tab): its images load all the same, as a
          * browser's do in a background tab (laid out once it is shown). */

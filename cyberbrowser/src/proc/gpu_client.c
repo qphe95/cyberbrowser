@@ -21,6 +21,8 @@ static BigRx g_rx;
 static bool g_attached;
 static bool g_font_sent[GPU_FONT_SLOTS];
 static uint64_t g_image_gen[GPU_MAX_IMAGES];        /* the generation the GPU process has */
+static CRITICAL_SECTION g_img_cs;   /* (send_image's, below) */
+static bool g_img_cs_on;
 
 /* ---- sending: a thread of its own ------------------------------------------
  * What goes to the GPU process (frames, and the images and glyph bands they
@@ -143,6 +145,7 @@ bool gpu_client_attach(HANDLE section, HANDLE ev0, HANDLE ev1) {
     memset(&g_rx, 0, sizeof(g_rx));
     g_attached = chan_attach(&g_ch, section, ev0, ev1, 0);
     g_arena_pos = 0;   /* (a new channel's arena, its mark at 0) */
+    if (!g_img_cs_on) { InitializeCriticalSection(&g_img_cs); g_img_cs_on = true; }
     gpu_client_reset();
     return g_attached;
 }
@@ -308,7 +311,43 @@ static bool send_page(int page) {
 
 static bool send_resources(const DisplayList *dl, int depth);
 
+/* (images sent, g_image_gen and the arena: the main thread's frames and the
+ * video thread's frames both, one at a time; recursive, as send_image is) */
+static bool send_image_in(int handle, int depth);
 static bool send_image(int handle, int depth) {
+    if (!g_img_cs_on) return send_image_in(handle, depth);
+    EnterCriticalSection(&g_img_cs);
+    bool r = send_image_in(handle, depth);
+    LeaveCriticalSection(&g_img_cs);
+    return r;
+}
+
+/* The video thread's (media_source_api.c g_video_sink): a playing video's
+ * frame, into the cache under its key and to the GPU process, which draws
+ * where the last list shows it again. */
+bool gpu_client_video_frame(ImageCache *cache, const char *key, int w, int h, const uint8_t *px) {
+    if (!g_attached || !g_img_cs_on || !cache) return false;
+    EnterCriticalSection(&g_img_cs);
+    int handle = image_cache_put_rgba(cache, key, w, h, px);
+    bool ok = handle >= 0 && handle < GPU_MAX_IMAGES;
+    if (ok) {
+        uint64_t gen = image_cache_generation(cache, handle);
+        uint64_t bytes = (uint64_t)w * h * 4;
+        TgImageShm sh = { (uint32_t)handle, (uint32_t)w, (uint32_t)h, 0, 0 };
+        TgImage t = { (uint32_t)handle, (uint32_t)w, (uint32_t)h };
+        if (arena_put(px, bytes, &sh.at, &sh.end)) ok = gsend(TG_IMAGE_SHM, &sh, sizeof(sh), NULL, 0, NULL, 0, 5000);
+        else ok = bytes + sizeof(t) <= BIG_MAX && gsend(TG_IMAGE, &t, sizeof(t), px, (uint32_t)bytes, NULL, 0, 5000);
+        if (ok) {
+            g_image_gen[handle] = gen;
+            TgRedraw r = { (uint32_t)handle };
+            ok = gsend(TG_REDRAW_IMAGE, &r, sizeof(r), NULL, 0, NULL, 0, 1000);
+        }
+    }
+    LeaveCriticalSection(&g_img_cs);
+    return ok;
+}
+
+static bool send_image_in(int handle, int depth) {
     if (handle < 0 || handle >= GPU_MAX_IMAGES) return true;
     ImageCache *cache = display_list_get_image_cache();
     uint64_t gen = cache ? image_cache_generation(cache, handle) : 0;

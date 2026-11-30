@@ -236,6 +236,7 @@ typedef struct HtmlMirrorChange {
     uint8_t kind;                   /* HtmlMirrorChangeKind */
     uint8_t empty_changed;          /* CHILDREN: the element went from no children to some, or back */
     uint8_t state_changed;          /* ATTRS: a state selectors see changed too (:hover, :popover-open) */
+    uint8_t style_only;             /* ATTRS: its style attributes alone changed (no selector but a [style] one sees it) */
     const HtmlAttribute *old_attrs; /* ATTRS: the list before and after */
     const HtmlAttribute *new_attrs;
 } HtmlMirrorChange;

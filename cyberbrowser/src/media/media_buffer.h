@@ -60,6 +60,13 @@ void media_buffer_video_size(const MediaBuffer *mb, int *w, int *h);
 bool media_buffer_frame_at(MediaBuffer *mb, double t, const uint8_t **rgba, int *w, int *h,
                            uint64_t *frame_id);
 
+/* As media_buffer_frame_at, but only if that frame is decoded already (false,
+ * and it is asked for, when not); the frame returned before stays valid then. */
+bool media_buffer_frame_ready(MediaBuffer *mb, double t, const uint8_t **rgba, int *w, int *h,
+                              uint64_t *frame_id);
+/* Called with a buffer about to be destroyed (another thread's use of it ends first). */
+extern void (*g_media_buffer_destroy_hook)(MediaBuffer *mb);
+
 /* Start decoding the frame at time t without waiting for it, so that a
  * later media_buffer_frame_at(t) finds it decoded. */
 void media_buffer_prefetch(MediaBuffer *mb, double t);

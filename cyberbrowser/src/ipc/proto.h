@@ -312,7 +312,11 @@ enum {
                          * request), width 0 when the GPU process has none of it */
     TG_CANVAS,          /* TgCanvas + TgCanOp[nops] + float[ntab] + uint8_t[nbytes]: canvases drawn (below) */
     TG_IMAGE_SHM,       /* TgImageShm: an image, new or replaced, its pixels in the channel's arena (below) */
+    TG_REDRAW_IMAGE,    /* TgRedraw: draw again, from the last list, where it shows this image (a video's new frame) */
 };
+typedef struct TgRedraw {
+    uint32_t id;
+} TgRedraw;
 /* (TG_IMAGE_SHM: as TG_IMAGE, but width * height * 4 bytes of RGBA at
  * offset `at` of the draw channel's transfer arena (chan_arena), not in the
  * message; once the GPU process has taken them it sets the arena's consumed

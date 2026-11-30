@@ -1195,6 +1195,30 @@ static void frame(Client *c, const uint8_t *m, uint32_t len) {
     }
 }
 
+/* TG_REDRAW_IMAGE: an image the last list draws was replaced (a playing
+ * video's next frame, from the tab's video thread): its window drawn again
+ * from that list, as a compositor shows a video's frames without the page's.
+ * All of the window: a transform or clip can put the image elsewhere than
+ * its command's box. */
+static void redraw_image(Client *c, const uint8_t *m, uint32_t len) {
+    TgRedraw r;
+    if (len != sizeof(r)) return;
+    memcpy(&r, m, sizeof(r));
+    if (r.id >= GPU_MAX_IMAGES || !c->kept_ok || !c->target || !c->width || !c->height || !g_images || !g_atlases) return;
+    const DisplayList *wl = window_list(c, c->ras_y, c->height, 0);
+    if (!wl) return;
+    bool uses = false;
+    for (int i = 0; i < wl->count && !uses; i++)
+        if (wl->cmds[i].type == DL_IMAGE && wl->cmds[i].u.image.image_handle == (int)r.id) uses = true;
+    if (!uses) return;
+    for (int i = 0; i < GPU_FONT_SLOTS; i++) g_atlases[i] = c->ns.font[i] ? c->atlas[i].tex : NULL;
+    for (int i = 0; i < GPU_MAX_IMAGES; i++) g_images[i] = c->ns.image[i] ? c->images[i].tex : NULL;
+    double t0 = stat_now();
+    if (g_be->render(&c->target, c->width, c->height, wl, g_atlases, g_images)) mark_dirty(c->tab);
+    c->images_changed = false;
+    if (gpu_trace()) fprintf(stderr, "[gpu] %.1f video frame drawn (image %u): %.1f ms\n", t0, r.id, stat_now() - t0);
+}
+
 static void client_message(Client *c) {
     switch (c->rx.type) {
     case TG_FRAME: {
@@ -1206,6 +1230,7 @@ static void client_message(Client *c) {
     }
     case TG_ATLAS: { double t0 = stat_now(); upload_atlas(c, c->rx.buf, c->rx.total); stat_add(ST_ATLAS, t0); break; }
     case TG_IMAGE: { double t0 = stat_now(); upload_image(c, c->rx.buf, c->rx.total); stat_add(ST_IMAGE, t0); if (gpu_trace()) fprintf(stderr, "[gpu] %.1f image in (ring)\n", stat_now()); break; }
+    case TG_REDRAW_IMAGE: redraw_image(c, c->rx.buf, c->rx.total); break;
     case TG_IMAGE_SHM: { double t0 = stat_now(); upload_image_shm(c, c->rx.buf, c->rx.total); stat_add(ST_IMAGE, t0); if (gpu_trace()) fprintf(stderr, "[gpu] %.1f image in (arena)\n", stat_now()); break; }
     case TG_IMAGE_DL: { double t0 = stat_now(); upload_image_dl(c, c->rx.buf, c->rx.total); stat_add(ST_IMAGE, t0); break; }
     case TG_IMAGE_FX: { double t0 = stat_now(); upload_image_fx(c, c->rx.buf, c->rx.total); stat_add(ST_IMAGE, t0); break; }

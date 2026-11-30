@@ -2400,6 +2400,7 @@ static void mir_log(uint8_t kind, NodeId id, const HtmlAttribute *old_attrs, con
     c->new_attrs = new_attrs;
     c->empty_changed = 0;
     c->state_changed = 0;
+    c->style_only = kind == HTML_MIRROR_ATTRS && g_mir_style_only;
 }
 
 uint64_t html_mirror_change_seq(void) { return g_mir.log_base + g_mir.nlog; }
