@@ -1830,11 +1830,22 @@ void anim_comp_add(NodeId el, int ps)
 
 /* Whether all that runs now is run by the compositor: a frame of it needs no
  * layout. */
+/* (a row whose values stand still now: its animation paused, ended (held by its fill), or in
+ * its delay (the tick after it starts finds it moving, and lays out)) */
+static bool row_still(int r, double now)
+{
+    int a = A.kind[r] == K_ANIM ? r : A.kind[r] == K_TRACK ? A.owner[r] : -1;
+    if (a < 0 || a >= A.n || A.kind[a] != K_ANIM || !bit(A.alive, a)) return false;
+    return bit(A.paused, a) || bit(A.ev_end, a) || now < A.start[a] + A.delay[a];
+}
+
 bool anim_live_composited_only(void)
 {
     bool any = false;
+    double now_ = anim_now();
     for (int r = 0; r < A.n; r++) {
         if (!bit(A.alive, r) || !dom_valid(A.el[r]) || A.kind[r] == K_BASE) continue;
+        if (row_still(r, now_)) { any = true; continue; }
         bool in = false;
         for (int k = 0; k < g_comp_n && !in; k++) in = g_comp_el[k] == A.el[r] && g_comp_ps[k] == A.ps[r];
         if (!in) return false;

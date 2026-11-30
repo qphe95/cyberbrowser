@@ -343,6 +343,16 @@ static void vr_fill(void *ud, int layer, int clip, const float *segs, int nsegs,
     o->seg_off = vr_tab(R, segs, (size_t)nsegs * 4);
     o->seg_n = (uint32_t)nsegs;
     memcpy(o->box, b, sizeof b);
+    /* (a slot's (plutosvg_rec_slot): pad[0] it, pad[1] where its parent's matrix is in the table; one the GPU process
+     * can't move and fade so (in a group's layer, a paint not a solid color): not a slot again) */
+    if (plutosvg_rec_slot) {
+        if (layer != 0 || pt->kind != 0) css_layout_slot_refuse(plutosvg_rec_slot);
+        else {
+            o->pad[0] = (uint32_t)plutosvg_rec_slot;
+            o->pad[1] = vr_tab(R, plutosvg_rec_slot_ctm, 6);
+            o = &R->ops[R->nops - 1];
+        }
+    }
     if (pt->kind == 0) {
         o->paint = TG_VEC_SOLID;
         uint32_t c = pt->color;

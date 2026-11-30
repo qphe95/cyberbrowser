@@ -202,6 +202,10 @@ typedef struct {
                const float stroke[4], const float view[4], const float space[4], int w, int h);
 } plutosvg_rec_group_t;
 extern __thread const plutosvg_rec_group_t* plutosvg_rec_group;
+/* (cyberbrowser) While an element marked cb-slot="k" paints, recording: k, and the matrix its parent's
+ * user space is drawn by (a b c d e f), for the recorder to mark its ops with; 0 none. */
+extern __thread int plutosvg_rec_slot;
+extern __thread float plutosvg_rec_slot_ctm[6];
 
 typedef int (*plutosvg_image_hook_t)(const char* href, int len, int* w, int* h);   /* (cyberbrowser: its image's id for the recorder, w x h; -1 none) */
 extern __thread plutosvg_image_hook_t plutosvg_image_hook;

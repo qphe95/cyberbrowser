@@ -1424,6 +1424,9 @@ typedef struct LayoutSlot {
     double t0;              /* (the page time of the layout that found it) */
     bool loop;
     bool script;            /* (a script's animation, web_animations.js: sampled by css_layout_slot_sample_text) */
+    bool svg;               /* (inside an <svg>: no commands of its own; the vector ops of the <svg>'s image are
+                             * marked (svg_render.c), and its samples are its own transform (a translation, in
+                             * user units) and opacity, not the page's affine) */
 } LayoutSlot;
 int css_layout_slots(const LayoutContext *ctx, const LayoutSlot **out);
 int css_layout_slot_mark(const LayoutContext *ctx, int idx);
@@ -1432,6 +1435,13 @@ int css_layout_slot_of_box(const LayoutContext *ctx, int idx);
 bool css_layout_slot_sample(LayoutContext *ctx, int k, double t, float out[7]);
 /* A script's slot k with the values declarations text gives it (its animation's at some time). */
 bool css_layout_slot_sample_text(LayoutContext *ctx, int k, const char *text, float out[7]);
+/* el's slot (k + 1) in the comp target's last layout, 0 none; a hash of all of them (what an SVG's text says). */
+int css_layout_slot_of_el(const LayoutContext *ctx, uint32_t el);
+uint64_t css_layout_slots_hash(void);
+/* Slot k (k + 1) can't be drawn so (svg_render.c: its ops in a group's layer, a gradient's paint):
+ * the tab blocks it (css_layout_slot_refused, cleared by reading). */
+void css_layout_slot_refuse(int k1);
+bool css_layout_slot_refused(int k1);
 /* (off: none found; CYBER_GPU_SLOTS=0) */
 void css_layout_slots_enable(bool on);
 /* (offset-path path(): the point offset-distance along it and the turn offset-rotate gives there) */

@@ -42,6 +42,7 @@ enum {
 enum {
     ATTR_UNKNOWN = 0,
     ATTR_CB_MASK,
+    ATTR_CB_SLOT,
     ATTR_CLIP_PATH,
     ATTR_FILTER,
     ATTR_CLIP_PATH_UNITS,
@@ -159,6 +160,7 @@ static int attributeid(const char* data, size_t length)
 {
     static const name_entry_t table[] = {
         {"cb-mask", ATTR_CB_MASK},
+        {"cb-slot", ATTR_CB_SLOT},
         {"clip-path", ATTR_CLIP_PATH},
         {"clip-rule", ATTR_CLIP_RULE},
         {"clipPathUnits", ATTR_CLIP_PATH_UNITS},
@@ -3188,7 +3190,31 @@ __thread int plutosvg_filter_margin;
 __thread const plutosvg_rec_group_t* plutosvg_rec_group;
 static __thread const element_t* t_filter_noclip;
 static void render_element0(const element_t* element, render_context_t* context, render_state_t* state);
+static void render_element_grp(const element_t* element, render_context_t* context, render_state_t* state);
+__thread int plutosvg_rec_slot;
+__thread float plutosvg_rec_slot_ctm[6];
 static void render_element(const element_t* element, render_context_t* context, render_state_t* state)
+{
+    const string_t* sv = state->mode == render_mode_painting && plutovg_recorder ? find_attribute(element, ATTR_CB_SLOT, false) : NULL;
+    if(!sv || !sv->length) {
+        render_element_grp(element, context, state);
+        return;
+    }
+    int keep = plutosvg_rec_slot;
+    float kc[6];
+    memcpy(kc, plutosvg_rec_slot_ctm, sizeof(kc));
+    int k = 0;
+    for(size_t i = 0; i < sv->length && i < 4 && sv->data[i] >= '0' && sv->data[i] <= '9'; i++)
+        k = k * 10 + (sv->data[i] - '0');
+    plutosvg_rec_slot = k;
+    const plutovg_matrix_t* m = &state->matrix;
+    plutosvg_rec_slot_ctm[0] = m->a; plutosvg_rec_slot_ctm[1] = m->b; plutosvg_rec_slot_ctm[2] = m->c;
+    plutosvg_rec_slot_ctm[3] = m->d; plutosvg_rec_slot_ctm[4] = m->e; plutosvg_rec_slot_ctm[5] = m->f;
+    render_element_grp(element, context, state);
+    plutosvg_rec_slot = keep;
+    memcpy(plutosvg_rec_slot_ctm, kc, sizeof(kc));
+}
+static void render_element_grp(const element_t* element, render_context_t* context, render_state_t* state)
 {
     bool grp = state->mode == render_mode_painting && plutosvg_rec_group && plutovg_recorder && element->id != TAG_SVG;
     const string_t* fv = grp ? find_attribute(element, ATTR_FILTER, false) : NULL;

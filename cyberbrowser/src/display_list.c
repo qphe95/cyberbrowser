@@ -4,6 +4,7 @@
 
 #include "http_download.h"
 #include "display_list.h"
+#include "css_anim.h"
 #include "platform.h"
 #include "url_utils.h"
 #include "text_shaper.h"
@@ -3469,6 +3470,16 @@ static void svg_serialize(PreOrderCompactionArray *arr, int idx, SvgBuf *b, bool
     }
     sb_puts(b, "<");
     sb_puts(b, tag);
+    /* (a slot's: marked for the ops it draws (svg_render.c), drawn at rest: its opacity the GPU process's) */
+    int slot_k_ = !root && t_svg_ctx && n->store_id ? css_layout_slot_of_el(t_svg_ctx, n->store_id) : 0;
+    bool slot_op_ = false;
+    if (slot_k_) {
+        char sk_[32];
+        snprintf(sk_, sizeof sk_, " cb-slot=\"%d\"", slot_k_);
+        sb_puts(b, sk_);
+        AnimVal av_;
+        slot_op_ = anim_value(n->store_id, 0, ANIM_OPACITY, anim_now(), &av_);
+    }
     if (cpid[0]) {
         sb_puts(b, " clip-path=\"url(#");
         sb_puts(b, cpid);
@@ -3478,11 +3489,13 @@ static void svg_serialize(PreOrderCompactionArray *arr, int idx, SvgBuf *b, bool
     /* (the style rules' presentation properties, then its own style attribute over them) */
     SvgCasc casc = { NULL, 0, 0, false, 0, { { 0 } }, { { 0 } } };
     if (!root && t_svg_ctx) css_layout_dom_cascade(t_svg_ctx, idx, svg_var_holder(t_svg_ctx, arr, idx), svg_casc_decl, &casc);
-    if (casc.n) {
+    bool styled_ = casc.n || slot_op_;
+    if (styled_) {
         const char *own = node_attribute_value(n, "style");
         sb_puts(b, " style=\"");
-        sb_escaped(b, casc.t, casc.n);
-        if (own && *own && !cpid[0]) { sb_puts(b, ";"); sb_escaped(b, own, strlen(own)); }   /* (its clip-path made an element: not the one in its style) */
+        if (casc.n) sb_escaped(b, casc.t, casc.n);
+        if (own && *own && !cpid[0]) { if (casc.n) sb_puts(b, ";"); sb_escaped(b, own, strlen(own)); }   /* (its clip-path made an element: not the one in its style) */
+        if (slot_op_) sb_puts(b, casc.n || (own && *own) ? ";opacity:1" : "opacity:1");
         sb_puts(b, "\"");
     }
     free(casc.t);
@@ -3496,7 +3509,7 @@ static void svg_serialize(PreOrderCompactionArray *arr, int idx, SvgBuf *b, bool
     }
     for (HtmlAttribute *a = n->attributes; a; a = a->next) {
         if (!a->name) continue;
-        if (casc.n && !strcasecmp(a->name, "style")) continue;
+        if (styled_ && !strcasecmp(a->name, "style")) continue;
         bool over = false;
         for (int q = 0; q < casc.ng && !over; q++) over = !strcasecmp(a->name, casc.gname[q]);
         if (over) continue;
@@ -3932,6 +3945,7 @@ typedef struct SvgTextKey {
     uint64_t epoch, style_gen, img_gen, attrs;
     uint32_t cq_gen, font_gen;
     uint64_t root_style;
+    uint64_t slots;             /* (css_layout_slots_hash: its slots marked in the text) */
 } SvgTextKey;
 typedef struct SvgTextEntry { SvgTextKey k; char *s; size_t n; } SvgTextEntry;
 enum { SVG_TEXT_N = 512 };
@@ -3954,7 +3968,8 @@ static bool svg_text_cacheable(PreOrderCompactionArray *arr, int idx, uint64_t *
             if (!strcasecmp(t, "use") || !strcasecmp(t, "animate") || !strcasecmp(t, "set") || !strcasecmp(t, "animateTransform") ||
                 !strcasecmp(t, "animateMotion") || !strcasecmp(t, "animateColor") || !strcasecmp(t, "foreignObject"))
                 return false;
-            if (n->store_id && (anim_has(n->store_id, 0) || anim_api_web_style(n->store_id))) return false;
+            if (n->store_id && (anim_has(n->store_id, 0) || anim_api_web_style(n->store_id)) &&
+                !css_layout_slot_of_el(css_layout_comp_target_get(), n->store_id)) return false;   /* (a slot's: painted at rest) */
             for (HtmlAttribute *a = n->attributes; a; a = a->next)
                 if (a->name && !strcasecmp(a->name, "style"))
                     for (const char *v = a->value ? a->value : "";; v++) { h = (h ^ (unsigned char)*v) * 1099511628211ull; if (!*v) break; }
@@ -3987,6 +4002,7 @@ static void svg_serialize_kept(LayoutContext *ctx, const LayoutBox *box, int dom
         k.props = ctx->custom_props && bi >= 0 && bi < ctx->tree.count ? ctx->custom_props[bi] : NULL;
         k.epoch = g_html_match_epoch; k.style_gen = ctx->style_gen;
         k.img_gen = image_cache_size_generation(); k.cq_gen = css_layout_cq_gen(); k.font_gen = font_registry_face_generation();
+        k.slots = css_layout_slots_hash();
         for (const char *p = root_style ? root_style : ""; *p; p++) k.root_style = (k.root_style ^ (unsigned char)*p) * 1099511628211ull;
         if (!t_svg_text) t_svg_text = (SvgTextEntry *)calloc(SVG_TEXT_N, sizeof(SvgTextEntry));
         if (t_svg_text) {

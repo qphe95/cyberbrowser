@@ -836,6 +836,8 @@ static void slots_prepare(const DisplayList *dl, unsigned char layers, uint32_t 
         c->span = a->span - (t0 - a->t0);   /* (to its end from now; a cycle stays one) */
         if (c->loop) c->span = a->span;
         c->q0 = q0;
+        /* (one svg_render.c couldn't mark, in a group's layer or not a solid color's: as one in a layer) */
+        if (css_layout_slot_refused(k + 1)) bad[k + 1] = true;
         bool ok = !bad[k + 1] && c->span >= 1.0;
         /* (a script's sampled through the script, each a call into it: fewer, the curve between them straight) */
         uint32_t ns = ok ? (uint32_t)(c->span / (a->script ? 50.0 : 16.0)) : 2;

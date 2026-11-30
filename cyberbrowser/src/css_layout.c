@@ -48012,6 +48012,24 @@ int css_layout_comp_mark(const LayoutContext *ctx, int idx) {
     for (int k = 0; k < g_comp_n; k++) if (g_comp[k].el == el && g_comp[k].ps == ps) return k + 1;
     return 0;
 }
+static uint64_t g_slot_refused;
+void css_layout_slot_refuse(int k1) { if (k1 >= 1 && k1 <= 64) g_slot_refused |= 1ull << (k1 - 1); }
+bool css_layout_slot_refused(int k1) {
+    if (k1 < 1 || k1 > 64) return false;
+    bool r = (g_slot_refused >> (k1 - 1)) & 1;
+    g_slot_refused &= ~(1ull << (k1 - 1));
+    return r;
+}
+int css_layout_slot_of_el(const LayoutContext *ctx, uint32_t el) {
+    if (!ctx || ctx != g_comp_ctx) return 0;
+    for (int k = 0; k < g_slot_n; k++) if (g_slot[k].el == el && g_slot[k].ps == 0) return k + 1;
+    return 0;
+}
+uint64_t css_layout_slots_hash(void) {
+    uint64_t h = 1469598103934665603ull;
+    for (int k = 0; k < g_slot_n; k++) h = (h ^ (g_slot[k].el * 2654435761u + (uint64_t)k)) * 1099511628211ull;
+    return h;
+}
 int css_layout_slots(const LayoutContext *ctx, const LayoutSlot **out) {
     *out = g_slot;
     return ctx == g_comp_ctx ? g_slot_n : 0;
@@ -48048,6 +48066,21 @@ static bool comp_sample_at(LayoutContext *ctx, uint32_t el_, int ps_, int (*mark
 static const char *t_sample_text;   /* (comp_sample_at: the values from these declarations, not the store's) */
 bool css_layout_slot_sample(LayoutContext *ctx, int k, double t, float out[7]) {
     if (ctx != g_comp_ctx || k < 0 || k >= g_slot_n) return false;
+    if (g_slot[k].svg) {
+        /* (its own: a translation in user units, as its transform's text has none beyond it, and its opacity) */
+        float o[7] = { 1, 0, 0, 1, 0, 0, 1 };
+        AnimVal v;
+        bool got = false;
+        if (anim_value(g_slot[k].el, 0, ANIM_TRANSFORM, t, &v)) {
+            if (v.tf && v.tf[0]) return false;
+            o[4] = v.x;
+            o[5] = v.y;
+            got = true;
+        }
+        if (anim_value(g_slot[k].el, 0, ANIM_OPACITY, t, &v)) { o[6] = v.x < 0 ? 0.0f : v.x > 1 ? 1.0f : v.x; got = true; }
+        if (got) memcpy(out, o, sizeof(o));
+        return got;
+    }
     return comp_sample_at(ctx, g_slot[k].el, g_slot[k].ps, css_layout_slot_mark, k, t, out, &g_slot[k].box);
 }
 bool css_layout_slot_sample_text(LayoutContext *ctx, int k, const char *text, float out[7]) {
@@ -48284,7 +48317,9 @@ static void layout_animate(LayoutContext *ctx, const CssStyleSet *set)
             for (int k = 0; k < g_comp_blocked_n; k++) blocked_ = blocked_ || g_comp_blocked[k] == el;
             /* (not inside an <svg>, which paints as one image of its own: what it has inside has no commands to move) */
             bool in_svg_ = dom_ns(dom_parent(el)) == DOM_NS_SVG;
-            if (!blocked_ && !in_svg_ && !box->s->tf_rotate && !box->s->tf_scale && !box->s->op_kind && anim_slottable(el, ps, now, &span_, &loop_)) {
+            /* (inside one: its own element, no transform attribute (a CSS transform replaces it, painted at rest it stays)) */
+            bool svg_ok_ = !in_svg_ || (ps == 0 && !dom_get_attr_str(el, "transform"));
+            if (!blocked_ && svg_ok_ && !box->s->tf_rotate && !box->s->tf_scale && !box->s->op_kind && anim_slottable(el, ps, now, &span_, &loop_)) {
                 if (set_p[ANIM_TRANSFORM]) { memset(&cur[ANIM_TRANSFORM], 0, sizeof(AnimVal)); cur[ANIM_TRANSFORM].ok = 1; }
                 if (set_p[ANIM_OPACITY]) { memset(&cur[ANIM_OPACITY], 0, sizeof(AnimVal)); cur[ANIM_OPACITY].x = 1.0f; cur[ANIM_OPACITY].ok = 1; }
                 LayoutSlot *sl = &g_slot[g_slot_n++];
@@ -48294,6 +48329,7 @@ static void layout_animate(LayoutContext *ctx, const CssStyleSet *set)
                 sl->span = span_;
                 sl->loop = loop_;
                 sl->script = false;
+                sl->svg = in_svg_;
                 sl->t0 = now;
                 g_slot_marks[i] = (unsigned char)g_slot_n;
                 anim_comp_add(el, ps);
@@ -48355,6 +48391,7 @@ static void layout_animate(LayoutContext *ctx, const CssStyleSet *set)
             sl->span = span_;
             sl->loop = loop_;
             sl->script = true;
+            sl->svg = false;
             sl->t0 = now;
             g_slot_marks[i] = (unsigned char)g_slot_n;
             anim_api_script_slotted(el, true);
