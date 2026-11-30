@@ -954,7 +954,14 @@ static bool pump_event_loop(JSContextHandle ctx, bool wait) {
     /* Budgets in page time: with virtual time they bound what a pump skips
      * ahead exactly as they bounded what it slept. */
     unsigned long long pump_start = page_time_ms();
+    /* (not waiting, in real time: ~50 ms of turns.  A page whose animation
+     * frames each lay it out is never without due work, and a drain of 100
+     * turns between two boot steps (DOMContentLoaded, load) held them up by
+     * seconds; the settle loop runs the rest.  The virtual or deterministic
+     * clock drains as before.) */
+    unsigned long long real_end = wait || page_clock_virtual() || det_clock_on() ? 0 : platform_get_time_ms() + 50;
     while (iterations < 100) {
+        if (real_end && iterations > 0 && platform_get_time_ms() >= real_end) break;
         /* (a task starts no earlier than here: what came before was waiting, Long Tasks, timer_api.c) */
         { extern void timer_task_mark(void); timer_task_mark(); }
         // Give idle callbacks a real, per-iteration idle budget.
@@ -1060,9 +1067,11 @@ static void dispatch_page_lifecycle_events(JSContextHandle ctx) {
         "if (window.__cyberDetailsParsed) __cyberDetailsParsed(document);"
         "(window.__cyberDocSet ? __cyberDocSet(document, 'readyState', 'interactive') : (document.readyState = 'interactive'));"
         "__cyberDispatchTrusted(document, new Event('DOMContentLoaded', { bubbles: true }));";
+    double tr0_ = page_load_trace_clock();
     JS_Eval(ctx, dcl_js, strlen(dcl_js), "<lifecycle>", JS_EVAL_TYPE_GLOBAL);
     pump_due_work(ctx);
     image_api_scan(ctx);
+    if (tr0_) fprintf(stderr, "[load-trace] %.1f DOMContentLoaded dispatched (%.1f ms)\n", page_load_trace_clock(), page_load_trace_clock() - tr0_);
     unsigned long long until = gc_os_now_ns() / 1000000ull + 10000ull;
     while (g_loop_images && image_cache_has_pending(g_loop_images) && gc_os_now_ns() / 1000000ull < until) {
         image_cache_wait_pending_ms(g_loop_images, 5);
@@ -1070,6 +1079,7 @@ static void dispatch_page_lifecycle_events(JSContextHandle ctx) {
         load_point();       /* (the page shown, and the user's input taken, while its images come) */
     }
     if (g_loop_images) image_cache_process_pending(g_loop_images);
+    if (tr0_) fprintf(stderr, "[load-trace] %.1f images in\n", page_load_trace_clock());
     /* (media fetching for its first frame: the load event after it) */
     {
         extern bool media_delays_load(void);
@@ -1086,6 +1096,7 @@ static void dispatch_page_lifecycle_events(JSContextHandle ctx) {
         dom_csp_parsed_styles(ctx);
         pump_due_work(ctx);
     }
+    if (tr0_) fprintf(stderr, "[load-trace] %.1f media in, load next\n", page_load_trace_clock());
     const char *load_js =
         "(window.__cyberDocSet ? __cyberDocSet(document, 'readyState', 'complete') : (document.readyState = 'complete'));"
         "if (window.__cyberPageReveal) __cyberPageReveal();"
@@ -1106,7 +1117,9 @@ static void on_image_progress(const char *url, void *user_data)
 {
     (void)user_data;
     image_api_notify(g_ctx, url);
-    dom_request_relayout();
+    /* (a frame again; forced layouts see new sizes through
+     * image_cache_size_generation, and errors through image_api_notify) */
+    dom_request_layout();
 }
 
 /* Fonts come from the OS font folders and the page's @font-face rules

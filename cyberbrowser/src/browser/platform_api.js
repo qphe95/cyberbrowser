@@ -7888,8 +7888,7 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
                 if (/^(script|style|link|meta|template|head|title)$/.test(el.localName)) continue;
                 var r = el.getBoundingClientRect();
                 if (!(r.width > 0 || r.height > 0)) continue;
-                var cs = global.getComputedStyle(el);
-                if (cs.position === 'fixed' || cs.position === 'sticky' || cs.visibility === 'hidden' || parseFloat(cs.opacity) === 0) continue;
+                /* (its style only matters if it moved: looked at in frame, for those) */
                 m.set(el, [r.left + sx, r.top + sy, r.width, r.height, r.left, r.top]);
             }
             return m;
@@ -7912,9 +7911,14 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             }
             return area;
         };
+        var lastSnap = -1e9;
         var frame = function () {
             scheduled = false;
             if (!on || !dirty) return;
+            /* (at most every 250 ms: each look lays out and measures the whole page) */
+            var t_ = nativeNow();
+            if (t_ - lastSnap < 250) { kick(); return; }
+            lastSnap = t_;
             dirty = false;
             var cur;
             try { cur = snap(); } catch (e) { return; }
@@ -7925,6 +7929,9 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
                     if (!p) return;
                     var dx = c[0] - p[0], dy = c[1] - p[1];
                     if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5) return;
+                    /* (fixed and sticky boxes, hidden or transparent ones: no shift) */
+                    var cs = global.getComputedStyle(el);
+                    if (cs.position === 'fixed' || cs.position === 'sticky' || cs.visibility === 'hidden' || parseFloat(cs.opacity) === 0) return;
                     var pv = clipV(p[0] - sx, p[1] - sy, p[2], p[3]), cv = clipV(c[4], c[5], c[2], c[3]);
                     if (!pv && !cv) return;
                     if (pv) rects.push(pv);
@@ -8408,9 +8415,9 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             var now = nativeNow();
             try {
                 if (!fcp && now - lastPaintCheck >= 100) { lastPaintCheck = now; checkPaint(now); }
-                /* (at most every 50 ms, LCP for the page's first 20 s) */
-                if ((fcp || fp) && now - lastProc >= 50 && ((lcpOn && now - (lcpT0 < 0 ? (lcpT0 = now) : lcpT0) < 20000) || elOn || doc.querySelector('[elementtiming]'))) { lastProc = now; process(); }
-                else if ((lcpOn || elOn) && now - lastProc < 50) again = true;
+                /* (at most every 250 ms, LCP for the page's first 20 s) */
+                if ((fcp || fp) && now - lastProc >= 250 && ((lcpOn && now - (lcpT0 < 0 ? (lcpT0 = now) : lcpT0) < 20000) || elOn || doc.querySelector('[elementtiming]'))) { lastProc = now; process(); }
+                else if ((lcpOn || elOn) && now - lastProc < 250) again = true;
             } catch (e) { }
             if (again) { again = false; kick(); }
             else if (!fcp && doc.readyState !== 'complete') kick();

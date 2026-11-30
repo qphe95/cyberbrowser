@@ -3353,7 +3353,15 @@ void js_quickjs_pump_timers_and_jobs(void) {
     int iterations = 0;
     int callbacks_remaining = 1000;  /* Guard against runaway interval loops */
     int rounds = g_script_pump_rounds;
+    /* (in real time, at most ~50 ms of them: a page whose animation frames
+     * each lay it out (seconds of them, between two of its scripts) leaves
+     * the rest to the event loop, which runs them after; the page's virtual
+     * or deterministic clock runs them all, as before) */
+    extern bool page_clock_virtual(void);
+    extern bool det_clock_on(void);
+    unsigned long long budget_end = page_clock_virtual() || det_clock_on() ? 0 : platform_get_time_ms() + 50;
     while (iterations < rounds && callbacks_remaining > 0) {
+        if (budget_end && iterations > 0 && platform_get_time_ms() >= budget_end) break;
         int processed = timer_process_due(g_js_context);
         if (processed > callbacks_remaining) processed = callbacks_remaining;
         callbacks_remaining -= processed;

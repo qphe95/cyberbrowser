@@ -11078,7 +11078,7 @@ static uint64_t dlt_key(const LayoutContext *ctx, int i, const HtmlNode *node, f
         if (f->fl) return 0;
         DLT_MIX(f->start); DLT_MIX(f->end); DLT_MIX(f->dx); DLT_MIX(f->dy); DLT_MIX(f->w);
         DLT_MIX(f->level); DLT_MIX(f->ellipsis); DLT_MIX(f->ell_by); DLT_MIX(f->ell_dir); DLT_MIX(f->ell_abs);
-        DLT_MIX(f->ell_top); DLT_MIX(f->ell_dx); DLT_MIX(f->jls);
+        DLT_MIX(f->ell_top); DLT_MIX(f->ell_dx); DLT_MIX(f->jls); DLT_MIX(f->ov);
     }
     size_t tl = strlen(t);
     for (size_t k = 0; k + 8 <= tl; k += 8) { uint64_t w_; memcpy(&w_, t + k, 8); DLT_MIX(w_); }
@@ -12843,13 +12843,13 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
                                 /* (a one-color gradient over it: that color) */
                                 float gs[4];
                                 if (ps->bg_grad && !ps->background_image_url[0] && grad_solid(ps->bg_grad, gs) && gs[3] > 0.0f) {
-                                    if (!text_shaper_shape_span(font, run_text, fr->start, fr->end, (float)(box->x + fr->dx), (float)(box->y + fr->dy), scale,
+                                    if (!text_shaper_shape_span(font, run_text, fr->start, fr->end, (float)(box->x + fr->dx), (float)(box->y + fr->dy + fr->ov), scale,
                                                                 (fr->level & 1) != 0, gs[0], gs[1], gs[2], gs[3] * op, dl))
                                         return false;
                                     break;
                                 }
                                 if (ps->background_color_a > 0.0f &&
-                                    !text_shaper_shape_span(font, run_text, fr->start, fr->end, (float)(box->x + fr->dx), (float)(box->y + fr->dy), scale,
+                                    !text_shaper_shape_span(font, run_text, fr->start, fr->end, (float)(box->x + fr->dx), (float)(box->y + fr->dy + fr->ov), scale,
                                                             (fr->level & 1) != 0, (float)ps->background_color_r, (float)ps->background_color_g,
                                                             (float)ps->background_color_b, (float)ps->background_color_a * op, dl))
                                     return false;
@@ -12875,7 +12875,7 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
                                     sm.kind = 9;
                                     sm.image_handle = -1;
                                     float pad = sbl * 2.0f + 2.0f;
-                                    sm.x = (float)(box->x + fr->dx) + sx - pad; sm.y = (float)(box->y + fr->dy) + sy - pad;
+                                    sm.x = (float)(box->x + fr->dx) + sx - pad; sm.y = (float)(box->y + fr->dy + fr->ov) + sy - pad;
                                     sm.w = (float)fr->w + 2.0f * pad; sm.h = (float)fs * 1.5f + 2.0f * pad;
                                     sm.nstops = 1;
                                     sm.stop_pos[0] = 9.0f / 32.0f;
@@ -12884,7 +12884,7 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
                                     if (smi >= 0 && !dl_add_mask_cmd(dl, DL_MASK_BEGIN, smi, &sm)) smi = -1;
                                 }
                                 text_shaper_shape_span(font, run_text, fr->start, fr->end, (float)(box->x + fr->dx) + sx,
-                                                       (float)(box->y + fr->dy) + sy, scale, (fr->level & 1) != 0, sc[0], sc[1], sc[2], sc[3], dl);
+                                                       (float)(box->y + fr->dy + fr->ov) + sy, scale, (fr->level & 1) != 0, sc[0], sc[1], sc[2], sc[3], dl);
                                 if (smi >= 0) dl_add_mask_cmd(dl, DL_MASK_END, smi, &sm);
                             }
                             int sh_from = dl->count;   /* (the fragment's own drawing from here: its shadows' decorations go before it) */
@@ -12940,14 +12940,14 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
                             {
                                 float a0 = 0.8f, d0 = 0.2f, g0 = 0.0f;
                                 text_shaper_vmetrics(font, &a0, &d0, &g0);
-                                deco_by = (float)(box->y + fr->dy) + a0 * (float)fs;
+                                deco_by = (float)(box->y + fr->dy + fr->ov) + a0 * (float)fs;
                                 ul_a = dl->count;
                                 t_hls_n = 0;
                                 if (g_hl_nseg && !vert_text) {
                                     bool okp_ = true;
                                     t_hl_probe = true;
                                     dl_highlight_frag(dl, ctx, i, node, font, run_text, fr->start, fr->end, (float)(box->x + fr->dx),
-                                                      (float)(box->y + fr->dy), scale, (fr->level & 1) != 0, fr_r, fr_g, fr_b, fr_a, op, &okp_);
+                                                      (float)(box->y + fr->dy + fr->ov), scale, (fr->level & 1) != 0, fr_r, fr_g, fr_b, fr_a, op, &okp_);
                                     t_hl_probe = false;
                                 }
                                 unsigned char sk_all = box->s->tds_set && (box->s->tds_bits & 4) && (box->s->white_space == 2 || box->s->white_space == 3);
@@ -12994,17 +12994,17 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
                                 if (d_ > 0.5f) rj_dx = d_;
                             }
                             if (dl_highlight_frag(dl, ctx, i, node, font, run_text, fr->start, fr->end, (float)(box->x + fr->dx) + rj_dx,
-                                                  (float)(box->y + fr->dy), scale, (fr->level & 1) != 0, fr_r, fr_g, fr_b,
+                                                  (float)(box->y + fr->dy + fr->ov), scale, (fr->level & 1) != 0, fr_r, fr_g, fr_b,
                                                   fr_a, op, &hl_ok)) {
                                 if (!hl_ok) return false;
                             } else if (!text_shaper_shape_span(font, run_text, fr->start, fr->end, (float)(box->x + fr->dx) + rj_dx,
-                                                        (float)(box->y + fr->dy), scale, (fr->level & 1) != 0, fr_r,
+                                                        (float)(box->y + fr->dy + fr->ov), scale, (fr->level & 1) != 0, fr_r,
                                                         fr_g, fr_b, fr_a, dl))
                                 return false;
                             if (t_caret_box == i && t_caret_at >= fr->start && t_caret_at + t_caret_len <= fr->end) {
                                 /* (a block caret over a character: that character in the caret's text color) */
                                 float px_ = (float)(box->x + fr->dx) + (t_caret_at > fr->start ? text_shaper_span_width(font, run_text, fr->start, t_caret_at, scale) : 0.0f);
-                                text_shaper_shape_span(font, run_text, t_caret_at, t_caret_at + t_caret_len, px_, (float)(box->y + fr->dy), scale, false,
+                                text_shaper_shape_span(font, run_text, t_caret_at, t_caret_at + t_caret_len, px_, (float)(box->y + fr->dy + fr->ov), scale, false,
                                                        t_caret_col[0], t_caret_col[1], t_caret_col[2], t_caret_col[3], dl);
                                 t_caret_box = -1;
                             }
@@ -13131,7 +13131,7 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
                                         sm.kind = 9;
                                         sm.image_handle = -1;
                                         float pad = sbl * 2.0f + 2.0f;
-                                        sm.x = (float)(box->x + fr->dx + fr->w) + sx - pad; sm.y = (float)(box->y + fr->dy) + sy - pad;
+                                        sm.x = (float)(box->x + fr->dx + fr->w) + sx - pad; sm.y = (float)(box->y + fr->dy + fr->ov) + sy - pad;
                                         sm.w = hw * scale + 2.0f * pad; sm.h = (float)fs * 1.5f + 2.0f * pad;
                                         sm.nstops = 1;
                                         sm.stop_pos[0] = 9.0f / 32.0f;
@@ -13139,7 +13139,7 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
                                         smi = dl_add_mask(dl, &sm);
                                         if (smi >= 0 && !dl_add_mask_cmd(dl, DL_MASK_BEGIN, smi, &sm)) smi = -1;
                                     }
-                                    text_shaper_shape_span(font, hc, 0, hl, (float)(box->x + fr->dx + fr->w) + sx, (float)(box->y + fr->dy) + sy, scale,
+                                    text_shaper_shape_span(font, hc, 0, hl, (float)(box->x + fr->dx + fr->w) + sx, (float)(box->y + fr->dy + fr->ov) + sy, scale,
                                                            false, sc[0], sc[1], sc[2], sc[3], dl);
                                     if (smi >= 0) dl_add_mask_cmd(dl, DL_MASK_END, smi, &sm);
                                 }
@@ -13147,7 +13147,7 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
                                 bool hrtl_ = (fr->level & 1) != 0;
                                 float hx_ = (float)(box->x + fr->dx + fr->w);
                                 if (hrtl_ && hl) { float hw_ = 0.0f, hh_ = 0.0f; text_shaper_measure(font, hc, &hw_, &hh_); hx_ = (float)(box->x + fr->dx) - hw_ * scale; }
-                                if (hl && !text_shaper_shape_span(font, hc, 0, hl, hx_, (float)(box->y + fr->dy), scale,
+                                if (hl && !text_shaper_shape_span(font, hc, 0, hl, hx_, (float)(box->y + fr->dy + fr->ov), scale,
                                                                   hrtl_, fr_r, fr_g, fr_b, fr_a, dl))
                                     return false;
                             }
@@ -13160,7 +13160,7 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
                                     if (ps_->display != CSS_DISPLAY_INLINE) break;
                                 }
                                 dl_emphasis_marks(dl, font, box, run_text, fr->start, fr->end, (float)(box->x + fr->dx),
-                                                  (float)(box->y + fr->dy), scale, op, dl_emph_ruby(ctx, i), css_layout_te_under(ctx, i));
+                                                  (float)(box->y + fr->dy + fr->ov), scale, op, dl_emph_ruby(ctx, i), css_layout_te_under(ctx, i));
                                 /* (emphasis marks stay upright in vertical text) */
                                 for (int k = em0; k < dl->count; k++) {
                                     if (dl->cmds[k].type != DL_GLYPH) continue;
@@ -13192,7 +13192,11 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
                                     text_shaper_vmetrics(font, &a0, &d0, &g0);
                                     text_shaper_vmetrics(ef, &a1, &d1, &g1);
                                     /* (on the block's baseline for the line) */
-                                    float ey = fr->ell_abs ? (float)(box->y + fr->ell_top) : (float)(box->y + fr->dy + (double)a0 * fs - (double)a1 * efs + (double)fr->ell_by);
+                                    /* (as the block's own text there: its font's paint offset, as layout gives text
+                                     * of a font far from one em (LayoutTextFrag.ov), not the fragment's) */
+                                    double eov = fabsf(a1 + d1 - 1.0f) > 0.35f && fabsf(a1 - text_shaper_raw_ascent(ef)) <= 1e-4f
+                                                 ? efs * (1.0 - (double)(a1 + d1)) * 0.5 : 0.0;
+                                    float ey = fr->ell_abs ? (float)(box->y + fr->ell_top + eov) : (float)(box->y + fr->dy + fr->ov + (double)a0 * fs - (double)a1 * efs + (double)fr->ell_by);
                                     text_shaper_set_spacing(es->letter_spacing, es->word_spacing, (float)(efs / 16.0));
                                     display_list_set_font_chain(es->font_family, es->font_weight, es->font_italic ? 1 : 0);
                                     const char *etx = fr->ellipsis >= 2 ? css_layout_line_ellipsis(ctx, i) : css_layout_block_ellipsis(ctx, i);
@@ -13243,7 +13247,7 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
                             }
                             if (fr->ellipsis &&
                                 !text_shaper_shape_span(font, "\xE2\x80\xA6", 0, 3, ex0,
-                                                        (float)(box->y + fr->dy), scale, false, tr, tg, tb, ta, dl))
+                                                        (float)(box->y + fr->dy + fr->ov), scale, false, tr, tg, tb, ta, dl))
                                 return false;
                         }
                     } else {

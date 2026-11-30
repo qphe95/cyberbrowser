@@ -55,6 +55,10 @@ static struct {
     int live_n;             /* rows alive */
 } A;
 
+/* (bumped as a row comes or goes: a transition ended, an animation started) */
+static uint64_t g_anim_rows_gen;
+uint64_t anim_rows_gen(void) { return g_anim_rows_gen; }
+
 static double (*g_clock)(void);
 
 void anim_set_clock(double (*now)(void)) { g_clock = now; }
@@ -878,6 +882,7 @@ static int row_new(NodeId el, int ps, int kind, int prop)
     A.next[r] = A.head[s];
     A.head[s] = r + 1;
     A.live_n++;
+    g_anim_rows_gen++;
     return r;
 }
 
@@ -892,6 +897,7 @@ static void row_free(int r)
     A.next[r] = A.free_head;
     A.free_head = r + 1;
     A.live_n--;
+    g_anim_rows_gen++;
 }
 
 /* An animation row and its tracks. */
@@ -1646,6 +1652,39 @@ void anim_debug_live(void)
                 dom_tag_name(A.el[r]), id ? id : "", c ? c : "", A.kind[r] == K_ANIM ? (A.name[r] ? A.name[r] : "?") : k_props[A.prop[r]],
                 A.dur[r], A.kind[r] == K_ANIM ? A.iters[r] : 1.0);
     }
+}
+
+/* Whether a frame of what runs now can change what a layout query on `who`
+ * reads: anything that moves a property the layout of others reads (a size,
+ * an inset, a font), or a paint-only one (transform, opacity, colors,
+ * filters) on who or above it (its box, its inherited style), or below it
+ * for an ask of its scroll extent (`extent`). */
+bool anim_live_affects(NodeId who, int ask)
+{
+    if (!dom_valid(who)) return true;
+    static int dbg = -1;
+    if (dbg < 0) { extern const char *cyber_getenv(const char *); dbg = cyber_getenv("CYBER_ANIM_WHY") ? 1 : 0; }
+    for (int r = 0; r < A.n; r++) {
+        if (!bit(A.alive, r) || !dom_valid(A.el[r])) continue;
+        if (A.kind[r] != K_TRACK && A.kind[r] != K_TRANS) continue;
+        int p = A.prop[r];
+        NodeId e = A.el[r];
+        /* (opacity, filters, clip-path and colors that don't inherit: no box
+         * moves, and the animated element's own computed value is read live) */
+        if (p == ANIM_OPACITY || p == ANIM_CLIP_PATH || p == ANIM_FILTER || p == ANIM_BACKDROP || (ANIM_IS_COLOR(p) && p != ANIM_COLOR))
+            continue;
+        bool moves = p == ANIM_TRANSFORM || p == ANIM_ROTATE || p == ANIM_SCALE;   /* (the box and those inside it) */
+        if (!moves && p != ANIM_COLOR) { if (dbg) fprintf(stderr, "[anim-why] prop %s on <%s>\n", k_props[p], dom_tag_name(e)); return true; }
+        /* (a transform: the geometry of its box and those inside it; color: the
+         * style that inherits it) */
+        if (moves ? ask == ANIM_ASK_STYLE : ask != ANIM_ASK_STYLE) continue;
+        for (NodeId n = moves ? who : dom_parent(who); dom_valid(n); n = dom_parent(n))   /* (color: who's own is read live) */
+            if (n == e) { if (dbg) fprintf(stderr, "[anim-why] %s on <%s> above\n", k_props[p], dom_tag_name(e)); return true; }
+        /* (a transform under the asked box: its scroll extent) */
+        if (moves && ask == ANIM_ASK_EXTENT)
+            for (NodeId n = e; dom_valid(n); n = dom_parent(n)) if (n == who) { if (dbg) fprintf(stderr, "[anim-why] extent\n"); return true; }
+    }
+    return false;
 }
 
 /* Whether what runs now is only animations that loop for ever (a spinner, a

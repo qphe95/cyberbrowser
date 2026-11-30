@@ -14437,7 +14437,23 @@ static size_t style_maps_bytes(void)
     return b;
 }
 
+/* What the maps held just after they last moved to a new generation: what
+ * the page's styles keep alive.  They move on once they have grown past
+ * twice that (and 32 MB): a page whose own maps pass 32 MB (thousands of
+ * custom properties on many elements) would otherwise copy all of them in
+ * every pass. */
+static size_t g_sc_maps_live;
+static bool style_maps_full(void)
+{
+    size_t lim = (size_t)32 << 20;
+    if (g_sc_maps_live * 2 > lim) lim = g_sc_maps_live * 2;
+    return style_maps_bytes() >= lim;
+}
+
 static uint32_t g_sc_arena_gen = 1;   /* (bumped as the style cache's arena is retired) */
+/* (the style cache's maps and records as they are now: a layout styled before the
+ * generation changed may hold custom-property maps and pseudo records since freed) */
+uint64_t css_layout_maps_gen(void) { return ((uint64_t)g_sc_arena_gen << 32) | g_cp_gen; }
 static void style_maps_flip(void)
 {
     g_sc_arena_gen++;
@@ -17092,7 +17108,7 @@ static void style_cache_store(StylePass *P, uint64_t global, const StyleGenAfter
     }
     const char **after = (const char **)calloc((size_t)n + 1, sizeof(char *));
     if (!after) { g_sc.global = 0; return; }
-    bool keep = P->maps_kept ? !P->flip : g_sc.global == global && style_maps_bytes() < ((size_t)32 << 20);
+    bool keep = P->maps_kept ? !P->flip : g_sc.global == global && !style_maps_full();
     if (!P->maps_kept && !keep) style_maps_flip();
     if (!keep) {
         if (++g_sc.epoch == 0) g_sc.epoch = 1;
@@ -17159,6 +17175,7 @@ static void style_cache_store(StylePass *P, uint64_t global, const StyleGenAfter
     free(after);
     ctx->sc_order = failed ? 0 : g_sc.order;
     ctx->sc_global = global;
+    if (!keep) g_sc_maps_live = style_maps_bytes();
 }
 
 static StyleThread *style_thread(StylePass *P)
@@ -25393,7 +25410,10 @@ static void layout_apply_stylesheet(LayoutContext *ctx, CssStylesheet *sheet)
         }
         if (g_cp_n == P.nthreads + 1) {
             P.maps_kept = true;
-            P.flip = !(g_sc.global == sc_global && style_maps_bytes() < ((size_t)32 << 20));
+            P.flip = !(g_sc.global == sc_global && !style_maps_full());
+            if (P.flip && g_css_log > 1)
+                fprintf(stderr, "[css] maps flip: global %s (vw %g vh %g cq %u), maps %zu KB\n", g_sc.global == sc_global ? "same" : "differs",
+                        ctx->viewport_width, ctx->viewport_height, (unsigned)g_cq_gen, style_maps_bytes() >> 10);
             if (P.flip) style_maps_flip();
         }
     }
@@ -38844,13 +38864,24 @@ static void ifc_layout(LayoutContext *ctx, int idx, int c0, int stop, const IfcR
             ifc_va_metrics(bb, &tm);
             int te = V.tel[k];
             double tadv = tm.adv;
-            /* (overridden ascent: the em box where the font's own ascent below it is the line's baseline) */
-            double ov_dy = 0.0;
+            /* (the painter draws the text's em box centred in its line-height, its own ascent below that
+             * the baseline; the line's baseline is the ascent and half the leading left by ascent and
+             * descent (CSS 2.1 10.8.1): the difference, for any font whose ascent and descent aren't one
+             * em (Mona Sans' are 1.41 em: 3 px low at 16 px), and for an overridden ascent) */
+            double ov_dy = 0.0, ov_paint = 0.0;
             {
                 TextShaper *mf_ = display_list_get_font(layout_metric_slot(bb));
                 float a_ = 0.0f, d_ = 0.0f, g_ = 0.0f;
-                if (mf_ && text_shaper_vmetrics(mf_, &a_, &d_, &g_) && !bb->s->writing_mode && fabsf(a_ - text_shaper_raw_ascent(mf_)) > 1e-4f)
-                    ov_dy = tm.A - text_shaper_raw_ascent(mf_) * tm.fs - (tm.adv - tm.fs) * 0.5;
+                if (mf_ && text_shaper_vmetrics(mf_, &a_, &d_, &g_) && !bb->s->writing_mode) {
+                    double off_ = tm.A - text_shaper_raw_ascent(mf_) * tm.fs - (tm.adv - tm.fs) * 0.5;
+                    /* (an overridden ascent: in the fragment's place, which baselines read; a font
+                     * of more or less than one em: where it is painted only (LayoutTextFrag.ov), the
+                     * baselines read from fragments, line-clamp's, tables', markers', as before) */
+                    if (fabsf(a_ - text_shaper_raw_ascent(mf_)) > 1e-4f) ov_dy = off_;
+                    /* (only one far from it (Mona Sans 1.41 em): markers, highlights and ellipses are painted
+                     * where the glyphs were, which those near one em (Times 1.11, Arial 1.12, Segoe UI 1.33) keep) */
+                    else if (fabsf(a_ + d_ - 1.0f) > 0.35f) ov_paint = off_;
+                }
                 /* (size-adjust: its em box that much bigger, centred the same) */
                 float sa_ = mf_ ? text_shaper_get_size_adjust(mf_) : 1.0f;
                 if (sa_ > 0.0f && fabsf(sa_ - 1.0f) > 1e-4f && !bb->s->writing_mode) ov_dy -= tm.fs * (sa_ - 1.0f) * 0.5;
@@ -38901,6 +38932,7 @@ static void ifc_layout(LayoutContext *ctx, int idx, int c0, int stop, const IfcR
                                 fr->start = tq->start;
                                 fr->dx = tq->x - bb->x;
                                 fr->dy = IFC_SLOT(te, tm.A, tq->line) + (tm.adv - tm.fs) * 0.5 + ov_dy - bb->y;
+                                fr->ov = (float)ov_paint;
                                 fr->level = bidi ? tq->level : 0;
                                 fr->w = 0.0;
                                 fr->ellipsis = 0;

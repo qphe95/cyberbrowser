@@ -84,6 +84,13 @@ uint64_t g_dom_relayout_requests;
 
 void dom_request_relayout(void) {
     g_dom_relayout_requests++;
+    /* CYBER_RELAYOUT_WHO=1: who asks (an offset into the image, for addr2line at 0x140000000 + it) */
+    static int who_env = -1;
+    if (who_env < 0) who_env = getenv("CYBER_RELAYOUT_WHO") ? 1 : 0;
+    if (who_env) {
+        extern char __ImageBase;
+        fprintf(stderr, "[relayout-who] 0x%llx\n", (unsigned long long)((char *)__builtin_return_address(0) - &__ImageBase) + 0x140000000ull);
+    }
     dom_request_layout();
 }
 
@@ -2262,7 +2269,11 @@ int dom_poll_stylesheet_loads(JSContextHandle ctx) {
             }
             if (!ok) { extern void http_mark_preload_failed(const char *url); http_mark_preload_failed(s->url); }
         }
-        if (ok) dom_request_relayout();
+        /* (a preload: nothing applies it yet, bar a font's) */
+        if (ok) {
+            const char *pas_ = s->preload ? dom_get_attr_str(dom_node_of(s->link), "as") : NULL;
+            if (!s->preload || (pas_ && !strcasecmp(pas_, "font"))) dom_request_relayout();
+        }
         dom_dispatch_script_event(ctx, s->link, ok ? "load" : "error");
         dyn_root(s->link, false);
         free(s->url);

@@ -161,5 +161,11 @@ void anim_comp_clear(void);
 void anim_comp_add(NodeId el, int ps);
 /* Whether everything running now is the compositor's: no layout for it. */
 bool anim_live_composited_only(void);
+/* Whether a frame of what runs now can change the answer to a layout query on
+ * `who` (ask: what it reads, as layout_api.c's LQ_ASK_*). */
+enum { ANIM_ASK_POS, ANIM_ASK_SIZE, ANIM_ASK_EXTENT, ANIM_ASK_STYLE };
+bool anim_live_affects(NodeId who, int ask);
+/* Moves whenever an animation or transition row starts or ends. */
+uint64_t anim_rows_gen(void);
 
 #endif

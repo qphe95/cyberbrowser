@@ -78,6 +78,7 @@ static bool g_lq_running;
 /* The next layout styles display:none subtrees too (a computed-style query
  * reached an element inside one); layouts that did. */
 static bool g_lq_style_all;
+static uint64_t g_lq_maps_gen;   /* (the style cache's map generation the layout was styled in) */
 static uint64_t g_lq_style_all_layouts;
 /* Store slot -> layout box index (+1; 0 = no box), and the NodeId that
  * owned the slot when the layout ran (a reused slot is a different node). */
@@ -532,6 +533,12 @@ static int lq_change_reach(const HtmlMirrorChange *c, char *why, size_t cap, boo
             if (!oa && !na) { other = true; snprintf(why, cap, "element state"); }
             /* (with attributes that changed too, ones no rule reads) */
             if (c->state_changed && !other) { other = true; snprintf(why, cap, "element state (and attributes)"); }
+        }
+        /* (its inline style alone, which no selector tests (reach 3 when one
+         * does): :has() reads attributes, not styles, and sees nothing) */
+        if (has && !other && reach < 3) {
+            has = *has_out = false;
+            if (hidden) return -2;
         }
         if (!other && reach == 0) return -2;
         if (idx < 0) return -1;
@@ -1078,13 +1085,23 @@ static bool lq_who_affected_at(int qi)
 }
 
 extern uint64_t g_anim_frame;
-static uint64_t g_lq_anim_frame;
+static uint64_t g_lq_anim_frame, g_lq_anim_rows;
 static uint64_t g_lq_img_gen;
 
-/* (a frame of running transitions or animations since the last layout) */
+/* (a frame of running transitions or animations since the last layout, one
+ * that can change what is asked: a frame of animations that only paint, on
+ * other boxes than the asked one and its ancestors, leaves its answer;
+ * CYBER_LQ_ANIM_ALL=1 lays out again for any frame) */
 static bool lq_anim_moved(void)
 {
-    return g_anim_frame != g_lq_anim_frame && anim_any();
+    if (g_anim_frame == g_lq_anim_frame) return false;
+    /* (one started or ended since: its value came or went, whatever it moves) */
+    if (anim_rows_gen() != g_lq_anim_rows) return true;
+    if (!anim_any()) return false;
+    static int all_env = -1;
+    if (all_env < 0) { const char *e = cyber_getenv("CYBER_LQ_ANIM_ALL"); all_env = e && e[0] == '1'; }
+    _Static_assert((int)LQ_ASK_STYLE == (int)ANIM_ASK_STYLE && (int)LQ_ASK_EXTENT == (int)ANIM_ASK_EXTENT, "ask kinds");
+    return all_env || anim_live_affects(g_lq_who, (int)g_lq_ask);
 }
 
 /* Add the regions of every change since the cached layout; false when one
@@ -1281,7 +1298,7 @@ static void lq_verify_asked(HtmlDocument *doc, double vw, double vh)
 }
 
 uint64_t g_lq_dup_last_version;   /* (CYBER_DUP_LOG) */
-static bool lq_ensure(JSContextHandle ctx)
+static __attribute__((noinline)) bool lq_ensure(JSContextHandle ctx)
 {
     if (g_lq_running) return g_lq_valid;   /* a query from inside layout */
     /* CYBER_LAYOUT_QUERY=0: no forced layouts (every element reports no box). */
@@ -1357,7 +1374,11 @@ static bool lq_ensure(JSContextHandle ctx)
     /* (and a frame of running transitions or animations: their values moved on) */
     /* (and an image's size that the last layout asked for and didn't get) */
     uint64_t img_gen = image_cache_size_generation();
-    bool relayout = g_lq_valid && (g_dom_relayout_requests != g_lq_relayouts || lq_anim_moved() || img_gen != g_lq_img_gen);
+    /* (the style cache moved to new maps since: the ones this layout holds may be gone; all restyled) */
+    extern uint64_t css_layout_maps_gen(void);
+    bool maps_moved = g_lq_valid && css_layout_maps_gen() != g_lq_maps_gen;
+    if (maps_moved) g_lq_style_all = true;
+    bool relayout = g_lq_valid && (g_dom_relayout_requests != g_lq_relayouts || lq_anim_moved() || img_gen != g_lq_img_gen || maps_moved);
     if (relayout) snprintf(why, sizeof(why), "%s", g_dom_relayout_requests != g_lq_relayouts ? "relayout request" : img_gen != g_lq_img_gen ? "image size" : "animations moved");
     if (!relayout && g_lq_valid && g_lq_cheap_ok && now - g_lq_full_at < LQ_FULL_CHECK_MS &&
         memcmp(cheap, g_lq_cheap, sizeof(cheap)) == 0) {
@@ -1461,6 +1482,10 @@ static bool lq_ensure(JSContextHandle ctx)
         fprintf(stderr, "[LQ] forced layout %llu: %s#%s.%.80s (%s)\n", (unsigned long long)g_lq_layouts + 1,
                 tn ? tn : "?", idv ? idv : "", cls ? cls : "", why);
         if (!strcmp(why, "animations moved")) { extern void anim_debug_live(void); anim_debug_live(); }
+        if (!g_lq_who) {   /* (who asked: addr2line at it) */
+            extern char __ImageBase;
+            fprintf(stderr, "[LQ] asked from 0x%llx\n", (unsigned long long)((char *)__builtin_return_address(0) - &__ImageBase) + 0x140000000ull);
+        }
         fflush(stderr);
     }
     uint64_t t0 = gc_os_now_ns() / 1000, c0 = platform_thread_cpu_us();
@@ -1539,7 +1564,9 @@ static bool lq_ensure(JSContextHandle ctx)
         g_lq_change_pos = html_mirror_change_seq();
         g_lq_relayouts = g_dom_relayout_requests;
         g_lq_img_gen = img_gen;
+        g_lq_maps_gen = css_layout_maps_gen();
         g_lq_anim_frame = g_anim_frame;
+        g_lq_anim_rows = anim_rows_gen();
         g_lq_change_pos0 = g_lq_change_pos;
     } else {
         lq_free();
@@ -1550,8 +1577,8 @@ static bool lq_ensure(JSContextHandle ctx)
     g_lq_layout_us += took;
     g_lq_layout_cpu_us += platform_thread_cpu_us() - c0;
     if (g_lq_log)
-        fprintf(stderr, "[LQ] forced layout %llu took %llu ms\n", (unsigned long long)g_lq_layouts,
-                (unsigned long long)(took / 1000));
+        fprintf(stderr, "[LQ] forced layout %llu took %llu ms%s\n", (unsigned long long)g_lq_layouts,
+                (unsigned long long)(took / 1000), g_lq_layout.style_all ? " (all restyled)" : "");
     g_lq_running = false;
     {
         extern void computed_style_after_restyle(JSContextHandle ctx);

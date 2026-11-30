@@ -3768,10 +3768,14 @@
                     /* (not while a wheel scrolls, nor more than every 50 ms: each a hit test of the whole page,
                      * which browsers too hold back while scrolling and update after) */
                     var now2 = global.performance.now();
-                    if (now2 < pointer.wheelUntil || now2 - (pointer.recheckAt || 0) < 50) return;
+                    if (now2 < pointer.wheelUntil || now2 - (pointer.recheckAt || 0) < (pointer.recheckGap || 50)) return;
                     pointer.recheckAt = now2;
                     var t2 = null;
                     try { t2 = hitAt(pointer.x, pointer.y); } catch (e) { return; }
+                    /* (one that had to lay the page out again, as while it animates and loads: held back in
+                     * proportion, at most a second, so it costs the page no more than a few percent) */
+                    var took2 = global.performance.now() - now2;
+                    pointer.recheckGap = Math.min(1000, Math.max(50, took2 * 20));
                     if (t2 && t2 !== pointer.over && !frameInput(t2)) overTo(t2, pointer.x, pointer.y);
                 } });
             }

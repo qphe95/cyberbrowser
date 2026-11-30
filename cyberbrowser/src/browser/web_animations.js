@@ -2480,8 +2480,17 @@
         }
         return names.lastIndexOf('all');
     }
+    /* (an element's transition-property list while the document is unchanged: each property read of a
+     * transitioning element asks, and a style look-up per ask was most of a page's script time) */
+    var tpNames = new WeakMap();
     function cssTransitionOver(el, prop, base, before, specNow, specBefore) {
-        var cs = global.getComputedStyle(el), names = String(cs.transitionProperty).split(',').map(function (x) { return x.trim(); });
+        var cs_ = null, csL = function () { return cs_ || (cs_ = global.getComputedStyle(el)); };
+        var st_ = typeof global.__cyberDomStamp === 'function' ? global.__cyberDomStamp() : NaN, tp_ = tpNames.get(el), names;
+        if (tp_ && tp_.s === st_) names = tp_.n;
+        else {
+            names = String(csL().transitionProperty).split(',').map(function (x) { return x.trim(); });
+            if (st_ === st_) tpNames.set(el, { s: st_, n: names });
+        }
         var at = transitionItem(names, prop, sizeLogical(el, prop));
         var state = transitionsOf.get(el);
         if (!state) transitionsOf.set(el, state = new Map());
@@ -2525,8 +2534,8 @@
                 upDecl_ = pi_ >= 0 && seconds(listItem(pcs_.transitionDuration, pi_)) + Math.max(0, seconds(listItem(pcs_.transitionDelay, pi_))) > 0;
             }
             if (at >= 0 && !up) {
-                var dur = seconds(listItem(cs.transitionDuration, at)), delay = seconds(listItem(cs.transitionDelay, at));
-                var discrete = listItem(cs.transitionBehavior || 'normal', at) === 'allow-discrete';
+                var dur = seconds(listItem(csL().transitionDuration, at)), delay = seconds(listItem(csL().transitionDelay, at));
+                var discrete = listItem(csL().transitionBehavior || 'normal', at) === 'allow-discrete';
                 var id = function (x) { return x; };
                 var can = /^(transform|filter|backdrop-filter|translate|rotate|scale|transform-origin|font-palette)$/.test(prop) ||
                           (SHAPE_PROP.test(prop) && (pathInterpolate(from, base, 0) !== null || shapeInterpolate(from, base, 0) !== null || insetInterpolate(from, base, 0, prop) !== null)) ||
@@ -2561,7 +2570,7 @@
                 if (prop === 'filter' || prop === 'backdrop-filter') can = filterInterpolate(prop, from, base, id) !== null;
                 if (dur + delay > 0 && (can || discrete)) {
                     var easing;
-                    try { easing = parseEasing(listItem(cs.transitionTimingFunction, at)); } catch (e) { easing = LINEAR; }
+                    try { easing = parseEasing(listItem(csL().transitionTimingFunction, at)); } catch (e) { easing = LINEAR; }
                     var spt = can ? sizePctIndefinite(el, prop, from, base, fromSpec, specNow) : null;
                     rec.run = { from: spt ? spt[0] : can ? sizeResolved(el, prop, from) : from, to: spt ? spt[1] : can ? sizeResolved(el, prop, base) : base, start: now, dur: dur, delay: delay, easing: easing, flip: !can };
                     /* (one the engine runs too has its events and its animation there) */

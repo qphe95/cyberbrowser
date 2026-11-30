@@ -999,6 +999,8 @@ typedef struct LayoutTextFrag {
     unsigned char fl;         /* on a ::first-line whose color it takes (fl_rgba) */
     uint32_t fl_rgba;
     float jls;                /* (text-justify: inter-character: the room added after each character) */
+    float ov;                 /* (painted this far below dy: the glyphs on the line's baseline for a font whose
+                               * ascent and descent aren't one em; dy, which baselines read, without it) */
 } LayoutTextFrag;
 
 typedef struct LayoutTextFragList {
