@@ -1111,6 +1111,7 @@ static double unit_ic_cap_ratio(bool cap)
 }
 
 static __thread double t_cq_w, t_cq_h;
+static void cq_dep_unit_hit(void);   /* (an element's style used a container unit: noted) */
 static double css_unit_factor(const char *unit, double parent_value, double font_size, bool *known)
 {
     *known = true;
@@ -1133,6 +1134,7 @@ static double css_unit_factor(const char *unit, double parent_value, double font
     if (strcasecmp(unit, "%") == 0) return parent_value / 100.0;
     if ((unit[0] == 'c' || unit[0] == 'C') && (unit[1] == 'q' || unit[1] == 'Q')) {
         /* (the nearest container's, or the viewport's) */
+        cq_dep_unit_hit();
         double cw = t_cq_w > 0.0 ? t_cq_w : g_unit_vw, ch = t_cq_h > 0.0 ? t_cq_h : g_unit_vh;
         if (!strcasecmp(unit, "cqw") || !strcasecmp(unit, "cqi")) return cw / 100.0;
         if (!strcasecmp(unit, "cqh") || !strcasecmp(unit, "cqb")) return ch / 100.0;
@@ -10773,26 +10775,190 @@ static char *css_fn_subst(const char *value, const CssCustomProps *props, int de
 static LayoutContext *g_layout_ctx;
 static int subst_style_query(const char *a, const char *b, const CssCustomProps *props, int depth);
 /* ---- @container: the containers as the last layout left them, by DOM node ---- */
-typedef struct CqBox { int dom; double w, h, fs; unsigned char type, wm, unsized; const char *name; } CqBox;   /* (unsized: inline or a table's: no size to ask of) */
+typedef struct CqBox { int dom; NodeId node; double w, h, fs; unsigned char type, wm, unsized; const char *name; } CqBox;   /* (unsized: inline or a table's: no size to ask of) */
 static const LayoutContext *g_cq_ctx;   /* (what's being styled) */
-static CqBox *g_cq_box;
+static CqBox *g_cq_box;                 /* (by DOM node: a node's place in the document moves as others come and go) */
 static unsigned g_cq_gen;
 static int g_cq_n;
 static __thread int t_cq_idx = -1;
 static __thread bool t_cq_self;         /* (the first container looked for may be the element itself) */
 
-static const CqBox *cq_lookup(int dom)
+/* The container that dom (an index in ctx's document) is, or NULL: a copy, its
+ * dom that index (a ring of them: callers hold a few while asking more). */
+static const CqBox *cq_lookup_in(const LayoutContext *ctx, int dom)
 {
+    if (!g_cq_n || !ctx) return NULL;
+    const HtmlNode *hn = layout_node_dom((LayoutContext *)ctx, dom);
+    NodeId node = hn ? hn->store_id : 0;
+    if (!node) return NULL;
     int lo = 0, hi = g_cq_n - 1;
     while (lo <= hi) {
         int m = (lo + hi) / 2;
-        if (g_cq_box[m].dom == dom) return &g_cq_box[m];
-        if (g_cq_box[m].dom < dom) lo = m + 1; else hi = m - 1;
+        if (g_cq_box[m].node == node) {
+            static __thread CqBox ring[256];
+            static __thread unsigned ri;
+            CqBox *c = &ring[ri++ & 255];
+            *c = g_cq_box[m];
+            c->dom = dom;
+            return c;
+        }
+        if (g_cq_box[m].node < node) lo = m + 1; else hi = m - 1;
     }
     return NULL;
 }
 
-static int cq_box_cmp(const void *a, const void *b) { return ((const CqBox *)a)->dom - ((const CqBox *)b)->dom; }
+static int cq_box_cmp(const void *a, const void *b)
+{
+    NodeId x = ((const CqBox *)a)->node, y = ((const CqBox *)b)->node;
+    return x < y ? -1 : x > y;
+}
+
+/* What the styles took from the container table since it last changed what
+ * they are (g_cq_gen): each container query a rule's gate evaluated for an
+ * element (kind 0, 1 with the element its own container: a pseudo-element's
+ * rules), and each element whose style used a container unit (kind 2). A new
+ * table (a container resized, added, or moved in the document's order) leaves
+ * the styles as they are when each of these comes out the same in it as in
+ * the old one: without this, every change of any container's size restyled
+ * the whole document (github.com: ~200 ms a time, dozens of times a load).
+ * CYBER_CQ_DEPS=0 turns it off. */
+typedef struct CqDep { NodeId node; uint32_t qhash; unsigned char kind; char *query; } CqDep;
+static CqDep *g_cq_deps;
+static int g_cq_ndeps, g_cq_cap_deps;
+static int *g_cq_dep_slots;          /* (open addressing: index + 1, 0 empty) */
+static int g_cq_dep_nslots;
+static bool g_cq_deps_over;          /* (too many to keep: a new table restyles, as before) */
+static pthread_mutex_t g_cq_dep_mu = PTHREAD_MUTEX_INITIALIZER;
+static __thread bool t_cq_unit_hit;  /* (the element being styled used a container unit) */
+static __thread bool t_cq_reeval;    /* (cq_deps_same evaluating: nothing noted) */
+static bool cq_gate_kind(const char *query, int dom, bool self);
+static bool cq_gate(const char *query, int dom);
+static void cq_unit_bases(const LayoutContext *ctx, int dom, double *w, double *h);
+
+static bool cq_deps_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("CYBER_CQ_DEPS"); on = !(e && e[0] == '0'); }
+    return on;
+}
+
+static uint32_t cq_dep_key(NodeId node, uint32_t qhash, unsigned char kind)
+{
+    uint32_t h = (uint32_t)node * 2654435761u ^ qhash * 40503u ^ kind;
+    return h ^ (h >> 15);
+}
+
+static void cq_deps_clear(void)
+{
+    pthread_mutex_lock(&g_cq_dep_mu);
+    for (int i = 0; i < g_cq_ndeps; i++) free(g_cq_deps[i].query);
+    g_cq_ndeps = 0;
+    if (g_cq_dep_slots) memset(g_cq_dep_slots, 0, (size_t)g_cq_dep_nslots * sizeof(int));
+    g_cq_deps_over = false;
+    pthread_mutex_unlock(&g_cq_dep_mu);
+}
+
+static void cq_dep_add(NodeId node, const char *query, unsigned char kind)
+{
+    if (!node || !cq_deps_on()) return;
+    uint32_t qh = 2166136261u;
+    for (const char *p = query; p && *p; p++) qh = (qh ^ (unsigned char)*p) * 16777619u;
+    pthread_mutex_lock(&g_cq_dep_mu);
+    if (g_cq_deps_over) { pthread_mutex_unlock(&g_cq_dep_mu); return; }
+    if ((g_cq_ndeps + 1) * 2 > g_cq_dep_nslots) {
+        if (g_cq_ndeps >= 1 << 18) { g_cq_deps_over = true; pthread_mutex_unlock(&g_cq_dep_mu); return; }
+        int ns = g_cq_dep_nslots ? g_cq_dep_nslots * 2 : 1024;
+        int *s = (int *)calloc((size_t)ns, sizeof(int));
+        if (!s) { g_cq_deps_over = true; pthread_mutex_unlock(&g_cq_dep_mu); return; }
+        for (int i = 0; i < g_cq_ndeps; i++) {
+            uint32_t h = cq_dep_key(g_cq_deps[i].node, g_cq_deps[i].qhash, g_cq_deps[i].kind) & (uint32_t)(ns - 1);
+            while (s[h]) h = (h + 1) & (uint32_t)(ns - 1);
+            s[h] = i + 1;
+        }
+        free(g_cq_dep_slots);
+        g_cq_dep_slots = s;
+        g_cq_dep_nslots = ns;
+    }
+    uint32_t h = cq_dep_key(node, qh, kind) & (uint32_t)(g_cq_dep_nslots - 1);
+    for (; g_cq_dep_slots[h]; h = (h + 1) & (uint32_t)(g_cq_dep_nslots - 1)) {
+        const CqDep *d = &g_cq_deps[g_cq_dep_slots[h] - 1];
+        if (d->node == node && d->qhash == qh && d->kind == kind && (!query || !strcmp(d->query, query))) {
+            pthread_mutex_unlock(&g_cq_dep_mu);
+            return;
+        }
+    }
+    if (g_cq_ndeps == g_cq_cap_deps) {
+        int nc = g_cq_cap_deps ? g_cq_cap_deps * 2 : 256;
+        CqDep *nd = (CqDep *)realloc(g_cq_deps, (size_t)nc * sizeof(CqDep));
+        if (!nd) { g_cq_deps_over = true; pthread_mutex_unlock(&g_cq_dep_mu); return; }
+        g_cq_deps = nd;
+        g_cq_cap_deps = nc;
+    }
+    CqDep *d = &g_cq_deps[g_cq_ndeps];
+    d->node = node;
+    d->qhash = qh;
+    d->kind = kind;
+    d->query = query ? strdup(query) : NULL;
+    if (query && !d->query) { g_cq_deps_over = true; pthread_mutex_unlock(&g_cq_dep_mu); return; }
+    g_cq_dep_slots[h] = ++g_cq_ndeps;
+    pthread_mutex_unlock(&g_cq_dep_mu);
+}
+
+/* (the element being styled used a container unit: noted once per element) */
+static void cq_dep_unit_hit(void)
+{
+    if (t_cq_unit_hit) return;
+    t_cq_unit_hit = true;
+    const LayoutContext *ctx = g_cq_ctx;
+    if (!ctx || t_cq_idx < 0 || t_cq_idx >= ctx->tree.count) return;
+    const HtmlNode *n = layout_node_dom((LayoutContext *)ctx, ctx->tree.nodes[t_cq_idx].dom_node_idx);
+    if (n) cq_dep_add(n->store_id, NULL, 2);
+}
+
+/* One dependency's outcome against the table in g_cq_box: a gate's result, or a unit's bases. */
+static void cq_dep_eval(const LayoutContext *ctx, const CqDep *d, int dom, double out[3])
+{
+    out[0] = out[1] = out[2] = 0.0;
+    if (d->kind == 2) {
+        cq_unit_bases(ctx, dom, &out[0], &out[1]);
+        /* (a pseudo-element's: its element may be the container) */
+        const CqBox *b = cq_lookup_in(ctx, dom);
+        if (b) out[2] = b->w * 7.0 + b->h * 13.0 + b->type;
+        return;
+    }
+    out[0] = cq_gate_kind(d->query, dom, d->kind == 1) ? 1.0 : 0.0;
+}
+
+/* Whether every dependency comes out the same in the new table t as in the current one. */
+static bool cq_deps_same(LayoutContext *ctx, CqBox *t, int k)
+{
+    if (!cq_deps_on() || g_cq_deps_over || !ctx->doc) return false;
+    const LayoutContext *held_ctx = g_cq_ctx;
+    int held_idx = t_cq_idx;
+    g_cq_ctx = ctx;
+    t_cq_idx = -1;
+    CqBox *old = g_cq_box;
+    int oldn = g_cq_n;
+    bool same = true;
+    pthread_mutex_lock(&g_cq_dep_mu);
+    for (int i = 0; i < g_cq_ndeps && same; i++) {
+        const CqDep *d = &g_cq_deps[i];
+        int dom = html_mirror_index_of(ctx->doc, d->node);
+        if (dom < 0) continue;   /* (not in this document: gone, or another's) */
+        double a[3], b[3];
+        g_cq_box = old; g_cq_n = oldn;
+        cq_dep_eval(ctx, d, dom, a);
+        g_cq_box = t; g_cq_n = k;
+        cq_dep_eval(ctx, d, dom, b);
+        if (a[0] != b[0] || a[1] != b[1] || a[2] != b[2]) same = false;
+    }
+    pthread_mutex_unlock(&g_cq_dep_mu);
+    g_cq_box = old;
+    g_cq_n = oldn;
+    t_cq_idx = held_idx;
+    g_cq_ctx = held_ctx;
+    return same;
+}
 
 /* The table from this layout's boxes; true if it isn't what it was. */
 static bool cq_table_update(LayoutContext *ctx)
@@ -10805,7 +10971,11 @@ static bool cq_table_update(LayoutContext *ctx)
         const LayoutBox *b = &ctx->boxes[i];
         if (!b->s->container_type && !b->s->container_name) continue;
         memset(&t[k], 0, sizeof t[k]);
-        t[k].dom = ctx->tree.nodes[i].dom_node_idx;
+        {
+            const HtmlNode *hn = layout_node_dom(ctx, ctx->tree.nodes[i].dom_node_idx);
+            t[k].node = hn ? hn->store_id : 0;
+            if (!t[k].node) continue;   /* (no DOM node: nothing to find it by) */
+        }
         /* (a query's lengths are the unzoomed ones) */
         double cz = b->s->zoom > 0.0f ? (double)b->s->zoom : 1.0;
         t[k].w = b->content_width / cz;
@@ -10829,9 +10999,13 @@ static bool cq_table_update(LayoutContext *ctx)
     /* (a document without containers says nothing about another's) */
     static const HtmlDocument *owner;
     if (!k && owner && owner != ctx->doc) { free(t); return false; }
+    bool same_doc = owner == ctx->doc;
     owner = ctx->doc;
     bool changed = k != g_cq_n || (k && memcmp(t, g_cq_box, (size_t)k * sizeof(CqBox)));
-    if (changed) g_cq_gen++;
+    /* (another table, but no container query or unit the styles took asks
+     * anything of it that differs: the styles stand, and their cache) */
+    if (changed && same_doc && cq_deps_same(ctx, t, k)) changed = false;
+    if (changed) { g_cq_gen++; cq_deps_clear(); }
     free(g_cq_box);
     g_cq_box = t;
     g_cq_n = k;
@@ -10848,7 +11022,7 @@ static int cq_parent(const LayoutContext *ctx, int dom)
 static const CqBox *cq_find(const LayoutContext *ctx, int dom, const char *name, size_t nl, int axes)
 {
     for (int p = t_cq_self ? dom : cq_parent(ctx, dom); p >= 0; p = cq_parent(ctx, p)) {
-        const CqBox *b = cq_lookup(p);
+        const CqBox *b = cq_lookup_in(ctx, p);
         if (!b) continue;
         if (axes && !b->type) continue;
         if (name) {
@@ -10897,7 +11071,7 @@ static void cq_unit_bases(const LayoutContext *ctx, int dom, double *w, double *
     *w = *h = 0.0;
     bool got_w = false, got_h = false;
     for (int p = cq_parent(ctx, dom); p >= 0 && (!got_w || !got_h); p = cq_parent(ctx, p)) {
-        const CqBox *b = cq_lookup(p);
+        const CqBox *b = cq_lookup_in(ctx, p);
         if (!b || !b->type) continue;
         if (!got_w) { *w = b->w; got_w = true; }
         if (!got_h && b->type == 2) { *h = b->h; got_h = true; }
@@ -11281,6 +11455,10 @@ static bool cq_gate(const char *query, int dom)
 {
     const LayoutContext *ctx = g_cq_ctx;
     if (!ctx || !ctx->doc) return false;
+    if (!t_cq_reeval) {
+        const HtmlNode *hn = layout_node_dom((LayoutContext *)ctx, dom);
+        if (hn) cq_dep_add(hn->store_id, query, t_cq_self ? 1 : 0);
+    }
     for (const char *one = query; one; ) {
         const char *next = strchr(one, 1);
         if (one[0] == 2) {   /* (@starting-style's) */
@@ -11329,6 +11507,18 @@ static bool cq_gate_self(const char *query, int dom)
     t_cq_self = true;
     bool r = cq_gate(query, dom);
     t_cq_self = held;
+    return r;
+}
+
+/* (cq_deps_same: a gate again, as it was asked, nothing noted) */
+static bool cq_gate_kind(const char *query, int dom, bool self)
+{
+    bool held = t_cq_self, held_re = t_cq_reeval;
+    t_cq_self = self;
+    t_cq_reeval = true;
+    bool r = cq_gate(query, dom);
+    t_cq_self = held;
+    t_cq_reeval = held_re;
     return r;
 }
 
@@ -14262,6 +14452,7 @@ typedef struct StyleShareEntry {
     char after[256];
     const PseudoRec *pseudo;
     double cqw, cqh;            /* (its container units' bases) */
+    bool cq_unit;               /* (its style used a container unit: one sharing it depends on them too) */
     NodeId scope;               /* (the root of its tree: the document or a shadow root) */
 } StyleShareEntry;
 
@@ -19109,6 +19300,7 @@ static void style_node(StylePass *P, StyleThread *T, int pos, int idx)
                 /* (a slot left as it was is past the last pass's blockification: its entry) */
                 layout_style_set(ctx, box, P->kept && P->kept[e->idx] ? sc_style(sc_cached(P, e->idx)) : layout_box(ctx, e->idx)->s);
                 ctx->custom_props[idx] = ctx->custom_props[e->idx];
+                if (e->cq_unit && node) cq_dep_add(node->store_id, NULL, 2);
                 ctx->pseudo_rec[idx] = e->pseudo;
                 P->cls[idx] = P->cls[e->idx];
                 if (e->has_after) {
@@ -19178,6 +19370,7 @@ static void style_node(StylePass *P, StyleThread *T, int pos, int idx)
     if (node && node->type == HTML_NODE_ELEMENT) {
         const CssAppliedDecl *applied = NULL;
         t_cq_idx = idx;
+        t_cq_unit_hit = false;
         {
             /* (cq units: of the nearest container with the size) */
             if (g_cq_n) cq_unit_bases(ctx, dom, &t_cq_w, &t_cq_h);
@@ -19252,17 +19445,28 @@ static void style_node(StylePass *P, StyleThread *T, int pos, int idx)
              * property's var()s once all are declared, whatever their order) */
             /* (as many as there are: a theme declares hundreds on one element, html's or a component's) */
             const char *late_buf[64], **late = late_buf;
+            /* (each one's name hash beside it: the test for one already there was a
+             * strcmp against each, a million of them on a theme's root) */
+            uint32_t late_hbuf[64], *late_h = late_hbuf;
             int nlate = 0, late_cap = 64;
 #define CP_DECL(PROP, VAL) do { \
                 if (strstr((VAL), "var(") && css_reg_find(PROP) < 0) { \
                     css_custom_prop_declare(ma, m, pv, (PROP), (VAL)); \
                     bool seen_ = false; \
-                    for (int q_ = 0; q_ < nlate; q_++) if (!strcmp(late[q_], (PROP))) seen_ = true; \
+                    uint32_t h_ = 2166136261u; \
+                    for (const char *c_ = (PROP); *c_; c_++) h_ = (h_ ^ (unsigned char)*c_) * 16777619u; \
+                    for (int q_ = 0; q_ < nlate && !seen_; q_++) if (late_h[q_] == h_ && !strcmp(late[q_], (PROP))) seen_ = true; \
                     if (!seen_ && nlate == late_cap) { \
                         const char **nl_ = (const char **)malloc(sizeof(*nl_) * (size_t)late_cap * 2); \
-                        if (nl_) { memcpy(nl_, late, sizeof(*nl_) * (size_t)nlate); if (late != late_buf) free(late); late = nl_; late_cap *= 2; } \
+                        uint32_t *nh_ = (uint32_t *)malloc(sizeof(*nh_) * (size_t)late_cap * 2); \
+                        if (nl_ && nh_) { \
+                            memcpy(nl_, late, sizeof(*nl_) * (size_t)nlate); memcpy(nh_, late_h, sizeof(*nh_) * (size_t)nlate); \
+                            if (late != late_buf) free(late); \
+                            if (late_h != late_hbuf) free(late_h); \
+                            late = nl_; late_h = nh_; late_cap *= 2; \
+                        } else { free(nl_); free(nh_); } \
                     } \
-                    if (!seen_ && nlate < late_cap) late[nlate++] = (PROP); \
+                    if (!seen_ && nlate < late_cap) { late_h[nlate] = h_; late[nlate++] = (PROP); } \
                 } else { \
                     t_subst_prop = (PROP); \
                     t_attr_hit = false; \
@@ -19341,6 +19545,7 @@ static void style_node(StylePass *P, StyleThread *T, int pos, int idx)
                 }
             }
             if (late != late_buf) free(late);
+            if (late_h != late_hbuf) free(late_h);
             ctx->custom_props[idx] = m;
         }
         const CssCustomProps *props = ctx->custom_props[idx];
@@ -19852,6 +20057,7 @@ static void style_node(StylePass *P, StyleThread *T, int pos, int idx)
         e->has_after = share_has_after;
         e->pseudo = ctx->pseudo_rec[idx];
         e->cqw = e->cqh = 0.0;
+        e->cq_unit = t_cq_unit_hit;
         if (g_cq_n) cq_unit_bases(ctx, dom, &e->cqw, &e->cqh);
         if (share_has_after) memcpy(e->after, share_after, sizeof(e->after));
     }
@@ -20874,19 +21080,23 @@ static int layout_font_slot(const LayoutBox *box);
 static int layout_metric_slot(const LayoutBox *box)
 {
     if (!box || !box->s->font_family || !strchr(box->s->font_family, ',')) return layout_font_slot(box);
-    static __thread struct { char fam[128]; int w; unsigned char it, ob; float deg, st; unsigned gen; int slot; } c[4];
+    /* (by the list's pointer, length and hash: one of 128 bytes or more, a
+     * theme's, was too long for the copy kept and resolved every time) */
+    static __thread struct { const char *fam; size_t len; uint32_t fh; int w; unsigned char it, ob; float deg, st; unsigned gen; int slot; } c[4];
     static __thread int cn;
     const LayoutStyle *st = box->s;
     unsigned gen = (unsigned)font_registry_face_generation();
+    size_t flen = 0;
+    uint32_t fh = 2166136261u;
+    for (const char *p = st->font_family; *p; p++, flen++) fh = (fh ^ (unsigned char)*p) * 16777619u;
     for (int k = 0; k < 4; k++)
-        if (c[k].w == st->font_weight && !strcmp(c[k].fam, st->font_family) && c[k].it == (st->font_italic != 0) && c[k].ob == (st->font_is_oblique != 0) &&
-            c[k].deg == st->font_oblique_deg && c[k].st == st->font_stretch && c[k].gen == gen) return c[k].slot;
+        if (c[k].w == st->font_weight && c[k].fam == st->font_family && c[k].len == flen && c[k].fh == fh && c[k].it == (st->font_italic != 0) &&
+            c[k].ob == (st->font_is_oblique != 0) && c[k].deg == st->font_oblique_deg && c[k].st == st->font_stretch && c[k].gen == gen) return c[k].slot;
     int s = font_registry_resolve_first(st->font_family, st->font_weight, st->font_italic != 0,
                                         st->font_is_oblique != 0, st->font_oblique_deg, st->font_stretch);
     if (s < 0) s = layout_font_slot(box);
     int k = cn++ & 3;
-    if (strlen(st->font_family) >= sizeof c[k].fam) return s;   /* (too long to keep) */
-    snprintf(c[k].fam, sizeof c[k].fam, "%s", st->font_family); c[k].w = st->font_weight; c[k].it = st->font_italic != 0; c[k].ob = st->font_is_oblique != 0;
+    c[k].fam = st->font_family; c[k].len = flen; c[k].fh = fh; c[k].w = st->font_weight; c[k].it = st->font_italic != 0; c[k].ob = st->font_is_oblique != 0;
     c[k].deg = st->font_oblique_deg; c[k].st = st->font_stretch; c[k].gen = gen; c[k].slot = s;
     return s;
 }
@@ -50783,8 +50993,10 @@ static int anchor_top_layer_of(LayoutContext *ctx, int i)
     return -1;
 }
 
+bool g_anchor_used;
 static int layout_anchor_find(LayoutContext *ctx, int self, const char *name, size_t nl)
 {
+    g_anchor_used = true;   /* (a box positioned by an anchor: an anchor's transform moves it, css_anim.c) */
     int cb = anchor_cb_of(ctx, self);
     int self_tl = -2;
     for (int k = g_anchor_n - 1; k >= 0; k--) {

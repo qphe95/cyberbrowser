@@ -1366,8 +1366,7 @@ if (SVGP) {
     var rendered = function (el) {
         for (var p = el; p && p.nodeType === 1; p = p.parentNode) {
             if (p !== el && p.namespaceURI === 'http://www.w3.org/2000/svg' && NONREND[p.localName]) return false;
-            var cs = global.getComputedStyle(p);
-            if (cs && cs.display === 'none') return false;
+            if (global.__cyberDisplayNone ? global.__cyberDisplayNone(p) : global.getComputedStyle(p).display === 'none') return false;
             if (global.SVGSVGElement && p instanceof global.SVGSVGElement && !p.ownerSVGElement) break;
         }
         return true;

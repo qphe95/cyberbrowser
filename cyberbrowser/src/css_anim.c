@@ -58,6 +58,12 @@ static struct {
 /* (bumped as a row comes or goes: a transition ended, an animation started) */
 static uint64_t g_anim_rows_gen;
 uint64_t anim_rows_gen(void) { return g_anim_rows_gen; }
+/* (of those, the rows whose coming or going can move a box: not a track or
+ * transition of a property that only paints (transform, opacity, filters,
+ * colors), nor an animation's own row, whose tracks carry its values) */
+static uint64_t g_anim_rows_layout_gen;
+uint64_t anim_rows_layout_gen(void) { return g_anim_rows_layout_gen; }
+static bool row_paint_only(int r);
 
 static double (*g_clock)(void);
 
@@ -883,6 +889,7 @@ static int row_new(NodeId el, int ps, int kind, int prop)
     A.head[s] = r + 1;
     A.live_n++;
     g_anim_rows_gen++;
+    if (!row_paint_only(r)) g_anim_rows_layout_gen++;
     return r;
 }
 
@@ -898,6 +905,7 @@ static void row_free(int r)
     A.free_head = r + 1;
     A.live_n--;
     g_anim_rows_gen++;
+    if (!row_paint_only(r)) g_anim_rows_layout_gen++;
 }
 
 /* An animation row and its tracks. */
@@ -1257,8 +1265,19 @@ void anim_box(NodeId el, int ps, const char *spec, const AnimVal base[ANIM_NPROP
             else if (!strcasecmp(nm, "inset-block")) { cover[ANIM_TOP] = j; cover[ANIM_BOTTOM] = j; }
             else if (!strcasecmp(nm, "inset-inline")) { cover[ANIM_LEFT] = j; cover[ANIM_RIGHT] = j; }
         }
+        /* (its base and transition rows by property, from one walk of its rows,
+         * each the first as row_find has it: a row_find of each kind for each
+         * property walked them all, every layout, for every element with a
+         * transition: "all" makes a base row per property) */
+        int brow[ANIM_NPROP], trow[ANIM_NPROP];
+        for (int p = 0; p < ANIM_NPROP; p++) brow[p] = trow[p] = -1;
+        FOR_ROWS(r, el) {
+            if (A.ps[r] != ps || A.prop[r] >= ANIM_NPROP) continue;
+            if (A.kind[r] == K_BASE && brow[A.prop[r]] < 0) brow[A.prop[r]] = r;
+            else if (A.kind[r] == K_TRANS && trow[A.prop[r]] < 0) trow[A.prop[r]] = r;
+        }
         for (int p = 0; p < ANIM_NPROP; p++) {
-            int b = row_find(el, ps, K_BASE, p, NULL), t = row_find(el, ps, K_TRANS, p, NULL);
+            int b = brow[p], t = trow[p];
             int j = cover[p];
             double dur = j >= 0 ? parse_time(list_item(&L[ANIM_F_TDUR], j, "0s", buf, sizeof buf)) : 0;
             double delay = j >= 0 ? parse_time(list_item(&L[ANIM_F_TDELAY], j, "0s", buf, sizeof buf)) : 0;
@@ -1398,10 +1417,27 @@ void anim_box(NodeId el, int ps, const char *spec, const AnimVal base[ANIM_NPROP
         }
     }
 
+    /* (which properties anything moves, from one walk of its rows and one of
+     * its parent's: anim_value walked them three times for each property) */
+    int tr0[ANIM_NPROP];
+    unsigned char has_tr[ANIM_NPROP], has_trans[ANIM_NPROP], has_base[ANIM_NPROP], up_trans[ANIM_NPROP];
+    for (int p = 0; p < ANIM_NPROP; p++) { tr0[p] = -1; has_tr[p] = has_trans[p] = has_base[p] = up_trans[p] = 0; }
+    FOR_ROWS(r, el) {
+        if (A.ps[r] != ps || A.prop[r] >= ANIM_NPROP) continue;
+        int p = A.prop[r];
+        if (A.kind[r] == K_TRACK) { has_tr[p] = 1; if (tr0[p] < 0) tr0[p] = r; }
+        else if (A.kind[r] == K_TRANS) has_trans[p] = 1;
+        else if (A.kind[r] == K_BASE) has_base[p] = 1;
+    }
+    {
+        NodeId up = ps ? el : dom_parent(el);
+        if (up) FOR_ROWS(r, up) if (A.ps[r] == 0 && A.kind[r] == K_TRANS && A.prop[r] < ANIM_NPROP) up_trans[A.prop[r]] = 1;
+    }
     for (int p = 0; p < ANIM_NPROP; p++) {
         set[p] = false;
-        int tr = row_find(el, ps, K_TRACK, p, NULL);
+        int tr = tr0[p];
         if (tr >= 0) A.a[tr] = base[p];
+        if (!has_tr[p] && !has_trans[p] && !(has_base[p] && up_trans[p])) continue;   /* (nothing moves it: anim_value says so) */
         if (anim_value(el, ps, p, now, &cur[p])) set[p] = cur[p].ok;
     }
 }
@@ -1659,9 +1695,22 @@ void anim_debug_live(void)
  * an inset, a font), or a paint-only one (transform, opacity, colors,
  * filters) on who or above it (its box, its inherited style), or below it
  * for an ask of its scroll extent (`extent`). */
+static bool row_paint_only(int r)
+{
+    if (A.kind[r] == K_ANIM) return true;
+    if (A.kind[r] != K_TRACK && A.kind[r] != K_TRANS) return false;
+    int p = A.prop[r];
+    /* (a transform moves what is anchored to the box, once a page positions by anchors) */
+    extern bool g_anchor_used;
+    return p == ANIM_OPACITY || p == ANIM_CLIP_PATH || p == ANIM_FILTER || p == ANIM_BACKDROP || ANIM_IS_COLOR(p) ||
+           (!g_anchor_used && (p == ANIM_TRANSFORM || p == ANIM_ROTATE || p == ANIM_SCALE));
+}
+
 bool anim_live_affects(NodeId who, int ask)
 {
-    if (!dom_valid(who)) return true;
+    /* (no element asked about (the viewport's, every observed size): what
+     * moves a box, and for what isn't a size, a transform or color anywhere) */
+    bool nowho = !dom_valid(who);
     static int dbg = -1;
     if (dbg < 0) { extern const char *cyber_getenv(const char *); dbg = cyber_getenv("CYBER_ANIM_WHY") ? 1 : 0; }
     for (int r = 0; r < A.n; r++) {
@@ -1674,7 +1723,11 @@ bool anim_live_affects(NodeId who, int ask)
         if (p == ANIM_OPACITY || p == ANIM_CLIP_PATH || p == ANIM_FILTER || p == ANIM_BACKDROP || (ANIM_IS_COLOR(p) && p != ANIM_COLOR))
             continue;
         bool moves = p == ANIM_TRANSFORM || p == ANIM_ROTATE || p == ANIM_SCALE;   /* (the box and those inside it) */
+        { extern bool g_anchor_used; if (moves && g_anchor_used) return true; }   /* (and what is anchored to them, its size too: position-area) */
         if (!moves && p != ANIM_COLOR) { if (dbg) fprintf(stderr, "[anim-why] prop %s on <%s>\n", k_props[p], dom_tag_name(e)); return true; }
+        /* (a size: neither a transform nor a color changes one) */
+        if (ask == ANIM_ASK_SIZE) continue;
+        if (nowho) return true;
         /* (a transform: the geometry of its box and those inside it; color: the
          * style that inherits it) */
         if (moves ? ask == ANIM_ASK_STYLE : ask != ANIM_ASK_STYLE) continue;

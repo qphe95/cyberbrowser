@@ -347,7 +347,7 @@ static void block_changed(JSContextHandle ctx, GCValue obj, StyleBlock *b) {
 static bool block_set(StyleBlock *b, const char *prop, size_t plen, const char *value, const char *priority) {
     bool important = false;
     /* (a scroll-driven timeline set from script: web_animations.js drives CSS animations from now on) */
-    if (plen == 18 && !strncasecmp(prop, "animation-timeline", 18) && value && value[0] && strcasecmp(value, "auto")) { extern bool g_css_saw_timeline; g_css_saw_timeline = true; }
+    if (plen == 18 && !strncasecmp(prop, "animation-timeline", 18) && value && value[0] && strcasecmp(value, "auto")) { extern bool g_css_saw_timeline, g_tl_any; g_css_saw_timeline = true; g_tl_any = true; }
     if (priority && priority[0]) {
         if (strcasecmp(priority, "important") != 0) return false;
         important = true;

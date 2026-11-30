@@ -343,6 +343,26 @@ char* css_to_camel_case(const char *prop) {
  * ============================================================================ */
 
 static char *filter_image_rewrite(char *v);
+/* The selectors of the rules that set a scroll-driven timeline (a non-auto
+ * animation-timeline): web_animations.js's driver reads the computed styles
+ * of only the animated elements they may match, not every one's each frame.
+ * g_tl_any: one set some other way (through the CSSOM): every element's. */
+char **g_tl_sels;
+int g_tl_nsels;
+bool g_tl_any;
+static void note_timeline_rule(const CssRule *rule)
+{
+    const char *s = rule && rule->selector_text && rule->selector_text[0] ? rule->selector_text : NULL;
+    /* (a shadow tree's, rewritten for its host: matches() from the page can't tell) */
+    if (!s || g_tl_nsels >= 256 || strstr(s, ":host") || strstr(s, "::part") || strstr(s, "::slotted") || strstr(s, ":scope") || rule->scope_root) { g_tl_any = true; return; }
+    for (int i = 0; i < g_tl_nsels; i++) if (!strcmp(g_tl_sels[i], s)) return;
+    char **n = (char **)realloc(g_tl_sels, (size_t)(g_tl_nsels + 1) * sizeof(char *));
+    if (!n) { g_tl_any = true; return; }
+    g_tl_sels = n;
+    if (!(g_tl_sels[g_tl_nsels] = strdup(s))) { g_tl_any = true; return; }
+    g_tl_nsels++;
+}
+
 static bool css_declaration_add(CssRule *rule, const char *prop, size_t prop_len,
                                 const char *value, size_t value_len) {
     char *p = css_strndup_trim(prop, prop_len);
@@ -397,7 +417,7 @@ static bool css_declaration_add(CssRule *rule, const char *prop, size_t prop_len
     if (css_value_has_cq(v)) g_css_saw_container = true;   /* (container units: the sizes layout comes to) */
     if (!strncasecmp(p, "animation-composition", 21)) g_css_saw_composition = true;
     /* (a scroll-driven animation's timeline: web_animations.js drives CSS animations by it from now on) */
-    if (!strcasecmp(p, "animation-timeline") && strcasecmp(v, "auto")) { extern bool g_css_saw_timeline; g_css_saw_timeline = true; }
+    if (!strcasecmp(p, "animation-timeline") && strcasecmp(v, "auto")) { extern bool g_css_saw_timeline; g_css_saw_timeline = true; note_timeline_rule(rule); }
     rule->declarations[rule->declaration_count].property = p;
     rule->declarations[rule->declaration_count].value = v;
     rule->declarations[rule->declaration_count].important = is_important;

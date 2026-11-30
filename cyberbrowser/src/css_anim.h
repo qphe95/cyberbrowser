@@ -167,5 +167,6 @@ enum { ANIM_ASK_POS, ANIM_ASK_SIZE, ANIM_ASK_EXTENT, ANIM_ASK_STYLE };
 bool anim_live_affects(NodeId who, int ask);
 /* Moves whenever an animation or transition row starts or ends. */
 uint64_t anim_rows_gen(void);
+uint64_t anim_rows_layout_gen(void);   /* (rows that can move a box: not a paint-only property's) */
 
 #endif

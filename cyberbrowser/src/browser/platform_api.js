@@ -2811,7 +2811,7 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
                 for (var c = el.firstElementChild; c; c = c.nextElementSibling) {
                     if (c.localName === 'defs' || c.localName === 'style' || c.localName === 'title' || c.localName === 'desc') continue;
                     /* (what is not rendered: not in it) */
-                    if (c.getAttribute('display') === 'none' || (c.isConnected && global.getComputedStyle(c).display === 'none')) continue;
+                    if (c.getAttribute('display') === 'none' || (c.isConnected && (global.__cyberDisplayNone ? global.__cyberDisplayNone(c) : global.getComputedStyle(c).display === 'none'))) continue;
                     var cb = ownBox(c);
                     if (!cb) continue;
                     var m = parseTransform(sa(c, 'transform'));
@@ -2896,7 +2896,7 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
                     if (n !== el && (ln === 'defs' || ln === 'clipPath' || ln === 'mask' || ln === 'pattern' || ln === 'marker')) return true;
                     if (ln === 'symbol') return true;
                     if (n.getAttribute('display') === 'none') return true;
-                    try { if (n.isConnected && global.getComputedStyle(n).display === 'none') return true; } catch (e) { }
+                    try { if (n.isConnected && (global.__cyberDisplayNone ? global.__cyberDisplayNone(n) : global.getComputedStyle(n).display === 'none')) return true; } catch (e) { }
                     if (ln === 'svg' && n.namespaceURI === 'http://www.w3.org/2000/svg' && !(n.parentNode && n.parentNode.namespaceURI === 'http://www.w3.org/2000/svg')) break;
                 }
                 return false;
@@ -7886,6 +7886,9 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             for (var i = 0; i < all.length && i < 3000; i++) {
                 var el = all[i];
                 if (/^(script|style|link|meta|template|head|title)$/.test(el.localName)) continue;
+                /* (not what is inside an svg: its box covers them, as in Chromium, whose shift
+                 * tracking has no SVG children; each is a getBBox and a screen CTM here) */
+                if (el.ownerSVGElement) continue;
                 var r = el.getBoundingClientRect();
                 if (!(r.width > 0 || r.height > 0)) continue;
                 /* (its style only matters if it moved: looked at in frame, for those) */
@@ -7930,8 +7933,13 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
                     var dx = c[0] - p[0], dy = c[1] - p[1];
                     if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5) return;
                     /* (fixed and sticky boxes, hidden or transparent ones: no shift) */
-                    var cs = global.getComputedStyle(el);
-                    if (cs.position === 'fixed' || cs.position === 'sticky' || cs.visibility === 'hidden' || parseFloat(cs.opacity) === 0) return;
+                    /* (the query layout's style of its box: a computed style each otherwise, thousands a load) */
+                    var ex = global.__cyberShiftExempt ? global.__cyberShiftExempt(el) : undefined;
+                    if (ex === true) return;
+                    if (ex === undefined) {
+                        var cs = global.getComputedStyle(el);
+                        if (cs.position === 'fixed' || cs.position === 'sticky' || cs.visibility === 'hidden' || parseFloat(cs.opacity) === 0) return;
+                    }
                     var pv = clipV(p[0] - sx, p[1] - sy, p[2], p[3]), cv = clipV(c[4], c[5], c[2], c[3]);
                     if (!pv && !cv) return;
                     if (pv) rects.push(pv);

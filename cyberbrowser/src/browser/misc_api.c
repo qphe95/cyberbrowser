@@ -3451,7 +3451,7 @@ int resize_observers_tick(JSContextHandle ctx) {
     if (!len) return 0;
     /* (the sizes of the layout up to now; a report, with what it takes to make
      * one, is only for what changed) */
-    layout_api_update(ctx);
+    layout_api_update_sizes(ctx);
     for (uint32_t i = 0; i < len; i++) {
         GCValue observer = JS_GetPropertyUint32(ctx, reg, i);
         if (ro_size_changed(ctx, observer)) js_resize_observer_schedule(ctx, observer);
@@ -3872,6 +3872,17 @@ int intersection_observers_tick(JSContextHandle ctx) {
     /* (a frame after the tree or a scroll offset changed, else every 100 ms) */
     bool moved = g_dom.dirty_version != last_dv || g_dom_scroll_version != last_sv;
     if (!g_io_pending && !(moved && now - last >= 16) && now - last < 100) return 0;
+    /* (a browser's tab, in real time: after a frame was built since the last
+     * look, or a target newly observed; each look lays the page out, and a
+     * page loading changes it every turn) */
+    {
+        extern bool g_io_per_frame;
+        extern uint64_t g_frame_layouts;
+        extern bool page_clock_virtual(void);
+        static uint64_t frames_seen;
+        if (g_io_per_frame && !page_clock_virtual() && !g_io_pending && g_frame_layouts == frames_seen) return 0;
+        frames_seen = g_frame_layouts;
+    }
     g_io_pending = false;
     last = now;
     last_dv = g_dom.dirty_version;

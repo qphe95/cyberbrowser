@@ -2170,8 +2170,12 @@ bool html_page_stream_finish(HtmlPageStream *ps, JsExecResult *out_result) {
         free(e);
     }
     ps->defer.tail = NULL;
+    extern double page_load_trace_clock(void);
+    double lt0_ = page_load_trace_clock();
     run_ready_async(ps, true);
+    double lt1_ = page_load_trace_clock();
     js_quickjs_pump_timers_and_jobs();
+    if (lt0_ > 0.0) fprintf(stderr, "[load-trace] %.1f after the deferred scripts: async ones %.1f ms, timers and jobs %.1f ms\n", lt0_, lt1_ - lt0_, page_load_trace_clock() - lt1_);
     if (ps->frame)
         platform_log(LOG_LEVEL_INFO, "frame", "Ran %d frame scripts (%d without an exception) for %s",
                      ps->run, ps->ok, ps->base_url);

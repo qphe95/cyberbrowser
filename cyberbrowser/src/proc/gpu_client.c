@@ -22,8 +22,92 @@ static bool g_attached;
 static bool g_font_sent[GPU_FONT_SLOTS];
 static uint64_t g_image_gen[GPU_MAX_IMAGES];        /* the generation the GPU process has */
 
+/* ---- sending: a thread of its own ------------------------------------------
+ * What goes to the GPU process (frames, and the images and glyph bands they
+ * name) is copied to a queue that a sender thread writes to the channel, in
+ * order: the main thread used to wait for the GPU process to drain the ring,
+ * which it does between its own frames and vsyncs (github.com: half a second
+ * of a load spent so, 20 MB of images). Past GQ_MAX queued bytes, the main
+ * thread waits for the sender. CYBER_GPU_SEND_SYNC=1: sent in place, as before. */
+enum { GQ_MAX = 64u << 20 };
+typedef struct GqItem { struct GqItem *next; uint16_t type; uint32_t len; DWORD timeout; uint8_t data[]; } GqItem;
+static CRITICAL_SECTION g_gq_lock;
+static CONDITION_VARIABLE g_gq_cv, g_gq_done;
+static GqItem *g_gq_head, *g_gq_tail;
+static size_t g_gq_bytes;
+static bool g_gq_busy, g_gq_failed, g_gq_started;
+static int g_gq_sync = -1;
+
+static DWORD WINAPI gq_thread(LPVOID unused) {
+    (void)unused;
+    for (;;) {
+        EnterCriticalSection(&g_gq_lock);
+        while (!g_gq_head) SleepConditionVariableCS(&g_gq_cv, &g_gq_lock, INFINITE);
+        GqItem *it = g_gq_head;
+        g_gq_head = it->next;
+        if (!g_gq_head) g_gq_tail = NULL;
+        g_gq_busy = true;
+        LeaveCriticalSection(&g_gq_lock);
+        bool ok = big_send(&g_ch, it->type, it->data, it->len, NULL, 0, NULL, 0, it->timeout);
+        EnterCriticalSection(&g_gq_lock);
+        if (!ok) g_gq_failed = true;
+        g_gq_bytes -= it->len;
+        g_gq_busy = false;
+        WakeAllConditionVariable(&g_gq_done);
+        LeaveCriticalSection(&g_gq_lock);
+        free(it);
+    }
+    return 0;
+}
+
+/* Everything queued written to the channel. */
+static void gq_flush(void) {
+    if (!g_gq_started) return;
+    EnterCriticalSection(&g_gq_lock);
+    while (g_gq_head || g_gq_busy) SleepConditionVariableCS(&g_gq_done, &g_gq_lock, INFINITE);
+    LeaveCriticalSection(&g_gq_lock);
+}
+
+/* big_send on the GPU channel, by the sender thread: false once a send failed (the channel broke). */
+static bool gsend(uint16_t type, const void *a, uint32_t alen, const void *b, uint32_t blen, const void *c, uint32_t clen, DWORD timeout) {
+    if (g_gq_sync < 0) g_gq_sync = getenv("CYBER_GPU_SEND_SYNC") != NULL;
+    if (g_gq_sync) return big_send(&g_ch, type, a, alen, b, blen, c, clen, timeout);
+    if (!g_gq_started) {
+        InitializeCriticalSection(&g_gq_lock);
+        InitializeConditionVariable(&g_gq_cv);
+        InitializeConditionVariable(&g_gq_done);
+        HANDLE th = CreateThread(NULL, 0, gq_thread, NULL, 0, NULL);
+        if (!th) { g_gq_sync = 1; return big_send(&g_ch, type, a, alen, b, blen, c, clen, timeout); }
+        CloseHandle(th);
+        g_gq_started = true;
+    }
+    uint64_t len = (uint64_t)(a ? alen : 0) + (b ? blen : 0) + (c ? clen : 0);
+    if (len > BIG_MAX) return false;
+    GqItem *it = (GqItem *)malloc(sizeof(GqItem) + (size_t)len);
+    if (!it) { gq_flush(); return big_send(&g_ch, type, a, alen, b, blen, c, clen, timeout); }
+    it->next = NULL;
+    it->type = type;
+    it->len = (uint32_t)len;
+    it->timeout = timeout;
+    size_t o = 0;
+    if (a && alen) { memcpy(it->data + o, a, alen); o += alen; }
+    if (b && blen) { memcpy(it->data + o, b, blen); o += blen; }
+    if (c && clen) { memcpy(it->data + o, c, clen); o += clen; }
+    EnterCriticalSection(&g_gq_lock);
+    while (g_gq_bytes > GQ_MAX && (g_gq_head || g_gq_busy)) SleepConditionVariableCS(&g_gq_done, &g_gq_lock, INFINITE);
+    bool failed = g_gq_failed;
+    if (g_gq_tail) g_gq_tail->next = it; else g_gq_head = it;
+    g_gq_tail = it;
+    g_gq_bytes += it->len;
+    WakeConditionVariable(&g_gq_cv);
+    LeaveCriticalSection(&g_gq_lock);
+    return !failed;
+}
+
 bool gpu_client_attach(HANDLE section, HANDLE ev0, HANDLE ev1) {
+    gq_flush();
     if (g_attached) chan_close(&g_ch);
+    g_gq_failed = false;
     big_free(&g_rx);
     memset(&g_rx, 0, sizeof(g_rx));
     g_attached = chan_attach(&g_ch, section, ev0, ev1, 0);
@@ -171,7 +255,7 @@ static bool send_atlas(int page, int y0, int y1) {
     if (y0 < 0) y0 = 0;
     if (y1 <= y0) y1 = y0 + 1 <= h ? y0 + 1 : h;   /* at least a row, so the slot exists there */
     TgAtlas a = { (uint32_t)page, (uint32_t)w, (uint32_t)h, (uint32_t)y0, (uint32_t)(y1 - y0) };
-    return big_send(&g_ch, TG_ATLAS, &a, sizeof(a), px + (size_t)y0 * w, (uint32_t)((size_t)(y1 - y0) * w), NULL, 0,
+    return gsend(TG_ATLAS, &a, sizeof(a), px + (size_t)y0 * w, (uint32_t)((size_t)(y1 - y0) * w), NULL, 0,
                     5000);
 }
 
@@ -216,7 +300,7 @@ static bool send_image(int handle, int depth) {
         uint32_t n = gpu_encode_frame(sub, &hdr, &msg);
         if (!n) { g_image_gen[handle] = 0; return false; }
         TgImage t = { (uint32_t)handle, (uint32_t)dw, (uint32_t)dh };
-        bool ok = big_send(&g_ch, TG_IMAGE_DL, &t, sizeof(t), msg, n, NULL, 0, 5000);
+        bool ok = gsend(TG_IMAGE_DL, &t, sizeof(t), msg, n, NULL, 0, 5000);
         free(msg);
         if (!ok) { g_image_gen[handle] = 0; return false; }
         text_shaper_frame_sent(sub);
@@ -245,7 +329,7 @@ static bool send_image(int handle, int depth) {
                 return false;
         }
         TgImage t = { (uint32_t)handle, (uint32_t)dw, (uint32_t)dh };
-        if (!big_send(&g_ch, TG_IMAGE_VEC, &t, sizeof(t), fx, (uint32_t)fxn, NULL, 0, 5000)) { g_image_gen[handle] = 0; return false; }
+        if (!gsend(TG_IMAGE_VEC, &t, sizeof(t), fx, (uint32_t)fxn, NULL, 0, 5000)) { g_image_gen[handle] = 0; return false; }
         return true;
     }
     if (fx && fxt == TG_IMAGE_FX) {
@@ -263,7 +347,7 @@ static bool send_image(int handle, int depth) {
                 if (ins[q] >= TG_FX_IN_IMAGE && (int)(ins[q] - TG_FX_IN_IMAGE) != handle && !send_image((int)(ins[q] - TG_FX_IN_IMAGE), depth + 1)) return false;
         }
         TgImage t = { (uint32_t)handle, (uint32_t)dw, (uint32_t)dh };
-        if (!big_send(&g_ch, TG_IMAGE_FX, &t, sizeof(t), fx, (uint32_t)fxn, NULL, 0, 5000)) { g_image_gen[handle] = 0; return false; }
+        if (!gsend(TG_IMAGE_FX, &t, sizeof(t), fx, (uint32_t)fxn, NULL, 0, 5000)) { g_image_gen[handle] = 0; return false; }
         return true;
     }
     int w = 0, h = 0, ch = 0;
@@ -272,7 +356,7 @@ static bool send_image(int handle, int depth) {
     uint64_t bytes = (uint64_t)w * h * 4;
     if (bytes + sizeof(TgImage) > BIG_MAX) return true;
     TgImage t = { (uint32_t)handle, (uint32_t)w, (uint32_t)h };
-    if (!big_send(&g_ch, TG_IMAGE, &t, sizeof(t), px, (uint32_t)bytes, NULL, 0, 5000)) return false;
+    if (!gsend(TG_IMAGE, &t, sizeof(t), px, (uint32_t)bytes, NULL, 0, 5000)) return false;
     g_image_gen[handle] = gen;
     return true;
 }
@@ -302,7 +386,7 @@ static bool send_list(const DisplayList *dl, const GpuFrame *hdr, uint32_t type)
     uint8_t *msg = NULL;
     uint32_t n = gpu_encode_frame(dl, hdr, &msg);
     if (!n) return false;
-    bool ok = big_send(&g_ch, type, msg, n, NULL, 0, NULL, 0, 5000);
+    bool ok = gsend(type, msg, n, NULL, 0, NULL, 0, 5000);
     free(msg);
     if (ok) text_shaper_frame_sent(dl);
     return ok;
@@ -312,16 +396,16 @@ bool gpu_client_send(const DisplayList *dl, const GpuFrame *hdr) { return send_l
 bool gpu_client_send_layer(const DisplayList *dl, const GpuFrame *hdr) { return send_list(dl, hdr, TG_LAYER); }
 bool gpu_client_send_anim(const TgAnim *a, const float (*samples)[7], const DisplayList *dl, const GpuFrame *hdr) {
     if (!g_attached) return false;
-    if (!big_send(&g_ch, TG_ANIM, a, sizeof(*a), samples, a->n * 7 * sizeof(float), NULL, 0, 1000)) return false;
+    if (!gsend(TG_ANIM, a, sizeof(*a), samples, a->n * 7 * sizeof(float), NULL, 0, 1000)) return false;
     return send_list(dl, hdr, TG_ANIM_LIST);
 }
 bool gpu_client_send_keep(const TgKeep *k) {
     if (!g_attached) return false;
-    return big_send(&g_ch, TG_KEEP, k, sizeof(*k), NULL, 0, NULL, 0, 1000);
+    return gsend(TG_KEEP, k, sizeof(*k), NULL, 0, NULL, 0, 1000);
 }
 bool gpu_client_send_damage(const TgDamage *d) {
     if (!g_attached) return false;
-    return big_send(&g_ch, TG_DAMAGE, d, sizeof(*d), NULL, 0, NULL, 0, 1000);
+    return gsend(TG_DAMAGE, d, sizeof(*d), NULL, 0, NULL, 0, 1000);
 }
 
 /* What canvases drew (TG_CANVAS, browser/canvas2d.c's recording): the
@@ -337,7 +421,7 @@ bool gpu_client_send_canvas(const uint8_t *msg, size_t n) {
         if (((o.op == TG_CAN_FILL && o.paint == 4) || o.op == TG_CAN_COPY) && o.src < GPU_MAX_IMAGES && !send_image((int)o.src, 0))
             return false;
     }
-    return big_send(&g_ch, TG_CANVAS, msg, (uint32_t)n, NULL, 0, NULL, 0, 5000);
+    return gsend(TG_CANVAS, msg, (uint32_t)n, NULL, 0, NULL, 0, 5000);
 }
 
 /* (frames drawn while a read waited for its pixels: gpu_client_poll's next) */
@@ -350,7 +434,8 @@ bool gpu_client_read_image(int handle, int *w, int *h, uint8_t **rgba, int timeo
     if (!send_image(handle, 0)) return false;
     static uint32_t next_req;
     TgRead q = { ++next_req, (uint32_t)handle };
-    if (!big_send(&g_ch, TG_READ, &q, sizeof(q), NULL, 0, NULL, 0, 1000)) return false;
+    if (!gsend(TG_READ, &q, sizeof(q), NULL, 0, NULL, 0, 1000)) return false;
+    gq_flush();   /* (its reply comes after all that went before it) */
     ULONGLONG until = GetTickCount64() + (ULONGLONG)timeout_ms;
     for (;;) {
         int r;

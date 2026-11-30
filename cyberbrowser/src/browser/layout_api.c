@@ -1118,7 +1118,7 @@ static bool lq_who_affected_at(int qi)
 }
 
 extern uint64_t g_anim_frame;
-static uint64_t g_lq_anim_frame, g_lq_anim_rows;
+static uint64_t g_lq_anim_frame, g_lq_anim_rows, g_lq_anim_rows_layout;
 static uint64_t g_lq_img_gen;
 
 /* (a frame of running transitions or animations since the last layout, one
@@ -1128,8 +1128,10 @@ static uint64_t g_lq_img_gen;
 static bool lq_anim_moved(void)
 {
     if (g_anim_frame == g_lq_anim_frame) return false;
-    /* (one started or ended since: its value came or went, whatever it moves) */
-    if (anim_rows_gen() != g_lq_anim_rows) return true;
+    /* (one started or ended since: its value came or went, whatever it moves;
+     * one of a property that only paints: no size, and no box but its own) */
+    if (anim_rows_layout_gen() != g_lq_anim_rows_layout) return true;
+    if (anim_rows_gen() != g_lq_anim_rows && g_lq_ask != LQ_ASK_SIZE) return true;
     if (!anim_any()) return false;
     static int all_env = -1;
     if (all_env < 0) { const char *e = cyber_getenv("CYBER_LQ_ANIM_ALL"); all_env = e && e[0] == '1'; }
@@ -1515,6 +1517,14 @@ static __attribute__((noinline)) bool lq_ensure(JSContextHandle ctx)
         fprintf(stderr, "[LQ] forced layout %llu: %s#%s.%.80s (%s)\n", (unsigned long long)g_lq_layouts + 1,
                 tn ? tn : "?", idv ? idv : "", cls ? cls : "", why);
         if (!strcmp(why, "animations moved")) { extern void anim_debug_live(void); anim_debug_live(); }
+        /* (CYBER_LQ_LOG=4: the script that asked, its stack) */
+        if (g_lq_log >= 4) {
+            static const char src[] = "(new Error().stack||'').split('\\n').slice(1,7).map(function(s){return s.trim().slice(0,110)}).join(' <- ')";
+            GCValue st = JS_Eval(ctx, src, sizeof src - 1, "<lq>", JS_EVAL_TYPE_GLOBAL);
+            const char *s = JS_IsString(st) ? JS_ToCString(ctx, st) : NULL;
+            fprintf(stderr, "[LQ] js: %s\n", s ? s : "?");
+            if (s) JS_FreeCString(ctx, s);
+        }
         if (!g_lq_who) {   /* (who asked: addr2line at it) */
             extern char __ImageBase;
             fprintf(stderr, "[LQ] asked from 0x%llx\n", (unsigned long long)((char *)__builtin_return_address(0) - &__ImageBase) + 0x140000000ull);
@@ -1532,6 +1542,8 @@ static __attribute__((noinline)) bool lq_ensure(JSContextHandle ctx)
     }
     lq_anchors_note(ctx);
     extern const HtmlDocument *page_shared_doc(void);
+    /* (a layout from nothing, or restyling all: as long as a frame's, and in parallel as a frame's is) */
+    bool lq_fresh = doc != g_lq_doc || !g_lq_layout.tree.count || g_lq_style_all;
     lq_free_keeping(doc == g_lq_doc || (g_lq_shared && doc == page_shared_doc()));   /* (the page's tree, of its document: kept) */
     g_lq_doc = doc;
     g_lq_layout.js_ctx = ctx;
@@ -1548,7 +1560,7 @@ static __attribute__((noinline)) bool lq_ensure(JSContextHandle ctx)
     JSContextHandle js_was = g_lq_layout.js_ctx;
     LayoutContext *comp_was = css_layout_comp_target_get();
     if (g_lq_shared) css_layout_comp_target(NULL);
-    g_lq_layout.serial = !par_env;
+    g_lq_layout.serial = !par_env && !lq_fresh;
     if (g_lq_style_all) g_lq_style_all_layouts++;
     g_lq_style_all = false;
     {
@@ -1600,6 +1612,7 @@ static __attribute__((noinline)) bool lq_ensure(JSContextHandle ctx)
         g_lq_maps_gen = css_layout_maps_gen();
         g_lq_anim_frame = g_anim_frame;
         g_lq_anim_rows = anim_rows_gen();
+        g_lq_anim_rows_layout = anim_rows_layout_gen();
         g_lq_change_pos0 = g_lq_change_pos;
     } else {
         lq_free();
@@ -1623,6 +1636,16 @@ static __attribute__((noinline)) bool lq_ensure(JSContextHandle ctx)
 void layout_api_update(JSContextHandle ctx)
 {
     lq_ensure(ctx);
+}
+
+/* The layout current for the boxes' sizes only (resize observers): an
+ * animation of what only paints (a transform, opacity) changes none. */
+void layout_api_update_sizes(JSContextHandle ctx)
+{
+    LqAsk was = g_lq_ask;
+    g_lq_ask = LQ_ASK_SIZE;
+    lq_ensure(ctx);
+    g_lq_ask = was;
 }
 
 /* Lays out even if what changed moves no box: this is the document's only
@@ -3054,6 +3077,41 @@ static GCValue js_shown(JSContextHandle ctx, GCValue this_val, int argc, GCValue
     return JS_TRUE;
 }
 
+/* __cyberAnyScrolled(): whether anything has a scroll offset (none: every
+ * scroll position is 0, known without a layout; navigation's scroll save). */
+static GCValue js_any_scrolled(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv)
+{
+    (void)this_val; (void)argc; (void)argv;
+    return JS_NewBool(ctx, g_dom_scrolls.n != 0);
+}
+
+/* __cyberShiftExempt(el): a box whose movement is no layout shift: fixed or
+ * sticky, visibility hidden, or opacity 0 (the query layout's style: the
+ * layout-shift observer's, which read each moved element's computed style).
+ * undefined: no box to tell by. */
+static GCValue js_shift_exempt(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv)
+{
+    (void)this_val;
+    if (argc < 1 || !JS_IsObject(argv[0])) return JS_UNDEFINED;
+    int idx = lq_query(ctx, argv[0]);
+    if (idx < 0) return JS_UNDEFINED;
+    const LayoutStyle *s = g_lq_layout.boxes[idx].s;
+    if (!s) return JS_UNDEFINED;
+    return JS_NewBool(ctx, s->position == CSS_POSITION_FIXED || s->position == CSS_POSITION_STICKY ||
+                           s->visibility == CSS_VISIBILITY_HIDDEN || (s->opacity_set && s->opacity <= 0.0));
+}
+
+/* __cyberDisplayNone(el): el's computed display is none (computed_style.c's
+ * memo: the SVG geometry helpers ask it up every ancestor). */
+static GCValue js_display_none(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv)
+{
+    (void)this_val;
+    extern bool computed_display_none(JSContextHandle ctx, NodeId el);
+    NodeId n = argc > 0 && JS_IsObject(argv[0]) ? dom_node_of(argv[0]) : DOM_NULL;
+    if (!n || !dom_valid(n) || dom_kind(n) != DOM_K_ELEMENT) return JS_FALSE;
+    return JS_NewBool(ctx, computed_display_none(ctx, n));
+}
+
 /* __cyberRenderElements(mask): those of this realm's document with a bit of
  * mask, in tree order. */
 static GCValue js_render_elements(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv)
@@ -3158,6 +3216,12 @@ void layout_api_install(JSContextHandle ctx, GCValue element_proto)
                               JS_NewCFunction(ctx, js_scroll_marker_targets, "__cyberScrollMarkerTargets", 1), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, JS_GetGlobalObject(ctx), "__cyberShown",
                               JS_NewCFunction(ctx, js_shown, "__cyberShown", 1), JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, JS_GetGlobalObject(ctx), "__cyberAnyScrolled",
+                              JS_NewCFunction(ctx, js_any_scrolled, "__cyberAnyScrolled", 0), JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, JS_GetGlobalObject(ctx), "__cyberShiftExempt",
+                              JS_NewCFunction(ctx, js_shift_exempt, "__cyberShiftExempt", 1), JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, JS_GetGlobalObject(ctx), "__cyberDisplayNone",
+                              JS_NewCFunction(ctx, js_display_none, "__cyberDisplayNone", 1), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, JS_GetGlobalObject(ctx), "__cyberRenderElements",
                               JS_NewCFunction(ctx, js_render_elements, "__cyberRenderElements", 1), JS_PROP_CONFIGURABLE);
     {

@@ -1893,12 +1893,17 @@ struct TextShaper *display_list_get_font(int slot)
 int display_list_set_font_chain(const char *font_family, int font_weight, int font_italic)
 {
     /* (per thread, by the interned list, its weight and style; again when web fonts change) */
-    static __thread struct { const char *fam; char name[96]; int w, it; uint32_t gen; int n; TextShaper *f[6]; } cache[32];
+    static __thread struct { const char *fam; size_t len; uint32_t fh; int w, it; uint32_t gen; int n; TextShaper *f[6]; } cache[32];
     if (!font_family || !strchr(font_family, ',')) { text_shaper_set_chain(NULL, 0); return 0; }
     uint32_t gen = font_registry_face_generation();
     unsigned h = (unsigned)(((uintptr_t)font_family >> 4) ^ (unsigned)font_weight * 7u ^ (unsigned)font_italic) & 31u;
-    /* (the pointer and the text both: a string freed with one page may be another's on the next) */
-    if (cache[h].fam != font_family || strncmp(cache[h].name, font_family, sizeof cache[h].name) || cache[h].w != font_weight ||
+    /* (the pointer and the text both: a string freed with one page may be another's on the next; the text by its
+     * length and hash, all of it: a list longer than the 95 bytes once kept of it never matched, and every run
+     * resolved its chain again) */
+    size_t flen = 0;
+    uint32_t fh = 2166136261u;
+    for (const char *c = font_family; *c; c++, flen++) fh = (fh ^ (unsigned char)*c) * 16777619u;
+    if (cache[h].fam != font_family || cache[h].len != flen || cache[h].fh != fh || cache[h].w != font_weight ||
         cache[h].it != font_italic || cache[h].gen != gen) {
         int slots[6];
         int n = font_registry_resolve_chain(font_family, font_weight, font_italic != 0, slots, 6);
@@ -1908,7 +1913,8 @@ int display_list_set_font_chain(const char *font_family, int font_weight, int fo
             if (f) cache[h].f[cache[h].n++] = f;
         }
         cache[h].fam = font_family; cache[h].w = font_weight; cache[h].it = font_italic; cache[h].gen = gen;
-        snprintf(cache[h].name, sizeof cache[h].name, "%s", font_family);
+        cache[h].len = flen;
+        cache[h].fh = fh;
     }
     int n = cache[h].n > 1 ? cache[h].n : 0;   /* (one font: the registry's fallbacks as before) */
     text_shaper_set_chain(cache[h].f, n);

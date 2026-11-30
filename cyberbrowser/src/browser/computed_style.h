@@ -17,6 +17,7 @@ ComputedStyle *computed_style_new(NodeId el);
  * element, initial values otherwise, and what animates it. */
 void computed_style_set_pseudo(ComputedStyle *cs, int ps);
 void computed_style_free(ComputedStyle *cs);
+bool computed_display_none(JSContextHandle ctx, NodeId el);   /* (memoized; the SVG geometry helpers) */
 /* The resolved value of a property (or custom property) prop[0..len),
  * malloc'd: "" when the element has no style or prop is unknown. */
 char *computed_style_value(JSContextHandle ctx, ComputedStyle *cs, const char *prop, size_t len);

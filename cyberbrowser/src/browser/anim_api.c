@@ -272,6 +272,19 @@ static GCValue js_css_saw_timeline(JSContextHandle ctx, GCValue this_val, int ar
     (void)this_val; (void)argc; (void)argv;
     return JS_NewBool(ctx, g_css_saw_timeline);
 }
+/* __cyberTimelineSelectors(): the selectors of the rules that set a scroll-driven
+ * timeline (css_parser.c), or null: any element may have one. */
+static GCValue js_timeline_selectors(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv)
+{
+    (void)this_val; (void)argc; (void)argv;
+    extern char **g_tl_sels;
+    extern int g_tl_nsels;
+    extern bool g_tl_any;
+    if (g_tl_any) return JS_NULL;
+    GCValue arr = JS_NewArray(ctx);
+    for (int i = 0; i < g_tl_nsels; i++) JS_SetPropertyUint32(ctx, arr, (uint32_t)i, JS_NewString(ctx, g_tl_sels[i]));
+    return arr;
+}
 /* __cyberAnimEls(): the elements with CSS animations (web_animations.js's scroll-driven driver: not every element's style) */
 static GCValue js_anim_els(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv)
 {
@@ -482,6 +495,7 @@ void anim_api_install(JSContextHandle ctx, GCValue global)
     JS_DefinePropertyValueStr(ctx, global, "__cyberAnimNow", JS_NewCFunction(ctx, js_anim_now, "__cyberAnimNow", 0), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, global, "__cyberTimelineNow", JS_NewCFunction(ctx, js_timeline_now, "__cyberTimelineNow", 0), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, global, "__cyberDomStamp", JS_NewCFunction(ctx, js_dom_stamp, "__cyberDomStamp", 0), JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, global, "__cyberTimelineSelectors", JS_NewCFunction(ctx, js_timeline_selectors, "__cyberTimelineSelectors", 0), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, global, "__cyberAnimEls", JS_NewCFunction(ctx, js_anim_els, "__cyberAnimEls", 0), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, global, "__cyberCssSawTimeline", JS_NewCFunction(ctx, js_css_saw_timeline, "__cyberCssSawTimeline", 0), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, global, "__cyberAnimRunning", JS_NewCFunction(ctx, js_anim_running, "__cyberAnimRunning", 1), JS_PROP_CONFIGURABLE);

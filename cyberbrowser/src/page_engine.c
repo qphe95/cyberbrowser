@@ -362,6 +362,16 @@ static JSModuleDefHandle cyber_module_loader2(JSContextHandle ctx, const char *m
 
 /* JSModuleLoaderFunc: fetch the module source over HTTP and compile it as an
  * ES module.  Returns the module definition handle (or null on failure). */
+/* (CYBER_LOAD_TRACE: each module's fetch and compile) */
+static JSModuleDefHandle cyber_module_loader_traced(JSContextHandle ctx, const char *module_name, const char *attrs, void *opaque)
+{
+    extern double page_load_trace_clock(void);
+    double t0 = page_load_trace_clock();
+    JSModuleDefHandle m = cyber_module_loader2(ctx, module_name, attrs, opaque);
+    if (t0 > 0.0) fprintf(stderr, "[load-trace] %.1f module %.100s: %.1f ms\n", t0, module_name, page_load_trace_clock() - t0);
+    return m;
+}
+
 static JSModuleDefHandle cyber_module_loader(JSContextHandle ctx, const char *module_name,
                                              void *opaque)
 {
@@ -586,7 +596,16 @@ static bool init_browser_context(void) {
 
     /* Register the ES module loader so dynamic import() can fetch YouTube's
      * lazily-loaded component chunks over HTTP. */
-    JS_SetModuleLoaderFunc2(g_rt, cyber_module_normalize, cyber_module_loader2, cyber_module_check_attrs, NULL);
+    JS_SetModuleLoaderFunc2(g_rt, cyber_module_normalize, cyber_module_loader_traced, cyber_module_check_attrs, NULL);
+    /* (import(): a task, as a browser's fetch is; CYBER_IMPORT_TASK=0: a job of the script that asked) */
+    {
+        extern bool (*js_host_queue_task)(JSContextHandle ctx, GCValue fn);
+        extern bool timer_queue_task(JSContextHandle ctx, GCValue fn);
+        const char *it = cyber_getenv("CYBER_IMPORT_TASK");
+        extern JSRuntimeHandle js_host_queue_task_rt;
+        js_host_queue_task = it && it[0] == '0' ? NULL : timer_queue_task;
+        js_host_queue_task_rt = g_rt;
+    }
 
     g_ctx = JS_NewContext(g_rt);
     if (!SAFE_VALID(g_ctx)) {
@@ -990,14 +1009,24 @@ static bool pump_event_loop(JSContextHandle ctx, bool wait) {
         /* Images that finished loading: their load events are tasks of
          * this turn (before the timers, which are due later). */
         int images = g_loop_images && image_cache_process_pending(g_loop_images) ? 1 : 0;
+        extern unsigned long long g_task_deadline_ms;
+        extern double page_load_trace_clock(void);
+        double lt0_ = page_load_trace_clock();
+        g_task_deadline_ms = real_end;
         int processed = timer_process_due(ctx);
+        g_task_deadline_ms = 0;
+        double lt1_ = page_load_trace_clock();
         int sched = scheduler_process_tasks(ctx);
+        double lt2_ = page_load_trace_clock();
         int jobs = 0;
         JSContextHandle pctx = GC_HANDLE_NULL;
         int ret;
         while ((ret = JS_ExecutePendingJob(rt, &pctx)) > 0) {
             jobs++;
         }
+        if (lt0_ > 0.0 && page_load_trace_clock() - lt0_ > 20.0)
+            fprintf(stderr, "[load-trace] %.1f turn %d: timers and ticks %.1f ms (%d), scheduler %.1f ms (%d), jobs %.1f ms (%d)\n", lt0_, iterations,
+                    lt1_ - lt0_, processed, lt2_ - lt1_, sched, page_load_trace_clock() - lt2_, jobs);
         (void)ret;
         if (processed == 0 && sched == 0 && jobs == 0 && images == 0) {
             if (!wait) break;
@@ -1052,6 +1081,14 @@ static bool pump_event_loop(JSContextHandle ctx, bool wait) {
         iterations++;
     }
     g_pump_iterations = iterations;
+    {
+        extern double page_load_trace_clock(void);
+        static double pt0_;
+        (void)pt0_;
+        if (page_load_trace_clock() > 0.0 && page_time_ms() - pump_start > 100)
+            fprintf(stderr, "[load-trace] %.1f drain: %d turns, %llu ms (budget %.0f ms, wait %d)\n", page_load_trace_clock(), iterations,
+                    page_time_ms() - pump_start, budget_, (int)wait);
+    }
     if (real_end) timer_set_raf_paused(raf_was);
     timer_set_idle_deadline(0);
     return did_work;
@@ -1084,9 +1121,12 @@ static void dispatch_page_lifecycle_events(JSContextHandle ctx) {
         "__cyberDispatchTrusted(document, new Event('DOMContentLoaded', { bubbles: true }));";
     double tr0_ = page_load_trace_clock();
     JS_Eval(ctx, dcl_js, strlen(dcl_js), "<lifecycle>", JS_EVAL_TYPE_GLOBAL);
+    double tr1_ = page_load_trace_clock();
     pump_due_work(ctx);
+    double tr2_ = page_load_trace_clock();
     image_api_scan(ctx);
-    if (tr0_) fprintf(stderr, "[load-trace] %.1f DOMContentLoaded dispatched (%.1f ms)\n", page_load_trace_clock(), page_load_trace_clock() - tr0_);
+    if (tr0_) fprintf(stderr, "[load-trace] %.1f DOMContentLoaded dispatched (%.1f ms: listeners %.1f, due work %.1f, images %.1f)\n", page_load_trace_clock(),
+                      page_load_trace_clock() - tr0_, tr1_ - tr0_, tr2_ - tr1_, page_load_trace_clock() - tr2_);
     unsigned long long until = gc_os_now_ns() / 1000000ull + 10000ull;
     while (g_loop_images && image_cache_has_pending(g_loop_images) && gc_os_now_ns() / 1000000ull < until) {
         image_cache_wait_pending_ms(g_loop_images, 5);
@@ -1188,6 +1228,8 @@ static bool frame_images_in_same_frame(void) {
 }
 
 uint64_t g_frame_layouts;
+/* (a browser's tab: intersection observers look once a frame, as "update the rendering" has them, not every turn) */
+bool g_io_per_frame;
 static PageFrame g_frame;           /* (below) */
 static uint64_t g_frame_dl_gen;     /* (below) */
 static bool g_page_comp_anims;      /* (page_set_comp_anims) */

@@ -245,3 +245,15 @@ if (process.env.CALLEES) {
     }
     show(`${focus}, calling`, down, +process.env.CALLEES_N || 30);
 }
+
+// UNDER=<fn>: the leaf functions (self time) of the samples with <fn> on the stack.
+if (process.env.UNDER) {
+    const focus = process.env.UNDER, leaf = new Map();
+    for (const s of samples) {
+        const all = [];
+        s.forEach((rva, d) => { for (const f of frames(rva, d)) all.push(f); });
+        if (!all.some(f => f.fn === focus)) continue;
+        add(leaf, all[0] ? all[0].fn + '  <-  ' + (all[1] ? all[1].fn : '?') : '?');
+    }
+    show(`under ${focus}, by leaf`, leaf, +process.env.UNDER_N || 30);
+}

@@ -4140,11 +4140,22 @@
                     Array.from(rows).forEach(function (rec) { list.push(wrapRow(rec, el)); });
                 });
             } catch (e) { return; }
+            /* (only an element a rule setting a timeline may match, or one with it in its style attribute, can have one:
+             * the others' styles aren't read, each a style query (and a layout, after a change) a frame; null: any) */
+            var sels = global.__cyberTimelineSelectors ? global.__cyberTimelineSelectors() : null;
+            var maySet = function (el) {
+                if (!sels) return true;
+                var st = el.getAttribute ? el.getAttribute('style') : null;
+                if (st && /timeline/i.test(st)) return true;
+                for (var i = 0; i < sels.length; i++) { try { if (el.matches(sels[i])) return true; } catch (e) { return true; } }
+                return false;
+            };
             list.forEach(function (a) {
                 var eff = a._cssEffect || a._effect;
                 if (!(a instanceof CSSAnimation) || a._gone || !eff) return;
                 var el = eff._target;
                 if (!el || !el.isConnected) return;
+                if (a._sdTimeline === undefined && !maySet(el)) return;
                 var cs = gcs(el, eff._pseudo);
                 var names = splitList(cs.animationName), at = names.indexOf(a.animationName);
                 if (at < 0) at = 0;

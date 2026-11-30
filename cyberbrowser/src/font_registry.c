@@ -855,16 +855,34 @@ int font_registry_resolve_style_var(const char *family_list, int weight, bool it
     t_resolve_fvs = NULL;
     return r;
 }
+/* (s at d from at, NUL-terminated, cut to fit cap: what snprintf "%s" did, a
+ * byte at a time in mingw's, the most of a cached style resolve) */
+static size_t key_put(char *d, size_t at, size_t cap, const char *s)
+{
+    size_t n = s ? strlen(s) : 0;
+    if (at >= cap) return at;
+    if (n > cap - 1 - at) n = cap - 1 - at;
+    memcpy(d + at, s, n);
+    d[at + n] = 0;
+    return at + n;
+}
+
+static size_t key_int(char *d, size_t at, size_t cap, int v)
+{
+    char r[16];
+    snprintf(r, sizeof r, "%d", v);
+    return key_put(d, at, cap, r);
+}
+
 int font_registry_resolve_style(const char *family_list, int weight, bool italic, bool oblique, float angle,
                                 float stretch);
 /* (the first available font: as resolve_style, but a face must cover U+0020) */
 int font_registry_resolve_first(const char *family_list, int weight, bool italic, bool oblique, float angle, float stretch)
 {
-    char fam[600];
-    snprintf(fam, sizeof fam, "%s", family_list ? family_list : "");
     /* (a leading marker no family list has: its own cache key, and the ask) */
     char key[620];
-    snprintf(key, sizeof key, "\x02,%s", fam);
+    size_t at = key_put(key, 0, sizeof key, "\x02,");
+    key_put(key, at, at + 600 < sizeof key ? at + 600 : sizeof key, family_list ? family_list : "");
     return font_registry_resolve_style(key, weight, italic, oblique, angle, stretch);
 }
 
@@ -875,13 +893,18 @@ int font_registry_resolve_style(const char *family_list, int weight, bool italic
     if (weight <= 0) weight = 400;
     if (stretch <= 0.0f) stretch = 100.0f;
     char key[256];
-    if (oblique || stretch != 100.0f)
+    size_t kl;
+    if (oblique || stretch != 100.0f) {
         snprintf(key, sizeof(key), "%d|%d|%d|%.4g|%.4g|%s", weight, italic ? 1 : 0, oblique ? 1 : 0, angle, stretch,
                  family_list ? family_list : "");
-    else
-        snprintf(key, sizeof(key), "%d|%d|%s", weight, italic ? 1 : 0, family_list ? family_list : "");
-    if (t_resolve_fvs) { size_t kl = strlen(key); snprintf(key + kl, sizeof key - kl, "|v:%s", t_resolve_fvs); }   /* (its variations, apart) */
-    if (t_resolve_noobl && italic) { size_t kl = strlen(key); snprintf(key + kl, sizeof key - kl, "|noobl"); }
+        kl = strlen(key);
+    } else {
+        kl = key_int(key, 0, sizeof key, weight);
+        kl = key_put(key, kl, sizeof key, italic ? "|1|" : "|0|");
+        kl = key_put(key, kl, sizeof key, family_list ? family_list : "");
+    }
+    if (t_resolve_fvs) { kl = key_put(key, kl, sizeof key, "|v:"); kl = key_put(key, kl, sizeof key, t_resolve_fvs); }   /* (its variations, apart) */
+    if (t_resolve_noobl && italic) kl = key_put(key, kl, sizeof key, "|noobl");
     uint32_t h = str_hash(key) & (RESOLVE_CACHE - 1);
     pthread_mutex_lock(&g_mu);
     if (g_override_slot >= 0) { pthread_mutex_unlock(&g_mu); return g_override_slot; }

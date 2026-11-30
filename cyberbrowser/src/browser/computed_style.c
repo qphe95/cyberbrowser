@@ -2940,3 +2940,30 @@ const char *computed_style_item(ComputedStyle *cs, int i) {
     longhands_init();
     return i >= 0 && i < g_nlonghands ? g_longhands[i]->name : NULL;
 }
+
+/* Whether el's computed display is none, memoized per element while the DOM,
+ * the animation time and the query layout stay the same (the parent cache's
+ * rule): the SVG geometry helpers in platform_api.js and svg_dom.js ask it of
+ * an element and each of its ancestors, thousands of times on github.com,
+ * where a getComputedStyle each cascaded every property. */
+bool computed_display_none(JSContextHandle ctx, NodeId el) {
+    enum { DN_N = 4096 };
+    static struct { NodeId el; uint64_t stamp, lay_gen; double anim_t; bool none; } memo[DN_N];
+    extern uint64_t g_lq_layouts;
+    uint32_t h = (((uint32_t)el * 2654435761u) >> 20) & (DN_N - 1);
+    double now = (double)anim_time_ms();
+    if (memo[h].el == el && memo[h].stamp == dom_change_stamp() && memo[h].anim_t == now && memo[h].lay_gen == g_lq_layouts)
+        return memo[h].none;
+    ComputedStyle *cs = computed_style_new(el);
+    if (!cs) return false;
+    refresh(ctx, cs);
+    const char *d = cs->styled ? computed_of(ctx, cs, "display") : NULL;
+    bool none = d && !strcmp(d, "none");
+    computed_style_free(cs);
+    memo[h].el = el;
+    memo[h].stamp = dom_change_stamp();
+    memo[h].anim_t = now;
+    memo[h].lay_gen = g_lq_layouts;
+    memo[h].none = none;
+    return none;
+}

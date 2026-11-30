@@ -122,6 +122,7 @@ void layout_api_invalidate(void);
 /* Bring realm ctx's document's layout up to date (style changes start
  * transitions there: anim_api.c). */
 void layout_api_update(JSContextHandle ctx);
+void layout_api_update_sizes(JSContextHandle ctx);   /* (for sizes only: resize observers) */
 
 #ifdef __cplusplus
 }

@@ -2503,7 +2503,7 @@
                     if (navTransition === mine) navTransition = null;
                 };
                 var doCommit = function (redirected) {
-                    try { if (entries[index]) entries[index].scrollPos = { x: global.scrollX, y: global.scrollY }; } catch (y) { }
+                    try { if (entries[index]) entries[index].scrollPos = global.__cyberAnyScrolled && !global.__cyberAnyScrolled() ? { x: 0, y: 0 } : { x: global.scrollX, y: global.scrollY }; } catch (y) { }
                     navInternal++;
                     try { commit(redirected); } finally { navInternal--; }
                     committedYet = true;
@@ -2527,7 +2527,7 @@
             } else if (dsame || hashChange || (type === 'traverse' && !(opts && opts.sameDocument === false)) || url === getHref() && type === 'replace') {
                 /* (not intercepted: committed now, finished with navigatesuccess once its (no) handlers have settled) */
                 ongoingNav = me;
-                try { if (entries[index]) entries[index].scrollPos = { x: global.scrollX, y: global.scrollY }; } catch (y) { }
+                try { if (entries[index]) entries[index].scrollPos = global.__cyberAnyScrolled && !global.__cyberAnyScrolled() ? { x: 0, y: 0 } : { x: global.scrollX, y: global.scrollY }; } catch (y) { }
                 var fragNav = type !== 'traverse' && hashChange;
                 navInternal++;
                 try { commit(); } finally { navInternal--; }

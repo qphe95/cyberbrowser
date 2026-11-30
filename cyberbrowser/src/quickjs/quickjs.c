@@ -40149,6 +40149,16 @@ static GCValue js_dynamic_import_job(JSContextHandle ctx,
     return JS_UNDEFINED;
 }
 
+/* (the host's: queue fn to run as a task; NULL, or false back: a job) */
+bool (*js_host_queue_task)(JSContextHandle ctx, GCValue fn);
+JSRuntimeHandle js_host_queue_task_rt;   /* (the runtime it is for: the page's) */
+
+static GCValue js_dynamic_import_task(JSContextHandle ctx, JSValueHandle this_val, int argc, GCValue *argv, int magic, GCValue *func_data)
+{
+    (void)this_val; (void)argc; (void)argv; (void)magic;
+    return js_dynamic_import_job(ctx, 6, func_data);
+}
+
 static GCValue js_dynamic_import(JSContextHandle ctx, GCValue specifier, GCValue options)
 {
     JSAtom basename;
@@ -40249,6 +40259,37 @@ static GCValue js_dynamic_import(JSContextHandle ctx, GCValue specifier, GCValue
     
     /* cannot run JS_LoadModuleInternal synchronously because it would
        cause an unexpected recursion in js_evaluate_module() */
+    /* (a browser's host: a task, as the fetch it stands for completes in one,
+     * not a microtask of the script that asked: what the module does comes
+     * after the tasks already queued) */
+    /* (only a module still to be fetched: one already loaded, or a specifier
+     * that doesn't resolve, settles in microtasks, HTML "fetch a single
+     * module script" finding it in the module map; and only the page's
+     * runtime, not a worker's) */
+    if (js_host_queue_task && js_host_queue_task_rt == ctx_rt && JS_IsString(basename_val) && JS_IsUndefined(attributes)) {
+        BOOL fetch = FALSE;
+        const char *bn = JS_ToCString(ctx, basename_val), *sp = JS_ToCString(ctx, specifier_str);
+        if (bn && sp && SAFE_GET_OR(ctx_rt, JSRuntimeHandle, module_normalize_func, NULL)) {
+            GCValue nv = SAFE_GET_OR(ctx_rt, JSRuntimeHandle, module_normalize_func, NULL)(ctx, bn, sp,
+                             SAFE_GET_OR(ctx_rt, JSRuntimeHandle, module_loader_opaque, NULL));
+            const char *cn = JS_IsString(nv) ? JS_ToCString(ctx, nv) : NULL;
+            if (cn) {
+                JSAtom a = JS_NewAtom(ctx, cn);
+                if (a != JS_ATOM_NULL) {
+                    fetch = !SAFE_VALID(js_find_loaded_module(ctx, a));
+                    JS_FreeAtom(ctx, a);
+                }
+
+            }
+            if (JS_IsException(nv) || JS_HasException(ctx)) JS_GetException(ctx);
+        }
+
+
+        if (fetch) {
+            GCValue fn = JS_NewCFunctionData(ctx, js_dynamic_import_task, 0, 0, 6, args);
+            if (!JS_IsException(fn) && js_host_queue_task(ctx, fn)) goto done;
+        }
+    }
     JS_EnqueueJob(ctx, js_dynamic_import_job, 6, args);
  done:
     
