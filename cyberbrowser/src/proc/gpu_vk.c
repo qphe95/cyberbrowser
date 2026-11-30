@@ -396,6 +396,160 @@ static void vk_texture_update(GpuTexture *t, uint32_t y0, uint32_t rows, const u
     submit(VK_NULL_HANDLE);
 }
 
+/* ---- a tab's arena, imported (VK_EXT_external_memory_host) ---- */
+static bool g_host_ext;          /* (below: VK_EXT_external_memory_host on the device) */
+typedef struct HostBuf {
+    VkBuffer buf;
+    VkDeviceMemory mem;
+    size_t skew;                    /* (the arena's start past the 64 KB boundary the import starts at) */
+    size_t usable;                  /* (bytes of the arena from its start it covers) */
+} HostBuf;
+
+static void *vk_host_import(const void *ptr, size_t bytes) {
+    if (!g_host_ext || !ptr || !bytes) return NULL;
+    PFN_vkGetMemoryHostPointerPropertiesEXT hpp = (PFN_vkGetMemoryHostPointerPropertiesEXT)g_gipa(g_inst, "vkGetMemoryHostPointerPropertiesEXT");
+    if (!hpp) return NULL;
+    /* (from the 64 KB boundary at or before it, a mapping's granularity, so in the mapping; to the last whole
+     * 64 KB in it, past which an image goes the old way) */
+    uintptr_t p0 = (uintptr_t)ptr & ~(uintptr_t)0xFFFF;
+    size_t skew = (uintptr_t)ptr - p0, sz = (skew + bytes) & ~(size_t)0xFFFF;
+    if (sz <= skew) return NULL;
+    VkMemoryHostPointerPropertiesEXT hp = { VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT };
+    if (hpp(g_dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, (const void *)p0, &hp) != VK_SUCCESS) return NULL;
+    HostBuf *h = (HostBuf *)calloc(1, sizeof(*h));
+    if (!h) return NULL;
+    VkExternalMemoryBufferCreateInfo eb = { VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO };
+    eb.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+    VkBufferCreateInfo bi = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+    bi.pNext = &eb;
+    bi.size = sz;
+    bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    if (vkCreateBuffer(g_dev, &bi, NULL, &h->buf) != VK_SUCCESS) { free(h); return NULL; }
+    VkMemoryRequirements mr;
+    vkGetBufferMemoryRequirements(g_dev, h->buf, &mr);
+    int32_t t = memory_type(hp.memoryTypeBits & mr.memoryTypeBits, 0);
+    VkImportMemoryHostPointerInfoEXT imp = { VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT };
+    imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+    imp.pHostPointer = (void *)p0;
+    VkMemoryAllocateInfo ai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+    ai.pNext = &imp;
+    ai.allocationSize = sz;
+    ai.memoryTypeIndex = (uint32_t)t;
+    if (t < 0 || vkAllocateMemory(g_dev, &ai, NULL, &h->mem) != VK_SUCCESS || vkBindBufferMemory(g_dev, h->buf, h->mem, 0) != VK_SUCCESS) {
+        fprintf(stderr, "[gpu] a tab's arena couldn't be imported (memory type %d)\n", t);
+        if (h->mem) vkFreeMemory(g_dev, h->mem, NULL);
+        vkDestroyBuffer(g_dev, h->buf, NULL);
+        free(h);
+        return NULL;
+    }
+    h->skew = skew;
+    h->usable = sz - skew;
+    return h;
+}
+
+static void vk_host_free(void *hv) {
+    HostBuf *h = (HostBuf *)hv;
+    if (!h) return;
+    vkDeviceWaitIdle(g_dev);
+    vkDestroyBuffer(g_dev, h->buf, NULL);
+    vkFreeMemory(g_dev, h->mem, NULL);
+    free(h);
+}
+
+/* (uploads from an imported arena: a command buffer and fence of their own, not waited for: the queue
+ * runs what draws the texture after them; the one before waited for only when the next comes) */
+static VkCommandBuffer g_ucb;
+static VkFence g_ufence;
+static bool g_upending;
+static bool upload_cb_ready(void) {
+    if (!g_ucb) {
+        VkCommandBufferAllocateInfo ai = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+        ai.commandPool = g_pool;
+        ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        ai.commandBufferCount = 1;
+        VkFenceCreateInfo fi = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+        if (vkAllocateCommandBuffers(g_dev, &ai, &g_ucb) != VK_SUCCESS) { g_ucb = VK_NULL_HANDLE; return false; }
+        if (vkCreateFence(g_dev, &fi, NULL, &g_ufence) != VK_SUCCESS) return false;
+    }
+    if (g_upending) {
+        vkWaitForFences(g_dev, 1, &g_ufence, VK_TRUE, 10000000000ull);
+        vkResetFences(g_dev, 1, &g_ufence);
+        g_upending = false;
+    }
+    return true;
+}
+
+static bool vk_host_poll(bool wait) {
+    if (!g_upending) return true;
+    if (vkWaitForFences(g_dev, 1, &g_ufence, VK_TRUE, wait ? 10000000000ull : 0) != VK_SUCCESS) return false;
+    vkResetFences(g_dev, 1, &g_ufence);
+    g_upending = false;
+    return true;
+}
+
+static bool vk_texture_update_host(GpuTexture *t, void *hv, size_t off, uint32_t rows) {
+    HostBuf *h = (HostBuf *)hv;
+    if (!t || !h || !t->rgba || rows == 0 || rows > t->img.h) return false;
+    VkDeviceSize bytes = (VkDeviceSize)t->img.w * rows * 4;
+    if (off % 4 || off + bytes > h->usable || !upload_cb_ready()) return false;
+    VkCommandBuffer keep = g_cb;
+    g_cb = g_ucb;   /* (the helpers record into g_cb) */
+    if (!begin()) { g_cb = keep; return false; }
+    VkBufferImageCopy c;
+    memset(&c, 0, sizeof(c));
+    c.bufferOffset = h->skew + off;
+    c.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    c.imageSubresource.layerCount = 1;
+    c.imageExtent.width = t->img.w;
+    c.imageExtent.height = rows;
+    c.imageExtent.depth = 1;
+    barrier(g_cb, t->img.img, &t->img.layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    vkCmdCopyBufferToImage(g_cb, h->buf, t->img.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+    if (t->levels) {
+        /* (opaque: premultiplied is as it came; the first level copied from the texture on the GPU, not read
+         * over the bus again; the rest halved from it) */
+        barrier(g_cb, t->img.img, &t->img.layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        barrier(g_cb, t->mips.img, &t->mips.layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkImageCopy ic;
+        memset(&ic, 0, sizeof(ic));
+        ic.srcSubresource.aspectMask = ic.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        ic.srcSubresource.layerCount = ic.dstSubresource.layerCount = 1;
+        ic.extent.width = t->img.w;
+        ic.extent.height = rows;
+        ic.extent.depth = 1;
+        vkCmdCopyImage(g_cb, t->img.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t->mips.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
+        int32_t mw = (int32_t)t->img.w, mh = (int32_t)t->img.h;
+        for (uint32_t l = 1; l < t->levels; l++) {
+            level_barrier(t->mips.img, l - 1, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            VkImageBlit b;
+            memset(&b, 0, sizeof(b));
+            b.srcSubresource.aspectMask = b.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            b.srcSubresource.mipLevel = l - 1;
+            b.dstSubresource.mipLevel = l;
+            b.srcSubresource.layerCount = b.dstSubresource.layerCount = 1;
+            b.srcOffsets[1].x = mw; b.srcOffsets[1].y = mh; b.srcOffsets[1].z = 1;
+            mw = mw > 1 ? mw / 2 : 1;
+            mh = mh > 1 ? mh / 2 : 1;
+            b.dstOffsets[1].x = mw; b.dstOffsets[1].y = mh; b.dstOffsets[1].z = 1;
+            vkCmdBlitImage(g_cb, t->mips.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t->mips.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                           1, &b, VK_FILTER_LINEAR);
+        }
+        level_barrier(t->mips.img, 0, t->levels - 1, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        level_barrier(t->mips.img, t->levels - 1, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        t->mips.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    }
+    barrier(g_cb, t->img.img, &t->img.layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    bool done = vkEndCommandBuffer(g_cb) == VK_SUCCESS;
+    g_cb = keep;
+    if (!done) return false;
+    VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &g_ucb;
+    if (vkQueueSubmit(g_queue, 1, &si, g_ufence) != VK_SUCCESS) return false;
+    g_upending = true;
+    return true;
+}
+
 static void vk_target_free(GpuTarget *t);
 static void vk_texture_free(GpuTexture *t) {
     if (!t) return;
@@ -640,6 +794,13 @@ static void vk_set_damage(const int32_t *r) {
     g_dmg_on = r != NULL;
     if (r) memcpy(g_dmg, r, sizeof(g_dmg));
 }
+static double rt_now(void) {
+    static LARGE_INTEGER f;
+    LARGE_INTEGER c;
+    if (!f.QuadPart) QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&c);
+    return (double)c.QuadPart * 1000.0 / (double)f.QuadPart;
+}
 static bool vk_render(GpuTarget **tp, uint32_t w, uint32_t h, const DisplayList *dl, GpuTexture *const *atlases,
                       GpuTexture *const *images) {
     GpuTarget *t = *tp;
@@ -650,6 +811,7 @@ static bool vk_render(GpuTarget **tp, uint32_t w, uint32_t h, const DisplayList 
     }
     /* (a partial render keeps what it doesn't draw: what the masks it skips
      * held stays, as a whole one makes them again) */
+    double rt_start = rt_now();
     target_free_retired(t);   /* (the last render has run: what it outgrew goes) */
     if (!g_dmg_on) target_trim(t);
     /* The records: one item each, and the steps that draw them. */
@@ -894,6 +1056,7 @@ static bool vk_render(GpuTarget **tp, uint32_t w, uint32_t h, const DisplayList 
     }
     vkUpdateDescriptorSets(g_dev, 2, wr, 0, NULL);
 
+    double rt_items = rt_now();
     if (!begin()) return false;
     VkClearValue white = { { { g_clear_alpha, g_clear_alpha, g_clear_alpha, g_clear_alpha } } };
     VkRenderPassBeginInfo rb = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
@@ -1050,6 +1213,7 @@ static bool vk_render(GpuTarget **tp, uint32_t w, uint32_t h, const DisplayList 
     }
     if (in_pass) vkCmdEndRenderPass(g_cb);
     /* (CYBER_TRACE_STEPS=1: what a frame took of the GPU, and in how many steps) */
+    double rt_rec = rt_now();
     static int trace = -1;
     if (trace < 0) trace = getenv("CYBER_TRACE_STEPS") ? 1 : 0;
     if (trace) {
@@ -1059,8 +1223,8 @@ static bool vk_render(GpuTarget **tp, uint32_t w, uint32_t h, const DisplayList 
         QueryPerformanceCounter(&a);
         bool r = submit(VK_NULL_HANDLE);
         QueryPerformanceCounter(&b);
-        fprintf(stderr, "[gpu] render: %u items, %u steps; waited %.1f ms for the GPU\n", nitems, nops,
-                (double)(b.QuadPart - a.QuadPart) * 1000.0 / (double)f.QuadPart);
+        fprintf(stderr, "[gpu] render: %u items, %u steps; items %.1f ms, recording %.1f ms, waited %.1f ms for the GPU (of %d records)\n", nitems, nops,
+                rt_items - rt_start, rt_rec - rt_items, (double)(b.QuadPart - a.QuadPart) * 1000.0 / (double)f.QuadPart, dl->count);
         return r;
     }
     return submit(VK_NULL_HANDLE);
@@ -1081,6 +1245,7 @@ typedef struct Chain {
 /* VK_KHR_present_wait, where the driver has it: a present's id, and a wait
  * until it is on the screen (wait_presented). */
 static bool g_present_wait;
+static bool g_host_ext;          /* (VK_EXT_external_memory_host on the device) */
 static PFN_vkWaitForPresentKHR p_vkWaitForPresentKHR;
 
 #define MAX_CHAINS 16
@@ -2964,11 +3129,23 @@ static bool device(void) {
     qi.queueFamilyIndex = g_qfam;
     qi.queueCount = 1;
     qi.pQueuePriorities = &prio;
-    const char *dexts[3] = { "VK_KHR_swapchain", "VK_KHR_present_id", "VK_KHR_present_wait" };
+    const char *dexts[4] = { "VK_KHR_swapchain", NULL, NULL, NULL };
+    uint32_t nbase = 1;
+    {
+        /* (an arena of the tab's imported as a buffer the GPU copies frames from: VK_EXT_external_memory_host) */
+        PFN_vkEnumerateDeviceExtensionProperties enum_ext = (PFN_vkEnumerateDeviceExtensionProperties)g_gipa(g_inst, "vkEnumerateDeviceExtensionProperties");
+        VkExtensionProperties ep[512];
+        uint32_t ne = 512;
+        if (enum_ext && enum_ext(g_pd, NULL, &ne, ep) >= 0 && !getenv("CYBER_NO_HOST_IMPORT"))
+            for (uint32_t k = 0; k < ne; k++)
+                if (!strcmp(ep[k].extensionName, "VK_EXT_external_memory_host")) { dexts[nbase++] = "VK_EXT_external_memory_host"; g_host_ext = true; }
+    }
+    dexts[nbase] = "VK_KHR_present_id";
+    dexts[nbase + 1] = "VK_KHR_present_wait";
     VkDeviceCreateInfo di = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
     di.queueCreateInfoCount = 1;
     di.pQueueCreateInfos = &qi;
-    di.enabledExtensionCount = 1;
+    di.enabledExtensionCount = nbase;
     di.ppEnabledExtensionNames = dexts;
     /* (present_id and present_wait where the driver has them: frames paced
      * by when the last is on the screen, wait_presented) */
@@ -2988,13 +3165,22 @@ static bool device(void) {
                 if (!strcmp(ep[k].extensionName, "VK_KHR_present_wait")) has_wait = true;
             }
         if (has_id && has_wait && !getenv("CYBER_NO_PRESENT_WAIT")) {
-            di.enabledExtensionCount = 3;
+            di.enabledExtensionCount = nbase + 2;
             di.pNext = &fid;
             if (vkCreateDevice(g_pd, &di, NULL, &g_dev) == VK_SUCCESS) g_present_wait = true;
-            else { di.enabledExtensionCount = 1; di.pNext = NULL; g_dev = VK_NULL_HANDLE; }
+            else { di.enabledExtensionCount = nbase; di.pNext = NULL; g_dev = VK_NULL_HANDLE; }
         }
     }
+    if (!g_dev && g_host_ext && vkCreateDevice(g_pd, &di, NULL, &g_dev) != VK_SUCCESS) {
+        /* (without the import: frames copied as before) */
+        g_dev = VK_NULL_HANDLE;
+        g_host_ext = false;
+        dexts[1] = dexts[0];
+        di.ppEnabledExtensionNames = dexts + 1;
+        di.enabledExtensionCount = 1;
+    }
     if (!g_dev && !ok(vkCreateDevice(g_pd, &di, NULL, &g_dev), "vkCreateDevice")) return false;
+    if (g_host_ext) fprintf(stderr, "[gpu] tabs' arenas imported as buffers (VK_EXT_external_memory_host)\n");
     mem_mark("device");
     if (g_present_wait) {
         p_vkWaitForPresentKHR = (PFN_vkWaitForPresentKHR)g_gipa(g_inst, "vkWaitForPresentKHR");
@@ -3069,7 +3255,7 @@ static bool pipelines(void) {
 
 static const GpuBackend g_vk = {
     "Vulkan", vk_texture_new, vk_texture_update, vk_texture_free, vk_texture_draw, vk_texture_fx, vk_texture_vec, vk_texture_read, vk_canvas_run, vk_texture_size, vk_render, vk_render_layer, vk_target_free, vk_present, vk_composite, vk_readback,
-    vk_window_gone, vk_set_damage, vk_wait_presented,
+    vk_window_gone, vk_set_damage, vk_wait_presented, vk_host_import, vk_host_free, vk_texture_update_host, vk_host_poll,
 };
 
 const GpuBackend *gpu_vk_backend(void) {

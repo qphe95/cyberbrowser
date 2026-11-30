@@ -97,6 +97,8 @@ void image_cache_stats(ImageCache *cache, ImageCacheStats *out);
 
 /* Insert or replace pixels the caller decoded itself (video frames) under
  * `key`; returns its handle, or -1. */
+/* Whether handle's pixels are all opaque (a video's frame). */
+bool image_cache_opaque(ImageCache *c, int handle);
 int image_cache_put_rgba(ImageCache *cache, const char *key, int w, int h, const uint8_t *rgba);
 
 /* An image the GPU draws: key's entry (new or replaced, as put_rgba) is

@@ -86,6 +86,18 @@ typedef struct GpuBackend {
     /* Until every window's last present is on the screen (timeout ms);
      * false if the backend can't tell (NULL: never can). */
     bool (*wait_presented)(double timeout_ms);
+    /* (as HarmonyOS's render service draws from the buffers its apps fill)
+     * A tab's transfer arena (bytes at ptr, this process's mapping of it) made
+     * a buffer the GPU copies from itself, with no copy of the CPU's; NULL
+     * where the device can't (VK_EXT_external_memory_host). */
+    void *(*host_import)(const void *ptr, size_t bytes);
+    void (*host_free)(void *h);
+    /* An image's rows [0, rows) from offset off of an imported arena, every
+     * pixel opaque (nothing to premultiply): copied by the GPU into its
+     * texture and its mipmaps' first level; false where it can't be. */
+    bool (*texture_update_host)(GpuTexture *t, void *h, size_t off, uint32_t rows);
+    /* Whether the last texture_update_host has been carried out (wait: once it has). */
+    bool (*host_poll)(bool wait);
 } GpuBackend;
 
 /* The Vulkan backend, or NULL if Vulkan can't be used here. */

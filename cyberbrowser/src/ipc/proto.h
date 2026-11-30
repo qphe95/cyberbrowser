@@ -353,7 +353,9 @@ typedef struct TgRedraw {
 typedef struct TgImageShm {
     uint32_t id, width, height, at;
     uint64_t end;
+    uint32_t flags, pad;        /* TG_SHM_OPAQUE: every pixel's alpha 255 (a video's frame) */
 } TgImageShm;
+#define TG_SHM_OPAQUE 1u
 typedef struct TgRead {
     uint32_t req, id;
 } TgRead;

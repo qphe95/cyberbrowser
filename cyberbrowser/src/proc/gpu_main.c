@@ -120,12 +120,16 @@ typedef struct Client {
     bool back_on;
     TgDamage damage;                    /* (TG_DAMAGE: the next frame's changed part) */
     bool images_changed;                /* (an image or atlas replaced since the last frame: its pixels, not in the list, differ) */
+    /* (which images, by id; other_changed: an atlas or canvas, which the window is drawn whole for) */
+    uint64_t img_chg[(GPU_MAX_IMAGES + 63) / 64];
+    bool other_changed;
     bool has_damage;
     /* The slots the tab drives (proto.h TG_SLOTS): the frame that has them and
      * how many; the table's values last drawn (for frame slot_for), its seq;
      * where each slot's commands paint at rest in the kept list (layer rows),
      * for that list (slot_box_gen) */
     uint32_t sl_frame[2], sl_n[2];     /* (by the frame's parity) */
+    uint32_t sl_latest;                 /* (the last TG_SLOTS's frame) */
     bool slots_live, slot_have;
     uint32_t slot_for, slot_seq, slot_box_gen;
     double slot_drawn_at;
@@ -138,9 +142,17 @@ typedef struct Client {
         TgVecOp *ops;
         float *tab;
         const void *tex;
+        uint64_t vh;                    /* (a hash of the values its ops were last made with; 0: as uploaded, at rest) */
+        double made_at;
     } vsi[8];
     int nvsi;
-    double defer_since;                 /* (frames left waiting while a smooth scroll runs: since when) */
+    double defer_since;
+    void *host;                         /* (its arena imported, g_be->host_import; tried once) */
+    bool host_pend;                     /* (a frame of it the GPU may still be reading: the arena's mark past it then) */
+    bool redraw_want;                   /* (TG_REDRAW_IMAGE of redraw_id waiting on that frame's copy) */
+    uint32_t redraw_id;
+    uint64_t host_pend_end;
+    bool host_tried;                 /* (frames left waiting while a smooth scroll runs: since when) */
 } Client;
 
 /* One of the UI's content windows. */
@@ -189,13 +201,17 @@ static void res_new(Client *c, Res *r, uint32_t w, uint32_t h, uint32_t bpp) {
 /* TG_ATLAS: rows of a font slot's atlas.  gpu_input.c (proved) reads it,
  * decides whether to replace the atlas, and marks the slot once the rows
  * are in place. */
+static void img_changed(Client *c, uint32_t id) {
+    if (id < GPU_MAX_IMAGES) c->img_chg[id >> 6] |= 1ull << (id & 63);
+}
+
 static void upload_atlas(Client *c, const uint8_t *m, uint32_t len) {
     TgAtlas a;
     if (!gpu_atlas_parse(m, len, &a)) return;
     Res *r = &c->atlas[a.slot];
     int plan = gpu_upload_plan(&c->ns.font[a.slot], &c->bytes, &r->p, a.width, a.height, 1, true);
     if (plan == GPU_UP_DROP) return;
-    if (plan == GPU_UP_NEW) { res_new(c, r, a.width, a.height, 1); c->images_changed = true; }
+    if (plan == GPU_UP_NEW) { res_new(c, r, a.width, a.height, 1); c->images_changed = true; c->other_changed = true; }
     if (!gpu_atlas_put(&c->ns, &r->p, &a, m, len)) return;
     if (r->tex) g_be->texture_update(r->tex, a.y0, a.rows, r->p.px + (size_t)a.y0 * a.width);
 }
@@ -233,7 +249,7 @@ static void upload_image_dl(Client *c, const uint8_t *m, uint32_t len) {
     if (!decode_list(c, m + TG_IMAGE_BYTES, len - TG_IMAGE_BYTES, &head, &f, &dl)) return;
     if (!g_be->texture_draw(&r->tex, t.width, t.height, dl, g_atlases, g_images)) return;
     c->ns.image[t.id] = 1;
-    c->images_changed = true;
+    c->images_changed = true; img_changed(c, t.id);
 }
 
 /* TG_IMAGE_FX: an image, new or replaced, that the GPU makes from the
@@ -279,12 +295,70 @@ static void upload_image_fx(Client *c, const uint8_t *m, uint32_t len) {
     GpuTexture *src = c->images[fx.source].tex;
     if (!src || !g_be->texture_fx(&r->tex, t.width, t.height, ops, fx.nops, tab, fx.ntab, src, g_images, fx.flags)) return;
     c->ns.image[t.id] = 1;
-    c->images_changed = true;
+    c->images_changed = true; img_changed(c, t.id);
 }
 
 /* TG_IMAGE_VEC: an image, new or replaced, that the GPU draws from vector
  * paths (gpu_vec_parse checked the message's shape and that every image it
  * draws from is one the tab has, not this one); counted as a drawn one. */
+/* (the slots' values m (n of them) into a vector image's ops and table (rest: the table as it came): each
+ * op of a slot's moved by its element's translation in its parent's user space, its color faded) */
+static bool aff_inv(float *o, const float *m);
+static void aff_mul(float *o, const float *a, const float *b);
+static void vec_apply_values(TgVecOp *ops, uint32_t nops, float *tab, const float *rest, uint32_t ntab, const float (*m)[7], uint32_t n, uint32_t w, uint32_t h) {
+    for (uint32_t i = 0; i < nops; i++) {
+        TgVecOp *o = &ops[i];
+        uint32_t k = o->pad[0];
+        if (!k || k > n || o->op != TG_VEC_FILL || o->paint != TG_VEC_SOLID) continue;
+        uint32_t at = o->pad[1];
+        if (at > ntab || ntab - at < 6) continue;
+        const float *C = &rest[at];
+        float Ci[6], T[6] = { 1, 0, 0, 1, m[k - 1][4], m[k - 1][5] }, A[6];
+        if (!aff_inv(Ci, C)) continue;
+        aff_mul(A, C, T);
+        aff_mul(A, A, Ci);
+        float a = m[k - 1][6] < 0.0f ? 0.0f : m[k - 1][6] > 1.0f ? 1.0f : m[k - 1][6];
+        for (int j = 0; j < 4; j++) o->p[j] *= a;
+        if (A[0] == 1.0f && A[1] == 0.0f && A[2] == 0.0f && A[3] == 1.0f && A[4] == 0.0f && A[5] == 0.0f) continue;
+        if (o->seg_off > ntab || (uint64_t)o->seg_n * 4 > ntab - o->seg_off) continue;
+        float *sg = &tab[o->seg_off];
+        for (uint32_t j = 0; j < o->seg_n * 2; j++) {
+            float x = sg[2 * j], y = sg[2 * j + 1];
+            sg[2 * j] = A[0] * x + A[2] * y + A[4];
+            sg[2 * j + 1] = A[1] * x + A[3] * y + A[5];
+        }
+        float bx[4] = { 1e30f, 1e30f, -1e30f, -1e30f }, xs[2] = { o->box[0], o->box[2] }, ys[2] = { o->box[1], o->box[3] };
+        for (int u = 0; u < 2; u++)
+            for (int w = 0; w < 2; w++) {
+                float X = A[0] * xs[u] + A[2] * ys[w] + A[4], Y = A[1] * xs[u] + A[3] * ys[w] + A[5];
+                if (X < bx[0]) bx[0] = X;
+                if (Y < bx[1]) bx[1] = Y;
+                if (X > bx[2]) bx[2] = X;
+                if (Y > bx[3]) bx[3] = Y;
+            }
+        if (bx[0] < 0) bx[0] = 0;
+        if (bx[1] < 0) bx[1] = 0;
+        if (bx[2] > (float)w) bx[2] = (float)w;
+        if (bx[3] > (float)h) bx[3] = (float)h;
+        memcpy(o->box, bx, sizeof bx);
+    }
+}
+static uint64_t vec_values_hash(const TgVecOp *ops, uint32_t nops, const float (*m)[7], uint32_t n) {
+    uint64_t vh = 1469598103934665603ull;
+    uint32_t lastk = 0;
+    for (uint32_t i = 0; i < nops; i++) {
+        uint32_t k = ops[i].pad[0];
+        if (!k || k > n || k == lastk) continue;
+        lastk = k;
+        vh = (vh ^ k) * 1099511628211ull;
+        const unsigned char *b_ = (const unsigned char *)m[k - 1];
+        for (size_t q = 0; q < 7 * sizeof(float); q++) vh = (vh ^ b_[q]) * 1099511628211ull;
+    }
+    return vh ? vh : 1;
+}
+static uint32_t sl_n(const Client *c, uint32_t f);
+static bool props_read(Client *c, uint32_t f, float out[TG_SLOT_MAX][7], uint32_t *seq, uint32_t *active);
+
 static void upload_image_vec(Client *c, const uint8_t *m, uint32_t len) {
     TgImage t;
     TgVec v;
@@ -334,11 +408,8 @@ static void upload_image_vec(Client *c, const uint8_t *m, uint32_t len) {
         g_images = (GpuTexture **)calloc(GPU_MAX_IMAGES, sizeof(*g_images));
         if (!g_atlases || !g_images) return;
     }
-    for (int i = 0; i < GPU_MAX_IMAGES; i++) g_images[i] = c->ns.image[i] ? c->images[i].tex : NULL;
-    if (!g_be->texture_vec(&r->tex, t.width, t.height, (const uint32_t (*)[2])layers, v.nlayers, v.nclips, ops, v.nops, tab, v.ntab, g_images)) return;
-    c->ns.image[t.id] = 1;
-    c->images_changed = true;
-    /* (one with slots' ops: kept) */
+    /* (one with slots' ops: kept as it came, at rest; made with the values the table has for the frame it comes
+     * before, once, not at rest and again when that frame comes) */
     for (int q = 0; q < c->nvsi; q++)
         if (c->vsi[q].id == t.id) {
             free(c->vsi[q].layers); free(c->vsi[q].ops); free(c->vsi[q].tab);
@@ -358,10 +429,26 @@ static void upload_image_vec(Client *c, const uint8_t *m, uint32_t len) {
             if (v.ntab) memcpy(e->tab, tab, (size_t)v.ntab * sizeof(float));
             e->id = t.id; e->w = t.width; e->h = t.height;
             e->nlayers = v.nlayers; e->nclips = v.nclips; e->nops = v.nops; e->ntab = v.ntab;
-            e->tex = r->tex;
+            e->tex = NULL;
+            e->vh = 0;
+            e->made_at = 0.0;
             c->nvsi++;
         } else { free(e->layers); free(e->ops); free(e->tab); }
     }
+    struct VecSlotImg *kept_ = slotted_ && c->nvsi && c->vsi[c->nvsi - 1].id == t.id ? &c->vsi[c->nvsi - 1] : NULL;
+    if (kept_ && c->sl_latest) {
+        float sm_[TG_SLOT_MAX][7];
+        uint32_t seq_ = 0, act_ = 0, sn_ = sl_n(c, c->sl_latest);
+        if (sn_ && props_read(c, c->sl_latest, sm_, &seq_, &act_)) {
+            vec_apply_values(ops, v.nops, tab, kept_->tab, v.ntab, (const float (*)[7])sm_, sn_, t.width, t.height);
+            kept_->vh = vec_values_hash(kept_->ops, kept_->nops, (const float (*)[7])sm_, sn_);
+        }
+    }
+    for (int i = 0; i < GPU_MAX_IMAGES; i++) g_images[i] = c->ns.image[i] ? c->images[i].tex : NULL;
+    if (!g_be->texture_vec(&r->tex, t.width, t.height, (const uint32_t (*)[2])layers, v.nlayers, v.nclips, ops, v.nops, tab, v.ntab, g_images)) return;
+    c->ns.image[t.id] = 1;
+    c->images_changed = true; img_changed(c, t.id);
+    if (kept_) kept_->tex = r->tex;
 }
 
 /* The slots' vector images the kept list draws, made again where the table's values m (n of them) have
@@ -369,21 +456,26 @@ static void upload_image_vec(Client *c, const uint8_t *m, uint32_t len) {
  * matrix in the table), its color faded.  Only those whose slots moved since old (NULL: all).  Whether any. */
 static bool aff_inv(float *o, const float *m);
 static void aff_mul(float *o, const float *a, const float *b);
+static double stat_now(void);
 static bool vec_slots_apply(Client *c, const float (*m)[7], uint32_t n, const float (*old)[7]) {
     bool any = false;
     for (int q = 0; q < c->nvsi; q++) {
         struct VecSlotImg *e = &c->vsi[q];
         Res *r = &c->images[e->id];
         if (!c->ns.image[e->id] || r->tex != e->tex || r->p.w != e->w || r->p.h != e->h) continue;
-        bool used = false, moved = !old;
+        bool used = false;
         for (int i = 0; i < c->kept.count && !used; i++)
             used = c->kept.cmds[i].type == DL_IMAGE && c->kept.cmds[i].u.image.image_handle == (int)e->id;
         if (!used) continue;
-        for (uint32_t i = 0; i < e->nops && !moved; i++) {
-            uint32_t k = e->ops[i].pad[0];
-            if (k && k <= n && memcmp(m[k - 1], old[k - 1], 7 * sizeof(float))) moved = true;
-        }
-        if (!moved) continue;
+        /* (made again only when its ops' values differ from those it was last made with) */
+        (void)old;
+        uint64_t vh = vec_values_hash(e->ops, e->nops, m, n);
+        if (vh == e->vh) continue;
+        /* (made again 30 times a second at most: a whole image each time, ~6 ms for github's 1280 x 840 one) */
+        double now_ = stat_now();
+        if (e->made_at && now_ - e->made_at < 33.0) continue;
+        e->made_at = now_;
+        e->vh = vh;
         static TgVecOp *ops;
         static float *tab;
         static uint32_t ocap, tcap;
@@ -391,42 +483,7 @@ static bool vec_slots_apply(Client *c, const float (*m)[7], uint32_t n, const fl
         if (e->ntab > tcap) { float *nt = (float *)realloc(tab, (size_t)e->ntab * sizeof(float)); if (!nt) continue; tab = nt; tcap = e->ntab; }
         memcpy(ops, e->ops, (size_t)e->nops * sizeof(TgVecOp));
         if (e->ntab) memcpy(tab, e->tab, (size_t)e->ntab * sizeof(float));
-        for (uint32_t i = 0; i < e->nops; i++) {
-            TgVecOp *o = &ops[i];
-            uint32_t k = o->pad[0];
-            if (!k || k > n || o->op != TG_VEC_FILL || o->paint != TG_VEC_SOLID) continue;
-            uint32_t at = o->pad[1];
-            if (at > e->ntab || e->ntab - at < 6) continue;
-            const float *C = &e->tab[at];
-            float Ci[6], T[6] = { 1, 0, 0, 1, m[k - 1][4], m[k - 1][5] }, A[6];
-            if (!aff_inv(Ci, C)) continue;
-            aff_mul(A, C, T);
-            aff_mul(A, A, Ci);
-            float a = m[k - 1][6] < 0.0f ? 0.0f : m[k - 1][6] > 1.0f ? 1.0f : m[k - 1][6];
-            for (int j = 0; j < 4; j++) o->p[j] *= a;
-            if (A[0] == 1.0f && A[1] == 0.0f && A[2] == 0.0f && A[3] == 1.0f && A[4] == 0.0f && A[5] == 0.0f) continue;
-            if (o->seg_off > e->ntab || (uint64_t)o->seg_n * 4 > e->ntab - o->seg_off) continue;
-            float *sg = &tab[o->seg_off];
-            for (uint32_t j = 0; j < o->seg_n * 2; j++) {
-                float x = sg[2 * j], y = sg[2 * j + 1];
-                sg[2 * j] = A[0] * x + A[2] * y + A[4];
-                sg[2 * j + 1] = A[1] * x + A[3] * y + A[5];
-            }
-            float bx[4] = { 1e30f, 1e30f, -1e30f, -1e30f }, xs[2] = { o->box[0], o->box[2] }, ys[2] = { o->box[1], o->box[3] };
-            for (int u = 0; u < 2; u++)
-                for (int w = 0; w < 2; w++) {
-                    float X = A[0] * xs[u] + A[2] * ys[w] + A[4], Y = A[1] * xs[u] + A[3] * ys[w] + A[5];
-                    if (X < bx[0]) bx[0] = X;
-                    if (Y < bx[1]) bx[1] = Y;
-                    if (X > bx[2]) bx[2] = X;
-                    if (Y > bx[3]) bx[3] = Y;
-                }
-            if (bx[0] < 0) bx[0] = 0;
-            if (bx[1] < 0) bx[1] = 0;
-            if (bx[2] > (float)e->w) bx[2] = (float)e->w;
-            if (bx[3] > (float)e->h) bx[3] = (float)e->h;
-            memcpy(o->box, bx, sizeof bx);
-        }
+        vec_apply_values(ops, e->nops, tab, e->tab, e->ntab, m, n, e->w, e->h);
         for (int i = 0; i < GPU_MAX_IMAGES; i++) g_images[i] = c->ns.image[i] ? c->images[i].tex : NULL;
         if (g_be->texture_vec(&r->tex, e->w, e->h, (const uint32_t (*)[2])e->layers, e->nlayers, e->nclips, ops, e->nops, tab, e->ntab, g_images)) {
             e->tex = r->tex;
@@ -553,7 +610,7 @@ static void canvas_draw(Client *c, const uint8_t *m, uint32_t len) {
             if (c->ctex[i]) { g_be->texture_free(c->ctex[i]); c->ctex[i] = NULL; }
         c->can_bytes = 0;
     }
-    c->images_changed = true;
+    c->images_changed = true; c->other_changed = true;
 }
 
 /* TG_IMAGE: an image, new or replaced, the same way. */
@@ -582,17 +639,27 @@ static void upload_image(Client *c, const uint8_t *m, uint32_t len) {
         r->p.px = NULL;
         r->drawn = true;
     }
-    c->images_changed = true;
+    c->images_changed = true; img_changed(c, t.id);
 }
 
 /* TG_IMAGE_SHM: as TG_IMAGE, its pixels in the channel's transfer arena. The
  * message is a copy (the ring's), checked once; the pixels are the tab's to
  * rewrite while they are read, which makes only its own image wrong: they
  * are taken as data, into the texture (or the CPU copy), nothing parsed. */
+/* (the video frame the GPU still reads from the arena: once it has (wait: until it has), the arena's mark
+ * past it) */
+static bool gpu_trace(void);
+static void host_settle(Client *c, bool wait) {
+    if (!c->host_pend || !g_be->host_poll || !g_be->host_poll(wait)) return;
+    chan_arena_set_done(&c->chan, c->host_pend_end);
+    c->host_pend = false;
+}
+
 static void upload_image_shm(Client *c, const uint8_t *m, uint32_t len) {
     TgImageShm s;
     if (len != sizeof(s)) return;
     memcpy(&s, m, sizeof(s));
+    if (gpu_trace()) fprintf(stderr, "[gpu] shm image %u: %ux%u%s%s\n", s.id, s.width, s.height, s.flags & TG_SHM_OPAQUE ? " opaque" : "", c->images[s.id < GPU_MAX_IMAGES ? s.id : 0].drawn ? " (replaces)" : "");
     uint32_t asz = 0;
     const uint8_t *ar = chan_arena(&c->chan, &asz);
     uint64_t bytes = (uint64_t)s.width * s.height * 4;
@@ -601,6 +668,26 @@ static void upload_image_shm(Client *c, const uint8_t *m, uint32_t len) {
         return;
     TgImage t = { s.id, s.width, s.height };
     Res *r = &c->images[t.id];
+    /* (a video's next frame, the size of the last: its texture kept, no new one made (each texture freed
+     * waited for the device to idle); copied by the GPU from the arena, imported once, as HarmonyOS's render
+     * service draws from the buffer its app's decoder filled) */
+    if ((s.flags & TG_SHM_OPAQUE) && r->drawn && r->tex && r->p.w == t.width && r->p.h == t.height && c->ns.image[t.id]) {
+        if (!c->host_tried && g_be->host_import) { c->host_tried = true; c->host = g_be->host_import(ar, asz); }
+        bool done_ = c->host && g_be->texture_update_host && g_be->texture_update_host(r->tex, c->host, s.at, t.height);
+        if (done_) {
+            /* (the GPU reads it after this returns: the arena's mark moves past it once it has, the frame
+             * before's now, this one's later; host_poll) */
+            if (c->host_pend) chan_arena_set_done(&c->chan, c->host_pend_end);
+            c->host_pend = true;
+            c->host_pend_end = s.end;
+        } else {
+            g_be->texture_update(r->tex, 0, t.height, ar + s.at);
+            host_settle(c, true);
+            chan_arena_set_done(&c->chan, s.end);
+        }
+        /* (not images_changed: that drew the next frame's window whole; TG_REDRAW_IMAGE follows, drawing where it shows) */
+        return;
+    }
     if (r->drawn) {
         uint64_t old = (uint64_t)r->p.w * r->p.h * 4;
         c->bytes -= old < c->bytes ? old : c->bytes;
@@ -610,6 +697,7 @@ static void upload_image_shm(Client *c, const uint8_t *m, uint32_t len) {
     if (plan == GPU_UP_DROP) {
         fprintf(stderr, "[gpu] tab %u: over its %llu MB for resources, image %u dropped\n", c->tab,
                 GPU_CLIENT_BYTES >> 20, t.id);
+        host_settle(c, true);
         chan_arena_set_done(&c->chan, s.end);
         return;
     }
@@ -625,8 +713,9 @@ static void upload_image_shm(Client *c, const uint8_t *m, uint32_t len) {
         memcpy(r->p.px, ar + s.at, (size_t)bytes);
         c->ns.image[t.id] = 1;
     }
+    host_settle(c, true);
     chan_arena_set_done(&c->chan, s.end);   /* (taken: the tab may reuse them) */
-    c->images_changed = true;
+    c->images_changed = true; img_changed(c, t.id);
 }
 
 /* ---- frames -------------------------------------------------------------------- */
@@ -1447,6 +1536,29 @@ static bool slots_step(Client *c) {
     return active != 0;
 }
 
+/* Where the kept list's slots paint with values m (n of them; NULL: at rest), and its slots' vector
+ * images, into d (the list's rows, as TgDamage's). */
+static void slot_region(Client *c, const float (*m)[7], uint32_t n, float d[4]) {
+    slot_boxes(c);
+    float D = (float)c->at.origin_y, s[6];
+    for (uint32_t k = 0; k < n && k < TG_SLOT_MAX; k++) {
+        const float *b = c->slot_box[k];
+        if (b[2] < b[0]) continue;
+        if (m) aff_shift(s, m[k], D);
+        else memcpy(s, (float[6]){ 1, 0, 0, 1, 0, 0 }, sizeof(s));
+        aff_box(d, s, b[0], b[1], b[2], b[3]);
+    }
+    if (!c->nvsi) return;
+    float xf[6] = { 1, 0, 0, 1, 0, 0 };
+    for (int i = 0; i < c->kept.count; i++) {
+        const DisplayListCmd *q = &c->kept.cmds[i];
+        if (q->type == DL_XFORM) { memcpy(xf, q->u.xf, sizeof(xf)); continue; }
+        if (q->type != DL_IMAGE) continue;
+        for (int v = 0; v < c->nvsi; v++)
+            if (q->u.image.image_handle == (int)c->vsi[v].id) { aff_box(d, xf, q->x - 1, q->y - 1, q->x + q->w + 1, q->y + q->h + 1); break; }
+    }
+}
+
 static void frame(Client *c, const uint8_t *m, uint32_t len) {
     GpuFrame head, f;
     DisplayList *dl;
@@ -1477,11 +1589,41 @@ static void frame(Client *c, const uint8_t *m, uint32_t len) {
     }
     int32_t ry = same_place ? c->ras_y : window_top(c, vrow, wh, 0);
     if (same_place && (vrow < ry || vrow + head.view_h > (int64_t)ry + wh)) { ry = window_top(c, vrow, wh, 0); same_place = false; }
-    bool partial = c->has_damage && c->damage.frame == f.frame && same_place && g_be->set_damage && !c->images_changed;
+    /* (images replaced: where the new list draws them added to what it changed, not all of it drawn) */
+    bool img_only_ = c->images_changed && !c->other_changed;
+    bool partial = c->has_damage && c->damage.frame == f.frame && same_place && g_be->set_damage && (!c->images_changed || img_only_);
+    if (gpu_trace() && !partial)
+        fprintf(stderr, "[gpu] frame %u whole: damage %d (for %u), same place %d (kept %d, w %u/%u, origin %u/%u, h %u/%u, rows %u/%u), images changed %d\n", f.frame, c->has_damage,
+                c->damage.frame, same_place, c->kept_ok, c->width, f.width, c->at.origin_y, head.origin_y, c->at.height, f.height, c->height, wh, c->images_changed);
     c->has_damage = false;
+    bool add_imgs_ = partial && img_only_;
+    if (gpu_trace() && partial) fprintf(stderr, "[gpu] frame %u damage from the tab %d,%d-%d,%d\n", f.frame, c->damage.x0, c->damage.y0, c->damage.x1, c->damage.y1);
+    uint64_t chg_[(GPU_MAX_IMAGES + 63) / 64];
+    memcpy(chg_, c->img_chg, sizeof(chg_));
+    memset(c->img_chg, 0, sizeof(c->img_chg));
+    c->other_changed = false;
     c->images_changed = false;
+    /* (the slots: where the last list had them, and where this one has them, drawn too; the rest as the tab says) */
+    float sd_[4] = { 1e30f, 1e30f, -1e30f, -1e30f };
+    /* (each slot as the last list had it: where it was at rest, and its values; one the new list has the same,
+     * unchanged, its pixels already right, not drawn again) */
+    static float ob_[TG_SLOT_MAX][4], om_[TG_SLOT_MAX][7];
+    uint32_t on_ = 0;
+    if (partial && c->kept_ok && (on_ = sl_n(c, c->at.frame))) {
+        slot_boxes(c);
+        bool have_ = c->slot_have && c->slot_for == c->at.frame;
+        for (uint32_t k = 0; k < on_; k++) {
+            memcpy(ob_[k], c->slot_box[k], sizeof(ob_[k]));
+            if (have_) memcpy(om_[k], c->slot_m[k], sizeof(om_[k]));
+            else { float id_[7] = { 1, 0, 0, 1, 0, 0, 1 }; memcpy(om_[k], id_, sizeof(id_)); }
+        }
+    }
+    uint32_t oorigin_ = c->at.origin_y;
+    int32_t td_[4] = { c->damage.x0, c->damage.y0, c->damage.x1, c->damage.y1 };
+    double fk0_ = stat_now();
     keep_list(c, dl);
-    /* (its slots: where the tab's table has them now, all of it drawn) */
+    double fk1_ = stat_now();
+    /* (its slots: where the tab's table has them now) */
     c->slot_have = false;
     if (sl_n(c, f.frame)) {
         TgProps *pp_ = props_of(c);
@@ -1492,12 +1634,84 @@ static void frame(Client *c, const uint8_t *m, uint32_t len) {
             memcpy(c->slot_m, sm_, sizeof(sm_));
             c->slot_have = true;
             c->slot_seq = seq_;
-            if (c->nvsi && g_images) vec_slots_apply(c, (const float (*)[7])sm_, sl_n(c, f.frame), NULL);
+            /* (its vector images: made with the table's values when they came; moved on at the next vsync) */
         }
         c->slot_for = f.frame;
         c->slots_live = true;
-        partial = false;
     }
+    double fs1_ = stat_now();
+    if (partial && (on_ || sl_n(c, f.frame))) {
+        uint32_t nn_ = sl_n(c, f.frame);
+        if (nn_) slot_boxes(c);
+        bool nm_ = c->slot_have;
+        bool used_[TG_SLOT_MAX];
+        memset(used_, 0, sizeof(used_));
+        float s_[6];
+        for (uint32_t k = 0; k < nn_; k++) {
+            const float *b = c->slot_box[k];
+            if (b[2] < b[0]) continue;
+            float m_[7] = { 1, 0, 0, 1, 0, 0, 1 };
+            if (nm_) memcpy(m_, c->slot_m[k], sizeof(m_));
+            /* (the tab's damage over its box at rest: what it paints changed) */
+            bool touched_ = td_[2] > td_[0] && td_[3] > td_[1] && b[0] < td_[2] && b[2] > td_[0] && b[1] < td_[3] && b[3] > td_[1];
+            int same_ = -1;
+            for (uint32_t j = 0; j < on_ && same_ < 0 && !touched_; j++)
+                if (!used_[j] && fabsf(ob_[j][0] - b[0]) < 0.5f && fabsf(ob_[j][1] - b[1]) < 0.5f && fabsf(ob_[j][2] - b[2]) < 0.5f &&
+                    fabsf(ob_[j][3] - b[3]) < 0.5f && !memcmp(om_[j], m_, sizeof(m_)) && oorigin_ == head.origin_y) same_ = (int)j;
+            if (same_ >= 0) { used_[same_] = true; continue; }
+            aff_shift(s_, m_, (float)head.origin_y);
+            aff_box(sd_, s_, b[0], b[1], b[2], b[3]);
+        }
+        /* (the last list's that no slot of this one is: where they were, drawn again) */
+        for (uint32_t j = 0; j < on_; j++) {
+            if (used_[j] || ob_[j][2] < ob_[j][0]) continue;
+            aff_shift(s_, om_[j], (float)oorigin_);
+            aff_box(sd_, s_, ob_[j][0], ob_[j][1], ob_[j][2], ob_[j][3]);
+        }
+    }
+    if (gpu_trace() && partial && sd_[2] > sd_[0]) fprintf(stderr, "[gpu] frame %u slots add %.0f,%.0f-%.0f,%.0f\n", f.frame, sd_[0], sd_[1], sd_[2], sd_[3]);
+    if (partial && sd_[2] > sd_[0]) {
+        bool none_ = c->damage.x1 <= c->damage.x0 || c->damage.y1 <= c->damage.y0;
+        int32_t x0 = (int32_t)floorf(sd_[0]) - 1, y0 = (int32_t)floorf(sd_[1]) - 1, x1 = (int32_t)ceilf(sd_[2]) + 1, y1 = (int32_t)ceilf(sd_[3]) + 1;
+        if (x0 < 0) x0 = 0;
+        if (y0 < 0) y0 = 0;
+        if (x1 > (int32_t)f.width) x1 = (int32_t)f.width;
+        if (none_) { c->damage.x0 = x0; c->damage.y0 = y0; c->damage.x1 = x1; c->damage.y1 = y1; }
+        else {
+            if (x0 < c->damage.x0) c->damage.x0 = x0;
+            if (y0 < c->damage.y0) c->damage.y0 = y0;
+            if (x1 > c->damage.x1) c->damage.x1 = x1;
+            if (y1 > c->damage.y1) c->damage.y1 = y1;
+        }
+    }
+    double fs2_ = stat_now();
+    if (add_imgs_) {
+        float di_[4] = { 1e30f, 1e30f, -1e30f, -1e30f }, xf_[6] = { 1, 0, 0, 1, 0, 0 };
+        for (int i = 0; i < c->kept.count; i++) {
+            const DisplayListCmd *q = &c->kept.cmds[i];
+            if (q->type == DL_XFORM) { memcpy(xf_, q->u.xf, sizeof(xf_)); continue; }
+            int id_ = q->type == DL_IMAGE ? q->u.image.image_handle : (q->type == DL_MASK_BEGIN || q->type == DL_SHADOW) && q->u.mask_index >= 0 && q->u.mask_index < c->kept.mask_count ? c->kept.masks[q->u.mask_index].image_handle : -1;
+            if (id_ < 0 || id_ >= GPU_MAX_IMAGES || !(chg_[id_ >> 6] >> (id_ & 63) & 1)) continue;
+            if (q->type == DL_IMAGE) aff_box(di_, xf_, q->x - 1, q->y - 1, q->x + q->w + 1, q->y + q->h + 1);
+            else { const DisplayMask *mk_ = &c->kept.masks[q->u.mask_index]; aff_box(di_, xf_, mk_->x - 1, mk_->y - 1, mk_->x + mk_->w + 1, mk_->y + mk_->h + 1); }
+        }
+        if (gpu_trace() && di_[2] > di_[0]) fprintf(stderr, "[gpu] frame %u images add %.0f,%.0f-%.0f,%.0f\n", f.frame, di_[0], di_[1], di_[2], di_[3]);
+        if (di_[2] > di_[0]) {
+            bool none_ = c->damage.x1 <= c->damage.x0 || c->damage.y1 <= c->damage.y0;
+            int32_t x0 = (int32_t)floorf(di_[0]), y0 = (int32_t)floorf(di_[1]), x1 = (int32_t)ceilf(di_[2]), y1 = (int32_t)ceilf(di_[3]);
+            if (x0 < 0) x0 = 0;
+            if (y0 < 0) y0 = 0;
+            if (x1 > (int32_t)f.width) x1 = (int32_t)f.width;
+            if (none_) { c->damage.x0 = x0; c->damage.y0 = y0; c->damage.x1 = x1; c->damage.y1 = y1; }
+            else {
+                if (x0 < c->damage.x0) c->damage.x0 = x0;
+                if (y0 < c->damage.y0) c->damage.y0 = y0;
+                if (x1 > c->damage.x1) c->damage.x1 = x1;
+                if (y1 > c->damage.y1) c->damage.y1 = y1;
+            }
+        }
+    }
+    double fk2_ = stat_now();
     c->back_on = false;                 /* (a new list: the next window is drawn from it) */
     const DisplayList *wl = c->kept_ok ? window_list(c, ry, wh, 0) : NULL;
     if (!wl) { ry = 0; wh = f.height > GPU_MAX_H ? GPU_MAX_H : f.height; wl = dl; }
@@ -1509,6 +1723,8 @@ static void frame(Client *c, const uint8_t *m, uint32_t len) {
         c->at.frame = af_;
         c->at.origin_y = ao_;
     }
+    double fk3_ = stat_now();
+    if (gpu_trace()) fprintf(stderr, "[gpu] frame %u phases: keep %.1f, slots and images %.1f (table and vector images %.1f, slots' damage %.1f, images' %.1f), window %.1f ms\n", f.frame, fk1_ - fk0_, fk2_ - fk1_, fs1_ - fk1_, fs2_ - fs1_, fk2_ - fs2_, fk3_ - fk2_);
     bool drawn;
     if (partial && (c->damage.x1 <= c->damage.x0 || c->damage.y1 <= c->damage.y0 || c->damage.y1 <= ry || c->damage.y0 >= ry + (int32_t)wh)) {
         drawn = true;                   /* (nothing changed in the window) */
@@ -1589,12 +1805,22 @@ static void frame(Client *c, const uint8_t *m, uint32_t len) {
  * from that list, as a compositor shows a video's frames without the page's.
  * All of the window: a transform or clip can put the image elsewhere than
  * its command's box. */
+static void redraw_image_id(Client *c, uint32_t id);
 static void redraw_image(Client *c, const uint8_t *m, uint32_t len) {
     TgRedraw r;
     if (len != sizeof(r)) return;
     memcpy(&r, m, sizeof(r));
+    /* (its frame still being copied by the GPU: drawn once it is, the loop presenting meanwhile; a render now
+     * would wait on that copy) */
+    if (c->host_pend && g_be->host_poll && !g_be->host_poll(false)) { c->redraw_want = true; c->redraw_id = r.id; return; }
+    redraw_image_id(c, r.id);
+}
+static void redraw_image_id(Client *c, uint32_t rid) {
+    TgRedraw r = { rid };
     if (r.id >= GPU_MAX_IMAGES || !c->kept_ok || !c->target || !c->width || !c->height || !g_images || !g_atlases) return;
+    double tw_ = stat_now();
     const DisplayList *wl = window_list(c, c->ras_y, c->height, 0);
+    double tw1_ = stat_now();
     if (!wl) return;
     bool uses = false;
     for (int i = 0; i < wl->count && !uses; i++)
@@ -1604,8 +1830,30 @@ static void redraw_image(Client *c, const uint8_t *m, uint32_t len) {
     for (int i = 0; i < GPU_FONT_SLOTS; i++) g_atlases[i] = c->ns.font[i] ? c->atlas[i].tex : NULL;
     for (int i = 0; i < GPU_MAX_IMAGES; i++) g_images[i] = c->ns.image[i] ? c->images[i].tex : NULL;
     double t0 = stat_now();
-    if (g_be->render(&c->target, c->width, c->height, wl, g_atlases, g_images)) mark_dirty(c->tab);
-    c->images_changed = false;
+    if (gpu_trace()) fprintf(stderr, "[gpu] video redraw: window list %.1f ms, slotted %.1f ms (%d records)\n", tw1_ - tw_, t0 - tw1_, wl->count);
+    /* (only where it shows: its commands' bounds, under their transforms) */
+    float d_[4] = { 1e30f, 1e30f, -1e30f, -1e30f }, xf_[6] = { 1, 0, 0, 1, 0, 0 };
+    for (int i = 0; i < wl->count; i++) {
+        const DisplayListCmd *q = &wl->cmds[i];
+        if (q->type == DL_XFORM) { memcpy(xf_, q->u.xf, sizeof(xf_)); continue; }
+        if (q->type == DL_IMAGE && q->u.image.image_handle == (int)r.id) aff_box(d_, xf_, q->x - 1, q->y - 1, q->x + q->w + 1, q->y + q->h + 1);
+    }
+    int32_t rr_[4] = { (int32_t)floorf(d_[0]), (int32_t)floorf(d_[1]), (int32_t)ceilf(d_[2]), (int32_t)ceilf(d_[3]) };
+    if (rr_[0] < 0) rr_[0] = 0;
+    if (rr_[1] < 0) rr_[1] = 0;
+    if (rr_[2] > (int32_t)c->width) rr_[2] = (int32_t)c->width;
+    if (rr_[3] > (int32_t)c->height) rr_[3] = (int32_t)c->height;
+    bool part_ = g_be->set_damage && rr_[2] > rr_[0] && rr_[3] > rr_[1];
+    if (part_) g_be->set_damage(rr_);
+    bool ok_ = g_be->render(&c->target, c->width, c->height, wl, g_atlases, g_images);
+    if (part_) g_be->set_damage(NULL);
+    if (ok_) mark_dirty(c->tab);
+    if (r.id < GPU_MAX_IMAGES) c->img_chg[r.id >> 6] &= ~(1ull << (r.id & 63));
+    {
+        bool any_ = c->other_changed;
+        for (size_t q = 0; q < sizeof(c->img_chg) / sizeof(c->img_chg[0]) && !any_; q++) any_ = c->img_chg[q] != 0;
+        c->images_changed = any_;
+    }
     if (gpu_trace()) fprintf(stderr, "[gpu] %.1f video frame drawn (image %u): %.1f ms\n", t0, r.id, stat_now() - t0);
 }
 
@@ -1625,7 +1873,7 @@ static void client_message(Client *c) {
         if (c->rx.total == sizeof(TgSlotsOn)) {
             TgSlotsOn so;
             memcpy(&so, c->rx.buf, sizeof(so));
-            if (so.n <= TG_SLOT_MAX) { c->sl_frame[so.frame & 1] = so.frame; c->sl_n[so.frame & 1] = so.n; }
+            if (so.n <= TG_SLOT_MAX) { c->sl_frame[so.frame & 1] = so.frame; c->sl_n[so.frame & 1] = so.n; c->sl_latest = so.frame; }
         }
         break;
     case TG_IMAGE_SHM: { double t0 = stat_now(); upload_image_shm(c, c->rx.buf, c->rx.total); stat_add(ST_IMAGE, t0); if (gpu_trace()) fprintf(stderr, "[gpu] %.1f image in (arena)\n", stat_now()); break; }
@@ -1818,6 +2066,8 @@ static void client_free(Client *c) {
     if (g_win_for == c) g_win_for = NULL;
     free(c->kept.cmds);
     free(c->kept.masks);
+    if (c->host && g_be->host_free) g_be->host_free(c->host);
+    c->host = NULL;
     for (int s = 0; s < 2; s++)
         for (int k = 0; k < TG_ANIM_MAX; k++)
             if (c->anims[s][k].t) g_be->target_free(c->anims[s][k].t);
@@ -2015,7 +2265,9 @@ int main(int argc, char **argv) {
             /* (while something moves at vsync: a present due comes before the
              * rest of a tab's messages, each of which can take milliseconds) */
             while (c && (got = big_recv(&c->chan, &c->rx)) > 0) {
+                double tm_ = gpu_trace() ? stat_now() : 0.0;
                 client_message(c);
+                if (gpu_trace() && stat_now() - tm_ > 6.0) fprintf(stderr, "[gpu] %.1f slow message type %u (%u bytes): %.1f ms\n", tm_, (unsigned)c->rx.type, c->rx.total, stat_now() - tm_);
                 if (g_moving && stat_now() - g_last_vsync >= g_period * 0.6) break;
             }
             if (gpu_trace() && c && stat_now() - t_in > 1.0) fprintf(stderr, "[gpu] %.1f took tab %u's messages: %.1f ms\n", t_in, c->tab, stat_now() - t_in);
@@ -2035,6 +2287,8 @@ int main(int argc, char **argv) {
              * frames a second at most when nothing scrolls: a pulsing dot needs
              * no more, and a display's 500 would keep the GPU busy for it) */
             /* (the slots the tab drives: their table read, what moved drawn) */
+            if (c && c->host_pend) host_settle(c, false);
+            if (c && c->redraw_want && !c->host_pend) { c->redraw_want = false; redraw_image_id(c, c->redraw_id); }
             if (c && (c->slots_live || gpu_trace())) {
                 bool st_ = slots_step(c), sh_ = false;
                 for (int k = 0; st_ && k < MAX_WINDOWS; k++)

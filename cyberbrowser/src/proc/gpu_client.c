@@ -361,10 +361,18 @@ bool gpu_client_video_frame(ImageCache *cache, const char *key, int w, int h, co
     if (ok) {
         uint64_t gen = image_cache_generation(cache, handle);
         uint64_t bytes = (uint64_t)w * h * 4;
-        TgImageShm sh = { (uint32_t)handle, (uint32_t)w, (uint32_t)h, 0, 0 };
+        TgImageShm sh = { (uint32_t)handle, (uint32_t)w, (uint32_t)h, 0, 0, TG_SHM_OPAQUE, 0 };
         TgImage t = { (uint32_t)handle, (uint32_t)w, (uint32_t)h };
-        if (arena_put(px, bytes, &sh.at, &sh.end)) ok = gsend(TG_IMAGE_SHM, &sh, sizeof(sh), NULL, 0, NULL, 0, 5000);
-        else ok = bytes + sizeof(t) <= BIG_MAX && gsend(TG_IMAGE, &t, sizeof(t), px, (uint32_t)bytes, NULL, 0, 5000);
+        /* (no room in the arena, the GPU process still taking the frames before: this one dropped, as a
+         * BufferQueue drops when its consumer holds every buffer; the next, newer, comes in a few ms. Through
+         * the ring it took 17 ms of the GPU process's thread, which fell further behind) */
+        (void)t;
+        if (!arena_put(px, bytes, &sh.at, &sh.end)) {
+            g_image_gen[handle] = gen;   /* (nor the page's frames' to send the slow way) */
+            LeaveCriticalSection(&g_img_cs);
+            return false;
+        }
+        ok = gsend(TG_IMAGE_SHM, &sh, sizeof(sh), NULL, 0, NULL, 0, 5000);
         if (ok) {
             g_image_gen[handle] = gen;
             TgRedraw r = { (uint32_t)handle };
@@ -458,7 +466,7 @@ static bool send_image_in(int handle, int depth) {
     /* (in the channel's transfer arena when there is room: a short message
      * names them, and the GPU process uploads from there; else through the ring) */
     {
-        TgImageShm s = { (uint32_t)handle, (uint32_t)w, (uint32_t)h, 0, 0 };
+        TgImageShm s = { (uint32_t)handle, (uint32_t)w, (uint32_t)h, 0, 0, image_cache_opaque(cache, handle) ? TG_SHM_OPAQUE : 0u, 0 };
         if (arena_put(px, bytes, &s.at, &s.end)) {
             if (!gsend(TG_IMAGE_SHM, &s, sizeof(s), NULL, 0, NULL, 0, 5000)) return false;
             g_image_gen[handle] = gen;

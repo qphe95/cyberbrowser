@@ -78,6 +78,7 @@ typedef struct ImagePixels {
     int fx_type;        /* (TG_IMAGE_FX or TG_IMAGE_VEC) */
     bool p3;            /* (one the GPU draws, decoded for a display-p3 canvas: its pixels read back taken to P3) */
     bool canvas;        /* (image_cache_put_canvas: a 2D canvas's bitmap, drawn in the GPU process, changing) */
+    bool opaque;        /* (every pixel's alpha 255: a video's frame, "cyber-video-frame:" keys) */
 } ImagePixels;
 
 static _Atomic uint64_t g_pixels_gen;
@@ -1924,7 +1925,19 @@ int image_cache_put_rgba(ImageCache *c, const char *key, int w, int h, const uin
     memcpy(px->data, rgba, (size_t)w * (size_t)h * 4);
     px->width = w;
     px->height = h;
+    px->opaque = !strncmp(key, "cyber-video-frame:", 18);
     return put_pixels(c, key, w, h, px);
+}
+
+bool image_cache_opaque(ImageCache *c, int handle)
+{
+    if (!c || handle < 0) return false;
+    pthread_mutex_lock(&c->mu);
+    ImageEntry *e = handle < c->count ? c->entries[handle] : NULL;
+    pthread_mutex_unlock(&c->mu);
+    if (!e) return false;
+    ImagePixels *px = atomic_load(&e->pixels);
+    return px && px->opaque;
 }
 
 int image_cache_put_dl(ImageCache *c, const char *key, int w, int h, const DisplayList *src)
