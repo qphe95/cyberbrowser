@@ -48020,6 +48020,36 @@ bool css_layout_slot_refused(int k1) {
     g_slot_refused &= ~(1ull << (k1 - 1));
     return r;
 }
+#define INL_MAX 32
+static uint32_t g_inl[INL_MAX];
+static int g_inl_n;
+void css_layout_inline_slot_set(uint32_t el, bool on) {
+    int i = 0;
+    while (i < g_inl_n && g_inl[i] != el) i++;
+    if (on && i == g_inl_n && g_inl_n < INL_MAX) g_inl[g_inl_n++] = el;
+    else if (!on && i < g_inl_n) g_inl[i] = g_inl[--g_inl_n];
+}
+bool css_layout_inline_tfop_only(const char *a, const char *b) {
+    int na = 0, nb = 0;
+    CssDeclaration *da = css_parse_inline_style(a ? a : "", &na);
+    CssDeclaration *db = css_parse_inline_style(b ? b : "", &nb);
+    bool ok = true, any = false;
+    for (int side = 0; side < 2 && ok; side++) {
+        const CssDeclaration *d = side ? db : da;
+        int n = side ? nb : na;
+        for (int i = 0; i < n && ok; i++) {
+            const char *prop = d[i].property;
+            if (!prop) continue;
+            const char *va = inline_decl_value(da, na, prop), *vb = inline_decl_value(db, nb, prop);
+            if (va && vb && strcmp(va, vb) == 0) continue;
+            if (strcasecmp(prop, "transform") && strcasecmp(prop, "opacity")) ok = false;
+            else any = true;
+        }
+    }
+    css_declarations_free(da, na);
+    css_declarations_free(db, nb);
+    return ok && any;
+}
 int css_layout_slot_of_el(const LayoutContext *ctx, uint32_t el) {
     if (!ctx || ctx != g_comp_ctx) return 0;
     for (int k = 0; k < g_slot_n; k++) if (g_slot[k].el == el && g_slot[k].ps == 0) return k + 1;
@@ -48330,6 +48360,7 @@ static void layout_animate(LayoutContext *ctx, const CssStyleSet *set)
                 sl->loop = loop_;
                 sl->script = false;
                 sl->svg = in_svg_;
+                sl->inl = false;
                 sl->t0 = now;
                 g_slot_marks[i] = (unsigned char)g_slot_n;
                 anim_comp_add(el, ps);
@@ -48392,10 +48423,48 @@ static void layout_animate(LayoutContext *ctx, const CssStyleSet *set)
             sl->loop = loop_;
             sl->script = true;
             sl->svg = false;
+            sl->inl = false;
             sl->t0 = now;
             g_slot_marks[i] = (unsigned char)g_slot_n;
             anim_api_script_slotted(el, true);
         }
+    }
+    /* (inline slots: script writing an element's own transform and opacity at every frame) */
+    for (int i = 0; comp_on && g_slots_on && g_slot_marks && g_inl_n && i < base && i < g_slot_marks_n && g_slot_n < LAYOUT_SLOT_MAX; i++) {
+        NodeId el = ctx->ids[i];
+        bool mine_ = false;
+        for (int j = 0; el && j < g_inl_n && !mine_; j++) mine_ = g_inl[j] == el;
+        if (!mine_ || g_slot_marks[i]) continue;
+        LayoutBox *box = &ctx->boxes[i];
+        if (anim_has(el, 0) || anim_api_web_style(el) || box->s->anim_spec || dom_ns(el) == DOM_NS_SVG || box->s->display == CSS_DISPLAY_NONE) continue;
+        if ((g_comp_marks && i < g_comp_marks_n && g_comp_marks[i]) || box->s->tf_rotate || box->s->tf_scale || box->s->op_kind) continue;
+        bool hid_ = false, blocked_ = false;
+        for (int up = ctx->tree.nodes[i].parent_idx; up >= 0 && !hid_; up = ctx->tree.nodes[up].parent_idx)
+            hid_ = ctx->boxes[up].s->display == CSS_DISPLAY_NONE;
+        for (int k = 0; k < g_comp_blocked_n; k++) blocked_ = blocked_ || g_comp_blocked[k] == el;
+        if (hid_ || blocked_) continue;
+        /* (what its inline style sets of the two, at rest) */
+        const char *st_ = dom_get_attr_str(el, "style");
+        int nd_ = 0;
+        CssDeclaration *dd_ = css_parse_inline_style(st_ ? st_ : "", &nd_);
+        bool tf_ = inline_decl_value(dd_, nd_, "transform") != NULL, op_ = inline_decl_value(dd_, nd_, "opacity") != NULL;
+        css_declarations_free(dd_, nd_);
+        if (!tf_ && !op_) continue;
+        layout_style_own(ctx, box, true);
+        AnimVal rest_;
+        if (tf_) { memset(&rest_, 0, sizeof(rest_)); rest_.ok = 1; layout_anim_write(box->s, ANIM_TRANSFORM, &rest_); }
+        if (op_) { memset(&rest_, 0, sizeof(rest_)); rest_.x = 1.0f; rest_.ok = 1; layout_anim_write(box->s, ANIM_OPACITY, &rest_); layout_anim_opacity_down(ctx, i, box->s); }
+        if (ctx->slot_ver) ctx->slot_ver[i] = 0;
+        if (ctx->style_left) ctx->style_left[i] = 0;
+        LayoutSlot *sl = &g_slot[g_slot_n++];
+        memset(sl, 0, sizeof(*sl));
+        sl->el = el;
+        sl->box = i;
+        sl->span = 1000.0;
+        sl->loop = true;
+        sl->inl = true;
+        sl->t0 = now;
+        g_slot_marks[i] = (unsigned char)g_slot_n;
     }
     /* (a pseudo-element's box gone, its content cleared: what ran on it stops) */
     for (int i = 0; any && !ctx->cache_readonly && i < base; i++) {

@@ -76,6 +76,13 @@ uint64_t dom_change_stamp(void) {
 }
 
 void dom_request_layout(void) {
+    /* CYBER_LAYOUT_WHO=1: who asks for a frame (as CYBER_RELAYOUT_WHO) */
+    static int who_env = -1;
+    if (who_env < 0) who_env = getenv("CYBER_LAYOUT_WHO") ? 1 : 0;
+    if (who_env && !g_dom_needs_layout) {
+        extern char __ImageBase;
+        fprintf(stderr, "[layout-who] 0x%llx\n", (unsigned long long)((char *)__builtin_return_address(0) - &__ImageBase) + 0x140000000ull);
+    }
     g_dom_needs_layout = 1;
     g_dom_layout_requests++;
 }

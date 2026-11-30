@@ -1424,6 +1424,7 @@ typedef struct LayoutSlot {
     double t0;              /* (the page time of the layout that found it) */
     bool loop;
     bool script;            /* (a script's animation, web_animations.js: sampled by css_layout_slot_sample_text) */
+    bool inl;               /* (its inline style's transform and opacity, script's writes (css_layout_inline_slot_set)) */
     bool svg;               /* (inside an <svg>: no commands of its own; the vector ops of the <svg>'s image are
                              * marked (svg_render.c), and its samples are its own transform (a translation, in
                              * user units) and opacity, not the page's affine) */
@@ -1442,6 +1443,11 @@ uint64_t css_layout_slots_hash(void);
  * the tab blocks it (css_layout_slot_refused, cleared by reading). */
 void css_layout_slot_refuse(int k1);
 bool css_layout_slot_refused(int k1);
+/* Inline slots: elements whose inline transform and opacity script changes at every frame (GSAP's), painted at
+ * rest, moved by the tab with each change (proc/tab_main.c); on, off. */
+void css_layout_inline_slot_set(uint32_t el, bool on);
+/* Whether inline style b differs from a in transform and opacity alone. */
+bool css_layout_inline_tfop_only(const char *a, const char *b);
 /* (off: none found; CYBER_GPU_SLOTS=0) */
 void css_layout_slots_enable(bool on);
 /* (offset-path path(): the point offset-distance along it and the turn offset-rotate gives there) */

@@ -299,6 +299,10 @@ static char *block_text(StyleBlock *b) {
     return out;
 }
 
+/* (a browser's tab, proc/tab_main.c: a change of transform and opacity alone on an element the tab's
+ * compositor moves (an inline slot), given to it; true: no frame for it, the page's next takes it in) */
+bool (*g_inline_slot_hook)(NodeId el, const char *old, const char *now);
+
 /* After a change: the owner's style attribute and its layout. */
 static void block_changed(JSContextHandle ctx, GCValue obj, StyleBlock *b) {
     if (b->syncing) return;
@@ -312,6 +316,7 @@ static void block_changed(JSContextHandle ctx, GCValue obj, StyleBlock *b) {
     }
     if (!b->owner || !dom_valid(b->owner)) return;
     char *text = block_text(b);
+    bool hooked = false;
     if (text) {
         /* (it gains a transition) */
         const char *was_style = dom_get_attr_str(b->owner, "style");
@@ -322,6 +327,7 @@ static void block_changed(JSContextHandle ctx, GCValue obj, StyleBlock *b) {
         /* (the CSSOM's: no policy stops it) */
         if (g_csp_style_blocked_n) dom_csp_style_block(b->owner, false);
         /* (the attribute changed: an observer hears of it, and a custom element that watches it) */
+        if (changed && g_inline_slot_hook) hooked = g_inline_slot_hook(b->owner, old, text);
         if (changed && (text[0] || old)) {
             extern void dom_api_attribute_changed(JSContextHandle ctx, GCValue elem, const char *name, const char *old_val, const char *new_val);
             extern bool g_ce_observes_style;
@@ -339,7 +345,7 @@ static void block_changed(JSContextHandle ctx, GCValue obj, StyleBlock *b) {
         free(text);
     }
     dom_mark_dirty(b->owner, DOMF_DIRTY_ATTR);
-    dom_request_layout();
+    if (!hooked) dom_request_layout();   /* (the tab's compositor moved it: no frame; queries see the change by the dirty mark) */
 }
 
 /* setProperty's steps: false when nothing was set (unknown property,

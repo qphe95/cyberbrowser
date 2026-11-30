@@ -708,6 +708,7 @@ typedef struct SlotCurve {
     double span, q0;            /* ms; sample 0's time on the performance counter */
     float s[TG_ANIM_SAMPLES][7];
 } SlotCurve;
+static uint64_t g_sc_hash[2];             /* (css_layout_slots_hash of the layout each bank is of) */
 static SlotCurve g_sc[2][TG_SLOT_MAX];    /* (by the frame's parity: the GPU process may show the last frame still) */
 static uint32_t g_sc_n[2], g_sc_frame[2];
 static CRITICAL_SECTION g_sc_cs;
@@ -797,11 +798,73 @@ static DWORD WINAPI slot_thread(LPVOID u) {
     return 0;
 }
 
+/* ---- Inline slots: script moving an element by its own style at every frame (GSAP's) ----
+ * An element whose inline style changes in transform and opacity alone, three times within 300 ms, is
+ * laid out at rest as a slot (css_layout_inline_slot_set); its later such changes go to the table as they
+ * come (inline_slot_hook), no frame of the page's for them; still for 700 ms, it is laid out as it is again. */
+static struct { NodeId el; int n; double first, last; bool on; } g_hot[32];
+static int g_hot_n;
+static bool g_slots_env = true;
+static bool inline_slot_hook(NodeId el, const char *old, const char *now) {
+    if (!g_slots_env || !g_comp_layers || !el) return false;
+    if (!css_layout_inline_tfop_only(old, now)) return false;
+    double t = qpc_ms();
+    int h = 0;
+    while (h < g_hot_n && g_hot[h].el != el) h++;
+    if (h == g_hot_n) {
+        if (g_hot_n == 32) return false;
+        g_hot_n++;
+        g_hot[h].el = el; g_hot[h].n = 0; g_hot[h].first = t; g_hot[h].on = false;
+    }
+    if (t - g_hot[h].last > 300.0) { g_hot[h].n = 0; g_hot[h].first = t; }
+    g_hot[h].n++;
+    g_hot[h].last = t;
+    if (!g_hot[h].on && g_hot[h].n >= 3) { g_hot[h].on = true; css_layout_inline_slot_set(el, true); return false; }
+    LayoutContext *lc = page_comp_layout();
+    int k1 = lc ? css_layout_slot_of_el(lc, el) : 0;
+    const LayoutSlot *sl;
+    int n = lc ? css_layout_slots(lc, &sl) : 0;
+    if (!g_sc_on || !k1 || k1 > n || !sl[k1 - 1].inl) return false;
+    int bk = (int)(g_frame_no & 1);
+    if (g_sc_frame[bk] != g_frame_no || g_sc_hash[bk] != css_layout_slots_hash() || (int)g_sc_n[bk] < k1) return false;
+    float v[7];
+    if (!css_layout_slot_sample_text(lc, k1 - 1, now, v)) return false;
+    EnterCriticalSection(&g_sc_cs);
+    SlotCurve *c = &g_sc[bk][k1 - 1];
+    for (uint32_t j = 0; j < c->ns; j++) memcpy(c->s[j], v, sizeof(v));
+    slots_write(bk, qpc_ms());
+    LeaveCriticalSection(&g_sc_cs);
+    return true;
+}
+/* (at a frame: those still for 700 ms laid out as they are again) */
+static void inline_slots_expire(void) {
+    double t = qpc_ms();
+    for (int h = 0; h < g_hot_n;) {
+        if (t - g_hot[h].last > 700.0) {
+            if (g_hot[h].on) { css_layout_inline_slot_set(g_hot[h].el, false); page_request_layout(); }
+            g_hot[h] = g_hot[--g_hot_n];
+            continue;
+        }
+        h++;
+    }
+}
+
 /* At a frame: each slot's animation sampled into its curve, the table
  * written for now, the thread woken; TG_SLOTS before the frame.  A slot
  * painted in another layer than the page's (fixed, an animation's) can't be
  * drawn from the table: not a slot again, the page laid out anew. */
 static void slots_prepare(const DisplayList *dl, unsigned char layers, uint32_t frame) {
+    {
+        static bool hooked;
+        if (!hooked) {
+            hooked = true;
+            const char *e_ = getenv("CYBER_GPU_SLOTS");
+            g_slots_env = !(e_ && e_[0] == '0');
+            extern bool (*g_inline_slot_hook)(NodeId el, const char *old, const char *now);
+            if (g_slots_env && !getenv("CYBER_INLINE_SLOTS_OFF")) g_inline_slot_hook = inline_slot_hook;
+        }
+    }
+    inline_slots_expire();
     LayoutContext *lc = page_comp_layout();
     const LayoutSlot *sl;
     int n = lc ? css_layout_slots(lc, &sl) : 0;
@@ -840,15 +903,19 @@ static void slots_prepare(const DisplayList *dl, unsigned char layers, uint32_t 
         if (css_layout_slot_refused(k + 1)) bad[k + 1] = true;
         bool ok = !bad[k + 1] && c->span >= 1.0;
         /* (a script's sampled through the script, each a call into it: fewer, the curve between them straight) */
-        uint32_t ns = ok ? (uint32_t)(c->span / (a->script ? 50.0 : 16.0)) : 2;
-        ns = ns < 8 ? 8 : ns > (a->script ? 48u : TG_ANIM_SAMPLES) ? (a->script ? 48u : TG_ANIM_SAMPLES) : ns;
+        uint32_t ns = ok ? (a->inl ? 2u : (uint32_t)(c->span / (a->script ? 50.0 : 16.0))) : 2;
+        if (!a->inl) ns = ns < 8 ? 8 : ns > (a->script ? 48u : TG_ANIM_SAMPLES) ? (a->script ? 48u : TG_ANIM_SAMPLES) : ns;
         c->ns = ns;
         int first = -1;
         for (uint32_t j = 0; ok && j < ns; j++) {
             double dt = c->loop ? c->span * j / ns : c->span * j / (ns - 1), t = t0 + dt;
             nsamp++;
             bool got;
-            if (a->script) {
+            if (a->inl) {
+                /* (an inline slot's: where its style has it now, held) */
+                const char *st_ = dom_get_attr_str(a->el, "style");
+                got = css_layout_slot_sample_text(lc, k, st_ ? st_ : "", c->s[j]);
+            } else if (a->script) {
                 /* (a script's: its values then, from the script) */
                 extern bool page_web_anim_sample(uint32_t el, double dt, char *buf, size_t cap);
                 char tx[512];
@@ -871,6 +938,7 @@ static void slots_prepare(const DisplayList *dl, unsigned char layers, uint32_t 
     }
     g_sc_n[bk] = (uint32_t)n;
     g_sc_frame[bk] = frame;
+    g_sc_hash[bk] = css_layout_slots_hash();
     if (n) slots_write(bk, q0);
     LeaveCriticalSection(&g_sc_cs);
     if (dbg && n) fprintf(stderr, "[slots] frame %u: %d slots, %d samples in %.1f ms\n", frame, n, nsamp, qpc_ms() - tw);

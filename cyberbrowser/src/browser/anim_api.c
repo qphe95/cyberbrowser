@@ -175,6 +175,10 @@ static GCValue js_anim_slot(JSContextHandle ctx, GCValue this_val, int argc, GCV
         if (was) dom_request_layout();   /* (painted at rest: as it is again) */
         return JS_UNDEFINED;
     }
+    /* (the same as it was, its end a hair apart: kept, no frame for it) */
+    double end_ = (double)anim_time_ms() + span;
+    if (i < g_ss_n && g_ss[i].loop == (loop != 0) && g_ss[i].props == props && (loop ? g_ss[i].span == span : fabs(g_ss[i].end - end_) < 50.0))
+        return JS_UNDEFINED;
     if (i == g_ss_n) {
         if (g_ss_n == SCRIPT_SLOT_MAX) return JS_UNDEFINED;
         g_ss_n++;
