@@ -22,6 +22,18 @@ layout(set = 3, binding = 7) uniform sampler2D layer7;
 layout(location = 0) flat in int v_item;
 layout(location = 0) out vec4 out_color;
 
+// (saved and current hold the mask's box alone, from sx, sy and cx, cy in the target;
+// tsize the target's: past a copy, nothing of the layer)
+layout(push_constant) uniform MaskPush { layout(offset = 8) int sx; int sy; int cx; int cy; int tw; int th; } mpc;
+vec4 fetch_saved(ivec2 q) {
+    ivec2 p = q - ivec2(mpc.sx, mpc.sy), s = textureSize(saved, 0);
+    return p.x < 0 || p.y < 0 || p.x >= s.x || p.y >= s.y ? vec4(0.0) : texelFetch(saved, p, 0);
+}
+vec4 fetch_current(ivec2 q) {
+    ivec2 p = q - ivec2(mpc.cx, mpc.cy), s = textureSize(current, 0);
+    return p.x < 0 || p.y < 0 || p.x >= s.x || p.y >= s.y ? vec4(0.0) : texelFetch(current, p, 0);
+}
+
 // (a polygon's corner k: in mask mi's twenty slots, ten corners a mask, the
 // ones past ten in the kind 11 masks after it)
 vec2 poly_pt(int mi, int k) {
@@ -235,7 +247,7 @@ vec4 blur_at(bool from_saved, ivec2 pix, float sigma, vec4 box) {
     int step = max(1, (2 * r + 1) / 17);
     vec4 sum = vec4(0.0);
     float tot = 0.0;
-    ivec2 sz = textureSize(current, 0);
+    ivec2 sz = ivec2(mpc.tw, mpc.th);
     // (coarse: the grid shifted per pixel, noise rather than a lattice)
     ivec2 jit = ivec2(0);
     if (step > 1) {
@@ -258,7 +270,7 @@ vec4 blur_at(bool from_saved, ivec2 pix, float sigma, vec4 box) {
             }
             if (q.x < 0 || q.y < 0 || q.x >= sz.x || q.y >= sz.y) continue;
             if (!from_saved && !in_lq(q)) continue;
-            vec4 c = from_saved ? texelFetch(saved, q, 0) : texelFetch(current, q, 0);
+            vec4 c = from_saved ? fetch_saved(q) : fetch_current(q);
             if (from_saved) c = vec4(c.rgb * c.a, c.a);
             sum += c * w;
         }
@@ -268,12 +280,12 @@ vec4 blur_at(bool from_saved, ivec2 pix, float sigma, vec4 box) {
 void main() {
     Item it = items[v_item];
     ivec2 pix = ivec2(gl_FragCoord.xy);
-    vec4 cur = texelFetch(current, pix, 0);
+    vec4 cur = fetch_current(pix);
     Mask bm = masks[it.info.y];
     if (bm.kind.x == 9 || bm.kind.x == 10) {
         // filter: cur is the subtree alone (premultiplied); its functions in turn, then over old.
         // backdrop-filter (10): the functions on old within the box instead, cur over that.
-        vec4 old0 = texelFetch(saved, pix, 0);
+        vec4 old0 = fetch_saved(pix);
         bool back = bm.kind.x == 10;
         if (it.xf1.z == 0.0) g_lq = it.quad;
         // (a clip outside the filter: past it, what was there)
@@ -337,7 +349,7 @@ void main() {
             } else if (t == 10) {
                 // drop-shadow: the alpha moved by the offsets, in its color, under it
                 ivec2 sp = ivec2(floor(vec2(pix) - vec2(bm.img.x, bm.img.y) + 0.5));   // (floor: left of 0 is -1, not 0)
-                float sa = (bm.misc.y > 0.0 ? blur_at(false, sp, bm.misc.y, bm.box).a : (in_lq(sp) ? texelFetch(current, sp, 0).a : 0.0)) * bm.border.a / 255.0;
+                float sa = (bm.misc.y > 0.0 ? blur_at(false, sp, bm.misc.y, bm.box).a : (in_lq(sp) ? fetch_current(sp).a : 0.0)) * bm.border.a / 255.0;
                 vec4 sh = vec4(bm.border.rgb / 255.0 * sa, sa);
                 vec4 pre = vec4(clamp(c, 0.0, 1.0) * src.a, src.a);
                 vec4 o = pre + sh * (1.0 - pre.a);
@@ -367,7 +379,7 @@ void main() {
     }
     if (bm.kind.x == 8) {
         // mix-blend-mode: cur is the subtree alone (premultiplied), old what's under it.
-        vec4 old0 = texelFetch(saved, pix, 0);
+        vec4 old0 = fetch_saved(pix);
         float as = cur.a, ab = old0.a;
         if (as <= 0.0) { out_color = old0; return; }
         vec3 cs = cur.rgb / as, cb = ab > 0.0 ? old0.rgb / ab : vec3(0.0);
@@ -381,6 +393,6 @@ void main() {
     }
     float a = mask_alpha(it.info.y, item_point(it, vec2(pix) + 0.5));
     if (a >= 0.999) { out_color = cur; return; }
-    vec4 old = texelFetch(saved, pix, 0);
+    vec4 old = fetch_saved(pix);
     out_color = old + (cur - old) * max(a, 0.0);
 }

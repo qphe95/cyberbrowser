@@ -33,6 +33,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <windows.h>
+#include <psapi.h>
 #include <dwmapi.h>
 
 #include "chan.h"
@@ -445,7 +446,11 @@ static void upload_image(Client *c, const uint8_t *m, uint32_t len) {
     TgImage t;
     if (!gpu_image_parse(m, len, &t)) return;
     Res *r = &c->images[t.id];
-    if (r->drawn) res_free(r);   /* (a drawn one replaced by pixels: its texture goes) */
+    if (r->drawn) {   /* (a drawn one, or one only in its texture, replaced by pixels: its texture goes) */
+        uint64_t old = (uint64_t)r->p.w * r->p.h * 4;
+        c->bytes -= old < c->bytes ? old : c->bytes;
+        res_free(r);
+    }
     int plan = gpu_upload_plan(&c->ns.image[t.id], &c->bytes, &r->p, t.width, t.height, 4, false);
     if (plan == GPU_UP_DROP) {
         fprintf(stderr, "[gpu] tab %u: over its %llu MB for resources, image %u dropped\n", c->tab,
@@ -454,7 +459,14 @@ static void upload_image(Client *c, const uint8_t *m, uint32_t len) {
     }
     if (plan == GPU_UP_NEW) res_new(c, r, t.width, t.height, 4);
     if (!gpu_image_put(&c->ns, &r->p, &t, m, len)) return;
-    if (r->tex) g_be->texture_update(r->tex, 0, t.height, r->p.px);
+    if (r->tex) {
+        g_be->texture_update(r->tex, 0, t.height, r->p.px);
+        /* (in its texture now, which draws and reads it back: the copy here goes,
+         * as a drawn one has none; its size stays counted) */
+        free(r->p.px);
+        r->p.px = NULL;
+        r->drawn = true;
+    }
     c->images_changed = true;
 }
 
@@ -754,7 +766,11 @@ static bool raster_ahead(Client *c, double now) {
     if (c->back_done >= wh) {
         GpuTarget *t = c->target;
         c->target = c->back;
-        c->back = t;
+        /* (the window it replaces: not kept for the next one, which is made
+         * when one is drawn ahead again; a wide window's three screens, and
+         * the copies its masks needed, held for nothing meanwhile) */
+        if (t) g_be->target_free(t);
+        c->back = NULL;
         c->ras_y = c->back_y;
         c->back_on = false;
         mark_dirty(c->tab);
@@ -1118,6 +1134,21 @@ static void frame(Client *c, const uint8_t *m, uint32_t len) {
     }
     GtFrameDone d = { f.frame };
     big_send(&c->chan, GT_FRAME_DONE, &d, sizeof(d), NULL, 0, NULL, 0, 1000);
+    /* CYBER_GPU_MEM_LOG=1: what the process and this tab hold after each frame */
+    static int mem_log = -1;
+    if (mem_log < 0) mem_log = getenv("CYBER_GPU_MEM_LOG") ? 1 : 0;
+    if (mem_log) {
+        PROCESS_MEMORY_COUNTERS_EX pm;
+        memset(&pm, 0, sizeof pm);
+        K32GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&pm, sizeof(pm));
+        uint64_t atlas_px = 0, image_px = 0;
+        int natlas = 0;
+        for (int i = 0; i < GPU_FONT_SLOTS; i++) if (c->atlas[i].p.px) { atlas_px += (uint64_t)c->atlas[i].p.w * c->atlas[i].p.h; natlas++; }
+        for (int i = 0; i < GPU_MAX_IMAGES; i++) if (c->images[i].p.px) image_px += (uint64_t)c->images[i].p.w * c->images[i].p.h * 4;
+        fprintf(stderr, "[gpu-mem] frame %u: private %.1f MB; tab resources %.1f MB, atlases on the CPU %.1f MB (%d), images %.1f MB, rx %.1f MB, kept list %d records\n",
+                f.frame, pm.PrivateUsage / 1048576.0, c->bytes / 1048576.0, atlas_px / 1048576.0, natlas, image_px / 1048576.0,
+                c->rx.cap / 1048576.0, c->kept.count);
+    }
 }
 
 static void client_message(Client *c) {

@@ -17,6 +17,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <windows.h>
+#include <psapi.h>
 #include <vulkan/vulkan.h>
 
 #include "gpu_decode.h"
@@ -84,7 +86,6 @@ static VkDescriptorSetLayout g_l0, g_l1, g_l2, g_l3;   /* (g_l3: a layered mask'
 static VkPipelineLayout g_draw_layout, g_mask_layout;
 static VkRenderPass g_rp_clear, g_rp_load;
 static VkPipeline g_draw_pipe, g_mask_pipe;
-static VkDescriptorPool g_dpool;
 static VkImage g_dummy_img;
 static VkImageView g_dummy_view;
 
@@ -107,9 +108,15 @@ typedef struct Buf {
     VkDeviceMemory mem;
     void *map;
     VkDeviceSize size;
+    VkDeviceSize alloc;             /* (what its memory took: CYBER_GPU_MEM_LOG) */
 } Buf;
 
+/* What this process holds of the device's memory, by kind (CYBER_GPU_MEM_LOG=1). */
+static uint64_t g_mem_host, g_mem_dev;
+static uint32_t g_mem_host_n, g_mem_dev_n;
+
 static void buf_free(Buf *b) {
+    if (b->mem) { g_mem_host -= b->alloc < g_mem_host ? b->alloc : g_mem_host; g_mem_host_n--; }
     if (b->map) vkUnmapMemory(g_dev, b->mem);
     if (b->buf) vkDestroyBuffer(g_dev, b->buf, NULL);
     if (b->mem) vkFreeMemory(g_dev, b->mem, NULL);
@@ -145,6 +152,9 @@ static bool buf_need(Buf *b, VkDeviceSize size, VkBufferUsageFlags usage) {
         return false;
     }
     b->size = sz;
+    b->alloc = mr.size;
+    g_mem_host += mr.size;
+    g_mem_host_n++;
     return true;
 }
 
@@ -155,9 +165,12 @@ typedef struct Img {
     VkImageLayout layout;
     uint32_t w, h;
     VkFormat fmt;                   /* (canvas scratch images: theirs; else 0) */
+    VkDeviceSize alloc;             /* (what its memory took: CYBER_GPU_MEM_LOG) */
+    int32_t ox, oy;                 /* (a target's mask copy: where in the target its pixel 0, 0 is) */
 } Img;
 
 static void img_free(Img *i) {
+    if (i->mem) { g_mem_dev -= i->alloc < g_mem_dev ? i->alloc : g_mem_dev; g_mem_dev_n--; }
     if (i->view) vkDestroyImageView(g_dev, i->view, NULL);
     if (i->img) vkDestroyImage(g_dev, i->img, NULL);
     if (i->mem) vkFreeMemory(g_dev, i->mem, NULL);
@@ -191,8 +204,23 @@ static bool img_new_levels(Img *i, VkFormat fmt, uint32_t w, uint32_t h, VkImage
     ai.memoryTypeIndex = (uint32_t)t;
     if (t < 0 || !ok(vkAllocateMemory(g_dev, &ai, NULL, &i->mem), "vkAllocateMemory (image)") ||
         !ok(vkBindImageMemory(g_dev, i->img, i->mem, 0), "vkBindImageMemory")) {
+        if (i->mem) { i->alloc = mr.size; g_mem_dev += mr.size; g_mem_dev_n++; }
         img_free(i);
         return false;
+    }
+    i->alloc = mr.size;
+    g_mem_dev += mr.size;
+    g_mem_dev_n++;
+    {
+        static int mem_log = -1;
+        if (mem_log < 0) mem_log = getenv("CYBER_GPU_MEM_LOG") ? 1 : 0;
+        if (mem_log && mr.size >= (2u << 20)) {
+            PROCESS_MEMORY_COUNTERS_EX pm;
+            memset(&pm, 0, sizeof pm);
+            K32GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&pm, sizeof(pm));
+            fprintf(stderr, "[gpu-mem] image %ux%u fmt %d levels %u usage 0x%x: %.1f MB (private now %.1f MB)\n", w, h, (int)fmt, levels,
+                    (unsigned)usage, mr.size / 1048576.0, pm.PrivateUsage / 1048576.0);
+        }
     }
     VkImageViewCreateInfo vi = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
     vi.image = i->img;
@@ -378,9 +406,32 @@ static void vk_texture_free(GpuTexture *t) {
 struct GpuTarget {
     Img img;                        /* the tab's content */
     VkFramebuffer fb;
-    Img current;                    /* a copy of img, for a mask's end */
+    Img current;                    /* a copy of img, for a mask's end, made when first needed */
     Img saved[GPU_MAX_DEPTH];       /* what was under each open mask, made when first needed */
+    /* (which of those the render used: one it didn't goes before the next, each
+     * the target's size, 12 MB for a wide window's three screens) */
+    uint64_t used_saved;
+    bool used_current;
+    /* (copies outgrown during a render: what it recorded still reads them, so
+     * they go once it has run, at the next one's start or with the target) */
+    Img *retired;
+    uint32_t nretired, cap_retired;
 };
+
+static void target_free_retired(GpuTarget *t) {
+    for (uint32_t i = 0; i < t->nretired; i++) img_free(&t->retired[i]);
+    t->nretired = 0;
+}
+
+/* Free what the target's last render didn't use of its mask copies. */
+static void target_trim(GpuTarget *t) {
+    target_free_retired(t);
+    for (int i = 0; i < GPU_MAX_DEPTH; i++)
+        if (t->saved[i].img && !(i < 64 && (t->used_saved >> i) & 1)) img_free(&t->saved[i]);
+    if (t->current.img && !t->used_current) img_free(&t->current);
+    t->used_saved = 0;
+    t->used_current = false;
+}
 
 static void vk_target_free(GpuTarget *t) {
     if (!t) return;
@@ -389,6 +440,8 @@ static void vk_target_free(GpuTarget *t) {
     img_free(&t->img);
     img_free(&t->current);
     for (int i = 0; i < GPU_MAX_DEPTH; i++) img_free(&t->saved[i]);
+    target_free_retired(t);
+    free(t->retired);
     free(t);
 }
 
@@ -398,7 +451,7 @@ static const VkImageUsageFlags TARGET_USE = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT 
 static GpuTarget *target_new(uint32_t w, uint32_t h) {
     GpuTarget *t = (GpuTarget *)calloc(1, sizeof(*t));
     if (!t) return NULL;
-    if (!img_new(&t->img, FMT, w, h, TARGET_USE) || !img_new(&t->current, FMT, w, h, TARGET_USE)) {
+    if (!img_new(&t->img, FMT, w, h, TARGET_USE)) {
         vk_target_free(t);
         return NULL;
     }
@@ -494,13 +547,50 @@ static bool op_push(uint32_t *n, Op op) {
     return true;
 }
 
-static VkDescriptorSet tex_set(GpuTexture *t) {
+/* A render's descriptor sets, from pools made as it needs them: the first
+ * 4096 sets, each next twice the last's, all reset before each render.  (One
+ * pool of 2^17 sets up front took 116 MB of the process's memory, on a driver
+ * that commits a pool's whole size.) */
+#define DPOOL_MAX 12
+static VkDescriptorPool g_dpools[DPOOL_MAX];
+static int g_dpool_n, g_dpool_cur;
+
+static bool dpool_make(int k) {
+    uint32_t sets = 4096u << k;
+    VkDescriptorPoolSize sizes[2] = { { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 64 },
+                                      { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4 * sets } };
+    VkDescriptorPoolCreateInfo dp = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+    dp.maxSets = sets;
+    dp.poolSizeCount = 2;
+    dp.pPoolSizes = sizes;
+    return ok(vkCreateDescriptorPool(g_dev, &dp, NULL, &g_dpools[k]), "descriptor pool");
+}
+
+static void dpool_reset(void) {
+    for (int k = 0; k < g_dpool_n; k++) vkResetDescriptorPool(g_dev, g_dpools[k], 0);
+    g_dpool_cur = 0;
+}
+
+static bool dpool_alloc(const VkDescriptorSetLayout *layout, VkDescriptorSet *out) {
     VkDescriptorSetAllocateInfo ai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
-    ai.descriptorPool = g_dpool;
     ai.descriptorSetCount = 1;
-    ai.pSetLayouts = &g_l1;
+    ai.pSetLayouts = layout;
+    for (;;) {
+        if (g_dpool_cur >= g_dpool_n) {
+            if (g_dpool_n >= DPOOL_MAX || !dpool_make(g_dpool_n)) return false;
+            g_dpool_n++;
+        }
+        ai.descriptorPool = g_dpools[g_dpool_cur];
+        VkResult r = vkAllocateDescriptorSets(g_dev, &ai, out);
+        if (r == VK_SUCCESS) return true;
+        if (r != VK_ERROR_OUT_OF_POOL_MEMORY && r != VK_ERROR_FRAGMENTED_POOL) return false;
+        g_dpool_cur++;
+    }
+}
+
+static VkDescriptorSet tex_set(GpuTexture *t) {
     VkDescriptorSet s = VK_NULL_HANDLE;
-    if (vkAllocateDescriptorSets(g_dev, &ai, &s) != VK_SUCCESS) return VK_NULL_HANDLE;
+    if (!dpool_alloc(&g_l1, &s)) return VK_NULL_HANDLE;
     VkDescriptorImageInfo ii[2] = {
         { g_sampler, t ? t->img.view : g_dummy_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
         { g_sampler_mip, t && t->levels ? t->mips.view : t ? t->img.view : g_dummy_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
@@ -517,12 +607,8 @@ static VkDescriptorSet tex_set(GpuTexture *t) {
 /* A layered mask's textures (kind 12 at mi: the kind 13 masks after it), eight
  * of them, the stand-in where there's none; mi < 0: all the stand-in. */
 static VkDescriptorSet layer_set(const DisplayList *dl, int mi, GpuTexture *const *images) {
-    VkDescriptorSetAllocateInfo ai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
-    ai.descriptorPool = g_dpool;
-    ai.descriptorSetCount = 1;
-    ai.pSetLayouts = &g_l3;
     VkDescriptorSet s = VK_NULL_HANDLE;
-    if (vkAllocateDescriptorSets(g_dev, &ai, &s) != VK_SUCCESS) return VK_NULL_HANDLE;
+    if (!dpool_alloc(&g_l3, &s)) return VK_NULL_HANDLE;
     VkDescriptorImageInfo ii[8];
     int n = mi >= 0 && dl->masks[mi].kind == 12 ? dl->masks[mi].nstops : 0;
     for (int k = 0; k < 8; k++) {
@@ -556,6 +642,10 @@ static bool vk_render(GpuTarget **tp, uint32_t w, uint32_t h, const DisplayList 
         t = *tp = target_new(w, h);
         if (!t) return false;
     }
+    /* (a partial render keeps what it doesn't draw: what the masks it skips
+     * held stays, as a whole one makes them again) */
+    target_free_retired(t);   /* (the last render has run: what it outgrew goes) */
+    if (!g_dmg_on) target_trim(t);
     /* The records: one item each, and the steps that draw them. */
     uint32_t nitems = 0, nops = 0;
     if (!buf_need(&g_items, (VkDeviceSize)(dl->count + 1) * sizeof(Item), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) ||
@@ -781,14 +871,10 @@ static bool vk_render(GpuTarget **tp, uint32_t w, uint32_t h, const DisplayList 
     }
 
     /* Record and run them. */
-    vkResetDescriptorPool(g_dev, g_dpool, 0);
-    VkDescriptorSetAllocateInfo ai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
-    ai.descriptorPool = g_dpool;
-    ai.descriptorSetCount = 1;
-    ai.pSetLayouts = &g_l0;
+    dpool_reset();
     VkDescriptorSet s0;
     VkDescriptorSet s3_none = VK_NULL_HANDLE;   /* (set 3 of a blend that isn't a layered mask's: one a frame) */
-    if (vkAllocateDescriptorSets(g_dev, &ai, &s0) != VK_SUCCESS) return false;
+    if (!dpool_alloc(&g_l0, &s0)) return false;
     VkDescriptorBufferInfo bis[2] = { { g_items.buf, 0, VK_WHOLE_SIZE }, { g_masks.buf, 0, VK_WHOLE_SIZE } };
     VkWriteDescriptorSet wr[2];
     for (int k = 0; k < 2; k++) {
@@ -839,7 +925,30 @@ static bool vk_render(GpuTarget **tp, uint32_t w, uint32_t h, const DisplayList 
             bound = VK_NULL_HANDLE;
             int32_t bw = op->box[2] - op->box[0], bh = op->box[3] - op->box[1];
             Img *dst = op->kind == OP_SAVE ? &t->saved[op->level] : &t->current;
-            if (op->kind == OP_SAVE && !dst->img && !img_new(dst, FMT, w, h, TARGET_USE)) return false;
+            /* (the box alone, rounded up to 256 so the next box near its size fits:
+             * a copy the target's size each, 12 MB for a wide window's three
+             * screens, held four deep on a page of nested masks) */
+            {
+                uint32_t nw = bw > 0 ? ((uint32_t)bw + 255u) & ~255u : 256u, nh = bh > 0 ? ((uint32_t)bh + 255u) & ~255u : 256u;
+                if (nw > w) nw = w;
+                if (nh > h) nh = h;
+                if (dst->img && (dst->w < nw || dst->h < nh)) {
+                    if (t->nretired == t->cap_retired) {
+                        uint32_t nc = t->cap_retired ? t->cap_retired * 2 : 8;
+                        Img *nr = (Img *)realloc(t->retired, nc * sizeof(Img));
+                        if (!nr) return false;
+                        t->retired = nr;
+                        t->cap_retired = nc;
+                    }
+                    t->retired[t->nretired++] = *dst;
+                    memset(dst, 0, sizeof(*dst));
+                }
+                if (!dst->img && !img_new(dst, FMT, nw, nh, TARGET_USE)) return false;
+                dst->ox = op->box[0];
+                dst->oy = op->box[1];
+            }
+            if (op->kind == OP_SAVE) { if (op->level < 64) t->used_saved |= 1ull << op->level; }
+            else t->used_current = true;
             if (bw > 0 && bh > 0) {
                 VkImageLayout tl = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
                 barrier(g_cb, t->img.img, &tl, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
@@ -848,10 +957,12 @@ static bool vk_render(GpuTarget **tp, uint32_t w, uint32_t h, const DisplayList 
                 memset(&cp, 0, sizeof(cp));
                 cp.srcSubresource.aspectMask = cp.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
                 cp.srcSubresource.layerCount = cp.dstSubresource.layerCount = 1;
-                cp.srcOffset.x = cp.dstOffset.x = op->box[0];
-                cp.srcOffset.y = cp.dstOffset.y = op->box[1];
-                cp.extent.width = (uint32_t)bw;
-                cp.extent.height = (uint32_t)bh;
+                cp.srcOffset.x = op->box[0];
+                cp.srcOffset.y = op->box[1];
+                cp.dstOffset.x = op->box[0] - dst->ox;
+                cp.dstOffset.y = op->box[1] - dst->oy;
+                cp.extent.width = (uint32_t)bw < dst->w ? (uint32_t)bw : dst->w;
+                cp.extent.height = (uint32_t)bh < dst->h ? (uint32_t)bh : dst->h;
                 cp.extent.depth = 1;
                 vkCmdCopyImage(g_cb, t->img.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst->img,
                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
@@ -881,9 +992,8 @@ static bool vk_render(GpuTarget **tp, uint32_t w, uint32_t h, const DisplayList 
             /* The blend: saved and current mixed by the mask. */
             Img *saved = &t->saved[op->level];
             if (!saved->img) continue;
-            ai.pSetLayouts = &g_l2;
             VkDescriptorSet s2;
-            if (vkAllocateDescriptorSets(g_dev, &ai, &s2) != VK_SUCCESS) return false;
+            if (!dpool_alloc(&g_l2, &s2)) return false;
             VkDescriptorImageInfo ii[2] = { { g_sampler, saved->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
                                             { g_sampler, t->current.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } };
             VkWriteDescriptorSet w2 = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
@@ -910,6 +1020,8 @@ static bool vk_render(GpuTarget **tp, uint32_t w, uint32_t h, const DisplayList 
             VkDescriptorSet sets[4] = { s0, s1, s2, s3 };
             vkCmdBindDescriptorSets(g_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_mask_layout, 0, 4, sets, 0, NULL);
             vkCmdPushConstants(g_cb, g_mask_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(size), size);
+            int32_t mpc[6] = { saved->ox, saved->oy, t->current.ox, t->current.oy, (int32_t)w, (int32_t)h };
+            vkCmdPushConstants(g_cb, g_mask_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 8, sizeof(mpc), mpc);
             vkCmdDraw(g_cb, 6, 1, 0, op->first);
             continue;
         }
@@ -2511,6 +2623,16 @@ static bool vk_present_over(HWND hwnd, uint32_t w, uint32_t h, GpuTarget *t, int
 }
 
 static bool vk_present(HWND hwnd, uint32_t w, uint32_t h, GpuTarget *t, int32_t src_y, const GpuOverlay *ov, uint32_t nov) {
+    {
+        static int mem_log = -1;
+        static uint64_t seen_h, seen_d;
+        if (mem_log < 0) mem_log = getenv("CYBER_GPU_MEM_LOG") ? 1 : 0;
+        if (mem_log && (g_mem_host != seen_h || g_mem_dev != seen_d)) {
+            seen_h = g_mem_host; seen_d = g_mem_dev;
+            fprintf(stderr, "[gpu-mem] host-visible %.1f MB in %u buffers (staging %.1f MB), device-local %.1f MB in %u images\n",
+                    g_mem_host / 1048576.0, g_mem_host_n, g_staging.alloc / 1048576.0, g_mem_dev / 1048576.0, g_mem_dev_n);
+        }
+    }
     if (nov) return vk_present_over(hwnd, w, h, t, src_y, ov, nov);
     for (int attempt = 0; attempt < 2; attempt++) {
         Chain *c = chain_make(hwnd);
@@ -2753,13 +2875,26 @@ static VkDescriptorSetLayout set_layout(VkDescriptorType type, uint32_t n, VkSha
     return l;
 }
 
+/* (CYBER_GPU_MEM_LOG: the process's private bytes at a step of setting up) */
+static void mem_mark(const char *what) {
+    static int on = -1;
+    if (on < 0) on = getenv("CYBER_GPU_MEM_LOG") ? 1 : 0;
+    if (!on) return;
+    PROCESS_MEMORY_COUNTERS_EX pm;
+    memset(&pm, 0, sizeof pm);
+    K32GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&pm, sizeof(pm));
+    fprintf(stderr, "[gpu-mem] %s: private %.1f MB\n", what, pm.PrivateUsage / 1048576.0);
+}
+
 static VkPipelineLayout pipeline_layout(const VkDescriptorSetLayout *sets, uint32_t n) {
-    VkPushConstantRange pr = { VK_SHADER_STAGE_VERTEX_BIT, 0, 2 * sizeof(float) };
+    /* (the vertex stage's size; the mask stage's copies' origins and the target's size after it) */
+    VkPushConstantRange pr[2] = { { VK_SHADER_STAGE_VERTEX_BIT, 0, 2 * sizeof(float) },
+                                  { VK_SHADER_STAGE_FRAGMENT_BIT, 8, 6 * sizeof(int32_t) } };
     VkPipelineLayoutCreateInfo ci = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
     ci.setLayoutCount = n;
     ci.pSetLayouts = sets;
-    ci.pushConstantRangeCount = 1;
-    ci.pPushConstantRanges = &pr;
+    ci.pushConstantRangeCount = 2;
+    ci.pPushConstantRanges = pr;
     VkPipelineLayout l = VK_NULL_HANDLE;
     ok(vkCreatePipelineLayout(g_dev, &ci, NULL, &l), "vkCreatePipelineLayout");
     return l;
@@ -2854,6 +2989,7 @@ static bool device(void) {
         }
     }
     if (!g_dev && !ok(vkCreateDevice(g_pd, &di, NULL, &g_dev), "vkCreateDevice")) return false;
+    mem_mark("device");
     if (g_present_wait) {
         p_vkWaitForPresentKHR = (PFN_vkWaitForPresentKHR)g_gipa(g_inst, "vkWaitForPresentKHR");
         if (!p_vkWaitForPresentKHR) g_present_wait = false;
@@ -2896,17 +3032,19 @@ static bool pipelines(void) {
                    ms = shader(g_mask_spv, sizeof(g_mask_spv));
     if (!g_l0 || !g_l1 || !g_l2 || !g_l3 || !g_draw_layout || !g_mask_layout || !g_rp_clear || !g_rp_load || !vs || !fs || !ms)
         return false;
+    mem_mark("before the pipelines");
     g_draw_pipe = pipeline(g_draw_layout, vs, fs, true);
     g_mask_pipe = pipeline(g_mask_layout, vs, ms, false);
-    VkDescriptorPoolSize sizes[2] = { { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 64 },
-                                      { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u << 18 } };
-    VkDescriptorPoolCreateInfo dp = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
-    dp.maxSets = 1u << 17;
-    dp.poolSizeCount = 2;
-    dp.pPoolSizes = sizes;
-    if (!g_draw_pipe || !g_mask_pipe || !ok(vkCreateDescriptorPool(g_dev, &dp, NULL, &g_dpool), "descriptor pool"))
-        return false;
-    if (!fx_setup() || !vec_setup() || !can_setup()) return false;
+    mem_mark("draw and mask pipelines");
+    if (!g_draw_pipe || !g_mask_pipe || !dpool_make(0)) return false;
+    g_dpool_n = 1;
+    mem_mark("descriptor pool");
+    if (!fx_setup()) return false;
+    mem_mark("fx");
+    if (!vec_setup()) return false;
+    mem_mark("vec");
+    if (!can_setup()) return false;
+    mem_mark("canvas");
     /* The stand-in texture for records that sample none. */
     Img dummy;
     if (!img_new(&dummy, VK_FORMAT_R8G8B8A8_UNORM, 1, 1, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT) ||
