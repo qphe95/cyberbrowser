@@ -148,10 +148,12 @@ if [ -n "$REFTEST" ]; then
             fs.renameSync(from, to);
             fs.mkdirSync(from);
         }' "$build" "$out" "$n"
-elif [ "$n" -gt 1 ]; then
+elif [ "$n" -ge 1 ]; then
     # Testharness pages don't depend on one another either: each browser
     # takes every SHARDS-th page, from its own port (the server keeps a
-    # current page per port).
+    # current page per port).  One browser too runs from shard-0, never from
+    # the build folder itself: that one's browser_data is the profile of
+    # whoever runs the browser from there.
     rm -f "$out"/pages-*.txt "$out"/script-*.txt
     node "$dir/reftest_prepare.js" "$build" "$out" "$W" "$n" "$P"
     mark prepare
@@ -174,9 +176,7 @@ elif [ "$n" -gt 1 ]; then
         cp "$build/shard-$i"/logs/*.log "$out/logs/shard-$i/" 2> /dev/null
     done
 else
-    script "$out/pages.txt" > "$out/script.txt"
-    (cd "$build" && rm -rf browser_data logs/* && CYBER_UI_SCRIPT="$W/script.txt" ./cb_coord.exe) 2> "$out/coord.txt"
-    cp "$build"/logs/*.log "$out/logs/" 2> /dev/null
+    echo "no browsers to run (SHARDS=$n)" >&2
 fi
 kill $server 2> /dev/null
 # (a run the server didn't see the end of: what its journal has)

@@ -85,7 +85,8 @@ static int *g_lq_box_of_slot;
 static NodeId *g_lq_id_of_slot;
 static uint32_t g_lq_slot_cap;
 
-static uint64_t g_lq_queries, g_lq_layouts;
+static uint64_t g_lq_queries;
+uint64_t g_lq_layouts;   /* (computed_style.c keys its parent snapshots on it too) */
 static uint64_t g_lq_layout_us, g_lq_layout_cpu_us;   /* wall and this thread's CPU */
 /* Mirror change-log position and relayout requests at the cached layout;
  * layouts kept because nothing since could change a box. */
@@ -1641,8 +1642,16 @@ static bool lq_style_ready(JSContextHandle ctx, NodeId id)
     if (!id) return false;
     extern void dom_validity_refresh(void);
     extern bool g_css_saw_validity;
+    extern uint64_t dom_change_stamp(void);
     bool saw = g_css_saw_validity;
-    dom_validity_refresh();
+    /* (validity asks script about every form control: only again when something could have changed it,
+       which a DOM change, a value or state set, or setCustomValidity all bump) */
+    static uint64_t validity_stamp = (uint64_t)-1;
+    uint64_t stamp = dom_change_stamp();
+    if (stamp != validity_stamp) {
+        dom_validity_refresh();
+        validity_stamp = dom_change_stamp();
+    }
     g_lq_who = id;
     g_lq_ask = LQ_ASK_STYLE;
     bool ok = lq_ensure(ctx);

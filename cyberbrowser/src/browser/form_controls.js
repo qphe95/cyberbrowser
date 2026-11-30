@@ -1303,7 +1303,9 @@
         method(P, 'setCustomValidity', function setCustomValidity(m) {
             if (!(this instanceof global.Element)) throw new TypeError('Illegal invocation');
             if (arguments.length < 1) throw new TypeError("Failed to execute 'setCustomValidity': 1 argument required, but only 0 present.");
-            state(this).customValidity = String(m);
+            var st_ = state(this), m_ = String(m);
+            if (st_.customValidity !== m_ && global.__cyberValidityDirty) global.__cyberValidityDirty();
+            st_.customValidity = m_;
         });
         if (P !== FSP && P !== proto('HTMLObjectElement')) accessor(P, 'labels', function () {
             /* (not labelable: a hidden input's is null) */

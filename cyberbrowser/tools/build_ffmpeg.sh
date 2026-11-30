@@ -2,11 +2,11 @@
 # Build the minimal static ffmpeg the media pipeline links against.
 #
 # Only what MSE playback of YouTube needs is enabled: the mov (fragmented
-# MP4) and matroska (WebM) demuxers, the h264 / vp9 / aac / opus decoders and
-# their parsers, swscale for YUV -> RGBA and swresample (opus needs it).
-# No programs, devices, filters, network or external libraries; LGPL (no
-# --enable-gpl).  The hevc parser is there only because 7.1's h264 SEI code
-# needs aom_film_grain.o, which the build compiles for HEVC SEI alone.
+# MP4) and matroska (WebM) demuxers, the h264 / hevc / vp9 / aac / opus
+# decoders and their parsers, swscale for YUV -> RGBA and swresample (opus
+# needs it).  HEVC is for plain <video> files sites serve as hvc1 (github.com's
+# hero).  No programs, devices, filters, network or external libraries; LGPL
+# (no --enable-gpl), so no AV1: ffmpeg's own AV1 decoder is hardware-only.
 #
 # Output: third_party/ffmpeg/install/{include,lib} (git-ignored).  CMake uses
 # it when present (CYBER_FFMPEG_DIR), and builds without video decoding
@@ -58,7 +58,7 @@ cd "$BUILD"
     --disable-everything \
     --enable-avformat --enable-avcodec --enable-swscale --enable-swresample \
     --enable-demuxer=mov,matroska \
-    --enable-decoder=h264,vp9,aac,opus \
+    --enable-decoder=h264,hevc,vp9,aac,opus \
     --enable-parser=h264,vp9,aac,opus,hevc \
     --enable-bsf=vp9_superframe_split \
     --enable-w32threads

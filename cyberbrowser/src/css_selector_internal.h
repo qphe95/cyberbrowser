@@ -103,7 +103,7 @@ static inline bool css_attr_value_matches(int op, bool ci, const char *want,
 typedef struct CssSimpleSelector {
     char tag[64];
     char id[128];
-    char classes[CSS_MAX_CLASSES][64];
+    char classes[CSS_MAX_CLASSES][128];   /* (CSS modules make long ones: 70 and more) */
     int class_count;
     char attrs[CSS_MAX_ATTRS][64];  /* attribute names that must be present */
     int attr_count;
@@ -147,7 +147,7 @@ typedef struct CssSimpleSelector {
     bool not_has_id;
     char not_tag[64];
     char not_id[128];
-    char not_classes[CSS_MAX_CLASSES][64];
+    char not_classes[CSS_MAX_CLASSES][128];
     int  not_class_count;
     char not_attrs[CSS_MAX_ATTRS][64];
     int  not_attr_count;

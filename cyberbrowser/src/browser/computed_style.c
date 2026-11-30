@@ -49,11 +49,14 @@ struct ComputedStyle {
     double root_font_size, vw, vh;
     struct ComputedStyle *parent;
     int pseudo;
+    int refs;           /* its holders: whoever made it, children sharing it as their parent, the parent cache */
+    double anim_t;      /* (the animation time it was taken at, for the parent cache) */
+    uint64_t lay_gen;   /* (and the layout it was taken from) */
 };
 
 ComputedStyle *computed_style_new(NodeId el) {
     ComputedStyle *cs = calloc(1, sizeof *cs);
-    if (cs) cs->el = el;
+    if (cs) { cs->el = el; cs->refs = 1; }
     return cs;
 }
 
@@ -74,6 +77,7 @@ static void snapshot_clear(ComputedStyle *cs) {
 
 void computed_style_free(ComputedStyle *cs) {
     if (!cs) return;
+    if (--cs->refs > 0) return;
     snapshot_clear(cs);
     free(cs->spec);
     free(cs->comp);
@@ -265,6 +269,9 @@ static NodeId assigned_slot_of(NodeId host, NodeId el) {
     return DOM_NULL;
 }
 
+/* (flags of the value being asked for: Typed OM's computed value, an animation's base; set further down) */
+static bool g_cs_typed;
+static int g_comp_base;
 static ComputedStyle *parent_of(JSContextHandle ctx, ComputedStyle *cs) {
     if (cs->parent) return cs->parent;
     NodeId p = cs->pseudo ? cs->el : dom_parent(cs->el);
@@ -277,6 +284,31 @@ static ComputedStyle *parent_of(JSContextHandle ctx, ComputedStyle *cs) {
     if (p && dom_kind(p) != DOM_K_ELEMENT) p = dom_host(p);
     if (p && dom_kind(p) != DOM_K_ELEMENT) p = DOM_NULL;
     if (!p) return NULL;
+    /* (one snapshot of a parent for all its children's styles while nothing changes: getComputedStyle on many
+       siblings, or down a subtree, cascades each ancestor once, not once a child) */
+    if (!g_cs_typed && !g_comp_base) {
+        enum { PC_N = 4096 };
+        static ComputedStyle *pc[PC_N];
+        uint32_t h = ((uint32_t)p * 2654435761u) >> 20;
+        ComputedStyle *e = pc[h & (PC_N - 1)];
+        double now = (double)anim_time_ms();
+        extern uint64_t g_lq_layouts;
+        if (e && e->el == p && e->taken && e->stamp == dom_change_stamp() && e->anim_t == now && e->lay_gen == g_lq_layouts) {
+            e->refs++;
+            cs->parent = e;
+            return e;
+        }
+        ComputedStyle *n = computed_style_new(p);
+        if (!n) return NULL;
+        refresh(ctx, n);
+        n->anim_t = now;
+        n->lay_gen = g_lq_layouts;
+        if (e) computed_style_free(e);
+        pc[h & (PC_N - 1)] = n;
+        n->refs++;              /* (the cache's) */
+        cs->parent = n;
+        return n;
+    }
     cs->parent = computed_style_new(p);
     if (cs->parent) refresh(ctx, cs->parent);
     return cs->parent;

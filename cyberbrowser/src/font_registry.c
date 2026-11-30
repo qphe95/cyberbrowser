@@ -324,9 +324,11 @@ static int add_slot_kind_locked(TextShaper *s, int kind)
 static int add_slot_locked(TextShaper *s) { return add_slot_kind_locked(s, SLOT_PINNED); }
 static int add_web_slot_locked(TextShaper *s) { return add_slot_kind_locked(s, SLOT_WEB); }
 
+static unsigned g_chain_gen;     /* (bumped as the registry changes: font_registry_resolve_chain's memo) */
 static void cache_clear_locked(void)
 {
     for (int i = 0; i < RESOLVE_CACHE; i++) { free(g_cache[i].key); g_cache[i].key = NULL; }
+    g_chain_gen++;
 }
 
 static uint32_t str_hash(const char *s)
@@ -749,6 +751,17 @@ int font_registry_resolve_chain(const char *family_list, int weight, bool italic
     int n = 0;
     bool pending = false;
     pthread_mutex_lock(&g_mu);
+    /* (the same list, weight and slant: the same faces until the registry changes; laying out text asks for each run) */
+    enum { CM_N = 1024, CM_MAX = 16 };
+    static struct { char *key; int weight, max; bool italic; unsigned gen; char ask[sizeof g_ask]; int n; int s[CM_MAX]; } cm[CM_N];
+    const char *fl = family_list ? family_list : "";
+    uint32_t ch = (str_hash(fl) ^ (uint32_t)weight * 2654435761u ^ (italic ? 0x9e3779b9u : 0)) & (CM_N - 1);
+    if (max <= CM_MAX && cm[ch].key && cm[ch].gen == g_chain_gen && cm[ch].weight == weight && cm[ch].max == max && cm[ch].italic == italic && !memcmp(cm[ch].ask, &g_ask, sizeof g_ask) && !strcmp(cm[ch].key, fl)) {
+        n = cm[ch].n < max ? cm[ch].n : max;
+        memcpy(out, cm[ch].s, (size_t)n * sizeof(int));
+        pthread_mutex_unlock(&g_mu);
+        return n;
+    }
     for (const char *p = family_list ? family_list : ""; *p && n < max;) {
         while (*p == ',' || isspace((unsigned char)*p)) p++;
         if (!*p) break;
@@ -774,6 +787,18 @@ int font_registry_resolve_chain(const char *family_list, int weight, bool italic
         for (int k = 0; k < n; k++) dup |= out[k] == s;
         if (s >= 0 && !dup) out[n++] = s;
         while (*p && *p != ',') p++;
+    }
+    /* (not while a web face it may want is still coming: its answer changes then) */
+    if (!pending && max <= CM_MAX && n <= CM_MAX) {
+        free(cm[ch].key);
+        cm[ch].key = strdup(fl);
+        cm[ch].weight = weight;
+        cm[ch].max = max;
+        memcpy(cm[ch].ask, &g_ask, sizeof g_ask);
+        cm[ch].italic = italic;
+        cm[ch].gen = g_chain_gen;
+        cm[ch].n = n;
+        memcpy(cm[ch].s, out, (size_t)n * sizeof(int));
     }
     pthread_mutex_unlock(&g_mu);
     return n;

@@ -3982,6 +3982,7 @@
     (function () {
         if (!global.document || typeof global.__cyberCssSawTimeline !== 'function') return;
         var doc = global.document, gcs = function (el, ps) { return global.getComputedStyle(el, ps || null); };
+        var animEls = typeof global.__cyberAnimEls === 'function' ? global.__cyberAnimEls : null;
         /* (the top-level commas of a list) */
         var splitList = function (v) {
             var out = [], depth = 0, cur = '';
@@ -4120,10 +4121,12 @@
             var list = [];
             /* (each element's CSS animations, the ended ones too: a duration-auto one ends at once, before it is driven) */
             try {
-                var root = doc.documentElement, els = root ? [root].concat(Array.from(root.querySelectorAll('*'))) : [];
+                var root = doc.documentElement;
+                /* (the elements with CSS animations, as the engine has them; else every element's style) */
+                var els = animEls ? animEls() : root ? [root].concat(Array.from(root.querySelectorAll('*'))) : [];
                 var nat = global.Element && global.Element.prototype && global.__cyberRowsOf;
                 els.forEach(function (el) {
-                    if (gcs(el).animationName === 'none') return;
+                    if (!animEls && gcs(el).animationName === 'none') return;
                     var rows = nat ? nat.call(el, true) : [];
                     Array.from(rows).forEach(function (rec) { list.push(wrapRow(rec, el)); });
                 });

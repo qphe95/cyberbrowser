@@ -11159,6 +11159,17 @@ static int cq_term(const LayoutContext *ctx, int dom, const char *cname, size_t 
         }
         const CssCustomProps *pr = at >= 0 ? cq_props_of(ctx, at) : NULL;
         if (at < 0) return -1;
+        /* (inherit and unset in it: the container's parent's values, not those of the element being styled) */
+        const CssCustomProps *cpar = NULL;
+        if (ctx->custom_props)
+            for (int i = 0; i < ctx->tree.count; i++)
+                if (ctx->tree.nodes[i].dom_node_idx == at) {
+                    int pi = ctx->tree.nodes[i].parent_idx;
+                    cpar = pi >= 0 ? ctx->custom_props[pi] : NULL;
+                    break;
+                }
+        const CssCustomProps *held_par = t_subst_parent;
+        t_subst_parent = cpar;
         /* (a style query's own and, or, not, in its parentheses) */
         const char *in = open + 1;
         while (in < close && isspace((unsigned char)*in)) in++;
@@ -11170,6 +11181,7 @@ static int cq_term(const LayoutContext *ctx, int dom, const char *cname, size_t 
             r = cq_cond(ctx, dom, cname, cl, &in, close, depth + 1);
             t_cq_style = held;
             t_cq_style_on = held_on;
+            t_subst_parent = held_par;
             return r;
         }
         HtmlNode *held_node = t_subst_node;
@@ -11179,6 +11191,7 @@ static int cq_term(const LayoutContext *ctx, int dom, const char *cname, size_t 
         r = subst_style_query(open + 1, close, pr, depth + 1);
         t_cq_styleq = held_cq;
         t_subst_node = held_node;
+        t_subst_parent = held_par;
         return r < 0 ? -1 : r;
     }
     /* (states known, none of them on: nothing scrolls or sticks here that we'd say) */
@@ -19220,14 +19233,19 @@ static void style_node(StylePass *P, StyleThread *T, int pos, int idx)
             }
             /* (what's important comes after all that isn't; an unregistered
              * property's var()s once all are declared, whatever their order) */
-            const char *late[64];
-            int nlate = 0;
+            /* (as many as there are: a theme declares hundreds on one element, html's or a component's) */
+            const char *late_buf[64], **late = late_buf;
+            int nlate = 0, late_cap = 64;
 #define CP_DECL(PROP, VAL) do { \
                 if (strstr((VAL), "var(") && css_reg_find(PROP) < 0) { \
                     css_custom_prop_declare(ma, m, pv, (PROP), (VAL)); \
                     bool seen_ = false; \
                     for (int q_ = 0; q_ < nlate; q_++) if (!strcmp(late[q_], (PROP))) seen_ = true; \
-                    if (!seen_ && nlate < 64) late[nlate++] = (PROP); \
+                    if (!seen_ && nlate == late_cap) { \
+                        const char **nl_ = (const char **)malloc(sizeof(*nl_) * (size_t)late_cap * 2); \
+                        if (nl_) { memcpy(nl_, late, sizeof(*nl_) * (size_t)nlate); if (late != late_buf) free(late); late = nl_; late_cap *= 2; } \
+                    } \
+                    if (!seen_ && nlate < late_cap) late[nlate++] = (PROP); \
                 } else { \
                     t_subst_prop = (PROP); \
                     t_attr_hit = false; \
@@ -19293,7 +19311,7 @@ static void style_node(StylePass *P, StyleThread *T, int pos, int idx)
             /* (one still naming another of them: a cycle, so no value) */
             for (int q = 0; q < nlate; q++) {
                 const char *v = css_custom_props_get(m, late[q]);
-                if (!v) continue;
+                if (!v || !strstr(v, "var(")) continue;
                 for (int q2 = 0; q2 < nlate; q2++) {
                     const char *hit = strstr(v, late[q2]);
                     size_t L = strlen(late[q2]);
@@ -19305,6 +19323,7 @@ static void style_node(StylePass *P, StyleThread *T, int pos, int idx)
                     }
                 }
             }
+            if (late != late_buf) free(late);
             ctx->custom_props[idx] = m;
         }
         const CssCustomProps *props = ctx->custom_props[idx];
@@ -53589,23 +53608,29 @@ bool css_layout_highlight_cascade(LayoutContext *ctx, int dom, const char *pseud
             }
             if (best >= 0) { hits[nh].g = g; hits[nh].spec = best; nh++; }
         }
-        /* (by specificity, then order: insertion sort, few) */
+        /* (by cascade layer (a layered rule below an unlayered one), specificity, then order: insertion sort, few) */
+        #define HL_LAYERED(g_) (css_styleset_rule(set, (g_))->layer_name != NULL)
         for (int i = 1; i < nh; i++) {
             Hit h = hits[i];
             int j = i;
-            while (j > 0 && (hits[j - 1].spec > h.spec ||
-                             (hits[j - 1].spec == h.spec && css_styleset_rule_order(set, hits[j - 1].g) > css_styleset_rule_order(set, h.g)))) {
+            while (j > 0 && ((HL_LAYERED(hits[j - 1].g) < HL_LAYERED(h.g)) ||
+                             (HL_LAYERED(hits[j - 1].g) == HL_LAYERED(h.g) &&
+                              (hits[j - 1].spec > h.spec ||
+                               (hits[j - 1].spec == h.spec && css_styleset_rule_order(set, hits[j - 1].g) > css_styleset_rule_order(set, h.g)))))) {
                 hits[j] = hits[j - 1];
                 j--;
             }
             hits[j] = h;
         }
-        for (int pass = 0; pass < 2; pass++)
+        /* (important declarations: the layers the other way, unlayered first, layered last) */
+        for (int pass = 0; pass < 3; pass++)
             for (int i = 0; i < nh; i++) {
                 const CssRule *rule = css_styleset_rule(set, hits[i].g);
+                if (pass == 1 && rule->layer_name) continue;
+                if (pass == 2 && !rule->layer_name) continue;
                 for (int d = 0; d < rule->declaration_count; d++) {
                     const CssDeclaration *dl = &rule->declarations[d];
-                    if (!dl->property || !dl->value || dl->important != (pass == 1)) continue;
+                    if (!dl->property || !dl->value || dl->important != (pass >= 1)) continue;
                     /* (only what a highlight paints: colors, decorations, shadows, strokes) */
                     const char *pn = dl->property;
                     bool ok = !strncmp(pn, "--", 2) || !strcmp(pn, "color") || !strcmp(pn, "background-color") ||
@@ -53613,7 +53638,8 @@ bool css_layout_highlight_cascade(LayoutContext *ctx, int dom, const char *pseud
                               !strcmp(pn, "text-underline-offset") || !strcmp(pn, "text-emphasis-color") ||
                               !strncmp(pn, "-webkit-text-", 13) || !strncmp(pn, "stroke", 6) || !strncmp(pn, "fill", 4) ||
                               !strcmp(pn, "caret-color") || !strcmp(pn, "background") ||
-                              (!strncmp(pn, "border", 6) && !strcmp(pseudo, "file-selector-button"));   /* (a button's border too) */
+                              (!strncmp(pn, "border", 6) && !strcmp(pseudo, "file-selector-button")) ||   /* (a button's border too) */
+                              (!strcmp(pn, "opacity") && !strcmp(pseudo, "placeholder"));   /* (::placeholder's: CSS Pseudo 4.3) */
                     if (!ok) continue;
                     fn(ud, dl->property, dl->value, dl->important);
                 }

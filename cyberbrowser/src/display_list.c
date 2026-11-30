@@ -3215,6 +3215,45 @@ static int svg_var_holder(LayoutContext *ctx, PreOrderCompactionArray *arr, int 
     }
     return -1;
 }
+/* (a presentation attribute's var()s put in, from the custom properties of box holder: the renderer
+ * reads the attributes as they are; false: one unresolved and no fallback) */
+static bool svg_attr_subst(LayoutContext *ctx, int holder, const char *in, char *out, size_t cap, int depth)
+{
+    size_t o = 0;
+    for (const char *p = in; *p; ) {
+        if (!strncasecmp(p, "var(", 4) && depth < 8) {
+            const char *q = p + 4;
+            while (*q == ' ') q++;
+            const char *n0 = q;
+            while (*q && *q != ',' && *q != ')' && *q != ' ') q++;
+            char name[96];
+            snprintf(name, sizeof name, "%.*s", (int)(q - n0), n0);
+            while (*q == ' ') q++;
+            const char *fb = *q == ',' ? q + 1 : NULL, *end;
+            int dp = 0;
+            for (end = q; *end; end++) {
+                if (*end == '(') dp++;
+                else if (*end == ')') { if (!dp) break; dp--; }
+            }
+            char rep[256] = "";
+            const char *ev = holder >= 0 ? css_layout_custom_prop(ctx, holder, name) : NULL;
+            if (ev) {
+                if (!svg_attr_subst(ctx, holder, ev, rep, sizeof rep, depth + 1)) return false;
+            } else if (fb) {
+                char fv[256];
+                snprintf(fv, sizeof fv, "%.*s", (int)(end - fb), fb);
+                if (!svg_attr_subst(ctx, holder, fv, rep, sizeof rep, depth + 1)) return false;
+            } else return false;
+            for (const char *r = rep; *r && o + 1 < cap; r++) out[o++] = *r;
+            p = *end ? end + 1 : end;
+            continue;
+        }
+        if (o + 1 < cap) out[o++] = *p;
+        p++;
+    }
+    out[o] = 0;
+    return true;
+}
 static void svg_casc_decl(void *ud, const char *prop, const char *value, bool important)
 {
     (void)important;
@@ -3444,6 +3483,15 @@ static void svg_serialize(PreOrderCompactionArray *arr, int idx, SvgBuf *b, bool
         sb_puts(b, svg_case(a->name));
         sb_puts(b, "=\"");
         if (a->value && t_svg_ctx && svg_font_len_attr(t_svg_ctx, idx, a->name, a->value, b)) { sb_puts(b, "\""); continue; }
+        /* (a presentation attribute with var()s: as they resolve, CSS's value) */
+        if (a->value && t_svg_ctx && strstr(a->value, "var(")) {
+            char sv[512];
+            if (svg_attr_subst(t_svg_ctx, svg_var_holder(t_svg_ctx, arr, idx), a->value, sv, sizeof sv, 0)) {
+                sb_escaped(b, sv, strlen(sv));
+                sb_puts(b, "\"");
+                continue;
+            }
+        }
         if (a->value) sb_escaped(b, a->value, strlen(a->value));
         sb_puts(b, "\"");
     }
@@ -9773,12 +9821,29 @@ static bool build_display_list_once(LayoutContext *ctx, DisplayList *dl)
 }
 
 /* (::placeholder's color, the last declared: into ud's, attr() of its element's attributes) */
-typedef struct { double c[4]; HtmlNode *n; double own[4]; } DlPh;
+typedef struct { double c[4]; HtmlNode *n; double own[4]; LayoutContext *ctx; int box; double op; } DlPh;
 static void dl_ph_decl(void *ud, const char *prop, const char *value, bool important)
 {
     (void)important;
     DlPh *ph = (DlPh *)ud;
-    if (!prop || !value || strcasecmp(prop, "color")) return;
+    if (!prop || !value) return;
+    /* (its var()s: its element's custom properties) */
+    char sub_[512];
+    if (strstr(value, "var(") && ph->ctx) {
+        if (!svg_attr_subst(ph->ctx, ph->box, value, sub_, sizeof sub_, 0)) return;
+        value = sub_;
+    }
+    if (!strcasecmp(prop, "opacity")) {
+        /* (a number or a percentage; what it makes of the placeholder's color) */
+        char *e_ = NULL;
+        double o_ = strtod(value, &e_);
+        if (e_ == value) return;
+        while (*e_ == ' ') e_++;
+        if (*e_ == '%') o_ /= 100.0;
+        ph->op = o_ < 0.0 ? 0.0 : o_ > 1.0 ? 1.0 : o_;
+        return;
+    }
+    if (strcasecmp(prop, "color")) return;
     /* (inherit, unset, currentcolor: its element's color) */
     {
         const char *v_ = value;
@@ -9895,9 +9960,11 @@ static void paint_input_text(LayoutContext *ctx, DisplayList *dl, int i, HtmlNod
     if (!v || !v[0]) {
         v = node_attribute_value(node, "placeholder");
         if (!v || !v[0]) return;
-        DlPh ph = { { 117.0 / 255.0, 117.0 / 255.0, 117.0 / 255.0, 1.0 }, node, { s->color_r, s->color_g, s->color_b, s->color_a } };   /* (the UA's: #757575) */
+        DlPh ph = { { 117.0 / 255.0, 117.0 / 255.0, 117.0 / 255.0, 1.0 }, node, { s->color_r, s->color_g, s->color_b, s->color_a }, ctx, i, 1.0 };   /* (the UA's: #757575) */
         css_layout_highlight_cascade(ctx, ctx->tree.nodes[i].dom_node_idx, "placeholder", dl_ph_decl, &ph);
         memcpy(rgba, ph.c, sizeof rgba);
+        rgba[3] *= ph.op;
+        if (rgba[3] <= 0.0) return;
     }
     char buf[1024];
     size_t n = 0;

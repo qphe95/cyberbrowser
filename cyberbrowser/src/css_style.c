@@ -862,6 +862,13 @@ static uint32_t push_atoms(Builder *b, char (*names)[64], int count)
     for (int i = 0; i < count; i++) VEC_PUSH(b->atoms, atom_cstr(names[i]));
     return off;
 }
+/* (class names: up to 127 bytes) */
+static uint32_t push_atoms128(Builder *b, char (*names)[128], int count)
+{
+    uint32_t off = (uint32_t)b->atoms.n;
+    for (int i = 0; i < count; i++) VEC_PUSH(b->atoms, atom_cstr(names[i]));
+    return off;
+}
 
 static uint32_t push_atests(Builder *b, const unsigned char *ops, const bool *ci,
                             char (*vals)[96], int count, uint8_t *any)
@@ -891,7 +898,7 @@ static void compile_comp(Builder *b, const CssSimpleSelector *s, int comb, CComp
     c->tag = s->has_tag ? atom_cstr(s->tag) : CSS_ATOM_NONE;
     c->id = s->has_id ? atom_cstr(s->id) : CSS_ATOM_NONE;
     c->cls_n = (uint8_t)s->class_count;
-    c->cls_off = push_atoms(b, (char (*)[64])s->classes, s->class_count);
+    c->cls_off = push_atoms128(b, s->classes, s->class_count);
     c->attr_n = (uint8_t)s->attr_count;
     c->attr_off = push_atoms(b, (char (*)[64])s->attrs, s->attr_count);
     c->atest_off = push_atests(b, s->attr_ops, s->attr_ci, (char (*)[96])s->attr_vals,
@@ -921,7 +928,7 @@ static void compile_comp(Builder *b, const CssSimpleSelector *s, int comb, CComp
         c->not_tag = s->not_has_tag ? atom_cstr(s->not_tag) : CSS_ATOM_NONE;
         c->not_id = s->not_has_id ? atom_cstr(s->not_id) : CSS_ATOM_NONE;
         c->ncls_n = (uint8_t)s->not_class_count;
-        c->ncls_off = push_atoms(b, (char (*)[64])s->not_classes, s->not_class_count);
+        c->ncls_off = push_atoms128(b, s->not_classes, s->not_class_count);
         c->nattr_n = (uint8_t)s->not_attr_count;
         c->nattr_off = push_atoms(b, (char (*)[64])s->not_attrs, s->not_attr_count);
         c->natest_off = push_atests(b, s->not_attr_ops, s->not_attr_ci,

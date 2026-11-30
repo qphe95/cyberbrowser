@@ -555,6 +555,13 @@ static GCValue js_live_value(JSContextHandle ctx, GCValue this_val, int argc, GC
     dom_request_layout();
     return JS_UNDEFINED;
 }
+/* (__cyberValidityDirty(): script changed what validity depends on outside the DOM, a custom validity message) */
+static GCValue js_validity_dirty(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv)
+{
+    (void)ctx; (void)this_val; (void)argc; (void)argv;
+    dom_request_layout();
+    return JS_UNDEFINED;
+}
 static GCValue js_el_state(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv)
 {
     (void)this_val;
@@ -664,6 +671,7 @@ void html_element_api_install(JSContextHandle ctx, GCValue element_proto)
                               JS_NewCFunction(ctx, js_inner_text, "__cyberInnerText", 1), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, JS_GetGlobalObject(ctx), "__cyberElState", JS_NewCFunction(ctx, js_el_state, "__cyberElState", 3), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, JS_GetGlobalObject(ctx), "__cyberLiveValue", JS_NewCFunction(ctx, js_live_value, "__cyberLiveValue", 2), JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, JS_GetGlobalObject(ctx), "__cyberValidityDirty", JS_NewCFunction(ctx, js_validity_dirty, "__cyberValidityDirty", 0), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, JS_GetGlobalObject(ctx), "__cyberCanvasRect", JS_NewCFunction(ctx, js_canvas_rect, "__cyberCanvasRect", 10), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, JS_GetGlobalObject(ctx), "__cyberCanvasImage", JS_NewCFunction(ctx, js_canvas_image, "__cyberCanvasImage", 6), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, JS_GetGlobalObject(ctx), "__cyberOptions",

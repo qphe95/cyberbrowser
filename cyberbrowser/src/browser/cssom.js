@@ -3543,6 +3543,16 @@
     /* document.styleSheets */
     function StyleSheetList() { throw new TypeError('Illegal constructor'); }
     function sheetList(doc) {
+        /* (the same list while the document is unchanged: pages read document.styleSheets in loops, and each
+         * fresh list resolves every link's href) */
+        var st = typeof global.__cyberDomStamp === 'function' ? global.__cyberDomStamp() : NaN;
+        var held = doc.__cyberSheetList;
+        if (held && held.st === st) return held.l;
+        var l = sheetList1(doc);
+        if (st === st) Object.defineProperty(doc, '__cyberSheetList', { value: { st: st, l: l }, writable: true, configurable: true });
+        return l;
+    }
+    function sheetList1(doc) {
         var els = doc.querySelectorAll ? doc.querySelectorAll('style, link') : [];
         var arr = [];
         for (var k = 0; k < els.length; k++) { var s = elementSheet(els[k]); if (s) arr.push(s); }

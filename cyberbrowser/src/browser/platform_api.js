@@ -8183,16 +8183,25 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             ['renderTime', 'loadTime', 'intersectionRect', 'identifier', 'naturalWidth', 'naturalHeight', 'id', 'url', 'paintTime', 'presentationTime']);
 
         /* (what is rendered and seen: a box, not hidden by visibility or opacity on the way up) */
+        /* (within one pass over the page, each ancestor's display and opacity are looked up once) */
+        var visPass = null;
+        var upOf = function (e) { return e.parentElement || (e.getRootNode && e.getRootNode().host) || null; };
+        var shownChain = function (e) {
+            /* e and its ancestors: displayed and not transparent */
+            if (!e || e.nodeType !== 1) return true;
+            if (visPass && visPass.has(e)) return visPass.get(e);
+            var cs = global.getComputedStyle(e);
+            var ok = !!cs && cs.display !== 'none' && parseFloat(cs.opacity) !== 0 && shownChain(upOf(e));
+            if (visPass) visPass.set(e, ok);
+            return ok;
+        };
         var visibleEl = function (el) {
             if (!el || !el.isConnected) return false;
-            for (var e = el; e && e.nodeType === 1; e = e.parentElement || (e.getRootNode && e.getRootNode().host) || null) {
-                var cs = global.getComputedStyle(e);
-                if (!cs || cs.display === 'none') return false;
-                if (e === el && (cs.visibility === 'hidden' || cs.visibility === 'collapse')) return false;
-                if (parseFloat(cs.opacity) === 0) return false;
-            }
-            return true;
+            var cs = global.getComputedStyle(el);
+            if (!cs || cs.visibility === 'hidden' || cs.visibility === 'collapse') return false;
+            return shownChain(el);
         };
+        var inPass = function (f) { var was = visPass; visPass = new Map(); try { return f(); } finally { visPass = was; } };
         var vw = function () { return doc.documentElement ? doc.documentElement.clientWidth || global.innerWidth : global.innerWidth; };
         var vh = function () { return doc.documentElement ? doc.documentElement.clientHeight || global.innerHeight : global.innerHeight; };
         var clip = function (r) {
@@ -8244,7 +8253,8 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             });
             Object.defineProperty(HCP.getContext, 'length', { value: 1 });
         }
-        var contentful = function () {
+        var contentful = function () { return inPass(contentful1); };
+        var contentful1 = function () {
             var root = doc.documentElement;
             if (!root) return null;
             /* (text) */
@@ -8269,7 +8279,8 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             }
             return false;
         };
-        var painted = function () {
+        var painted = function () { return inPass(painted1); };
+        var painted1 = function () {
             /* (anything: a background other than the canvas's, a border) */
             var b = doc.body, de = doc.documentElement;
             var col = function (el) { var cs = el && global.getComputedStyle(el); return cs && cs.backgroundColor && !/^(transparent|rgba\(0, 0, 0, 0\))$/.test(cs.backgroundColor); };
@@ -8349,7 +8360,8 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             if (elBuf.length < 150) elBuf.push(e);
             deliver(e);
         };
-        var process = function () {
+        var process = function () { return inPass(process1); };
+        var process1 = function () {
             if (!fcp && !fp) return;
             var now = nativeNow();
             var root = doc.documentElement;

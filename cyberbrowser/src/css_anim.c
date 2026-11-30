@@ -1512,6 +1512,21 @@ int anim_list_all(NodeId el, int *rows, int cap, bool all)
 
 int anim_list(NodeId el, int *rows, int cap) { return anim_list_all(el, rows, cap, false); }
 
+/* The elements with CSS animations (ended ones too), each once, in no order: up to cap. */
+int anim_elements(NodeId *out, int cap)
+{
+    int n = 0;
+    for (int r = 0; r < A.n && n < cap; r++) {
+        if (!bit(A.alive, r) || A.kind[r] != K_ANIM) continue;
+        NodeId e = A.el[r];
+        bool dup = false;
+        /* (an element's rows are usually next to each other: the last few are enough to look back at) */
+        for (int k = n - 1; k >= 0 && k >= n - 8; k--) if (out[k] == e) { dup = true; break; }
+        if (!dup) out[n++] = e;
+    }
+    return n;
+}
+
 uint32_t anim_row_gen(int r) { return r >= 0 && r < A.n ? A.gen[r] : 0; }
 
 bool anim_row_info(int r, uint32_t gen, int *kind, const char **name, NodeId *el, int *ps)
