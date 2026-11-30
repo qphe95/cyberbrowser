@@ -311,7 +311,17 @@ enum {
     GT_PIXELS,          /* GtPixels + width * height * 4 bytes (RGBA, straight): an image's pixels (TG_READ's
                          * request), width 0 when the GPU process has none of it */
     TG_CANVAS,          /* TgCanvas + TgCanOp[nops] + float[ntab] + uint8_t[nbytes]: canvases drawn (below) */
+    TG_IMAGE_SHM,       /* TgImageShm: an image, new or replaced, its pixels in the channel's arena (below) */
 };
+/* (TG_IMAGE_SHM: as TG_IMAGE, but width * height * 4 bytes of RGBA at
+ * offset `at` of the draw channel's transfer arena (chan_arena), not in the
+ * message; once the GPU process has taken them it sets the arena's consumed
+ * mark to `end`, the tab's allocation counter past them, SANDBOX_DESIGN.md
+ * 4.2 and 5.2) */
+typedef struct TgImageShm {
+    uint32_t id, width, height, at;
+    uint64_t end;
+} TgImageShm;
 typedef struct TgRead {
     uint32_t req, id;
 } TgRead;

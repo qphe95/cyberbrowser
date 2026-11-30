@@ -358,13 +358,19 @@ static void vk_texture_update(GpuTexture *t, uint32_t y0, uint32_t rows, const u
      * halved from the one before (a whole image comes at once; a part, the
      * levels from all of level 0 as it is). */
     if (!begin()) return;
+    /* (read from the caller's pixels, written to the staging buffer only: it
+     * is mapped write-combined, where reading back each byte to premultiply it
+     * in place took ~300 ms for a 1600x1000 image) */
     uint8_t *px = (uint8_t *)g_staging.map;
     for (VkDeviceSize i = 0; i < bytes; i += 4) {
-        unsigned a = px[i + 3];
-        if (a == 255) continue;
-        px[i] = (uint8_t)((px[i] * a + 127) / 255);
-        px[i + 1] = (uint8_t)((px[i + 1] * a + 127) / 255);
-        px[i + 2] = (uint8_t)((px[i + 2] * a + 127) / 255);
+        uint32_t v;
+        memcpy(&v, pixels + i, 4);
+        unsigned a = v >> 24;
+        if (a != 255) {
+            unsigned r = v & 255, g = (v >> 8) & 255, b = (v >> 16) & 255;
+            v = ((r * a + 127) / 255) | (((g * a + 127) / 255) << 8) | (((b * a + 127) / 255) << 16) | (a << 24);
+        }
+        memcpy(px + i, &v, 4);
     }
     barrier(g_cb, t->mips.img, &t->mips.layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     vkCmdCopyBufferToImage(g_cb, g_staging.buf, t->mips.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);

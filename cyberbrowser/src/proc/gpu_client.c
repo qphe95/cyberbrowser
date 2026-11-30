@@ -104,6 +104,37 @@ static bool gsend(uint16_t type, const void *a, uint32_t alen, const void *b, ui
     return !failed;
 }
 
+/* ---- the transfer arena (SANDBOX_DESIGN.md 4.2, 5.2) ------------------------
+ * Bytes handed to the GPU process by offset, as OpenHarmony hands a parcel's
+ * bulk over in Ashmem: g_arena_pos counts bytes allocated, the GPU process's
+ * mark (chan_arena_done) how far it has taken them, in order; what lies
+ * between is in use. Nothing waits: no room, and the ring carries it. When
+ * all is taken it starts over at offset 0, so only the biggest burst's pages
+ * are ever touched. CYBER_GPU_ARENA=0: never. */
+static uint64_t g_arena_pos;
+
+static bool arena_put(const uint8_t *px, uint64_t bytes, uint32_t *at, uint64_t *end) {
+    static int off_env = -1;
+    if (off_env < 0) off_env = getenv("CYBER_GPU_ARENA") && getenv("CYBER_GPU_ARENA")[0] == '0';
+    uint32_t asz = 0;
+    uint8_t *ar = off_env || !g_attached ? NULL : chan_arena(&g_ch, &asz);
+    if (!ar || !bytes || bytes > asz) return false;
+    uint64_t done = chan_arena_done(&g_ch);
+    if (done > g_arena_pos) done = g_arena_pos;   /* (the peer's mark: a hint, never past what was given) */
+    uint64_t start = g_arena_pos;
+    if (done == g_arena_pos) {
+        if (start % asz) start += asz - start % asz;   /* (all taken: from the start again) */
+    } else {
+        if (start % asz + bytes > asz) start += asz - start % asz;   /* (not across the end) */
+        if (start + bytes - done > asz) return false;
+    }
+    memcpy(ar + start % asz, px, (size_t)bytes);
+    g_arena_pos = start + bytes;
+    *at = (uint32_t)(start % asz);
+    *end = g_arena_pos;
+    return true;
+}
+
 bool gpu_client_attach(HANDLE section, HANDLE ev0, HANDLE ev1) {
     gq_flush();
     if (g_attached) chan_close(&g_ch);
@@ -111,6 +142,7 @@ bool gpu_client_attach(HANDLE section, HANDLE ev0, HANDLE ev1) {
     big_free(&g_rx);
     memset(&g_rx, 0, sizeof(g_rx));
     g_attached = chan_attach(&g_ch, section, ev0, ev1, 0);
+    g_arena_pos = 0;   /* (a new channel's arena, its mark at 0) */
     gpu_client_reset();
     return g_attached;
 }
@@ -356,6 +388,16 @@ static bool send_image(int handle, int depth) {
     uint64_t bytes = (uint64_t)w * h * 4;
     if (bytes + sizeof(TgImage) > BIG_MAX) return true;
     TgImage t = { (uint32_t)handle, (uint32_t)w, (uint32_t)h };
+    /* (in the channel's transfer arena when there is room: a short message
+     * names them, and the GPU process uploads from there; else through the ring) */
+    {
+        TgImageShm s = { (uint32_t)handle, (uint32_t)w, (uint32_t)h, 0, 0 };
+        if (arena_put(px, bytes, &s.at, &s.end)) {
+            if (!gsend(TG_IMAGE_SHM, &s, sizeof(s), NULL, 0, NULL, 0, 5000)) return false;
+            g_image_gen[handle] = gen;
+            return true;
+        }
+    }
     if (!gsend(TG_IMAGE, &t, sizeof(t), px, (uint32_t)bytes, NULL, 0, 5000)) return false;
     g_image_gen[handle] = gen;
     return true;

@@ -470,6 +470,50 @@ static void upload_image(Client *c, const uint8_t *m, uint32_t len) {
     c->images_changed = true;
 }
 
+/* TG_IMAGE_SHM: as TG_IMAGE, its pixels in the channel's transfer arena. The
+ * message is a copy (the ring's), checked once; the pixels are the tab's to
+ * rewrite while they are read, which makes only its own image wrong: they
+ * are taken as data, into the texture (or the CPU copy), nothing parsed. */
+static void upload_image_shm(Client *c, const uint8_t *m, uint32_t len) {
+    TgImageShm s;
+    if (len != sizeof(s)) return;
+    memcpy(&s, m, sizeof(s));
+    uint32_t asz = 0;
+    const uint8_t *ar = chan_arena(&c->chan, &asz);
+    uint64_t bytes = (uint64_t)s.width * s.height * 4;
+    if (!ar || s.id >= GPU_MAX_IMAGES || s.width == 0 || s.height == 0 || s.width > GPU_IMAGE_MAX || s.height > GPU_IMAGE_MAX ||
+        (uint64_t)s.at + bytes > asz)
+        return;
+    TgImage t = { s.id, s.width, s.height };
+    Res *r = &c->images[t.id];
+    if (r->drawn) {
+        uint64_t old = (uint64_t)r->p.w * r->p.h * 4;
+        c->bytes -= old < c->bytes ? old : c->bytes;
+        res_free(r);
+    }
+    int plan = gpu_upload_plan(&c->ns.image[t.id], &c->bytes, &r->p, t.width, t.height, 4, false);
+    if (plan == GPU_UP_DROP) {
+        fprintf(stderr, "[gpu] tab %u: over its %llu MB for resources, image %u dropped\n", c->tab,
+                GPU_CLIENT_BYTES >> 20, t.id);
+        chan_arena_set_done(&c->chan, s.end);
+        return;
+    }
+    if (plan == GPU_UP_NEW) res_new(c, r, t.width, t.height, 4);
+    if (r->tex) {
+        /* (from the arena into the texture's upload: no copy of it here) */
+        g_be->texture_update(r->tex, 0, t.height, ar + s.at);
+        free(r->p.px);
+        r->p.px = NULL;
+        r->drawn = true;
+        c->ns.image[t.id] = 1;
+    } else if (r->p.px && r->p.w == t.width && r->p.h == t.height) {
+        memcpy(r->p.px, ar + s.at, (size_t)bytes);
+        c->ns.image[t.id] = 1;
+    }
+    chan_arena_set_done(&c->chan, s.end);   /* (taken: the tab may reuse them) */
+    c->images_changed = true;
+}
+
 /* ---- frames -------------------------------------------------------------------- */
 
 static float len_px(int32_t v) { return (float)v / (float)WIRE_UNIT; }
@@ -1161,7 +1205,8 @@ static void client_message(Client *c) {
         break;
     }
     case TG_ATLAS: { double t0 = stat_now(); upload_atlas(c, c->rx.buf, c->rx.total); stat_add(ST_ATLAS, t0); break; }
-    case TG_IMAGE: { double t0 = stat_now(); upload_image(c, c->rx.buf, c->rx.total); stat_add(ST_IMAGE, t0); break; }
+    case TG_IMAGE: { double t0 = stat_now(); upload_image(c, c->rx.buf, c->rx.total); stat_add(ST_IMAGE, t0); if (gpu_trace()) fprintf(stderr, "[gpu] %.1f image in (ring)\n", stat_now()); break; }
+    case TG_IMAGE_SHM: { double t0 = stat_now(); upload_image_shm(c, c->rx.buf, c->rx.total); stat_add(ST_IMAGE, t0); if (gpu_trace()) fprintf(stderr, "[gpu] %.1f image in (arena)\n", stat_now()); break; }
     case TG_IMAGE_DL: { double t0 = stat_now(); upload_image_dl(c, c->rx.buf, c->rx.total); stat_add(ST_IMAGE, t0); break; }
     case TG_IMAGE_FX: { double t0 = stat_now(); upload_image_fx(c, c->rx.buf, c->rx.total); stat_add(ST_IMAGE, t0); break; }
     case TG_IMAGE_VEC: { double t0 = stat_now(); upload_image_vec(c, c->rx.buf, c->rx.total); stat_add(ST_IMAGE, t0); break; }

@@ -520,7 +520,11 @@ bool coord_do(const CoordAction *a, const CoordOp *o) {
     case OP_CHAN:
         if (!chan) return false;
         if (g_ch_open[o->ch]) chan_close(&g_ch[o->ch]);
-        g_ch_open[o->ch] = chan_create(&g_ch[o->ch], o->size);
+        /* (a tab's drawing: a transfer arena for its images' pixels, which
+         * otherwise crossed the ring 16 KB at a time; a pagefile section,
+         * its pages taken only as far as the biggest burst reaches) */
+        g_ch_open[o->ch] = o->ch == CH_DRAW ? chan_create_arena(&g_ch[o->ch], o->size, 64u << 20)
+                                            : chan_create(&g_ch[o->ch], o->size);
         return g_ch_open[o->ch];
     case OP_SPAWN_TAB:
         return tab && spawn_tab(a, i);

@@ -28,12 +28,28 @@ typedef struct Chan {
     uint32_t ring_bytes;            /* a power of two */
     ChanShared *sh;
     uint8_t *data[2];               /* ring data, per direction */
+    uint8_t *arena;                 /* the transfer arena (NULL: none) */
+    uint32_t arena_bytes;
     bool broken;                    /* the peer corrupted the ring */
 } Chan;
 
 /* Create a channel and be its side 0.  ring_bytes: a power of two, at least
  * 2 * (CHAN_MSG_MAX + 8). */
 bool chan_create(Chan *c, uint32_t ring_bytes);
+/* (a transfer arena's size, at most) */
+#define CHAN_ARENA_MAX (256u << 20)
+/* As chan_create, with a transfer arena of arena_bytes after the rings (a
+ * multiple of 64 KB): bulk data (an image's pixels) written by one side and
+ * named by offset in a message, SANDBOX_DESIGN.md 4.2.  Its bytes are the
+ * peer's to rewrite at any time: a reader takes them as data, never as
+ * offsets or lengths. */
+bool chan_create_arena(Chan *c, uint32_t ring_bytes, uint32_t arena_bytes);
+/* The arena and its size (NULL, 0: none). */
+uint8_t *chan_arena(Chan *c, uint32_t *bytes);
+/* The consumer's mark in the arena (a counter its producer allocates by),
+ * and setting it; a peer's value is only a hint to the producer. */
+uint64_t chan_arena_done(Chan *c);
+void chan_arena_set_done(Chan *c, uint64_t mark);
 /* Use a channel created by another process (handles valid here). */
 bool chan_attach(Chan *c, HANDLE section, HANDLE ev0, HANDLE ev1, int side);
 void chan_close(Chan *c);
