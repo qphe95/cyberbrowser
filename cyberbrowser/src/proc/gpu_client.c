@@ -120,6 +120,8 @@ static bool arena_put(const uint8_t *px, uint64_t bytes, uint32_t *at, uint64_t 
     if (off_env < 0) off_env = getenv("CYBER_GPU_ARENA") && getenv("CYBER_GPU_ARENA")[0] == '0';
     uint32_t asz = 0;
     uint8_t *ar = off_env || !g_attached ? NULL : chan_arena(&g_ch, &asz);
+    if (ar && asz >= 2 * TG_PROPS_BYTES) asz -= TG_PROPS_BYTES;   /* (its end: the slots' table, proto.h) */
+    else ar = NULL;
     if (!ar || !bytes || bytes > asz) return false;
     uint64_t done = chan_arena_done(&g_ch);
     if (done > g_arena_pos) done = g_arena_pos;   /* (the peer's mark: a hint, never past what was given) */
@@ -183,19 +185,34 @@ static uint32_t uv(float v) {
 }
 
 uint32_t gpu_encode_frame(const DisplayList *dl, const GpuFrame *hdr, uint8_t **out) {
-    size_t bytes = WIRE_FRAME_BYTES + (size_t)dl->count * WIRE_CMD_BYTES + (size_t)dl->mask_count * WIRE_MASK_BYTES;
+    /* (a WIRE_SLOT record where the slot changes, proto.h TG_SLOTS) */
+    int nslot = 0;
+    {
+        unsigned char was = 0;
+        for (int i = 0; i < dl->count; i++) if (dl->cmds[i].slot != was) { was = dl->cmds[i].slot; nslot++; }
+    }
+    size_t bytes = WIRE_FRAME_BYTES + (size_t)(dl->count + nslot) * WIRE_CMD_BYTES + (size_t)dl->mask_count * WIRE_MASK_BYTES;
     if (bytes > BIG_MAX) return 0;
     uint8_t *buf = (uint8_t *)malloc(bytes);
     if (!buf) return 0;
     GpuFrame f = *hdr;
-    f.ncmds = (uint32_t)dl->count;
+    f.ncmds = (uint32_t)(dl->count + nslot);
     f.nmasks = (uint32_t)dl->mask_count;
     memcpy(buf, &f, sizeof(f));
     WireCmd *wc = (WireCmd *)(buf + WIRE_FRAME_BYTES);
+    unsigned char slot_ = 0;
+    int o_ = 0;
     for (int i = 0; i < dl->count; i++) {
         const DisplayListCmd *c = &dl->cmds[i];
         WireCmd w;
         memset(&w, 0, sizeof(w));
+        if (c->slot != slot_) {
+            slot_ = c->slot;
+            w.type = WIRE_SLOT;
+            w.ref = slot_;
+            memcpy(&wc[o_++], &w, sizeof(w));
+            memset(&w, 0, sizeof(w));
+        }
         w.type = (uint32_t)c->type;
         w.x = fx(c->x);
         w.y = fx(c->y);
@@ -239,9 +256,9 @@ uint32_t gpu_encode_frame(const DisplayList *dl, const GpuFrame *hdr, uint8_t **
         default:
             break;
         }
-        memcpy(&wc[i], &w, sizeof(w));
+        memcpy(&wc[o_++], &w, sizeof(w));
     }
-    WireMask *wm = (WireMask *)(buf + WIRE_FRAME_BYTES + (size_t)dl->count * WIRE_CMD_BYTES);
+    WireMask *wm = (WireMask *)(buf + WIRE_FRAME_BYTES + (size_t)(dl->count + nslot) * WIRE_CMD_BYTES);
     for (int i = 0; i < dl->mask_count; i++) {
         const DisplayMask *m = &dl->masks[i];
         WireMask w;
@@ -325,6 +342,17 @@ static bool send_image(int handle, int depth) {
 /* The video thread's (media_source_api.c g_video_sink): a playing video's
  * frame, into the cache under its key and to the GPU process, which draws
  * where the last list shows it again. */
+/* The slots' table (proto.h TG_SLOTS), in the draw channel's arena; NULL none. */
+TgProps *gpu_client_props(void) {
+    uint32_t asz = 0;
+    uint8_t *ar = g_attached ? chan_arena(&g_ch, &asz) : NULL;
+    if (!ar || asz < 2 * TG_PROPS_BYTES) return NULL;
+    return (TgProps *)(ar + asz - TG_PROPS_BYTES);
+}
+bool gpu_client_send_slots(const TgSlotsOn *s) {
+    return g_attached && gsend(TG_SLOTS, s, sizeof(*s), NULL, 0, NULL, 0, 1000);
+}
+
 bool gpu_client_video_frame(ImageCache *cache, const char *key, int w, int h, const uint8_t *px) {
     if (!g_attached || !g_img_cs_on || !cache) return false;
     EnterCriticalSection(&g_img_cs);

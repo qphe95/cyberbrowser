@@ -100,7 +100,7 @@ bool display_list_reserve(DisplayList *dl, int extra)
  * grows through display_list_reserve, which clears that for what it hands out) */
 static void dl_fix_clear(DisplayList *dl, int extra)
 {
-    for (int k = dl->count; k < dl->count + extra && k < dl->capacity; k++) dl->cmds[k].fix = dl->cmds[k].comp = 0;
+    for (int k = dl->count; k < dl->count + extra && k < dl->capacity; k++) dl->cmds[k].fix = dl->cmds[k].comp = dl->cmds[k].slot = 0;
 }
 
 /* (the last rectangle snapped to whole pixels: where it was put, and how far each edge moved to get there) */
@@ -1343,8 +1343,27 @@ static int dl_comp_of(const LayoutContext *ctx, int b)
     return k;
 }
 
+/* (the same for the slots: by box, its slot + 1, 0 none, 0xff not yet known) */
+static __thread unsigned char *t_slot;
+static __thread int t_slot_n;
+static void dl_slot_note(const LayoutContext *ctx, DisplayList *dl, int from, int b)
+{
+    if (!t_slot || b < 0 || b >= t_slot_n) return;
+    int chain[512], m = 0, k = 0, p;
+    for (p = b; p >= 0 && p < t_slot_n && t_slot[p] == 0xff && m < 512; p = ctx->tree.nodes[p].parent_idx) chain[m++] = p;
+    if (p >= 0 && p < t_slot_n && t_slot[p] != 0xff) k = t_slot[p];
+    while (m > 0) {
+        int q = chain[--m];
+        if (!k) k = css_layout_slot_of_box(ctx, q);
+        t_slot[q] = (unsigned char)k;
+    }
+    if (!k) return;
+    for (int q = from; q < dl->count; q++) dl->cmds[q].slot = (unsigned char)k;
+}
+
 static void dl_comp_note(const LayoutContext *ctx, DisplayList *dl, int from, int b)
 {
+    dl_slot_note(ctx, dl, from, b);
     const LayoutCompAnim *ca;
     if (!css_layout_comp_anims(ctx, &ca)) return;
     int k = dl_comp_of(ctx, b);
@@ -9581,6 +9600,16 @@ static bool build_display_list_once(LayoutContext *ctx, DisplayList *dl)
     t_vfix = clip ? (unsigned char *)calloc((size_t)n + 1, 1) : NULL;
     free(t_stk);
     t_stk = clip && g_dl_stk_on && ctx == css_layout_comp_target_get() ? (unsigned char *)calloc((size_t)n + 1, 1) : NULL;   /* (the page's own, not a frame's: its viewport the one the compositor scrolls) */
+    free(t_slot);
+    t_slot = NULL;
+    t_slot_n = 0;
+    {
+        const LayoutSlot *sl_;
+        if (css_layout_slots(ctx, &sl_) > 0 && (t_slot = (unsigned char *)malloc((size_t)n + 1))) {
+            t_slot_n = n;
+            memset(t_slot, 0xff, (size_t)n + 1);
+        }
+    }
     free(t_comp);
     t_comp = (unsigned char *)malloc((size_t)n + 1);
     t_comp_n = t_comp ? n : 0;

@@ -30,6 +30,10 @@ bool gpu_client_send_layer(const DisplayList *dl, const GpuFrame *hdr);
 /* Just before a frame: the part of its layer that changed (TG_DAMAGE). */
 bool gpu_client_send_damage(const TgDamage *d);
 bool gpu_client_send_keep(const TgKeep *k);
+/* The slots' table the tab's compositor thread writes (proto.h TG_SLOTS), NULL none;
+ * TG_SLOTS before a frame that has them. */
+TgProps *gpu_client_props(void);
+bool gpu_client_send_slots(const TgSlotsOn *s);
 /* Just before a frame: an animation the compositor runs (TG_ANIM, then its
  * layer's list, TG_ANIM_LIST). */
 bool gpu_client_send_anim(const TgAnim *a, const float (*samples)[7], const DisplayList *dl, const GpuFrame *hdr);

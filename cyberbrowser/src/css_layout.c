@@ -47965,6 +47965,14 @@ static int g_comp_marks_n;
 static NodeId g_comp_blocked[32];
 static int g_comp_blocked_n;
 
+/* (the slots: animations the GPU process draws in the page's own list, tab_main.c) */
+static LayoutSlot g_slot[LAYOUT_SLOT_MAX];
+static int g_slot_n;
+static unsigned char *g_slot_marks;     /* (by box: its slot, k + 1) */
+static int g_slot_marks_n;
+static bool g_slots_on = true;
+void css_layout_slots_enable(bool on) { g_slots_on = on; }
+
 void css_layout_comp_target(LayoutContext *ctx) { g_comp_ctx = ctx; }
 LayoutContext *css_layout_comp_target_get(void) { return g_comp_ctx; }
 void css_layout_comp_block(uint32_t el) {
@@ -48004,15 +48012,72 @@ int css_layout_comp_mark(const LayoutContext *ctx, int idx) {
     for (int k = 0; k < g_comp_n; k++) if (g_comp[k].el == el && g_comp[k].ps == ps) return k + 1;
     return 0;
 }
+int css_layout_slots(const LayoutContext *ctx, const LayoutSlot **out) {
+    *out = g_slot;
+    return ctx == g_comp_ctx ? g_slot_n : 0;
+}
+int css_layout_slot_mark(const LayoutContext *ctx, int idx) {
+    if (ctx != g_comp_ctx || !g_slot_n || idx < 0 || idx >= ctx->tree.count || !ctx->ids) return 0;
+    int base = ctx->base_count, pn = ctx->pseudo_nodes_n, ps = 0;
+    NodeId el = 0;
+    if (idx < base) el = ctx->ids[idx];
+    else if (idx - base < pn && !((idx - base) & 1) && ctx->pseudo_pairs) {
+        const LayoutPseudoPair *pp = &ctx->pseudo_pairs[(idx - base) / 2];
+        if (pp->side > 1) return 0;
+        el = ctx->ids[pp->owner];
+        ps = pp->side + 1;
+    }
+    if (!el) return 0;
+    for (int k = 0; k < g_slot_n; k++) if (g_slot[k].el == el && g_slot[k].ps == ps) return k + 1;
+    return 0;
+}
+int css_layout_slot_of_box(const LayoutContext *ctx, int idx) {
+    if (ctx != g_comp_ctx || !g_slot_n || idx < 0 || idx >= ctx->tree.count || !ctx->doc) return 0;
+    int k = css_layout_slot_mark(ctx, idx);
+    if (k) return k;
+    int di = ctx->tree.nodes[idx].dom_node_idx;
+    for (int d = 0; di >= 0 && di < LAYOUT_PSEUDO_DOM0 && d < 256; d++) {
+        HtmlNode *n = (HtmlNode *)po_array_payload(&ctx->doc->array, di);
+        if (!n) break;
+        for (int q = 0; q < g_slot_n; q++) if (g_slot[q].ps == 0 && n->store_id && g_slot[q].el == n->store_id) return q + 1;
+        di = n->array_node.parent;
+    }
+    return 0;
+}
+static bool comp_sample_at(LayoutContext *ctx, uint32_t el_, int ps_, int (*mark)(const LayoutContext *, int), int k, double t, float out[7], int *hint);
+static const char *t_sample_text;   /* (comp_sample_at: the values from these declarations, not the store's) */
+bool css_layout_slot_sample(LayoutContext *ctx, int k, double t, float out[7]) {
+    if (ctx != g_comp_ctx || k < 0 || k >= g_slot_n) return false;
+    return comp_sample_at(ctx, g_slot[k].el, g_slot[k].ps, css_layout_slot_mark, k, t, out, &g_slot[k].box);
+}
+bool css_layout_slot_sample_text(LayoutContext *ctx, int k, const char *text, float out[7]) {
+    if (ctx != g_comp_ctx || k < 0 || k >= g_slot_n || !text) return false;
+    t_sample_text = text;
+    bool ok = comp_sample_at(ctx, g_slot[k].el, g_slot[k].ps, css_layout_slot_mark, k, 0.0, out, &g_slot[k].box);
+    t_sample_text = NULL;
+    return ok;
+}
 bool css_layout_comp_sample(LayoutContext *ctx, int k, double t, float out[7]) {
     if (ctx != g_comp_ctx || k < 0 || k >= g_comp_n) return false;
-    const LayoutCompAnim *a = &g_comp[k];
-    /* (its box now: found by its element, the tree's indices having moved since) */
+    return comp_sample_at(ctx, g_comp[k].el, g_comp[k].ps, css_layout_comp_mark, k, t, out, NULL);
+}
+/* (el's animation at page time t, as css_layout_comp_sample says; false
+ * where neither its transform nor its opacity is in effect) */
+static bool comp_sample_at(LayoutContext *ctx, uint32_t el_, int ps_, int (*mark)(const LayoutContext *, int), int k, double t, float out[7], int *hint) {
+    struct { uint32_t el; int ps; } a_ = { el_, ps_ }, *a = &a_;
+    /* (its box now: found by its element, the tree's indices having moved since; the one
+     * found last time first, a slot sampled a hundred times a frame) */
     int bi = -1;
+    if (hint && *hint >= 0 && *hint < ctx->tree.count) {
+        int i = *hint;
+        if (a->ps == 0 ? (css_layout_box_node(ctx, i) && css_layout_box_node(ctx, i)->store_id == a->el && css_layout_box_node(ctx, i)->type == HTML_NODE_ELEMENT)
+                       : mark(ctx, i) == k + 1) bi = i;
+    }
     for (int i = 0; i < ctx->tree.count && bi < 0; i++)
         if (a->ps == 0 ? (css_layout_box_node(ctx, i) && css_layout_box_node(ctx, i)->store_id == a->el && css_layout_box_node(ctx, i)->type == HTML_NODE_ELEMENT)
-                       : css_layout_comp_mark(ctx, i) == k + 1) bi = i;
+                       : mark(ctx, i) == k + 1) bi = i;
     if (bi < 0) return false;
+    if (hint) *hint = bi;
     LayoutBox *b = &ctx->boxes[bi];
     double m0[6] = { 1, 0, 0, 1, 0, 0 }, m1[6] = { 1, 0, 0, 1, 0, 0 };
     if (!css_layout_box_map(ctx, bi, -1, m0)) { m0[0] = m0[3] = 1; m0[1] = m0[2] = m0[4] = m0[5] = 0; }
@@ -48022,8 +48087,27 @@ bool css_layout_comp_sample(LayoutContext *ctx, int k, double t, float out[7]) {
     double tx0 = b->s->translate_x + b->s->translate_xpct * b->width, ty0 = b->s->translate_y + b->s->translate_ypct * b->height;
     AnimVal v;
     float op = 1.0f;
-    if (anim_value(a->el, a->ps, ANIM_TRANSFORM, t, &v)) layout_anim_write(b->s, ANIM_TRANSFORM, &v);
-    if (anim_value(a->el, a->ps, ANIM_OPACITY, t, &v)) op = v.x < 0 ? 0.0f : v.x > 1 ? 1.0f : v.x;
+    bool got_ = false;
+    if (t_sample_text) {
+        int nd_ = 0;
+        CssDeclaration *dd_ = css_parse_inline_style(t_sample_text, &nd_);
+        AnimVal vals_[ANIM_NPROP];
+        bool has_[ANIM_NPROP];
+        memset(vals_, 0, sizeof(vals_));
+        memset(has_, 0, sizeof(has_));
+        LayoutAnimUd u_;
+        memset(&u_, 0, sizeof(u_));
+        u_.ctx = ctx;
+        u_.box = b;
+        if (dd_ && nd_ > 0) layout_anim_frame(&u_, dd_, nd_, vals_, has_);
+        css_declarations_free(dd_, nd_);
+        if (has_[ANIM_TRANSFORM]) { layout_anim_write(b->s, ANIM_TRANSFORM, &vals_[ANIM_TRANSFORM]); got_ = true; }
+        if (has_[ANIM_OPACITY]) { v = vals_[ANIM_OPACITY]; op = v.x < 0 ? 0.0f : v.x > 1 ? 1.0f : v.x; got_ = true; }
+    } else {
+        if (anim_value(a->el, a->ps, ANIM_TRANSFORM, t, &v)) { layout_anim_write(b->s, ANIM_TRANSFORM, &v); got_ = true; }
+        if (anim_value(a->el, a->ps, ANIM_OPACITY, t, &v)) { op = v.x < 0 ? 0.0f : v.x > 1 ? 1.0f : v.x; got_ = true; }
+    }
+    if (!got_ && mark == css_layout_slot_mark) { *b->s = keep; layout_style_tmp_end(b, &ktq_); return false; }
     /* (the box where that translation puts it: the map takes its place as moved) */
     b->x += b->s->translate_x + b->s->translate_xpct * b->width - tx0;
     b->y += b->s->translate_y + b->s->translate_ypct * b->height - ty0;
@@ -48058,7 +48142,13 @@ static void layout_animate(LayoutContext *ctx, const CssStyleSet *set)
     bool comp_on = g_comp_ctx == ctx && !ctx->cache_readonly;
     if (comp_on) {
         g_comp_n = 0;
+        g_slot_n = 0;
         anim_comp_clear();
+        if (g_slot_marks_n < ctx->tree.count) {
+            unsigned char *m = (unsigned char *)realloc(g_slot_marks, (size_t)ctx->tree.count + 1);
+            if (m) { g_slot_marks = m; g_slot_marks_n = ctx->tree.count; }
+        }
+        if (g_slot_marks) memset(g_slot_marks, 0, (size_t)g_slot_marks_n);
         if (g_comp_marks_n < ctx->tree.count) {
             unsigned char *m = (unsigned char *)realloc(g_comp_marks, (size_t)ctx->tree.count + 1);
             if (m) { g_comp_marks = m; g_comp_marks_n = ctx->tree.count; }
@@ -48185,6 +48275,30 @@ static void layout_animate(LayoutContext *ctx, const CssStyleSet *set)
                 anim_comp_add(el, ps);
             }
         }
+        /* (else one the GPU process can draw in the page's list itself: painted at rest, its commands marked
+         * for it (css_layout_slot_of_box), as many as LAYOUT_SLOT_MAX: a page's dozen dots, each its own) */
+        if (comp_on && g_slots_on && rows && !unrendered && g_slot_n < LAYOUT_SLOT_MAX && g_slot_marks && i < g_slot_marks_n &&
+            !(g_comp_marks && i < g_comp_marks_n && g_comp_marks[i])) {
+            double span_ = 0.0;
+            bool loop_ = false, blocked_ = false;
+            for (int k = 0; k < g_comp_blocked_n; k++) blocked_ = blocked_ || g_comp_blocked[k] == el;
+            /* (not inside an <svg>, which paints as one image of its own: what it has inside has no commands to move) */
+            bool in_svg_ = dom_ns(dom_parent(el)) == DOM_NS_SVG;
+            if (!blocked_ && !in_svg_ && !box->s->tf_rotate && !box->s->tf_scale && !box->s->op_kind && anim_slottable(el, ps, now, &span_, &loop_)) {
+                if (set_p[ANIM_TRANSFORM]) { memset(&cur[ANIM_TRANSFORM], 0, sizeof(AnimVal)); cur[ANIM_TRANSFORM].ok = 1; }
+                if (set_p[ANIM_OPACITY]) { memset(&cur[ANIM_OPACITY], 0, sizeof(AnimVal)); cur[ANIM_OPACITY].x = 1.0f; cur[ANIM_OPACITY].ok = 1; }
+                LayoutSlot *sl = &g_slot[g_slot_n++];
+                sl->el = el;
+                sl->ps = ps;
+                sl->box = i;
+                sl->span = span_;
+                sl->loop = loop_;
+                sl->script = false;
+                sl->t0 = now;
+                g_slot_marks[i] = (unsigned char)g_slot_n;
+                anim_comp_add(el, ps);
+            }
+        }
         bool wrote = false;
         for (int p = 0; p < ANIM_NPROP; p++) if (set_p[p]) { layout_style_own(ctx, box, true); break; }   /* (the values written on its own) */
         double fs_was_ = box->s->font_size;
@@ -48202,6 +48316,49 @@ static void layout_animate(LayoutContext *ctx, const CssStyleSet *set)
         if (set_p[ANIM_OPACITY]) layout_anim_opacity_down(ctx, i, box->s);
         if (set_p[ANIM_LST] && (box->s->list_style_type != lst_was_t || box->s->list_style != lst_was_s)) layout_anim_lst_down(ctx, i, lst_was_t, lst_was_s);
         any = anim_any();
+    }
+    /* (script animations the tab's compositor can move, web_animations.js slotNote: painted at rest, slots too;
+     * not where CSS animations run, nor under a transition, nor inside an <svg>) */
+    if (comp_on && g_slots_on && g_slot_marks) {
+        extern int anim_api_script_slots(uint32_t *out, int cap);
+        extern bool anim_api_script_slot(uint32_t el, double now, double *span, bool *loop, int *props);
+        extern void anim_api_script_slotted(uint32_t el, bool on);
+        uint32_t ss_[16];
+        int nss_ = anim_api_script_slots(ss_, 16);
+        for (int j = 0; j < nss_; j++) anim_api_script_slotted(ss_[j], false);
+        for (int i = 0; nss_ && i < base && i < g_slot_marks_n && g_slot_n < LAYOUT_SLOT_MAX; i++) {
+            NodeId el = ctx->ids[i];
+            bool mine_ = false;
+            for (int j = 0; el && j < nss_ && !mine_; j++) mine_ = ss_[j] == el;
+            if (!mine_) continue;
+            LayoutBox *box = &ctx->boxes[i];
+            if (anim_has(el, 0) || box->s->anim_spec || dom_ns(dom_parent(el)) == DOM_NS_SVG || box->s->display == CSS_DISPLAY_NONE) continue;
+            if ((g_comp_marks && i < g_comp_marks_n && g_comp_marks[i]) || box->s->tf_rotate || box->s->tf_scale || box->s->op_kind) continue;
+            bool hid_ = false, blocked_ = false;
+            for (int up = ctx->tree.nodes[i].parent_idx; up >= 0 && !hid_; up = ctx->tree.nodes[up].parent_idx)
+                hid_ = ctx->boxes[up].s->display == CSS_DISPLAY_NONE;
+            for (int k = 0; k < g_comp_blocked_n; k++) blocked_ = blocked_ || g_comp_blocked[k] == el;
+            double span_ = 0.0;
+            bool loop_ = false;
+            int props_ = 0;
+            if (hid_ || blocked_ || !anim_api_script_slot(el, now, &span_, &loop_, &props_)) continue;
+            layout_style_own(ctx, box, true);
+            AnimVal rest_;
+            if (props_ & 1) { memset(&rest_, 0, sizeof(rest_)); rest_.ok = 1; layout_anim_write(box->s, ANIM_TRANSFORM, &rest_); }
+            if (props_ & 2) { memset(&rest_, 0, sizeof(rest_)); rest_.x = 1.0f; rest_.ok = 1; layout_anim_write(box->s, ANIM_OPACITY, &rest_); layout_anim_opacity_down(ctx, i, box->s); }
+            if (ctx->slot_ver) ctx->slot_ver[i] = 0;
+            if (ctx->style_left) ctx->style_left[i] = 0;
+            LayoutSlot *sl = &g_slot[g_slot_n++];
+            sl->el = el;
+            sl->ps = 0;
+            sl->box = i;
+            sl->span = span_;
+            sl->loop = loop_;
+            sl->script = true;
+            sl->t0 = now;
+            g_slot_marks[i] = (unsigned char)g_slot_n;
+            anim_api_script_slotted(el, true);
+        }
     }
     /* (a pseudo-element's box gone, its content cleared: what ran on it stops) */
     for (int i = 0; any && !ctx->cache_readonly && i < base; i++) {

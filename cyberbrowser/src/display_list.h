@@ -107,6 +107,9 @@ typedef struct {
     /* (painted by an element whose animation the compositor runs, or under it:
      * its layer, k + 1 (css_layout_comp_mark); 0 none) */
     unsigned char comp;
+    /* (painted by an element whose animation the GPU process draws in this
+     * list itself, or under it: its slot, k + 1 (css_layout_slot_of_box); 0 none) */
+    unsigned char slot;
 } DisplayListCmd;
 
 /* A group of sticky boxes the compositor moves as the viewport scrolls

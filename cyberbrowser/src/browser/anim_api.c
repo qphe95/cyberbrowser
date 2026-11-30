@@ -106,8 +106,10 @@ const char *anim_api_web_style(uint32_t el)
     return NULL;
 }
 
+static int g_ss_n;   /* (the script slots, below) */
 void anim_api_reset(void)
 {
+    g_ss_n = 0;
     for (uint32_t i = 0; i < g_web_styles.n; i++) free(g_web_styles.text[i]);
     g_web_styles.n = 0;
     g_web_realm_n = 0;
@@ -148,6 +150,70 @@ static void anim_web_style_put(uint32_t key, const char *text)
         g_web_styles.n++;
     }
     g_web_styles.text[i] = strdup(text);
+}
+
+/* ---- Script animations the tab's compositor moves (web_animations.js slotNote, proc/tab_main.c slots) ---- */
+#define SCRIPT_SLOT_MAX 16
+static struct { NodeId el; double span, end; bool loop, slotted; int props; } g_ss[SCRIPT_SLOT_MAX];
+static int g_ss_n;
+/* __cyberAnimSlot(el, span (ms; < 0: none), loop, props (1 transform, 2 opacity)) */
+static GCValue js_anim_slot(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv)
+{
+    (void)this_val;
+    NodeId el = argc > 0 ? dom_node_of(argv[0]) : DOM_NULL;
+    if (!el) return JS_UNDEFINED;
+    double span = -1.0;
+    int32_t loop = 0, props = 0;
+    if (argc > 1) JS_ToFloat64(ctx, &span, argv[1]);
+    if (argc > 2) JS_ToInt32(ctx, &loop, argv[2]);
+    if (argc > 3) JS_ToInt32(ctx, &props, argv[3]);
+    int i = 0;
+    while (i < g_ss_n && g_ss[i].el != el) i++;
+    bool was = i < g_ss_n && g_ss[i].slotted;
+    if (!(span > 0.0) || !props) {
+        if (i < g_ss_n) g_ss[i] = g_ss[--g_ss_n];
+        if (was) dom_request_layout();   /* (painted at rest: as it is again) */
+        return JS_UNDEFINED;
+    }
+    if (i == g_ss_n) {
+        if (g_ss_n == SCRIPT_SLOT_MAX) return JS_UNDEFINED;
+        g_ss_n++;
+        g_ss[i].slotted = false;
+    }
+    g_ss[i].el = el;
+    g_ss[i].span = span;
+    g_ss[i].end = (double)anim_time_ms() + span;
+    g_ss[i].loop = loop != 0;
+    g_ss[i].props = props;
+    dom_request_layout();   /* (the next frame takes it) */
+    return JS_UNDEFINED;
+}
+int anim_api_script_slots(uint32_t *out, int cap)
+{
+    int n = 0;
+    for (int i = 0; i < g_ss_n && n < cap; i++) if (dom_valid(g_ss[i].el)) out[n++] = g_ss[i].el;
+    return n;
+}
+/* (el's: one cycle, or what is left of it from now; the properties) */
+bool anim_api_script_slot(uint32_t el, double now, double *span, bool *loop, int *props)
+{
+    for (int i = 0; i < g_ss_n; i++) {
+        if (g_ss[i].el != el) continue;
+        *loop = g_ss[i].loop;
+        *span = g_ss[i].loop ? g_ss[i].span : g_ss[i].end - now;
+        *props = g_ss[i].props;
+        return *span > 16.0;
+    }
+    return false;
+}
+void anim_api_script_slotted(uint32_t el, bool on)
+{
+    for (int i = 0; i < g_ss_n; i++) if (g_ss[i].el == el) g_ss[i].slotted = on;
+}
+static bool script_slotted(NodeId el)
+{
+    for (int i = 0; i < g_ss_n; i++) if (g_ss[i].el == el) return g_ss[i].slotted;
+    return false;
 }
 
 /* __cyberAnimStyle(el, text or null[, 5: its ::marker's; 6: SMIL's]) */
@@ -205,6 +271,8 @@ static GCValue js_anim_style(JSContextHandle ctx, GCValue this_val, int argc, GC
         g_web_styles.text[i] = strdup(text);
     }
     dom_mark_dirty(el, DOMF_DIRTY_ATTR);
+    /* (one the tab's compositor moves: no frame for it, the next one the page has takes it in) */
+    if (key == el && script_slotted(el)) return JS_UNDEFINED;
     /* (the element's own: the mirror has it as a style attribute after the
      * element's, a change of its attributes a forced layout keeps to it
      * (layout_api.c lq_attrs_reach takes them together); a pseudo-element's
@@ -488,6 +556,7 @@ static GCValue js_anim_wake(JSContextHandle ctx, GCValue this_val, int argc, GCV
 void anim_api_install(JSContextHandle ctx, GCValue global)
 {
     JS_DefinePropertyValueStr(ctx, global, "__cyberAnimStyle", JS_NewCFunction(ctx, js_anim_style, "__cyberAnimStyle", 3), JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, global, "__cyberAnimSlot", JS_NewCFunction(ctx, js_anim_slot, "__cyberAnimSlot", 4), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, global, "__cyberAnimWake", JS_NewCFunction(ctx, js_anim_wake, "__cyberAnimWake", 0), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, global, "__cyberCssIsShorthand", JS_NewCFunction(ctx, js_css_is_shorthand, "__cyberCssIsShorthand", 1), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, global, "__cyberCssLonghands", JS_NewCFunction(ctx, js_css_longhands, "__cyberCssLonghands", 1), JS_PROP_CONFIGURABLE);
@@ -586,6 +655,9 @@ int anim_api_tick(JSContextHandle ctx)
     for (;;) {
         int n = anim_tick(now, ev, 32, &live);
         for (int i = 0; i < n; i++) {
+            /* (an animation ended: its last values are the style's again, which a frame the
+             * compositor's slot held at its end must show) */
+            if (ev[i].type == ANIM_EV_AEND || ev[i].type == ANIM_EV_ACANCEL) dom_request_layout();
             anim_dispatch(ctx, &ev[i]);
             timer_microtask_checkpoint(ctx);
         }

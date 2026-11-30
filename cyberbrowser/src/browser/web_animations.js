@@ -215,6 +215,7 @@
      * Every function as its primitive; what doesn't pair up, as matrices.
      * Matrices are column-major, as matrix3d's arguments are. ---- */
     var tfEl = null;
+    var nowShift = 0;   /* (__cyberWebAnimSampleAt: the document timeline read that far ahead) */
     function tfBox(ta, tb) {
         var w = 0, h = 0;
         if (tfEl && (ta === undefined || String(ta).indexOf('%') >= 0 || String(tb).indexOf('%') >= 0)) { try { w = tfEl.offsetWidth || 0; h = tfEl.offsetHeight || 0; } catch (e) { /* (not laid out) */ } }
@@ -3183,6 +3184,74 @@
         var e = anim._effect;
         return !!(e && e._target && !e._pseudo);
     }
+    /* ---- What the tab's compositor can move without the page's frames (proc/tab_main.c slots) ----
+     * One running animation on an element, on the document's timeline at rate 1, of transform and opacity
+     * alone, every keyframe replacing (none left to the underlying value): the engine is told (__cyberAnimSlot),
+     * lays the element out at rest and samples it ahead (__cyberWebAnimSampleAt) for the compositor, as
+     * Chrome runs such an animation off the main thread; its style here still follows it, for script. */
+    var slotted = new Map();
+    function slotInfo(el, list) {
+        if (list.length !== 1) return null;
+        var a = list[0], e = a._effect;
+        if (!e || e._pseudo || a._rate !== 1 || a._hold !== null || a._start === null || !a._timeline || a._timeline._progress) return null;
+        if (a._timeline !== global.document.timeline) return null;
+        var props = 0, ok = true;
+        var byProp = {};
+        (e._frames || []).forEach(function (fr) {
+            var long = frameLonghands(fr);
+            Object.keys(long).forEach(function (p) {
+                if (p === 'transform') props |= 1; else if (p === 'opacity') props |= 2; else ok = false;
+                var comp = fr.composite === 'auto' || fr.composite === undefined ? e._composite : fr.composite;
+                if (comp && comp !== 'replace') ok = false;
+                (byProp[p] = byProp[p] || []).push(fr.computed);
+            });
+        });
+        if (!ok || !props) return null;
+        for (var p in byProp) { var at = byProp[p]; if (at[0] !== 0 || at[at.length - 1] !== 1) return null; }
+        var c = computedTiming(e);
+        if (c.phase !== 'active' || !(c.duration > 16)) return null;
+        if (c.iterations === Infinity) {
+            if (c.iterationStart) return null;
+            return [c.duration * (/alternate/.test(c.direction) ? 2 : 1), 1, props, 'L' + c.duration];
+        }
+        var remain = c.delay + c.activeDuration - c.localTime;
+        if (!(remain > 16) || remain > 30000) return null;
+        return [remain, 0, props, 'E' + Math.round(a._start + c.delay + c.activeDuration)];
+    }
+    function slotNote(el, list) {
+        if (typeof global.__cyberAnimSlot !== 'function') return;
+        var info = null;
+        try { info = slotInfo(el, list); } catch (e) { info = null; }
+        var key = info ? info[3] : '';
+        if (key === (slotted.get(el) || '')) return;
+        if (info) slotted.set(el, key); else slotted.delete(el);
+        global.__cyberAnimSlot(el, info ? info[0] : -1, info ? info[1] : 0, info ? info[2] : 0);
+    }
+    expose('__cyberWebAnimSampleAt', function (el, dt) {
+        var keepEl = tfEl, keepShift = nowShift;
+        try {
+            tfEl = el;
+            nowShift = +dt || 0;
+            var list = [];
+            animations.forEach(function (a) { if (a._effect && a._effect._target === el && !a._effect._pseudo && a._replace !== 'removed') list.push(a); });
+            list.sort(function (x, y) { return x._seq - y._seq; });
+            var values = new Map();
+            list.forEach(function (a) {
+                if (!a._effect._values) a._effect._values = { base: {}, read: {} };
+                var c = computedTiming(a._effect);
+                if (c.progress === null) return;
+                sampleEffect(a._effect, c.progress, values, el);
+            });
+            var text = '';
+            values.forEach(function (v, p) { text += p + ': ' + v + '; '; });
+            return text;
+        } catch (e) {
+            return null;
+        } finally {
+            tfEl = keepEl;
+            nowShift = keepShift;
+        }
+    });
     function applyTarget(el) {
         applying++;
         try { applyTargetNow(el); } finally { applying--; }
@@ -3204,6 +3273,7 @@
         var text = '';
         values.forEach(function (v, p) { text += p + ': ' + v + '; '; });
         setStyle(el, text || null);
+        slotNote(el, list);
         /* (sampled: its style read again later samples it again if the document changed since, getComputedStyle below) */
         if (list.length && !el.__cyberWAT) hide(el, '__cyberWAT', true);
         if (typeof global.__cyberDomStamp === 'function') hide(el, '__cyberWAStamp', global.__cyberDomStamp());
@@ -3302,7 +3372,7 @@
     /* ---- timelines ---- */
     function AnimationTimeline() { throw new TypeError('Illegal constructor'); }
     setAccessors(AnimationTimeline.prototype, {
-        currentTime: [function () { return (typeof global.__cyberTimelineNow === 'function' ? global.__cyberTimelineNow() : global.performance.now()) - (this._origin || 0); }, undefined]
+        currentTime: [function () { return (typeof global.__cyberTimelineNow === 'function' ? global.__cyberTimelineNow() : global.performance.now()) + nowShift - (this._origin || 0); }, undefined]
     });
     function DocumentTimeline(options) {
         if (!new.target) throw new TypeError("Constructor DocumentTimeline requires 'new'");

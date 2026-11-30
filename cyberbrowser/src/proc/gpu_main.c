@@ -121,6 +121,16 @@ typedef struct Client {
     TgDamage damage;                    /* (TG_DAMAGE: the next frame's changed part) */
     bool images_changed;                /* (an image or atlas replaced since the last frame: its pixels, not in the list, differ) */
     bool has_damage;
+    /* The slots the tab drives (proto.h TG_SLOTS): the frame that has them and
+     * how many; the table's values last drawn (for frame slot_for), its seq;
+     * where each slot's commands paint at rest in the kept list (layer rows),
+     * for that list (slot_box_gen) */
+    uint32_t sl_frame[2], sl_n[2];     /* (by the frame's parity) */
+    bool slots_live, slot_have;
+    uint32_t slot_for, slot_seq, slot_box_gen;
+    double slot_drawn_at;
+    float slot_m[TG_SLOT_MAX][7];
+    float slot_box[TG_SLOT_MAX][4];
     double defer_since;                 /* (frames left waiting while a smooth scroll runs: since when) */
 } Client;
 
@@ -522,10 +532,14 @@ static float uvf(uint32_t v) { return (float)((double)v / WIRE_UV_ONE); }
 
 /* The decoded records as the rasterizers' DisplayList. */
 static void to_display_list(const WireCmd *cmds, uint32_t n, const WireMask *masks, uint32_t nm, DisplayList *dl) {
+    uint32_t o_ = 0;
+    unsigned char slot_ = 0;
     for (uint32_t i = 0; i < n; i++) {
         const WireCmd *w = &cmds[i];
-        DisplayListCmd *c = &dl->cmds[i];
+        if (w->type == WIRE_SLOT) { slot_ = (unsigned char)w->ref; continue; }   /* (marks those after it) */
+        DisplayListCmd *c = &dl->cmds[o_++];
         memset(c, 0, sizeof(*c));
+        c->slot = slot_;
         c->type = (DisplayListCmdType)w->type;
         c->x = len_px(w->x);
         c->y = len_px(w->y);
@@ -605,7 +619,7 @@ static void to_display_list(const WireCmd *cmds, uint32_t n, const WireMask *mas
         }
         m->blur = len_px(w->blur);
     }
-    dl->count = (int)n;
+    dl->count = (int)o_;
     dl->mask_count = (int)nm;
 }
 
@@ -749,6 +763,7 @@ static uint32_t overlays(Client *c, double t, int64_t view_y, GpuOverlay *ov, ui
  * doing.) */
 static GpuTexture **g_atlases, **g_images;
 static const DisplayList *window_list(const Client *c, int32_t dy, uint32_t h, uint32_t from);
+static const DisplayList *slotted(Client *c, const DisplayList *wl, int32_t dy);
 static int32_t window_top(const Client *c, int64_t y, uint32_t h, int dir);
 static bool raster_ahead(Client *c, double now) {
     if (!c->kept_ok || !c->target || !c->height || c->height >= c->at.height) return false;
@@ -791,6 +806,7 @@ static bool raster_ahead(Client *c, double now) {
     uint32_t bend = c->back_done + band > wh ? wh : c->back_done + band;
     const DisplayList *wl = window_list(c, c->back_y, bend, c->back_done);
     if (!wl) { c->back_on = false; return false; }
+    wl = slotted(c, wl, c->back_y);
     int32_t r[4] = { 0, (int32_t)c->back_done, (int32_t)c->width, (int32_t)(c->back_done + band > wh ? wh : c->back_done + band) };
     double t0 = stat_now();
     /* (the first band makes it, the size the window is) */
@@ -1083,6 +1099,227 @@ static int32_t window_top(const Client *c, int64_t y, uint32_t h, int dir) {
 }
 
 /* TG_FRAME: decode against this tab's namespace, draw, present, answer. */
+/* ---- The slots the tab drives (proto.h TG_SLOTS) ---- */
+
+static TgProps *props_of(Client *c) {
+    uint32_t asz = 0;
+    uint8_t *ar = chan_arena(&c->chan, &asz);
+    if (!ar || asz < 2 * TG_PROPS_BYTES) return NULL;
+    return (TgProps *)(ar + asz - TG_PROPS_BYTES);
+}
+
+/* (frame f's slots, TG_SLOTS said; 0 none) */
+static uint32_t sl_n(const Client *c, uint32_t f) {
+    return c->sl_frame[f & 1] == f ? c->sl_n[f & 1] : 0;
+}
+
+/* The table's values for frame f, if it has them now (a seqlock's read: the
+ * tab may be writing it; its numbers checked, the tab's to choose). */
+static bool props_read(Client *c, uint32_t f, float out[TG_SLOT_MAX][7], uint32_t *seq, uint32_t *active) {
+    TgProps *p = props_of(c);
+    uint32_t want = sl_n(c, f);
+    if (!p || !want) return false;
+    TgPropBank *b = &p->bank[f & 1];
+    for (int tries = 0; tries < 8; tries++) {
+        uint32_t s0 = __atomic_load_n(&b->seq, __ATOMIC_ACQUIRE);
+        if (s0 & 1) { YieldProcessor(); continue; }
+        uint32_t fr = b->frame, n = b->n, act = b->active;
+        if (fr != f || n != want || n > TG_SLOT_MAX) return false;
+        for (uint32_t k = 0; k < n; k++) memcpy(out[k], (const void *)b->m[k], 7 * sizeof(float));
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&b->seq, __ATOMIC_ACQUIRE) != s0) continue;
+        for (uint32_t k = 0; k < n; k++)
+            for (int q = 0; q < 7; q++) {
+                float v = out[k][q];
+                if (!(v == v) || v > 1e6f || v < -1e6f) return false;
+            }
+        *seq = s0;
+        *active = act;
+        return true;
+    }
+    return false;
+}
+
+static void aff_mul(float *o, const float *a, const float *b) {
+    float r[6] = { a[0] * b[0] + a[2] * b[1], a[1] * b[0] + a[3] * b[1], a[0] * b[2] + a[2] * b[3], a[1] * b[2] + a[3] * b[3],
+                   a[0] * b[4] + a[2] * b[5] + a[4], a[1] * b[4] + a[3] * b[5] + a[5] };
+    memcpy(o, r, sizeof(r));
+}
+static void aff_box(float *d, const float *f, float x0, float y0, float x1, float y1) {
+    float xs[2] = { x0, x1 }, ys[2] = { y0, y1 };
+    for (int i = 0; i < 2; i++)
+        for (int j = 0; j < 2; j++) {
+            float X = f[0] * xs[i] + f[2] * ys[j] + f[4], Y = f[1] * xs[i] + f[3] * ys[j] + f[5];
+            if (X < d[0]) d[0] = X;
+            if (Y < d[1]) d[1] = Y;
+            if (X > d[2]) d[2] = X;
+            if (Y > d[3]) d[3] = Y;
+        }
+}
+/* (a page affine as one in a list whose rows start dy below the page's top) */
+static void aff_shift(float *o, const float *m, float dy) {
+    memcpy(o, m, 6 * sizeof(float));
+    o[4] = m[4] + m[2] * dy;
+    o[5] = m[5] + m[3] * dy - dy;
+}
+
+/* Where each slot paints at rest in the kept list, its rows. */
+static void slot_boxes(Client *c) {
+    if (c->slot_box_gen == g_kept_gen + 1) return;
+    c->slot_box_gen = g_kept_gen + 1;
+    for (int k = 0; k < TG_SLOT_MAX; k++) { c->slot_box[k][0] = c->slot_box[k][1] = 1e30f; c->slot_box[k][2] = c->slot_box[k][3] = -1e30f; }
+    float xf[6] = { 1, 0, 0, 1, 0, 0 };
+    for (int i = 0; i < c->kept.count; i++) {
+        const DisplayListCmd *q = &c->kept.cmds[i];
+        if (q->type == DL_XFORM) { memcpy(xf, q->u.xf, sizeof(xf)); continue; }
+        int k = q->slot;
+        if (!k || k > TG_SLOT_MAX || q->type == DL_MASK_END) continue;
+        float g = q->type == DL_SHADOW ? 32.0f : 2.0f;
+        float x0 = q->x, y0 = q->y, x1 = q->x + q->w, y1 = q->y + q->h;
+        if (q->type == DL_MASK_BEGIN && q->u.mask_index >= 0 && q->u.mask_index < c->kept.mask_count) {
+            const DisplayMask *mk = &c->kept.masks[q->u.mask_index];
+            x0 = mk->x; y0 = mk->y; x1 = mk->x + mk->w; y1 = mk->y + mk->h;
+        }
+        aff_box(c->slot_box[k - 1], xf, x0 - g, y0 - g, x1 + g, y1 + g);
+    }
+}
+
+/* wl (the kept list's window from row dy of the layer) with each slot's
+ * commands where the table last put them: its affine over theirs, its
+ * opacity in their alpha. */
+static const DisplayList *slotted(Client *c, const DisplayList *wl, int32_t dy) {
+    uint32_t sn = sl_n(c, c->at.frame);
+    if (!wl || !c->slot_have || c->slot_for != c->at.frame || !sn) return wl;
+    static DisplayList out;
+    static int cap;
+    int need = wl->count * 2 + 2;
+    if (cap < need) {
+        DisplayListCmd *n = (DisplayListCmd *)realloc(out.cmds, (size_t)need * sizeof(*n));
+        if (!n) return wl;
+        out.cmds = n;
+        cap = need;
+    }
+    float D = (float)c->at.origin_y + (float)dy;
+    float sw[TG_SLOT_MAX][6];
+    for (uint32_t k = 0; k < sn; k++) aff_shift(sw[k], c->slot_m[k], D);
+    float cur[6] = { 1, 0, 0, 1, 0, 0 };
+    int run = 0, n = 0;
+    for (int i = 0; i < wl->count; i++) {
+        DisplayListCmd q = wl->cmds[i];
+        if (q.type == DL_XFORM) {
+            memcpy(cur, q.u.xf, sizeof(cur));
+            if (run) aff_mul(q.u.xf, sw[run - 1], cur);
+            out.cmds[n++] = q;
+            continue;
+        }
+        int k = q.slot;
+        if (k > (int)sn) k = 0;
+        if (k != run) {
+            DisplayListCmd x;
+            memset(&x, 0, sizeof(x));
+            x.type = DL_XFORM;
+            if (k) aff_mul(x.u.xf, sw[k - 1], cur);
+            else memcpy(x.u.xf, cur, sizeof(cur));
+            out.cmds[n++] = x;
+            run = k;
+        }
+        if (k) {
+            float a = c->slot_m[k - 1][6];
+            q.a *= a < 0.0f ? 0.0f : a > 1.0f ? 1.0f : a;
+        }
+        out.cmds[n++] = q;
+    }
+    if (run) {
+        DisplayListCmd x;
+        memset(&x, 0, sizeof(x));
+        x.type = DL_XFORM;
+        memcpy(x.u.xf, cur, sizeof(cur));
+        out.cmds[n++] = x;
+    }
+    out.count = n;
+    out.capacity = cap;
+    out.masks = wl->masks;
+    out.mask_count = wl->mask_count;
+    out.mask_capacity = wl->mask_capacity;
+    return &out;
+}
+
+/* At a vsync: the table's new values drawn, only where the slots were and
+ * are now; whether they will move again. */
+static bool slots_step(Client *c) {
+    uint32_t sn = sl_n(c, c->at.frame);
+    if (gpu_trace()) {
+        static double said;
+        if (stat_now() - said > 500.0) {
+            said = stat_now();
+            TgProps *pq = props_of(c);
+            fprintf(stderr, "[gpu] slots state: live %d shown %u n %u (banks %u:%u %u:%u) kept %d seq %u/%u act %u\n", c->slots_live, c->at.frame, sn,
+                    c->sl_frame[0], c->sl_n[0], c->sl_frame[1], c->sl_n[1], c->kept_ok, pq ? pq->bank[c->at.frame & 1].seq : 0, c->slot_seq,
+                    pq ? pq->bank[c->at.frame & 1].active : 9);
+        }
+    }
+    if (!c->slots_live || !sn || !c->kept_ok || !c->target || !c->width || !c->height) return false;
+    TgProps *p = props_of(c);
+    /* (once a refresh, 120 a second at most: what is drawn shows at the next vsync, no sooner) */
+    double now = stat_now(), gap = g_period < 1000.0 / 120.0 ? 1000.0 / 120.0 : g_period;
+    if (now - c->slot_drawn_at < gap - 2.5) return true;
+    if (p) {
+        p->show_at = g_show_at + 2.0 * g_period;   /* (what the next read draws shows then: the tab samples for it) */
+        p->shown = c->at.frame;
+    }
+    float m[TG_SLOT_MAX][7];
+    uint32_t seq = 0, active = 1;
+    if (!props_read(c, c->at.frame, m, &seq, &active)) {
+        if (gpu_trace()) fprintf(stderr, "[gpu] slots: table not for frame %u (bank's %u, n %u of %u)\n", c->at.frame, p ? p->bank[c->at.frame & 1].frame : 0, p ? p->bank[c->at.frame & 1].n : 0, sn);
+        return true;
+    }
+    c->slot_drawn_at = now;
+    if (c->slot_have && c->slot_for == c->at.frame && seq == c->slot_seq) {
+        if (!active) c->slots_live = false;
+        return active != 0;
+    }
+    slot_boxes(c);
+    float d[4] = { 1e30f, 1e30f, -1e30f, -1e30f };
+    bool was = c->slot_have && c->slot_for == c->at.frame;
+    float D = (float)c->at.origin_y;
+    for (uint32_t k = 0; k < sn; k++) {
+        const float *b = c->slot_box[k];
+        if (b[2] < b[0]) continue;
+        if (was && !memcmp(c->slot_m[k], m[k], sizeof(m[k]))) continue;
+        float s[6];
+        aff_shift(s, m[k], D);
+        aff_box(d, s, b[0], b[1], b[2], b[3]);
+        if (was) aff_shift(s, c->slot_m[k], D);
+        else memcpy(s, (float[6]){ 1, 0, 0, 1, 0, 0 }, sizeof(s));
+        aff_box(d, s, b[0], b[1], b[2], b[3]);
+    }
+    memcpy(c->slot_m, m, sizeof(m));
+    c->slot_have = true;
+    c->slot_for = c->at.frame;
+    c->slot_seq = seq;
+    if (!active) c->slots_live = false;
+    int32_t r[4] = { (int32_t)floorf(d[0]) - 1, (int32_t)floorf(d[1]) - 1 - c->ras_y, (int32_t)ceilf(d[2]) + 1, (int32_t)ceilf(d[3]) + 1 - c->ras_y };
+    if (r[0] < 0) r[0] = 0;
+    if (r[1] < 0) r[1] = 0;
+    if (r[2] > (int32_t)c->width) r[2] = (int32_t)c->width;
+    if (r[3] > (int32_t)c->height) r[3] = (int32_t)c->height;
+    if (r[2] <= r[0] || r[3] <= r[1] || !g_be->set_damage) {
+        if (gpu_trace()) { int nb_ = 0; for (uint32_t k = 0; k < sn; k++) nb_ += c->slot_box[k][2] >= c->slot_box[k][0]; fprintf(stderr, "[gpu] slots: nothing to draw (%d of %u boxed, d %.0f,%.0f-%.0f,%.0f, ras %d h %u)\n", nb_, sn, d[0], d[1], d[2], d[3], c->ras_y, c->height); }
+        return active != 0;
+    }
+    const DisplayList *wl = window_list(c, c->ras_y, c->height, 0);
+    if (!wl) return active != 0;
+    for (int i = 0; i < GPU_FONT_SLOTS; i++) g_atlases[i] = c->ns.font[i] ? c->atlas[i].tex : NULL;
+    for (int i = 0; i < GPU_MAX_IMAGES; i++) g_images[i] = c->ns.image[i] ? c->images[i].tex : NULL;
+    double t0 = stat_now();
+    g_be->set_damage(r);
+    bool ok = g_be->render(&c->target, c->width, c->height, slotted(c, wl, c->ras_y), g_atlases, g_images);
+    g_be->set_damage(NULL);
+    if (ok) mark_dirty(c->tab);
+    if (gpu_trace()) fprintf(stderr, "[gpu] %.1f slots drawn %d,%d-%d,%d: %.1f ms\n", t0, r[0], r[1], r[2], r[3], stat_now() - t0);
+    return active != 0;
+}
+
 static void frame(Client *c, const uint8_t *m, uint32_t len) {
     GpuFrame head, f;
     DisplayList *dl;
@@ -1117,9 +1354,33 @@ static void frame(Client *c, const uint8_t *m, uint32_t len) {
     c->has_damage = false;
     c->images_changed = false;
     keep_list(c, dl);
+    /* (its slots: where the tab's table has them now, all of it drawn) */
+    c->slot_have = false;
+    if (sl_n(c, f.frame)) {
+        TgProps *pp_ = props_of(c);
+        if (pp_) pp_->shown = f.frame;
+        uint32_t seq_ = 0, act_ = 1;
+        float sm_[TG_SLOT_MAX][7];
+        if (props_read(c, f.frame, sm_, &seq_, &act_)) {
+            memcpy(c->slot_m, sm_, sizeof(sm_));
+            c->slot_have = true;
+            c->slot_seq = seq_;
+        }
+        c->slot_for = f.frame;
+        c->slots_live = true;
+        partial = false;
+    }
     c->back_on = false;                 /* (a new list: the next window is drawn from it) */
     const DisplayList *wl = c->kept_ok ? window_list(c, ry, wh, 0) : NULL;
     if (!wl) { ry = 0; wh = f.height > GPU_MAX_H ? GPU_MAX_H : f.height; wl = dl; }
+    if (c->slot_have) {
+        uint32_t af_ = c->at.frame, ao_ = c->at.origin_y;
+        c->at.frame = f.frame;   /* (slotted's: the frame and place its values are for) */
+        c->at.origin_y = head.origin_y;
+        wl = slotted(c, wl, ry);
+        c->at.frame = af_;
+        c->at.origin_y = ao_;
+    }
     bool drawn;
     if (partial && (c->damage.x1 <= c->damage.x0 || c->damage.y1 <= c->damage.y0 || c->damage.y1 <= ry || c->damage.y0 >= ry + (int32_t)wh)) {
         drawn = true;                   /* (nothing changed in the window) */
@@ -1211,6 +1472,7 @@ static void redraw_image(Client *c, const uint8_t *m, uint32_t len) {
     for (int i = 0; i < wl->count && !uses; i++)
         if (wl->cmds[i].type == DL_IMAGE && wl->cmds[i].u.image.image_handle == (int)r.id) uses = true;
     if (!uses) return;
+    wl = slotted(c, wl, c->ras_y);
     for (int i = 0; i < GPU_FONT_SLOTS; i++) g_atlases[i] = c->ns.font[i] ? c->atlas[i].tex : NULL;
     for (int i = 0; i < GPU_MAX_IMAGES; i++) g_images[i] = c->ns.image[i] ? c->images[i].tex : NULL;
     double t0 = stat_now();
@@ -1231,6 +1493,13 @@ static void client_message(Client *c) {
     case TG_ATLAS: { double t0 = stat_now(); upload_atlas(c, c->rx.buf, c->rx.total); stat_add(ST_ATLAS, t0); break; }
     case TG_IMAGE: { double t0 = stat_now(); upload_image(c, c->rx.buf, c->rx.total); stat_add(ST_IMAGE, t0); if (gpu_trace()) fprintf(stderr, "[gpu] %.1f image in (ring)\n", stat_now()); break; }
     case TG_REDRAW_IMAGE: redraw_image(c, c->rx.buf, c->rx.total); break;
+    case TG_SLOTS:
+        if (c->rx.total == sizeof(TgSlotsOn)) {
+            TgSlotsOn so;
+            memcpy(&so, c->rx.buf, sizeof(so));
+            if (so.n <= TG_SLOT_MAX) { c->sl_frame[so.frame & 1] = so.frame; c->sl_n[so.frame & 1] = so.n; }
+        }
+        break;
     case TG_IMAGE_SHM: { double t0 = stat_now(); upload_image_shm(c, c->rx.buf, c->rx.total); stat_add(ST_IMAGE, t0); if (gpu_trace()) fprintf(stderr, "[gpu] %.1f image in (arena)\n", stat_now()); break; }
     case TG_IMAGE_DL: { double t0 = stat_now(); upload_image_dl(c, c->rx.buf, c->rx.total); stat_add(ST_IMAGE, t0); break; }
     case TG_IMAGE_FX: { double t0 = stat_now(); upload_image_fx(c, c->rx.buf, c->rx.total); stat_add(ST_IMAGE, t0); break; }
@@ -1637,6 +1906,11 @@ int main(int argc, char **argv) {
             /* (an animation the compositor runs: shown again at vsync, at 120
              * frames a second at most when nothing scrolls: a pulsing dot needs
              * no more, and a display's 500 would keep the GPU busy for it) */
+            /* (the slots the tab drives: their table read, what moved drawn) */
+            if (c && (c->slots_live || gpu_trace()) && slots_step(c)) {
+                for (int k = 0; k < MAX_WINDOWS; k++)
+                    if (g_windows[k].hwnd && g_windows[k].tab == c->tab && g_windows[k].shown) animating = true;
+            }
             if (c && anims_live(c)) {
                 bool scrolling = c->has_curve && now < c->curve.t0 + c->curve.dur + 50.0;
                 for (int k = 0; k < MAX_WINDOWS; k++)

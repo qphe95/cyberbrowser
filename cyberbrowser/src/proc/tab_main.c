@@ -43,6 +43,7 @@
 #include "dom_fetch.h"
 #include "code_cache.h"
 #include "gpu_client.h"
+#include "dom_store.h"
 #include "browser/canvas2d.h"
 #include "image_cache.h"
 /* (an image the GPU draws, its pixels back from the GPU process: image_cache_set_reader) */
@@ -270,6 +271,7 @@ static bool same_list(ListCopy *k, const DisplayList *dl) {
 static ListCopy g_fixed_sent;
 static uint32_t send_anim_layers(const DisplayList *dl, unsigned char layers, const GpuFrame *hdr);
 static void prepare_anim_layers(const DisplayList *dl, unsigned char *layers);
+static void slots_prepare(const DisplayList *dl, unsigned char layers, uint32_t frame);
 
 /* What goes in which layer (split_fixed): 1 the page's, 2 the fixed one's. */
 static unsigned char *g_route;
@@ -656,6 +658,7 @@ static void paint(void) {
         gpu_client_send_keep(&tk);
     }
     g_resend_layers = false;
+    slots_prepare(&f->dl, layers, hdr.frame);
     {
         int32_t r[4];
         if (frame_damage(&g_main_layer.dl, origin, layer_h, r)) {
@@ -686,6 +689,198 @@ static double qpc_ms(void) {
     if (!f.QuadPart) QueryPerformanceFrequency(&f);
     QueryPerformanceCounter(&c);
     return (double)c.QuadPart * 1000.0 / (double)f.QuadPart;
+}
+
+/* ---- Animations the tab drives (proto.h TG_SLOTS) ----
+ *
+ * As HarmonyOS's apps animate the nodes their render service keeps: what
+ * each slot's element paints is in the frame's list at rest, and the tab
+ * moves it, the GPU process only drawing.  At each frame the page's thread
+ * samples each slot's animation (css_layout_slot_sample) into a curve here;
+ * this compositor thread then writes, every 4 ms while one moves, every
+ * slot's place and opacity at the time the GPU process says its next draw
+ * shows (TgProps.show_at) into the table in the draw channel's shared
+ * arena: no message, no call into the GPU process, no layout or list for
+ * the page's thread; the GPU process reads the table at each vsync. */
+typedef struct SlotCurve {
+    uint32_t ns;                /* samples: over one cycle (loop), else over [0, span] both ends in */
+    bool loop;
+    double span, q0;            /* ms; sample 0's time on the performance counter */
+    float s[TG_ANIM_SAMPLES][7];
+} SlotCurve;
+static SlotCurve g_sc[2][TG_SLOT_MAX];    /* (by the frame's parity: the GPU process may show the last frame still) */
+static uint32_t g_sc_n[2], g_sc_frame[2];
+static CRITICAL_SECTION g_sc_cs;
+static HANDLE g_sc_wake;
+static bool g_sc_on;
+
+static void slot_at(const SlotCurve *c, double q, float out[7]) {
+    double x = c->span > 0.0 ? (q - c->q0) / c->span : 1.0;
+    uint32_t i0, i1;
+    float fr;
+    if (c->loop) {
+        x -= floor(x);
+        double pos = x * c->ns;
+        i0 = (uint32_t)pos % c->ns;
+        i1 = (i0 + 1) % c->ns;
+        fr = (float)(pos - floor(pos));
+    } else {
+        x = x < 0.0 ? 0.0 : x > 1.0 ? 1.0 : x;
+        double pos = x * (c->ns - 1);
+        i0 = (uint32_t)pos;
+        if (i0 >= c->ns - 1) { memcpy(out, c->s[c->ns - 1], 7 * sizeof(float)); return; }
+        i1 = i0 + 1;
+        fr = (float)(pos - i0);
+    }
+    for (int k = 0; k < 7; k++) out[k] = c->s[i0][k] + (c->s[i1][k] - c->s[i0][k]) * fr;
+}
+
+static double qpc_ms(void);
+/* Bank bk of the table, for time q (g_sc_cs held); whether any of its slots moves past q. */
+static bool slots_write(int bk, double q) {
+    TgProps *p = gpu_client_props();
+    if (!p) return false;
+    TgPropBank *b = &p->bank[bk];
+    uint32_t sq = __atomic_load_n(&b->seq, __ATOMIC_RELAXED) & ~1u;
+    __atomic_store_n(&b->seq, sq + 1, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    bool active = false;
+    b->frame = g_sc_frame[bk];
+    b->n = g_sc_n[bk];
+    for (uint32_t k = 0; k < g_sc_n[bk]; k++) {
+        float v[7];
+        slot_at(&g_sc[bk][k], q, v);
+        memcpy(b->m[k], v, sizeof(v));
+        b->m[k][7] = 0.0f;
+        active = active || g_sc[bk][k].loop || q < g_sc[bk][k].q0 + g_sc[bk][k].span;
+    }
+    b->active = active;
+    __atomic_store_n(&b->seq, sq + 2, __ATOMIC_RELEASE);
+    return active;
+}
+
+static DWORD WINAPI slot_thread(LPVOID u) {
+    (void)u;
+    HANDLE tm = CreateWaitableTimerExW(NULL, NULL, 0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
+    if (!tm) tm = CreateWaitableTimerW(NULL, TRUE, NULL);
+    bool active = false;
+    for (;;) {
+        if (!active || !tm) {
+            WaitForSingleObject(g_sc_wake, active ? 4 : INFINITE);
+        } else {
+            LARGE_INTEGER due;
+            due.QuadPart = -40000;      /* (4 ms) */
+            SetWaitableTimer(tm, &due, 0, NULL, NULL, FALSE);
+            HANDLE hs[2] = { g_sc_wake, tm };
+            WaitForMultipleObjects(2, hs, FALSE, INFINITE);
+        }
+        EnterCriticalSection(&g_sc_cs);
+        active = false;
+        TgProps *p = gpu_client_props();
+        double now = qpc_ms(), q = now + 8.0;
+        uint32_t shown = 0;
+        if (p) {
+            double sa = p->show_at;
+            if (sa > now && sa < now + 100.0) q = sa;   /* (when the GPU process's next draw shows) */
+            shown = p->shown;
+        }
+        /* (both banks: the frame shown and the one coming; one the GPU process has passed, not) */
+        for (int bk = 0; bk < 2; bk++) {
+            if (!g_sc_n[bk]) continue;
+            uint32_t d = g_sc_frame[bk] - shown;
+            bool behind = shown && d != 0 && d >= 0x80000000u;
+            if (behind) continue;
+            if (slots_write(bk, q)) active = true;
+        }
+        LeaveCriticalSection(&g_sc_cs);
+    }
+    return 0;
+}
+
+/* At a frame: each slot's animation sampled into its curve, the table
+ * written for now, the thread woken; TG_SLOTS before the frame.  A slot
+ * painted in another layer than the page's (fixed, an animation's) can't be
+ * drawn from the table: not a slot again, the page laid out anew. */
+static void slots_prepare(const DisplayList *dl, unsigned char layers, uint32_t frame) {
+    LayoutContext *lc = page_comp_layout();
+    const LayoutSlot *sl;
+    int n = lc ? css_layout_slots(lc, &sl) : 0;
+    if (n > TG_SLOT_MAX) n = TG_SLOT_MAX;
+    if (!g_sc_on) {
+        if (!n) return;
+        InitializeCriticalSection(&g_sc_cs);
+        g_sc_wake = CreateEventW(NULL, FALSE, FALSE, NULL);
+        HANDLE th = g_sc_wake ? CreateThread(NULL, 0, slot_thread, NULL, 0, NULL) : NULL;
+        if (!th) return;
+        SetThreadPriority(th, THREAD_PRIORITY_ABOVE_NORMAL);
+        CloseHandle(th);
+        g_sc_on = true;
+    }
+    bool bad[TG_SLOT_MAX + 1];
+    memset(bad, 0, sizeof(bad));
+    if (layers && g_route)
+        for (int i = 0; i < dl->count; i++) {
+            int k = dl->cmds[i].slot;
+            if (k && k <= n && g_route[i] != 1) bad[k] = true;
+        }
+    static int dbg = -1;
+    if (dbg < 0) dbg = getenv("CYBER_SLOT_LOG") ? 1 : 0;
+    double tw = qpc_ms();
+    EnterCriticalSection(&g_sc_cs);
+    double t0 = anim_now(), q0 = qpc_ms();
+    int nsamp = 0, bk = (int)(frame & 1);
+    for (int k = 0; k < n; k++) {
+        SlotCurve *c = &g_sc[bk][k];
+        const LayoutSlot *a = &sl[k];
+        c->loop = a->loop;
+        c->span = a->span - (t0 - a->t0);   /* (to its end from now; a cycle stays one) */
+        if (c->loop) c->span = a->span;
+        c->q0 = q0;
+        bool ok = !bad[k + 1] && c->span >= 1.0;
+        /* (a script's sampled through the script, each a call into it: fewer, the curve between them straight) */
+        uint32_t ns = ok ? (uint32_t)(c->span / (a->script ? 50.0 : 16.0)) : 2;
+        ns = ns < 8 ? 8 : ns > (a->script ? 48u : TG_ANIM_SAMPLES) ? (a->script ? 48u : TG_ANIM_SAMPLES) : ns;
+        c->ns = ns;
+        int first = -1;
+        for (uint32_t j = 0; ok && j < ns; j++) {
+            double dt = c->loop ? c->span * j / ns : c->span * j / (ns - 1), t = t0 + dt;
+            nsamp++;
+            bool got;
+            if (a->script) {
+                /* (a script's: its values then, from the script) */
+                extern bool page_web_anim_sample(uint32_t el, double dt, char *buf, size_t cap);
+                char tx[512];
+                got = page_web_anim_sample(a->el, dt, tx, sizeof tx) && css_layout_slot_sample_text(lc, k, tx, c->s[j]);
+            } else {
+                got = css_layout_slot_sample(lc, k, t, c->s[j]);
+            }
+            if (got) { if (first < 0) first = (int)j; }
+            else if (first >= 0) memcpy(c->s[j], c->s[j - 1], sizeof(c->s[j]));
+        }
+        if (ok && first > 0) for (int j = 0; j < first; j++) memcpy(c->s[j], c->s[first], sizeof(c->s[j]));
+        if (!ok || first < 0) {
+            /* (not the table's: at rest, and laid out again without it) */
+            for (uint32_t j = 0; j < ns; j++) { float id[7] = { 1, 0, 0, 1, 0, 0, 1 }; memcpy(c->s[j], id, sizeof(id)); }
+            c->loop = false;
+            css_layout_comp_block(a->el);
+            page_request_layout();
+            if (dbg) fprintf(stderr, "[slots] slot %d refused (%s)\n", k + 1, bad[k + 1] ? "in a layer" : "no values");
+        }
+    }
+    g_sc_n[bk] = (uint32_t)n;
+    g_sc_frame[bk] = frame;
+    if (n) slots_write(bk, q0);
+    LeaveCriticalSection(&g_sc_cs);
+    if (dbg && n) fprintf(stderr, "[slots] frame %u: %d slots, %d samples in %.1f ms\n", frame, n, nsamp, qpc_ms() - tw);
+    if (dbg > 0 && n)
+        for (int k = 0; k < n; k++) {
+            const char *cls = dom_get_attr_str(sl[k].el, "class");
+            fprintf(stderr, "[slots]   %d <%s.%.40s> %s span %.0f\n", k + 1, dom_tag_name(sl[k].el), cls ? cls : "", sl[k].loop ? "loop" : "ends", sl[k].span);
+        }
+    if (!n) return;
+    SetEvent(g_sc_wake);
+    TgSlotsOn so = { frame, (uint32_t)n };
+    gpu_client_send_slots(&so);
 }
 
 /* (bounds d of rectangle x y w h under affine f) */

@@ -1367,6 +1367,10 @@ void page_frame_build(PageFrame *f, HtmlDocument *doc, ImageCache *images, int w
         CP_SCOPE("css-layout");
         /* (a browser's tab: animations the compositor can run, given to it) */
         css_layout_comp_target(g_page_comp_anims && f == &g_frame ? &f->layout : NULL);
+        {
+            static int slots_env = -1;
+            if (slots_env < 0) { const char *e_ = cyber_getenv("CYBER_GPU_SLOTS"); slots_env = e_ && e_[0] == '0' ? 0 : 1; css_layout_slots_enable(slots_env != 0); }
+        }
         /* (laid out of this DOM already, by a query: taken as it is) */
         extern bool page_shared_current(int by, const HtmlDocument *doc, double vw, double vh);
         extern void page_shared_note(int by, const HtmlDocument *doc, double vw, double vh);
@@ -1528,6 +1532,24 @@ static HtmlDocument *g_doc;         /* the native document of the JS DOM */
 static PageFrame g_frame;           /* g_doc laid out */
 void page_set_comp_anims(bool on) { g_page_comp_anims = on; }
 /* (g_frame_dl_gen: the layout its list was built from; a query's since, of the same context, put its boxes elsewhere) */
+/* A script animation's values on el dt ms after now (web_animations.js __cyberWebAnimSampleAt), as
+ * declarations into buf; false none. */
+bool page_web_anim_sample(uint32_t el, double dt, char *buf, size_t cap) {
+    if (!g_ctx || !cap) return false;
+    GCValue fn = JS_GetPropertyStr(g_ctx, JS_GetGlobalObject(g_ctx), "__cyberWebAnimSampleAt");
+    if (!JS_IsFunction(g_ctx, fn)) return false;
+    extern GCValue dom_js(JSContextHandle ctx, NodeId id);
+    GCValue args[2] = { dom_js(g_ctx, (NodeId)el), JS_NewFloat64(g_ctx, dt) };
+    GCValue r = JS_Call(g_ctx, fn, JS_UNDEFINED, 2, args);
+    if (JS_IsException(r)) { JS_GetException(g_ctx); return false; }
+    if (!JS_IsString(r)) return false;
+    const char *t = JS_ToCString(g_ctx, r);
+    if (!t) return false;
+    snprintf(buf, cap, "%s", t);
+    JS_FreeCString(g_ctx, t);
+    return true;
+}
+
 LayoutContext *page_comp_layout(void) {
     return g_page_comp_anims && g_frame.valid && g_frame.layout.layout_gen == g_frame_dl_gen && g_frame.layout.tree.count > 0 ? &g_frame.layout : NULL;
 }

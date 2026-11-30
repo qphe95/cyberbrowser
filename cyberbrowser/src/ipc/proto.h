@@ -313,7 +313,35 @@ enum {
     TG_CANVAS,          /* TgCanvas + TgCanOp[nops] + float[ntab] + uint8_t[nbytes]: canvases drawn (below) */
     TG_IMAGE_SHM,       /* TgImageShm: an image, new or replaced, its pixels in the channel's arena (below) */
     TG_REDRAW_IMAGE,    /* TgRedraw: draw again, from the last list, where it shows this image (a video's new frame) */
+    TG_SLOTS,           /* TgSlotsOn: just before the frame of its number, which has slots (below) */
 };
+/* Animations the tab drives (as HarmonyOS's render service takes property
+ * changes of the nodes it keeps, not new display lists): the frame's list
+ * marks what each slot's element paints, at rest (a WIRE_SLOT record before
+ * a run of them); the tab's compositor thread writes every slot's place and
+ * opacity into the table at the end of the draw channel's arena, a few
+ * milliseconds apart, with no message; the GPU process reads it at each
+ * vsync while the frame is shown and draws again only what moved.  One
+ * message per frame (TG_SLOTS) says the frame has n of them. */
+#define TG_SLOT_MAX 64
+#define TG_PROPS_BYTES 8192u            /* (the table: the arena's last bytes, out of the images' use) */
+typedef struct TgSlotsOn {
+    uint32_t frame, n;
+} TgSlotsOn;
+/* (two banks, by the frame's number's parity: the next frame's written while
+ * the GPU process still shows the last) */
+typedef struct TgPropBank {
+    volatile uint32_t seq;      /* odd while the tab writes it (a seqlock) */
+    uint32_t frame;             /* the frame whose slots these are */
+    uint32_t n;                 /* slots 1 .. n: m[k - 1] */
+    uint32_t active;            /* 0: none will move again (until another frame) */
+    float m[TG_SLOT_MAX][8];    /* the affine a b c d e f taking what was painted at rest to where it is now, in the page; opacity */
+} TgPropBank;
+typedef struct TgProps {
+    TgPropBank bank[2];
+    volatile double show_at;    /* the GPU process's: when what it draws at its next read shows, ms on the performance counter */
+    volatile uint32_t shown;    /* the GPU process's: the frame it shows */
+} TgProps;
 typedef struct TgRedraw {
     uint32_t id;
 } TgRedraw;

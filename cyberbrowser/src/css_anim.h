@@ -156,6 +156,7 @@ void anim_val_css(int prop, const AnimVal *v, char *buf, size_t cap);
 /* Whether el's (pseudo ps) one animation loops for ever on transform and
  * opacity alone, playing: the compositor can run it; its cycle in ms. */
 bool anim_compositable(NodeId el, int ps, double *cycle);
+bool anim_slottable(NodeId el, int ps, double now, double *span, bool *loop);
 /* The elements the last layout gave the compositor (cleared, then added). */
 void anim_comp_clear(void);
 void anim_comp_add(NodeId el, int ps);

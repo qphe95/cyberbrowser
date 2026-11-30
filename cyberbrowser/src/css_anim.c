@@ -1781,8 +1781,45 @@ bool anim_compositable(NodeId el, int ps, double *cycle)
     return true;
 }
 
+/* Whether what runs on el (pseudo ps) is one animation the GPU process can
+ * draw on its own in the page's list (a slot, tab_main.c): playing, on
+ * transform and opacity alone (no transition beside it, no script's), on the
+ * document's clock; loops for ever (*loop, *span one cycle) or ends within
+ * half a minute of now (*span to its end, after which it holds); started
+ * (out of its delay). */
+bool anim_slottable(NodeId el, int ps, double now, double *span, bool *loop)
+{
+    int anims = 0, tracks = 0;
+    double sp = 0.0;
+    bool lp = false;
+    FOR_ROWS(r, el) {
+        if (A.ps[r] != ps || !bit(A.alive, r)) continue;
+        if (A.kind[r] == K_TRANS) return false;
+        if (A.kind[r] == K_ANIM) {
+            if (++anims > 1 || bit(A.paused, r) || !(A.dur[r] > 0.0) || A.comp[r] || bit(A.killed, r)) return false;
+            /* (in its delay: not yet; its samples are its values in effect, held past its end) */
+            if (now < A.start[r] + A.delay[r]) return false;
+            if (isinf(A.iters[r])) {
+                lp = true;
+                sp = A.dur[r] * (A.dir[r] == D_ALTERNATE || A.dir[r] == D_ALT_REVERSE ? 2.0 : 1.0);
+            } else {
+                double end = A.start[r] + A.delay[r] + A.dur[r] * A.iters[r];
+                sp = end - now;
+                if (!(sp > 0.0) || sp > 30000.0) return false;
+            }
+        } else if (A.kind[r] == K_TRACK) {
+            if (A.prop[r] != ANIM_TRANSFORM && A.prop[r] != ANIM_OPACITY) return false;
+            tracks++;
+        }
+    }
+    if (anims != 1 || !tracks || sp < 16.0 || (ps == 0 && anim_api_web_style(el))) return false;
+    *span = sp;
+    *loop = lp;
+    return true;
+}
+
 /* The elements whose animation the compositor runs now (the last layout's). */
-#define ANIM_COMP_MAX 16
+#define ANIM_COMP_MAX 96
 static NodeId g_comp_el[ANIM_COMP_MAX];
 static int g_comp_ps[ANIM_COMP_MAX], g_comp_n;
 void anim_comp_clear(void) { g_comp_n = 0; }

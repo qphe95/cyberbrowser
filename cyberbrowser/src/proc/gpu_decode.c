@@ -152,6 +152,8 @@ static bool resolves(uint32_t type, uint32_t ref, const GpuClientRes *res, const
     case WIRE_MASK_END:
     case WIRE_XFORM:
         return true;
+    case WIRE_SLOT:
+        return ref <= 255u;
     case WIRE_GLYPH:
         return (ref & 0xFFu) < GPU_FONT_SLOTS && (ref >> 8) <= 2u && res->font[ref & 0xFFu];   /* (the slot; above it, a quarter turn) */
     case WIRE_IMAGE:

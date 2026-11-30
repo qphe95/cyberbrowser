@@ -1412,6 +1412,28 @@ int css_layout_comp_of_box(const LayoutContext *ctx, int idx);
 bool css_layout_comp_sample(LayoutContext *ctx, int k, double t, float out[7]);
 /* Not by the compositor again (what it would cover is painted over it). */
 void css_layout_comp_block(uint32_t el);
+/* The slots: other such animations (finite ones too, started) the GPU
+ * process draws in the page's own list, each element painted at rest and
+ * its commands marked (DisplayListCmd.slot), moved and faded by its samples
+ * at every vsync; as many as LAYOUT_SLOT_MAX. */
+#define LAYOUT_SLOT_MAX 64
+typedef struct LayoutSlot {
+    uint32_t el;
+    int ps, box;
+    double span;            /* ms: one cycle (loop), else to its end, past which it holds */
+    double t0;              /* (the page time of the layout that found it) */
+    bool loop;
+    bool script;            /* (a script's animation, web_animations.js: sampled by css_layout_slot_sample_text) */
+} LayoutSlot;
+int css_layout_slots(const LayoutContext *ctx, const LayoutSlot **out);
+int css_layout_slot_mark(const LayoutContext *ctx, int idx);
+int css_layout_slot_of_box(const LayoutContext *ctx, int idx);
+/* As css_layout_comp_sample, slot k's; false where it has no value in effect. */
+bool css_layout_slot_sample(LayoutContext *ctx, int k, double t, float out[7]);
+/* A script's slot k with the values declarations text gives it (its animation's at some time). */
+bool css_layout_slot_sample_text(LayoutContext *ctx, int k, const char *text, float out[7]);
+/* (off: none found; CYBER_GPU_SLOTS=0) */
+void css_layout_slots_enable(bool on);
 /* (offset-path path(): the point offset-distance along it and the turn offset-rotate gives there) */
 bool css_layout_motion_point(const LayoutStyle *s, double *px, double *py, double *rot_deg);
 /* (the same with what is in multicol container mc about its piece in column
