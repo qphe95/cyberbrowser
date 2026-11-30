@@ -8204,6 +8204,8 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
         };
         var visibleEl = function (el) {
             if (!el || !el.isConnected) return false;
+            /* (the query layout's boxes: one layout, not each ancestor's computed style) */
+            if (global.__cyberShown && el.ownerDocument === doc) return global.__cyberShown(el);
             var cs = global.getComputedStyle(el);
             if (!cs || cs.visibility === 'hidden' || cs.visibility === 'collapse') return false;
             return shownChain(el);
@@ -8377,6 +8379,8 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             var imgs = root.querySelectorAll('img, image, video, input[type=image]');
             for (var i = 0; i < imgs.length; i++) {
                 var el = imgs[i];
+                /* (one reported already, as LCP and element timing both have it: nothing to do) */
+                if (!(el.hasAttribute('elementtiming') && !reportedEl.has(el)) && !(lcpOn && !inputSeen && !lcpEls.has(el))) continue;
                 if (!loaded(el) || !visibleEl(el)) continue;
                 var lt = loadTimeOf(el);
                 if (lt === null) lt = now;

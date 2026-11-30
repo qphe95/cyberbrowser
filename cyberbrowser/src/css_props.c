@@ -5219,9 +5219,42 @@ static bool simple_families(const char *v)
     }
 }
 
+static bool css_value_invalid_uncached(const char *prop, const char *value);
+
+/* The answers so far, per thread (style runs on several): a value with var()
+ * substituted is checked again at every cascade (getComputedStyle's
+ * refreshes, each forced layout), mostly the same few values over again.
+ * CSS_VALID_MEMO=0: none. */
+#define CVI_MEMO 4096
+typedef struct { uint64_t h; char *prop, *value; bool inv; } CviEntry;
+static __thread CviEntry *t_cvi;
+
 bool css_value_invalid(const char *prop, const char *value)
 {
     if (!prop || !value || (prop[0] == '-' && prop[1] == '-')) return false;
+    static int memo_env = -1;
+    if (memo_env < 0) { const char *e = getenv("CSS_VALID_MEMO"); memo_env = !(e && e[0] == '0'); }
+    if (!memo_env) return css_value_invalid_uncached(prop, value);
+    size_t pl = strlen(prop), vl = strlen(value);
+    if (vl > 512) return css_value_invalid_uncached(prop, value);
+    uint64_t h = 1469598103934665603ull;
+    for (size_t i = 0; i < pl; i++) { h ^= (unsigned char)prop[i]; h *= 1099511628211ull; }
+    h ^= 0xff; h *= 1099511628211ull;
+    for (size_t i = 0; i < vl; i++) { h ^= (unsigned char)value[i]; h *= 1099511628211ull; }
+    if (!t_cvi) t_cvi = (CviEntry *)calloc(CVI_MEMO, sizeof(CviEntry));
+    if (!t_cvi) return css_value_invalid_uncached(prop, value);
+    CviEntry *e = &t_cvi[(h ^ (h >> 29)) & (CVI_MEMO - 1)];
+    if (e->h == h && e->prop && !strcmp(e->prop, prop) && !strcmp(e->value, value)) return e->inv;
+    bool inv = css_value_invalid_uncached(prop, value);
+    free(e->prop); free(e->value);
+    e->prop = strdup(prop); e->value = strdup(value);
+    e->h = (e->prop && e->value) ? h : 0;
+    e->inv = inv;
+    return inv;
+}
+
+static bool css_value_invalid_uncached(const char *prop, const char *value)
+{
     ValueKind k = value_kind(prop);
     while (isspace((unsigned char)*value)) value++;
     if (css_is_wide_keyword(value, strlen(value)) || has_substitution(value)) return false;

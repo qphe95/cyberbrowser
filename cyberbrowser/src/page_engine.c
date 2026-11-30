@@ -943,6 +943,9 @@ static void det_drain_in_flight(void) {
                 sheets ? "" : " prefetches", images ? "" : " images");
 }
 
+static double g_last_layout_ms;   /* (the last frame's layout, ms: page_turn) */
+static int g_pump_iterations;     /* (the last drain's turns: CYBER_TURN_LOG) */
+
 /* One event-loop drain: due timers, scheduler tasks and promise jobs, again
  * until nothing is due.  With `wait`, also wait (bounded) for timers due
  * soon and for fetches in flight. */
@@ -959,9 +962,19 @@ static bool pump_event_loop(JSContextHandle ctx, bool wait) {
      * turns between two boot steps (DOMContentLoaded, load) held them up by
      * seconds; the settle loop runs the rest.  The virtual or deterministic
      * clock drains as before.) */
-    unsigned long long real_end = wait || page_clock_virtual() || det_clock_on() ? 0 : platform_get_time_ms() + 50;
+    /* (and at least as long as the last frame took to build: tasks get the
+     * main thread about as much as rendering does) */
+    double budget_ = g_last_layout_ms > 50.0 ? (g_last_layout_ms < 250.0 ? g_last_layout_ms : 250.0) : 50.0;
+    unsigned long long real_end = wait || page_clock_virtual() || det_clock_on() ? 0 : platform_get_time_ms() + (unsigned long long)budget_;
+    /* (and its animation frame callbacks once, in its first turn, as a
+     * frame's rendering runs them: a frame callback that lays the page out
+     * was due again at every turn after a slow one, and took them all) */
+    extern bool timer_raf_paused(void);
+    extern void timer_set_raf_paused(bool paused);
+    bool raf_was = timer_raf_paused();
     while (iterations < 100) {
         if (real_end && iterations > 0 && platform_get_time_ms() >= real_end) break;
+        if (real_end && iterations == 1 && !raf_was) timer_set_raf_paused(true);
         /* (a task starts no earlier than here: what came before was waiting, Long Tasks, timer_api.c) */
         { extern void timer_task_mark(void); timer_task_mark(); }
         // Give idle callbacks a real, per-iteration idle budget.
@@ -1038,6 +1051,8 @@ static bool pump_event_loop(JSContextHandle ctx, bool wait) {
         did_work = true;
         iterations++;
     }
+    g_pump_iterations = iterations;
+    if (real_end) timer_set_raf_paused(raf_was);
     timer_set_idle_deadline(0);
     return did_work;
 }
@@ -2269,10 +2284,15 @@ void page_turn(bool run_timers, bool wait, int width, int height, PageTurn *out)
     bool had_timers = false;
     bool had_images = false;
     out->new_frame = false;
+    /* CYBER_TURN_LOG=1: each turn's tasks and frame, ms */
+    static int turn_log = -1;
+    if (turn_log < 0) turn_log = cyber_getenv("CYBER_TURN_LOG") ? 1 : 0;
+    uint64_t tl0_ = turn_log ? gc_os_now_ns() : 0, tl1_ = 0;
     {
         CP_SCOPE("pump-timers");
         if (run_timers) had_timers = pump_event_loop(g_ctx, wait);
     }
+    if (turn_log) tl1_ = gc_os_now_ns();
     {
         CP_SCOPE("process-images");
         had_images = image_cache_process_pending(g_loop_images);
@@ -2379,6 +2399,12 @@ void page_turn(bool run_timers, bool wait, int width, int height, PageTurn *out)
     }
     out->had_timers = had_timers;
     out->had_images = had_images;
+    if (turn_log) {
+        uint64_t tl2_ = gc_os_now_ns();
+        if (tl2_ - tl0_ > 20000000ull)
+            fprintf(stderr, "[turn] %.0f ms: tasks %.0f ms (%d turns), frame %.0f ms%s\n", (double)(tl2_ - tl0_) / 1e6, (double)(tl1_ - tl0_) / 1e6,
+                    g_pump_iterations, (double)(tl2_ - tl1_) / 1e6, out->new_frame ? " (built)" : "");
+    }
 }
 
 void page_request_layout(void) {

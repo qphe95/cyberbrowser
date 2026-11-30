@@ -344,6 +344,7 @@ static bool realm_frozen(JSContextHandle realm) {
 static bool g_raf_paused;
 
 void timer_set_raf_paused(bool paused) { g_raf_paused = paused; }
+bool timer_raf_paused(void) { return g_raf_paused; }
 
 static inline bool timer_waits(const Timer *t) {
     return !t->active || (g_raf_paused && t->type == TIMER_TYPE_RAF) || (g_frozen_n && realm_frozen(t->realm));

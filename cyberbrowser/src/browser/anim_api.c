@@ -205,7 +205,13 @@ static GCValue js_anim_style(JSContextHandle ctx, GCValue this_val, int argc, GC
         g_web_styles.text[i] = strdup(text);
     }
     dom_mark_dirty(el, DOMF_DIRTY_ATTR);
-    dom_request_relayout();
+    /* (the element's own: the mirror has it as a style attribute after the
+     * element's, a change of its attributes a forced layout keeps to it
+     * (layout_api.c lq_attrs_reach takes them together); a pseudo-element's
+     * or marker's the layout reads itself, and so what CSS animations and
+     * transitions of its own come to, canceled or seeked with it) */
+    if (key == el && !anim_has(el, 0)) dom_request_layout();
+    else dom_request_relayout();
     return JS_UNDEFINED;
 }
 

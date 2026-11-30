@@ -458,8 +458,38 @@ static void lq_attrs_reach(const HtmlAttribute *was, const HtmlAttribute *now, b
     const HtmlAttribute *i0 = lq_attr_find(was, "id"), *i1 = lq_attr_find(now, "id");
     LayoutAttrOwner owner = { { c0 ? c0->value : NULL, c1 ? c1->value : NULL },
                               { i0 ? i0->value : NULL, i1 ? i1->value : NULL } };
+    /* The style attributes, all together: a script animation's style is a
+     * second one after the element's own (the mirror's), which a lookup by
+     * name never reached (one removed went unseen). */
+    {
+        char *sv[2] = { NULL, NULL };
+        for (int side = 0; side < 2; side++) {
+            size_t len = 0;
+            for (const HtmlAttribute *a = side ? now : was; a; a = a->next)
+                if (!strcmp(a->name, "style")) len += strlen(a->value) + 1;
+            if (!len) continue;
+            sv[side] = (char *)malloc(len + 1);
+            if (!sv[side]) continue;
+            sv[side][0] = 0;
+            for (const HtmlAttribute *a = side ? now : was; a; a = a->next)
+                if (!strcmp(a->name, "style")) { if (sv[side][0]) strcat(sv[side], ";"); strcat(sv[side], a->value); }
+        }
+        if (!(sv[0] && sv[1] && !strcmp(sv[0], sv[1])) && (sv[0] || sv[1])) {
+            unsigned s = 0;
+            int r = css_layout_inline_style_reach(&g_lq_layout, &owner, sv[0], sv[1], &s);
+            *sides |= s;
+            if (r > 0) *self = true;
+            if (r > *style_reach) {
+                *style_reach = r;
+                snprintf(why, cap, "<%s> style [%.50s -> %.50s]", tag, sv[0] ? sv[0] : "", sv[1] ? sv[1] : "");
+            }
+        }
+        free(sv[0]);
+        free(sv[1]);
+    }
     for (int pass = 0; pass < 2; pass++) {
         for (const HtmlAttribute *a = pass ? was : now; a; a = a->next) {
+            if (strcmp(a->name, "style") == 0) continue;   /* (above) */
             const HtmlAttribute *o = lq_attr_find(pass ? now : was, a->name);
             if (pass && o) continue;                       /* seen in the first pass */
             const char *ov = pass ? a->value : (o ? o->value : NULL);
@@ -1050,6 +1080,9 @@ static bool lq_who_affected_at(int qi)
         int m = lq_in_region(g_lq_who, qi);
         /* Where boxes only moved, sizes, extents and styles hold. */
         if (m == 2 || (m == 1 && g_lq_ask == LQ_ASK_POS)) return true;
+        /* (but the box whose offsets or transform moved them: its own style changed) */
+        if (m == 1 && g_lq_ask == LQ_ASK_STYLE)
+            for (int i = 0; i < g_lq_ndirty; i++) if (g_lq_dirty[i] == qi) return true;
         /* An extent covers the boxes below: a region under it moves them. */
         for (int i = 0; g_lq_ask == LQ_ASK_EXTENT && i < g_lq_ndirty; i++)
             if (g_lq_dirty[i] != qi && lq_is_ancestor_or_self(qi, g_lq_dirty[i])) return true;
@@ -3000,6 +3033,27 @@ static GCValue js_scroll_marker_targets(JSContextHandle ctx, GCValue this_val, i
     return list;
 }
 
+/* __cyberShown(el): whether el is rendered and seen, by the query layout: a
+ * box (it and its ancestors not display:none, its style not skipped), not
+ * visibility:hidden, and no box on the way up at opacity 0 (as LCP and
+ * element timing take it; platform_api.js, which otherwise reads every
+ * ancestor's computed style). */
+static GCValue js_shown(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv)
+{
+    (void)this_val;
+    if (argc < 1 || !JS_IsObject(argv[0])) return JS_FALSE;
+    LqAsk was = g_lq_ask;
+    g_lq_ask = LQ_ASK_STYLE;
+    int idx = lq_query(ctx, argv[0]);
+    g_lq_ask = was;
+    if (idx < 0 || !lq_rendered(idx)) return JS_FALSE;
+    const LayoutBox *b = &g_lq_layout.boxes[idx];
+    if ((b->flags & LAYOUT_STYLE_SKIPPED) || b->s->visibility != CSS_VISIBILITY_VISIBLE) return JS_FALSE;
+    for (int i = idx; i >= 0; i = g_lq_layout.tree.nodes[i].parent_idx)
+        if (g_lq_layout.boxes[i].s->opacity_set && g_lq_layout.boxes[i].s->opacity <= 0.0) return JS_FALSE;
+    return JS_TRUE;
+}
+
 /* __cyberRenderElements(mask): those of this realm's document with a bit of
  * mask, in tree order. */
 static GCValue js_render_elements(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv)
@@ -3102,6 +3156,8 @@ void layout_api_install(JSContextHandle ctx, GCValue element_proto)
                               JS_NewCFunction(ctx, js_scroll_pseudo_at, "__cyberScrollPseudoAt", 2), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, JS_GetGlobalObject(ctx), "__cyberScrollMarkerTargets",
                               JS_NewCFunction(ctx, js_scroll_marker_targets, "__cyberScrollMarkerTargets", 1), JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, JS_GetGlobalObject(ctx), "__cyberShown",
+                              JS_NewCFunction(ctx, js_shown, "__cyberShown", 1), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, JS_GetGlobalObject(ctx), "__cyberRenderElements",
                               JS_NewCFunction(ctx, js_render_elements, "__cyberRenderElements", 1), JS_PROP_CONFIGURABLE);
     {

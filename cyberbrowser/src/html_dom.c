@@ -2370,7 +2370,13 @@ static struct {
 
 #define MIR_LOG_MAX 16384
 
+/* Moves with every change of the mirror a selector could see: all but an
+ * element's style attributes alone changing (html_dom.h). */
+uint64_t g_html_match_epoch = 1;
+static bool g_mir_style_only;   /* (mir_read_attrs: the ATTRS record it logs is of style attributes alone) */
+
 static void mir_log_reset(void) {
+    g_html_match_epoch++;
     g_mir.log_base += g_mir.nlog;
     g_mir.nlog = 0;
     g_mir.log_reset = g_mir.log_base;
@@ -2378,6 +2384,7 @@ static void mir_log_reset(void) {
 
 static void mir_log(uint8_t kind, NodeId id, const HtmlAttribute *old_attrs, const HtmlAttribute *new_attrs) {
     if (kind == HTML_MIRROR_SHEETS && g_mir.doc) g_mir.doc->sheet_gen++;   /* even when the log overflows */
+    if (!(kind == HTML_MIRROR_ATTRS && g_mir_style_only)) g_html_match_epoch++;
     if (g_mir.nlog >= MIR_LOG_MAX) mir_log_reset();
     if (g_mir.nlog == g_mir.cap_log) {
         size_t nc = g_mir.cap_log ? g_mir.cap_log * 2 : 256;
@@ -2755,7 +2762,21 @@ static bool mir_read_attrs(NodeId s, int idx, const char *tag_lower, bool in_svg
             html_document_add_attr(g_mir.doc, idx, names[i], values[i], direct ? st.lens[i] : strlen(values[i]));
         if (!g_mir.building) {
             hn = po_array_payload(&g_mir.doc->array, idx);
+            /* (the same attributes but for style ones, and no state: no selector sees it) */
+            bool style_only = !state_changed;
+            {
+                const HtmlAttribute *oa = old_list, *na = hn->attributes;
+                for (;;) {
+                    while (oa && !strcmp(oa->name, "style")) oa = oa->next;
+                    while (na && !strcmp(na->name, "style")) na = na->next;
+                    if (!oa || !na) { if (oa || na) style_only = false; break; }
+                    if (strcmp(oa->name, na->name) || strcmp(oa->value, na->value)) { style_only = false; break; }
+                    oa = oa->next; na = na->next;
+                }
+            }
+            g_mir_style_only = style_only;
             mir_log(HTML_MIRROR_ATTRS, s, old_list, hn->attributes);
+            g_mir_style_only = false;
             if (state_changed && g_mir.nlog) g_mir.log[g_mir.nlog - 1].state_changed = 1;
             if (mir_is_sheet_tag(tag_lower)) mir_log(HTML_MIRROR_SHEETS, s, NULL, NULL);
         }

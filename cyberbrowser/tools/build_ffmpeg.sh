@@ -6,7 +6,8 @@
 # decoders and their parsers, swscale for YUV -> RGBA and swresample (opus
 # needs it).  HEVC is for plain <video> files sites serve as hvc1 (github.com's
 # hero).  No programs, devices, filters, network or external libraries; LGPL
-# (no --enable-gpl), so no AV1: ffmpeg's own AV1 decoder is hardware-only.
+# (no --enable-gpl).  AV1 through libdav1d (BSD; MSYS2 mingw-w64-x86_64-dav1d,
+# linked static): ffmpeg's own AV1 decoder is hardware-only.
 #
 # Output: third_party/ffmpeg/install/{include,lib} (git-ignored).  CMake uses
 # it when present (CYBER_FFMPEG_DIR), and builds without video decoding
@@ -58,8 +59,9 @@ cd "$BUILD"
     --disable-everything \
     --enable-avformat --enable-avcodec --enable-swscale --enable-swresample \
     --enable-demuxer=mov,matroska \
-    --enable-decoder=h264,hevc,vp9,aac,opus \
-    --enable-parser=h264,vp9,aac,opus,hevc \
+    --enable-libdav1d --pkg-config-flags=--static \
+    --enable-decoder=libdav1d,h264,hevc,vp9,aac,opus \
+    --enable-parser=av1,h264,vp9,aac,opus,hevc \
     --enable-bsf=vp9_superframe_split \
     --enable-w32threads
 make -j"$(nproc)"

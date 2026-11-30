@@ -240,6 +240,11 @@ typedef struct HtmlMirrorChange {
     const HtmlAttribute *new_attrs;
 } HtmlMirrorChange;
 
+/* Moves with every change of the mirror a selector could see (all but an
+ * element's style attributes alone changing): what matched an element holds
+ * while it stays (css_layout.c cascade_at). */
+extern uint64_t g_html_match_epoch;
+
 /* The current end of the change log (pass it to html_mirror_changes later). */
 uint64_t html_mirror_change_seq(void);
 /* Records appended after position `since` in *out / *n.  False when they are

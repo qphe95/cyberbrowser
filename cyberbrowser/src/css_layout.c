@@ -53705,6 +53705,19 @@ static void cascade_svg_hint(void *ud, const char *prop, const char *value) {
     void **a = (void **)ud;
     ((CssCascadeFn)a[0])(a[1], prop, value, false);
 }
+/* What cascade_at matched for an element, while nothing a selector sees has
+ * changed (g_html_match_epoch), nor the sheets, viewport or container sizes:
+ * a script moving inline styles each frame asks getComputedStyle again and
+ * again, and matching (with its sort) was most of each answer.
+ * CYBER_MATCH_MEMO=0: none. */
+typedef struct {
+    const LayoutContext *ctx; const HtmlDocument *doc; const CssStyleSet *set;
+    uint64_t epoch, style_gen; unsigned cq_gen; int dom, count;
+    CssAppliedDecl *applied;
+} MatchMemo;
+#define MATCH_MEMO_N 4096
+static MatchMemo *g_match_memo;
+
 static bool cascade_at(LayoutContext *ctx, int dom, const CssCustomProps *props, CssCascadeFn fn, void *ud)
 {
     int cq_ = -1;
@@ -53713,15 +53726,45 @@ static bool cascade_at(LayoutContext *ctx, int dom, const CssCustomProps *props,
     HtmlNode *node = layout_node_dom(ctx, dom);
     if (!node || node->type != HTML_NODE_ELEMENT) return false;
     const CssStyleDoc *sd = css_styledoc_get(ctx->doc);
-    CssStyleScratch *t = css_style_scratch_new(set);
-    if (!t) return false;
-    css_style_bloom_enter(t, sd, po_array_parent(&ctx->doc->array, dom));
-    const CssAppliedDecl *applied = NULL;
     t_cq_idx = -1;
     g_cq_ctx = ctx;
     if (g_cq_n) cq_unit_bases(ctx, dom, &t_cq_w, &t_cq_h);
     else t_cq_w = t_cq_h = 0.0;
-    int count = css_style_match(set, sd, dom, t, &applied);
+    static int memo_env = -1;
+    if (memo_env < 0) { const char *e = cyber_getenv("CYBER_MATCH_MEMO"); memo_env = !(e && e[0] == '0'); }
+    /* (only on the thread that answers scripts, and not where a selector tests [style]) */
+    MatchMemo *mm = NULL;
+    if (memo_env && job_thread_index() < 0) {
+        const StyleMentions *mn_ = mentions_of(ctx);
+        uint64_t sk_ = has_key('[', "style", 5);
+        if (mn_ && !mn_->unknown && !keyset_has(&mn_->attr_any, sk_) && !keyset_has(&mn_->attr_named, sk_)) {
+            if (!g_match_memo) g_match_memo = (MatchMemo *)calloc(MATCH_MEMO_N, sizeof(MatchMemo));
+            if (g_match_memo) mm = &g_match_memo[(unsigned)dom & (MATCH_MEMO_N - 1)];
+        }
+    }
+    CssStyleScratch *t = NULL;
+    const CssAppliedDecl *applied = NULL;
+    int count;
+    if (mm && mm->applied && mm->ctx == ctx && mm->doc == ctx->doc && mm->set == set && mm->dom == dom &&
+        mm->epoch == g_html_match_epoch && mm->cq_gen == g_cq_gen && mm->style_gen == ctx->style_gen) {
+        applied = mm->applied;
+        count = mm->count;
+    } else {
+        t = css_style_scratch_new(set);
+        if (!t) return false;
+        css_style_bloom_enter(t, sd, po_array_parent(&ctx->doc->array, dom));
+        count = css_style_match(set, sd, dom, t, &applied);
+        if (mm) {
+            free(mm->applied);
+            mm->applied = count > 0 ? (CssAppliedDecl *)malloc((size_t)count * sizeof(CssAppliedDecl)) : NULL;
+            if (mm->applied || count == 0) {
+                if (count > 0) memcpy(mm->applied, applied, (size_t)count * sizeof(CssAppliedDecl));
+                mm->ctx = ctx; mm->doc = ctx->doc; mm->set = set; mm->dom = dom; mm->count = count;
+                mm->epoch = g_html_match_epoch; mm->cq_gen = g_cq_gen; mm->style_gen = ctx->style_gen;
+                if (count == 0) mm->applied = (CssAppliedDecl *)malloc(1);   /* (a hit with nothing matched) */
+            }
+        }
+    }
     InlineBlock inl[4];
     int ninl = 0;
     bool csp_blk_ = g_csp_style_blocked_n && node->store_id && dom_csp_style_blocked(node->store_id);
@@ -53801,7 +53844,7 @@ static bool cascade_at(LayoutContext *ctx, int dom, const CssCustomProps *props,
             }
     }
     for (int b = 0; b < ninl; b++) css_declarations_free(inl[b].decls, inl[b].count);
-    css_style_scratch_free(t);
+    if (t) css_style_scratch_free(t);
     return true;
 }
 
