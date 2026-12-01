@@ -472,6 +472,9 @@ static bool send_image_in(int handle, int depth) {
             g_image_gen[handle] = gen;
             return true;
         }
+        /* (a video's next frame, the GPU process having one of it already: dropped, as the video thread's
+         * are; through the ring 17 ms of its thread) */
+        if ((s.flags & TG_SHM_OPAQUE) && g_image_gen[handle]) { g_image_gen[handle] = gen; return true; }
     }
     if (!gsend(TG_IMAGE, &t, sizeof(t), px, (uint32_t)bytes, NULL, 0, 5000)) return false;
     g_image_gen[handle] = gen;

@@ -1691,7 +1691,17 @@ static void frame(Client *c, const uint8_t *m, uint32_t len) {
             const DisplayListCmd *q = &c->kept.cmds[i];
             if (q->type == DL_XFORM) { memcpy(xf_, q->u.xf, sizeof(xf_)); continue; }
             int id_ = q->type == DL_IMAGE ? q->u.image.image_handle : (q->type == DL_MASK_BEGIN || q->type == DL_SHADOW) && q->u.mask_index >= 0 && q->u.mask_index < c->kept.mask_count ? c->kept.masks[q->u.mask_index].image_handle : -1;
-            if (id_ < 0 || id_ >= GPU_MAX_IMAGES || !(chg_[id_ >> 6] >> (id_ & 63) & 1)) continue;
+            bool hit_ = id_ >= 0 && id_ < GPU_MAX_IMAGES && (chg_[id_ >> 6] >> (id_ & 63) & 1);
+            /* (a layered mask's images: in the masks after its own, kind 13) */
+            if (!hit_ && q->type == DL_MASK_BEGIN && id_ != -2 && q->u.mask_index >= 0 && q->u.mask_index < c->kept.mask_count &&
+                c->kept.masks[q->u.mask_index].kind == 12) {
+                const DisplayMask *lm_ = &c->kept.masks[q->u.mask_index];
+                for (int k = 1; k <= lm_->nstops && q->u.mask_index + k < c->kept.mask_count && !hit_; k++) {
+                    int h_ = c->kept.masks[q->u.mask_index + k].image_handle;
+                    hit_ = h_ >= 0 && h_ < GPU_MAX_IMAGES && (chg_[h_ >> 6] >> (h_ & 63) & 1);
+                }
+            }
+            if (!hit_) continue;
             if (q->type == DL_IMAGE) aff_box(di_, xf_, q->x - 1, q->y - 1, q->x + q->w + 1, q->y + q->h + 1);
             else { const DisplayMask *mk_ = &c->kept.masks[q->u.mask_index]; aff_box(di_, xf_, mk_->x - 1, mk_->y - 1, mk_->x + mk_->w + 1, mk_->y + mk_->h + 1); }
         }

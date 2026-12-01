@@ -801,8 +801,96 @@ static double rt_now(void) {
     QueryPerformanceCounter(&c);
     return (double)c.QuadPart * 1000.0 / (double)f.QuadPart;
 }
+/* ---- renders in flight ----
+ * A render is recorded into one of two slots, each with its command buffer, fence, items and masks buffers
+ * and descriptor pools, and submitted without waiting: the GPU process goes on (presents, the tab's next
+ * messages) while the GPU draws, as a compositor keeps frames in flight.  A slot is waited for when it comes
+ * round again, two renders on; everything else on the queue (uploads, presents, readbacks) runs after what
+ * was submitted before it, its barriers over all commands.  CYBER_GPU_SYNC_RENDER=1: each waited for, as
+ * before. */
+#define RS_N 2
+typedef struct RenderSlot {
+    VkCommandBuffer cb;
+    VkFence fence;
+    bool pending, made;
+    Buf items, masks;
+    VkDescriptorPool dpools[DPOOL_MAX];
+    int dpool_n;
+} RenderSlot;
+static RenderSlot g_rs[RS_N];
+static int g_rs_cur = -1;
+static int g_rs_sync = -1;
+
+static void rs_wait(RenderSlot *sl) {
+    if (!sl->pending) return;
+    vkWaitForFences(g_dev, 1, &sl->fence, VK_TRUE, 10000000000ull);
+    vkResetFences(g_dev, 1, &sl->fence);
+    sl->pending = false;
+}
+/* (every render in flight done: what they read can go) */
+static void rs_drain(void) {
+    for (int k = 0; k < RS_N; k++) if (g_rs[k].made) rs_wait(&g_rs[k]);
+}
+/* The next slot made current: its buffers and pools the globals the render uses. */
+static bool rs_next(void) {
+    int nx = (g_rs_cur + 1) % RS_N;
+    RenderSlot *sl = &g_rs[nx];
+    if (!sl->made) {
+        VkCommandBufferAllocateInfo ai = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+        ai.commandPool = g_pool;
+        ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        ai.commandBufferCount = 1;
+        VkFenceCreateInfo fi = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+        if (vkAllocateCommandBuffers(g_dev, &ai, &sl->cb) != VK_SUCCESS) return false;
+        if (vkCreateFence(g_dev, &fi, NULL, &sl->fence) != VK_SUCCESS) return false;
+        sl->made = true;
+    }
+    if (g_rs_cur >= 0) {
+        RenderSlot *cur = &g_rs[g_rs_cur];
+        cur->items = g_items;
+        cur->masks = g_masks;
+        memcpy(cur->dpools, g_dpools, sizeof(g_dpools));
+        cur->dpool_n = g_dpool_n;
+    }
+    rs_wait(sl);
+    g_items = sl->items;
+    g_masks = sl->masks;
+    memcpy(g_dpools, sl->dpools, sizeof(g_dpools));
+    g_dpool_n = sl->dpool_n;
+    g_dpool_cur = 0;
+    g_rs_cur = nx;
+    return true;
+}
+static bool submit_render(void) {
+    if (g_rs_sync) return submit(VK_NULL_HANDLE);
+    if (!ok(vkEndCommandBuffer(g_cb), "vkEndCommandBuffer")) return false;
+    VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &g_cb;
+    RenderSlot *sl = &g_rs[g_rs_cur];
+    if (!ok(vkQueueSubmit(g_queue, 1, &si, sl->fence), "vkQueueSubmit")) return false;
+    sl->pending = true;
+    return true;
+}
+
+static bool vk_render_body(GpuTarget **tp, uint32_t w, uint32_t h, const DisplayList *dl, GpuTexture *const *atlases,
+                           GpuTexture *const *images);
 static bool vk_render(GpuTarget **tp, uint32_t w, uint32_t h, const DisplayList *dl, GpuTexture *const *atlases,
                       GpuTexture *const *images) {
+    if (g_rs_sync < 0) g_rs_sync = getenv("CYBER_GPU_SYNC_RENDER") ? 1 : 0;
+    if (g_rs_sync) return vk_render_body(tp, w, h, dl, atlases, images);
+    /* (copies a render in flight still reads, its target's retired ones: it done first) */
+    if (*tp && (*tp)->nretired) rs_drain();
+    if (!rs_next()) return false;
+    VkCommandBuffer keep = g_cb;
+    g_cb = g_rs[g_rs_cur].cb;
+    bool r = vk_render_body(tp, w, h, dl, atlases, images);
+    g_cb = keep;
+    return r;
+}
+
+static bool vk_render_body(GpuTarget **tp, uint32_t w, uint32_t h, const DisplayList *dl, GpuTexture *const *atlases,
+                           GpuTexture *const *images) {
     GpuTarget *t = *tp;
     if (!t || t->img.w != w || t->img.h != h) {
         vk_target_free(t);
@@ -1221,13 +1309,13 @@ static bool vk_render(GpuTarget **tp, uint32_t w, uint32_t h, const DisplayList 
         LARGE_INTEGER a, b;
         if (!f.QuadPart) QueryPerformanceFrequency(&f);
         QueryPerformanceCounter(&a);
-        bool r = submit(VK_NULL_HANDLE);
+        bool r = submit_render();
         QueryPerformanceCounter(&b);
         fprintf(stderr, "[gpu] render: %u items, %u steps; items %.1f ms, recording %.1f ms, waited %.1f ms for the GPU (of %d records)\n", nitems, nops,
                 rt_items - rt_start, rt_rec - rt_items, (double)(b.QuadPart - a.QuadPart) * 1000.0 / (double)f.QuadPart, dl->count);
         return r;
     }
-    return submit(VK_NULL_HANDLE);
+    return submit_render();
 }
 
 /* ---- presenting and reading back ------------------------------------------------------------- */
