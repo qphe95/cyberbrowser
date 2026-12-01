@@ -3948,9 +3948,20 @@ typedef struct SvgTextKey {
     uint64_t slots;             /* (css_layout_slots_hash: its slots marked in the text) */
 } SvgTextKey;
 typedef struct SvgTextEntry { SvgTextKey k; char *s; size_t n; } SvgTextEntry;
-enum { SVG_TEXT_N = 512 };
+enum { SVG_TEXT_N = 4096 };   /* (a page of a few hundred icons evicted one another from 512) */
 static __thread SvgTextEntry *t_svg_text;
 
+/* (whether text refers to another document by url(): what it gives comes when that loads, which no key
+ * here sees) */
+static bool svg_ext_url(const char *v)
+{
+    for (const char *p = v ? strstr(v, "url(") : NULL; p; p = strstr(p + 4, "url(")) {
+        const char *q = p + 4;
+        while (*q == ' ' || *q == '"' || *q == '\'') q++;
+        if (*q && *q != '#') return true;
+    }
+    return false;
+}
 /* (a hash of all its subtree says: its elements' attributes, its text, each element's style and custom
  * properties as the layout has them (what rules over it from outside give it), its slots; false: not to be
  * kept) */
@@ -3974,12 +3985,14 @@ static bool svg_text_cacheable(LayoutContext *ctx, PreOrderCompactionArray *arr,
             int sk_ = n->store_id ? css_layout_slot_of_el(comp_, n->store_id) : 0;
             if (n->store_id && (anim_has(n->store_id, 0) || anim_api_web_style(n->store_id)) && !sk_) return false;   /* (a slot's: painted at rest) */
             for (HtmlAttribute *a = n->attributes; a; a = a->next) {
+                if (svg_ext_url(a->value)) return false;   /* (another document's: not kept) */
                 for (const char *v = a->name ? a->name : "";; v++) { h = (h ^ (unsigned char)*v) * 1099511628211ull; if (!*v) break; }
                 for (const char *v = a->value ? a->value : "";; v++) { h = (h ^ (unsigned char)*v) * 1099511628211ull; if (!*v) break; }
             }
             h = (h ^ (uint64_t)c) * 1099511628211ull;
             h = (h ^ (uint64_t)(unsigned)sk_) * 1099511628211ull;
             LayoutBox *eb_ = ctx ? css_layout_box_for_node(ctx, c) : NULL;
+            if (eb_ && eb_->s && (svg_ext_url(eb_->s->clip_path) || svg_ext_url(eb_->s->mask_image))) return false;
             if (eb_) {
                 int bi_ = (int)(eb_ - ctx->boxes);
                 h = (h ^ (uint64_t)(uintptr_t)eb_->s) * 1099511628211ull;

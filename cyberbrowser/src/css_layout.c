@@ -47584,6 +47584,187 @@ typedef struct LayoutAnimUd {
     int counts[32];
 } LayoutAnimUd;
 
+/* ---- Paint-only frames (page_engine.c page_frame_build) ----
+ * A frame whose every change since the layout is an element's inline style changing in opacity, color or
+ * transform alone (a script's tween, github.com's hero text) needs no layout: each such box's style is made
+ * again in place, as an animation's frame writes its values, and the display list drawn from it.  The layout
+ * still owes those changes (its tree_seq stays): its next run restyles them as ever. */
+static const char *const k_po_prop[3] = { "opacity", "color", "transform" };
+static const int k_po_anim[3] = { ANIM_OPACITY, ANIM_COLOR, ANIM_TRANSFORM };
+typedef struct { const char *val[3]; bool imp[3]; bool other; } PoCasc;
+static void po_casc(void *ud, const char *prop, const char *value, bool important)
+{
+    PoCasc *c = (PoCasc *)ud;
+    if (!prop || !value) return;
+    for (int k = 0; k < 3; k++)
+        if (!strcasecmp(prop, k_po_prop[k])) {
+            if (c->imp[k] && !important) return;
+            c->val[k] = value;
+            c->imp[k] = important;
+            return;
+        }
+}
+/* (an element's style attributes, all of them together: a script animation's is a second) */
+static char *po_style_text(const HtmlAttribute *a)
+{
+    size_t len = 0;
+    for (const HtmlAttribute *x = a; x; x = x->next) if (x->name && !strcmp(x->name, "style") && x->value) len += strlen(x->value) + 1;
+    char *t = (char *)malloc(len + 1);
+    if (!t) return NULL;
+    t[0] = 0;
+    for (const HtmlAttribute *x = a; x; x = x->next)
+        if (x->name && !strcmp(x->name, "style") && x->value) { if (t[0]) strcat(t, ";"); strcat(t, x->value); }
+    return t;
+}
+static bool po_keyword(const char *v)
+{
+    while (v && (*v == ' ' || *v == '\t')) v++;
+    return v && (!strncasecmp(v, "inherit", 7) || !strncasecmp(v, "initial", 7) || !strncasecmp(v, "unset", 5) || !strncasecmp(v, "revert", 6));
+}
+typedef struct { int box; int prop; AnimVal v; bool from_parent; char tf[256]; } PoWrite;
+static void layout_anim_color_down(LayoutContext *ctx, int idx, const LayoutStyle *from);
+static void layout_anim_opacity_down(LayoutContext *ctx, int idx, const LayoutStyle *from);
+
+static void layout_anim_frame(void *ud, const void *decls, int n, AnimVal out[ANIM_NPROP], bool has[ANIM_NPROP]);
+
+static int g_po_log = -1;
+#define PO_WHY(w_, n_, id_) do { if (g_po_log < 0) g_po_log = cyber_getenv("CYBER_PAINT_ONLY_LOG") ? 1 : 0; if (g_po_log) fprintf(stderr, "[paint-only] no: %s (%zu changes; <%s>)\n", (w_), (size_t)(n_), (id_) ? dom_tag_name(id_) : "-"); } while (0)
+bool css_layout_paint_only(LayoutContext *ctx, HtmlDocument *doc, double vw, double vh)
+{
+    static int env = -1;
+    if (env < 0) { const char *e = cyber_getenv("CYBER_PAINT_ONLY"); env = !(e && e[0] == '0'); }
+    if (!env || !ctx || ctx->doc != doc || !ctx->tree.count || !ctx->ids || ctx->viewport_width != vw || ctx->viewport_height != vh) return false;
+    const HtmlMirrorChange *ch = NULL;
+    size_t nch = 0;
+    if (!html_mirror_changes(doc, ctx->tree_seq, &ch, &nch) || nch == 0 || nch > 96) { PO_WHY("changes", nch, 0); return false; }
+    /* (nothing else moved under it: images' sizes, fonts, container queries) */
+    if (image_cache_size_generation() != ctx->po_img_gen || font_registry_face_generation() != ctx->po_font_gen) { PO_WHY("images or fonts", nch, 0); return false; }
+    PoWrite *w = (PoWrite *)calloc(nch * 3, sizeof(PoWrite));
+    if (!w) return false;
+    int nw = 0;
+    bool ok = true;
+    for (size_t i = 0; i < nch && ok; i++) {
+        const HtmlMirrorChange *c = &ch[i];
+        if (c->kind != HTML_MIRROR_ATTRS || !c->style_only || c->state_changed) { PO_WHY(c->kind != HTML_MIRROR_ATTRS ? "children or sheets" : !c->style_only ? "other attributes" : "state", nch, c->id); ok = false; break; }
+        int di = html_mirror_index_of(doc, c->id);
+        LayoutBox *box = di >= 0 ? css_layout_box_for_node(ctx, di) : NULL;
+        if (!box || !box->s || box->s->display == CSS_DISPLAY_NONE) { PO_WHY("no box", nch, c->id); ok = false; break; }
+        int bi = (int)(box - ctx->boxes);
+        if (anim_has(c->id, 0) || box->s->anim_spec) { PO_WHY("animation or transition", nch, c->id); ok = false; break; }
+        /* (one the tab's compositor moves, a slot or a layer: its transform and opacity are the table's, painted at rest) */
+        bool moved_ = css_layout_slot_mark(ctx, bi) || css_layout_comp_mark(ctx, bi);
+        /* (what differs: opacity, color and transform alone) */
+        char *t0 = po_style_text(c->old_attrs), *t1 = po_style_text(c->new_attrs);
+        int n0 = 0, n1 = 0;
+        CssDeclaration *d0 = t0 ? css_parse_inline_style(t0, &n0) : NULL, *d1 = t1 ? css_parse_inline_style(t1, &n1) : NULL;
+        bool chg[3] = { false, false, false };
+        for (int side = 0; side < 2 && ok; side++) {
+            const CssDeclaration *d = side ? d1 : d0;
+            int n = side ? n1 : n0;
+            for (int q = 0; q < n && ok; q++) {
+                const char *p = d[q].property;
+                if (!p) continue;
+                const char *va = inline_decl_value(d0, n0, p), *vb = inline_decl_value(d1, n1, p);
+                if (va && vb && !strcmp(va, vb)) continue;
+                int k = -1;
+                for (int z = 0; z < 3; z++) if (!strcasecmp(p, k_po_prop[z])) k = z;
+                if (k < 0) { PO_WHY(p, nch, c->id); ok = false; }
+                else chg[k] = true;
+            }
+        }
+        if (ok && moved_) {
+            if (chg[1]) { PO_WHY("color of a slot", nch, c->id); ok = false; }
+            chg[0] = chg[2] = false;
+        }
+        /* (each changed one's value now: the inline one, or the rules', or its initial or inherited value) */
+        PoCasc pc;
+        memset(&pc, 0, sizeof pc);
+        if (ok && (chg[0] || chg[1] || chg[2])) css_layout_dom_cascade(ctx, di, bi, po_casc, &pc);
+        AnimVal was[ANIM_NPROP];
+        layout_anim_read(box->s, was);
+        for (int k = 0; k < 3 && ok; k++) {
+            if (!chg[k]) continue;
+            const char *iv = NULL;
+            bool iimp = false;
+            for (int q = 0; q < n1; q++)
+                if (d1[q].property && !strcasecmp(d1[q].property, k_po_prop[k]) && (!iimp || d1[q].important)) { iv = d1[q].value; iimp = d1[q].important; }
+            const char *v = iv && (iimp || !pc.imp[k]) ? iv : pc.val[k];
+            PoWrite *o = &w[nw];
+            memset(o, 0, sizeof *o);
+            o->box = bi;
+            o->prop = k_po_anim[k];
+            if (!v) {
+                if (k == 1) { o->from_parent = true; nw++; continue; }   /* (color: inherited) */
+                v = k == 0 ? "1" : "none";
+            }
+            if (po_keyword(v)) { PO_WHY("keyword", nch, c->id); ok = false; break; }
+            CssDeclaration dd;
+            memset(&dd, 0, sizeof dd);
+            dd.property = (char *)k_po_prop[k];
+            dd.value = (char *)v;
+            AnimVal vals[ANIM_NPROP];
+            bool has[ANIM_NPROP];
+            memset(vals, 0, sizeof vals);
+            memset(has, 0, sizeof has);
+            LayoutAnimUd u;
+            memset(&u, 0, sizeof u);
+            u.ctx = ctx;
+            u.box = box;
+            layout_anim_frame(&u, &dd, 1, vals, has);
+            if (!has[o->prop]) { PO_WHY("value", nch, c->id); ok = false; break; }
+            o->v = vals[o->prop];
+            if (o->v.tf) {
+                if (strlen(o->v.tf) >= sizeof o->tf) { ok = false; break; }
+                snprintf(o->tf, sizeof o->tf, "%s", o->v.tf);
+                o->v.tf = o->tf;
+            }
+            /* (a stacking context it makes or stops making: the order things paint in moves, a layout's) */
+            if (!box->s->wc_sc) {
+                if (k == 0 && ((was[ANIM_OPACITY].x < 1.0f) != (o->v.x < 1.0f))) { PO_WHY("opacity stacking", nch, c->id); ok = false; break; }
+                if (k == 2) {
+                    bool none0 = !was[ANIM_TRANSFORM].tf && was[ANIM_TRANSFORM].x == 0.0f && was[ANIM_TRANSFORM].y == 0.0f && !box->s->has_translate;
+                    bool none1 = !o->v.tf && o->v.x == 0.0f && o->v.y == 0.0f && !strcasecmp(v, "none");
+                    if (none0 != none1) { PO_WHY("transform stacking", nch, c->id); ok = false; break; }
+                }
+            }
+            nw++;
+        }
+        css_declarations_free(d0, n0);
+        css_declarations_free(d1, n1);
+        free(t0);
+        free(t1);
+    }
+    if (ok) {
+        for (int i = 0; i < nw; i++) {
+            LayoutBox *box = &ctx->boxes[w[i].box];
+            LayoutStyle *st = layout_style_own(ctx, box, true);
+            if (w[i].from_parent) {
+                int pi = ctx->tree.nodes[w[i].box].parent_idx;
+                const LayoutStyle *ps = pi >= 0 ? ctx->boxes[pi].s : NULL;
+                if (ps) { st->color_r = ps->color_r; st->color_g = ps->color_g; st->color_b = ps->color_b; st->color_a = ps->color_a; }
+            } else {
+                layout_anim_write(st, w[i].prop, &w[i].v);
+            }
+            if (w[i].prop == ANIM_COLOR) layout_anim_color_down(ctx, w[i].box, st);
+            if (w[i].prop == ANIM_OPACITY) layout_anim_opacity_down(ctx, w[i].box, st);
+            if (ctx->slot_ver && w[i].box < ctx->base_count) ctx->slot_ver[w[i].box] = 0;
+        }
+        ctx->layout_gen++;
+        static int lg = -1;
+        if (lg < 0) lg = cyber_getenv("CYBER_PAINT_ONLY_LOG") ? 1 : 0;
+        if (lg) fprintf(stderr, "[paint-only] %zu changes, %d values written, no layout\n", nch, nw);
+    }
+    free(w);
+    return ok;
+}
+/* (what a full layout saw: images' sizes and fonts) */
+void css_layout_paint_only_note(LayoutContext *ctx)
+{
+    if (!ctx) return;
+    ctx->po_img_gen = image_cache_size_generation();
+    ctx->po_font_gen = font_registry_face_generation();
+}
+
 static int layout_anim_keyframes(void *ud, const char *name, const float **offs, const void *const **decls,
                                  const int **counts)
 {

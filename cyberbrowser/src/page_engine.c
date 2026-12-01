@@ -1347,6 +1347,15 @@ void page_frame_build(PageFrame *f, HtmlDocument *doc, ImageCache *images, int w
     extern void dom_validity_refresh(void);
     dom_validity_refresh();
     page_frames_build();
+    /* (only repainting changes, a script's tween of opacity, color or transform, and no animation to sample:
+     * no layout, the list drawn again) */
+    bool po_ = false;
+    {
+        extern bool anim_any(void);
+        extern bool anim_live_composited_only(void);
+        if (f->valid && f->layout.doc == doc && f == page_frame() && !(anim_any() && !anim_live_composited_only()))
+            po_ = css_layout_paint_only(&f->layout, doc, (double)width, (double)height);
+    }
     /* The same document again (the layout mirror, updated in place): the
      * layout keeps its tree, restyles what changed and reuses the subtrees
      * that did not (css_layout_run); only the display list starts over. */
@@ -1388,11 +1397,13 @@ void page_frame_build(PageFrame *f, HtmlDocument *doc, ImageCache *images, int w
                 fprintf(stderr, "[dup] frame layout at version %llu (forced layout's last %llu%s), %dx%d, %.1f ms\n",
                         (unsigned long long)page_dom_version(), (unsigned long long)g_lq_dup_last_version,
                         page_dom_version() == g_lq_dup_last_version ? ": the same DOM" : "", (int)width, (int)height, (double)(gc_os_now_ns() - t0_) / 1e6);
+            } else if (po_) {
+                ok = true;   /* (only repainting changes: their boxes' styles made again in place, css_layout_paint_only) */
             } else {
                 ok = css_layout_run(&f->layout, doc, NULL, (double)width, (double)height);
             }
             /* (the page's layout, the queries' too: what they knew of it is of the one before) */
-            if (f == page_frame()) { extern void layout_api_shared_relaid(void); layout_api_shared_relaid(); page_shared_note(1, doc, (double)width, (double)height); }
+            if (f == page_frame() && !po_) { extern void layout_api_shared_relaid(void); layout_api_shared_relaid(); page_shared_note(1, doc, (double)width, (double)height); }
         }
     }
     unsigned long long t1 = gc_os_now_ns() / 1000;
@@ -1402,6 +1413,7 @@ void page_frame_build(PageFrame *f, HtmlDocument *doc, ImageCache *images, int w
         return;
     }
     if (!page_quiet()) printf("Layout boxes: %d\n", f->layout.tree.count);
+    if (!po_) css_layout_paint_only_note(&f->layout);
     /* (the frames at the sizes this layout gives their elements: once more if that's new) */
     {
         extern int frame_api_paint_list(NodeId *iframes, NodeId *docs, JSContextHandle *ctxs, double *ws, double *hs, int cap);

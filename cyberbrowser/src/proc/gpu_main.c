@@ -1687,6 +1687,8 @@ static void frame(Client *c, const uint8_t *m, uint32_t len) {
     double fs2_ = stat_now();
     if (add_imgs_) {
         float di_[4] = { 1e30f, 1e30f, -1e30f, -1e30f }, xf_[6] = { 1, 0, 0, 1, 0, 0 };
+        uint64_t found_[(GPU_MAX_IMAGES + 63) / 64];
+        memset(found_, 0, sizeof(found_));
         for (int i = 0; i < c->kept.count; i++) {
             const DisplayListCmd *q = &c->kept.cmds[i];
             if (q->type == DL_XFORM) { memcpy(xf_, q->u.xf, sizeof(xf_)); continue; }
@@ -1699,12 +1701,18 @@ static void frame(Client *c, const uint8_t *m, uint32_t len) {
                 for (int k = 1; k <= lm_->nstops && q->u.mask_index + k < c->kept.mask_count && !hit_; k++) {
                     int h_ = c->kept.masks[q->u.mask_index + k].image_handle;
                     hit_ = h_ >= 0 && h_ < GPU_MAX_IMAGES && (chg_[h_ >> 6] >> (h_ & 63) & 1);
+                    if (hit_) found_[h_ >> 6] |= 1ull << (h_ & 63);
                 }
             }
             if (!hit_) continue;
+            if (id_ >= 0 && id_ < GPU_MAX_IMAGES) found_[id_ >> 6] |= 1ull << (id_ & 63);
             if (q->type == DL_IMAGE) aff_box(di_, xf_, q->x - 1, q->y - 1, q->x + q->w + 1, q->y + q->h + 1);
             else { const DisplayMask *mk_ = &c->kept.masks[q->u.mask_index]; aff_box(di_, xf_, mk_->x - 1, mk_->y - 1, mk_->x + mk_->w + 1, mk_->y + mk_->h + 1); }
         }
+        /* (one replaced that the list draws only through another image (a filter's made from it, a vector
+         * image's texture), or not at all yet: where it shows can't be told, all of it drawn) */
+        for (size_t q = 0; q < sizeof(found_) / sizeof(found_[0]) && partial; q++)
+            if (chg_[q] & ~found_[q]) partial = false;
         if (gpu_trace() && di_[2] > di_[0]) fprintf(stderr, "[gpu] frame %u images add %.0f,%.0f-%.0f,%.0f\n", f.frame, di_[0], di_[1], di_[2], di_[3]);
         if (di_[2] > di_[0]) {
             bool none_ = c->damage.x1 <= c->damage.x0 || c->damage.y1 <= c->damage.y0;

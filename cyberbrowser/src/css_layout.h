@@ -1229,6 +1229,7 @@ typedef struct LayoutContext {
     struct LayoutFlow *flow;
     int *flow_old;
     /* DOM index -> layout index (-1: not in the tree), dom_map_n of them. */
+    uint64_t po_img_gen, po_font_gen;   /* (css_layout_paint_only: what the last full layout saw) */
     int *dom_map;
     int dom_map_n;
     /* What the last style cache store recorded per layout index, for a
@@ -1430,6 +1431,10 @@ typedef struct LayoutSlot {
                              * user units) and opacity, not the page's affine) */
 } LayoutSlot;
 int css_layout_slots(const LayoutContext *ctx, const LayoutSlot **out);
+/* A frame of changes that only repaint (inline opacity, color, transform): the boxes' styles made again in place,
+ * no layout; false (nothing done) when it isn't one. css_layout_paint_only_note after each full layout. */
+bool css_layout_paint_only(LayoutContext *ctx, HtmlDocument *doc, double vw, double vh);
+void css_layout_paint_only_note(LayoutContext *ctx);
 int css_layout_slot_mark(const LayoutContext *ctx, int idx);
 int css_layout_slot_of_box(const LayoutContext *ctx, int idx);
 /* As css_layout_comp_sample, slot k's; false where it has no value in effect. */
