@@ -1323,6 +1323,9 @@ bool css_layout_uses_last_of(const LayoutContext *ctx);
 bool css_layout_style_unchanged(LayoutContext *ctx, int idx, int dom_now);
 bool css_layout_has_any(const LayoutContext *ctx);
 bool css_layout_has_sibling_relative(const LayoutContext *ctx);
+bool css_layout_has_sibling_deep(const LayoutContext *ctx);   /* (one also reaching into a sibling's subtree) */
+uint64_t css_layout_has_key(char kind, const char *s, size_t n);
+int css_layout_has_flip_keys(LayoutContext *ctx, int idx, uint64_t *out, int cap);   /* (what a change must carry to flip a :has() with box idx its subject; -1 anything) */
 /* How far replacing inline style `a` by `b` on an element can reach:
  *   0 nothing but painting;
  *   1 the element's offsets (left/top/right/bottom/inset, transform,

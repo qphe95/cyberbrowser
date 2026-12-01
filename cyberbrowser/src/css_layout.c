@@ -14792,6 +14792,12 @@ typedef struct HasReq {
     uint64_t keys[HAS_REQ_MAX];
     int n;
     unsigned char deep;         /* more selector after the :has() compound */
+    /* What its :has() argument names (has_key of each tag, id, class and
+     * attribute in it): a change carrying none of them cannot flip it.
+     * arg_any: one that can match without any (a compound naming nothing,
+     * :not(), a structural or state pseudo-class). */
+    unsigned char narg, arg_any;
+    uint64_t arg[8];
 } HasReq;
 typedef struct HasReqList {
     HasReq *v;
@@ -14806,6 +14812,9 @@ typedef struct HasSubjects {
      * be recorded): any element may restyle itself. */
     bool universal_self;
     bool sibling_relative;
+    /* a sibling-relative argument that also reaches into a sibling's subtree
+     * (":has(+ .a .b)"): a change deep below a sibling can flip it */
+    bool sibling_deep;
     HasKeySet self, anc;
     /* The same compounds with all their requirements (self_req parallel to
      * subjects, anc_req to the ancestors they need). */
@@ -15080,6 +15089,122 @@ static bool has_argument_can_match(const char *arg, const char *end)
     return !alt_dead;
 }
 
+/* The alternatives of a :has() argument (from just after its '('): one
+ * starting with + or ~ makes it sibling-relative, and deep when a
+ * descendant or child combinator follows in it. */
+static void has_arg_siblings(const char *a, HasSubjects *hs)
+{
+    int d = 0, br = 0;
+    bool alt_sib = false, at_start = true;
+    for (const char *q = a; *q; q++) {
+        char c = *q;
+        if (c == '"' || c == '\'') {
+            char qc = c;
+            for (q++; *q && *q != qc; q++) if (*q == '\\' && q[1]) q++;
+            if (!*q) break;
+            at_start = false;
+            continue;
+        }
+        if (c == '\\' && q[1]) { q++; at_start = false; continue; }
+        if (c == '[') { br++; continue; }
+        if (c == ']') { if (br) br--; continue; }
+        if (br) continue;
+        if (c == '(') { d++; continue; }
+        if (c == ')') { if (d == 0) break; d--; continue; }
+        if (d) continue;
+        if (c == ',') { alt_sib = false; at_start = true; continue; }
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+            if (at_start || !alt_sib) continue;
+            /* (a space between two compounds: a descendant combinator) */
+            const char *b = q;
+            while (b > a && (b[-1] == ' ' || b[-1] == '\t' || b[-1] == '\n' || b[-1] == '\r')) b--;
+            const char *n = q;
+            while (*n == ' ' || *n == '\t' || *n == '\n' || *n == '\r') n++;
+            char pc = b > a ? b[-1] : '(', nc = *n;
+            if (!strchr("+~>(,", pc) && nc && !strchr("+~>),", nc)) hs->sibling_deep = true;
+            continue;
+        }
+        if (at_start) {
+            at_start = false;
+            if (c == '+' || c == '~') { alt_sib = true; hs->sibling_relative = true; continue; }
+        }
+        if (c == '>' && alt_sib) hs->sibling_deep = true;
+    }
+}
+
+/* The tags, ids, classes and attributes a :has() argument names (from just
+ * after its '(' to its ')'), into out; true when it can match an element
+ * carrying none of them (HasReq.arg_any). */
+static bool has_arg_keys(const char *a, uint64_t *out, int cap, int *n)
+{
+    *n = 0;
+    bool any = false, keyed = false, in_compound = false;
+    int d = 0;
+    const char *q = a;
+#define HAK_ADD(k_) do { uint64_t kk_ = (k_); int j_ = 0; \
+        while (j_ < *n && out[j_] != kk_) j_++; \
+        if (j_ == *n) { if (*n < cap) out[(*n)++] = kk_; else any = true; } \
+        keyed = true; } while (0)
+#define HAK_END() do { if (in_compound && !keyed) any = true; in_compound = keyed = false; } while (0)
+    while (*q && !any) {
+        char c = *q;
+        if (c == ')') { if (d == 0) break; d--; q++; continue; }
+        /* (adjacency: a keyless element removed or added between flips it) */
+        if (c == '+') { any = true; break; }
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '>' || c == '~' || c == ',') {
+            if (d == 0) HAK_END();
+            q++;
+            continue;
+        }
+        in_compound = true;
+        if (c == '"' || c == '\'' || c == '\\') { any = true; break; }
+        if (c == '*') { any = true; break; }
+        if (c == '.' || c == '#') {
+            const char *s = ++q;
+            while (*q && (isalnum((unsigned char)*q) || *q == '-' || *q == '_' || (unsigned char)*q >= 0x80)) q++;
+            if (q == s || *q == '\\') { any = true; break; }
+            HAK_ADD(has_key(c, s, (size_t)(q - s)));
+            continue;
+        }
+        if (c == '[') {
+            const char *s = ++q;
+            while (*q == ' ') s = ++q;
+            while (*q && (isalnum((unsigned char)*q) || *q == '-' || *q == '_')) q++;
+            if (q == s || *q == '|') { any = true; break; }
+            HAK_ADD(has_key('[', s, (size_t)(q - s)));
+            /* (the value: quoted strings skipped whole) */
+            while (*q && *q != ']') {
+                if (*q == '"' || *q == '\'') { char qc = *q++; while (*q && *q != qc) q += (*q == '\\' && q[1]) ? 2 : 1; if (*q) q++; }
+                else q++;
+            }
+            if (*q) q++;
+            continue;
+        }
+        if (c == ':') {
+            while (*q == ':') q++;
+            const char *s = q;
+            while (*q && (isalnum((unsigned char)*q) || *q == '-')) q++;
+            size_t l = (size_t)(q - s);
+            /* (:is() and :where() as their contents; anything else can match without a name) */
+            if (*q == '(' && ((l == 2 && !strncasecmp(s, "is", 2)) || (l == 5 && !strncasecmp(s, "where", 5)))) { d++; q++; continue; }
+            any = true;
+            break;
+        }
+        if (isalpha((unsigned char)c)) {
+            const char *s = q;
+            while (*q && (isalnum((unsigned char)*q) || *q == '-' || *q == '_')) q++;
+            HAK_ADD(has_key('t', s, (size_t)(q - s)));
+            continue;
+        }
+        if (c == '(') { d++; q++; continue; }
+        any = true;
+    }
+    if (!any) HAK_END();
+#undef HAK_ADD
+#undef HAK_END
+    return any;
+}
+
 static void has_scan_selector(HasSubjects *hs, const char *sel)
 {
     for (const char *p = strstr(sel, ":has("); p; p = strstr(p + 5, ":has(")) {
@@ -15094,9 +15219,11 @@ static void has_scan_selector(HasSubjects *hs, const char *sel)
             if (!has_argument_can_match(p + 5, d == 0 ? e - 1 : e)) continue;
         }
         hs->any = true;
+        int n0s_ = hs->self_req.n, n0a_ = hs->anc_req.n;
         const char *arg = p + 5;
         while (*arg == ' ') arg++;
         if (*arg == '+' || *arg == '~') hs->sibling_relative = true;
+        has_arg_siblings(p + 5, hs);
         /* After the argument: a combinator before the selector ends means
          * the :has() compound is not the rightmost one. */
         bool deep = false;
@@ -15187,6 +15314,20 @@ static void has_scan_selector(HasSubjects *hs, const char *sel)
             if (!deep) hs->universal_self = true;
             else if (targeted) has_add(hs, &hs->deep_targets, target, false);
             else hs->universal_deep = true;
+        }
+        /* (the compounds just recorded: what their argument names) */
+        {
+            uint64_t ak[8];
+            int na = 0;
+            bool any = has_arg_keys(p + 5, ak, 8, &na);
+            for (int r = 0; r < 2; r++) {
+                HasReqList *rl = r ? &hs->anc_req : &hs->self_req;
+                for (int i = r ? n0a_ : n0s_; i < rl->n; i++) {
+                    rl->v[i].arg_any = any;
+                    rl->v[i].narg = (unsigned char)na;
+                    memcpy(rl->v[i].arg, ak, sizeof ak);
+                }
+            }
         }
     }
 }
@@ -15376,6 +15517,48 @@ static bool layout_prune_root(HtmlDocument *doc, int i)
         }
     }
     return true;
+}
+
+/* The argument keys of rl's compounds element hn carries all of (has_reqs_node's
+ * test), added to out; false when one of them can match without (arg_any). */
+static bool has_reqs_args(const HasReqList *rl, const HtmlNode *hn, uint64_t *out, int cap, int *n)
+{
+    for (int i = 0; i < rl->n; i++) {
+        const HasReq *q = &rl->v[i];
+        HasReqList one = { (HasReq *)q, 1, 1 };
+        if (!has_reqs_node(&one, hn)) continue;
+        if (q->arg_any) return false;
+        for (int k = 0; k < q->narg; k++) {
+            int j = 0;
+            while (j < *n && out[j] != q->arg[k]) j++;
+            if (j < *n) continue;
+            if (*n >= cap) return false;
+            out[(*n)++] = q->arg[k];
+        }
+    }
+    return true;
+}
+
+uint64_t css_layout_has_key(char kind, const char *s, size_t n) { return has_key(kind, s, n); }
+
+/* What a change must carry (css_layout_has_key of a tag, id, class or
+ * attribute name) to flip a :has() rule with layout box idx as its subject:
+ * their number in out, -1 when anything can (CYBER_HAS_ARG_KEYS=0: always). */
+int css_layout_has_flip_keys(LayoutContext *ctx, int idx, uint64_t *out, int cap)
+{
+    static int env = -1;
+    if (env < 0) { const char *e = cyber_getenv("CYBER_HAS_ARG_KEYS"); env = !(e && e[0] == '0'); }
+    const HasSubjects *hs = &g_has;
+    if (!env || !hs->any || hs->universal_self || hs->universal_deep || idx < 0 || idx >= ctx->tree.count) return -1;
+    int n = 0;
+    HtmlNode *hn = layout_node_dom(ctx, ctx->tree.nodes[idx].dom_node_idx);
+    if (!hn || hn->type != HTML_NODE_ELEMENT) return -1;
+    if (hs->self_req.n && !has_reqs_args(&hs->self_req, hn, out, cap, &n)) return -1;
+    for (int a = ctx->tree.nodes[idx].parent_idx; hs->anc_req.n && a >= 0; a = ctx->tree.nodes[a].parent_idx) {
+        HtmlNode *an = layout_node_dom(ctx, ctx->tree.nodes[a].dom_node_idx);
+        if (an && an->type == HTML_NODE_ELEMENT && !has_reqs_args(&hs->anc_req, an, out, cap, &n)) return -1;
+    }
+    return n;
 }
 
 static int has_may_match(const HasSubjects *hs, LayoutContext *ctx, int idx)
@@ -15653,6 +15836,7 @@ static void mentions_scan(StyleMentions *m, const char *s, bool layout)
     /* ([style] seen in this complex selector: a combinator after it puts it
      * left of the rightmost compound; '+' in An+B counts too, as it may) */
     bool style_pend = false;
+    if (strstr(s, ":has(") && cyber_getenv("CYBER_STYLE_SEL_LOG")) fprintf(stderr, "[mentions] :has in: %.200s\n", s);
     while (*p) {
         char c = *p;
         if (style_pend) {
@@ -16120,6 +16304,15 @@ bool css_layout_has_sibling_relative(const LayoutContext *ctx)
 {
     const StyleMentions *m = mentions_of(ctx);
     return !m || m->unknown || m->has.sibling_relative;
+}
+
+/* (CYBER_HAS_SIB_DEEP=1: every sibling-relative argument counts as deep, as before) */
+bool css_layout_has_sibling_deep(const LayoutContext *ctx)
+{
+    static int env = -1;
+    if (env < 0) { const char *e = cyber_getenv("CYBER_HAS_SIB_DEEP"); env = e && e[0] == '1'; }
+    const StyleMentions *m = mentions_of(ctx);
+    return !m || m->unknown || env || m->has.sibling_deep;
 }
 
 bool css_layout_uses_empty(const LayoutContext *ctx)

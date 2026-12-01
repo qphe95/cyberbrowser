@@ -7915,6 +7915,8 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             return area;
         };
         var lastSnap = -1e9;
+        /* (layout_api.c's look; a page's window.__cyberShiftJS = true: each element measured here, as before) */
+        var nativeShiftFn = function () { return typeof global.__cyberShiftSnap === 'function' && !global.__cyberShiftJS ? global.__cyberShiftSnap : null; };
         var frame = function () {
             scheduled = false;
             if (!on || !dirty) return;
@@ -7924,7 +7926,23 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             lastSnap = t_;
             dirty = false;
             var cur;
-            try { cur = snap(); } catch (e) { return; }
+            var ls0_ = nativeNow();
+            /* (the native look: the boxes that moved, as laid out) */
+            var moved = null, nativeShift = nativeShiftFn();
+            if (nativeShift) {
+                try { moved = nativeShift(); } catch (e) { return; }
+                if (global.__cyberLSLog) console.error('@@LS native ' + (nativeNow() - ls0_).toFixed(1) + ' ms, ' + moved.length + ' moved');
+                var sx_ = global.scrollX || 0, sy_ = global.scrollY || 0;
+                cur = new Map();
+                prev = new Map();
+                moved.forEach(function (m) {
+                    prev.set(m[0], [m[1], m[2], m[3], m[4]]);
+                    cur.set(m[0], [m[5], m[6], m[7], m[8], m[5] - sx_, m[6] - sy_]);
+                });
+            } else {
+                try { cur = snap(); } catch (e) { return; }
+                if (global.__cyberLSLog) console.error('@@LS snap ' + (nativeNow() - ls0_).toFixed(1) + ' ms, ' + cur.size + ' boxes');
+            }
             if (prev) {
                 var rects = [], dist = 0, srcs = [], sx = global.scrollX || 0, sy = global.scrollY || 0;
                 cur.forEach(function (c, el) {
@@ -7977,7 +7995,9 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
         observeHooks.push(function (types) {
             if (types.indexOf('layout-shift') < 0 || on) return;
             on = true;
-            try { prev = snap(); } catch (e) { prev = null; }
+            var nativeShift = nativeShiftFn();
+            if (nativeShift) { try { nativeShift(); } catch (e) { } prev = null; }
+            else { try { prev = snap(); } catch (e) { prev = null; } }
             /* (a frame only after a change: what moves boxes) */
             var mark = function () { dirty = true; kick(); };
             if (typeof global.MutationObserver === 'function')

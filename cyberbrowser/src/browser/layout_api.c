@@ -520,6 +520,99 @@ static void lq_attrs_reach(const HtmlAttribute *was, const HtmlAttribute *now, b
 
 static bool lq_has_reach(int i, bool self);
 
+/* ---- What a change carries, for :has() ----
+ * The tags, ids, classes and attribute names of the elements a change adds,
+ * removes or changes (css_layout_has_key): a :has() rule whose argument names
+ * none of them does not flip (css_layout_has_flip_keys). */
+#define LQ_CK_MAX 1024
+static uint64_t g_lq_ck[LQ_CK_MAX];
+static int g_lq_ckn;
+static bool g_lq_ck_all;   /* (not known: any rule may flip) */
+static bool g_lq_ck_on;    /* (lq_has_reach for the change lq_ck_build noted: subjects it cannot flip left out) */
+
+static void lq_ck_add(uint64_t k)
+{
+    for (int i = 0; i < g_lq_ckn; i++) if (g_lq_ck[i] == k) return;
+    if (g_lq_ckn == LQ_CK_MAX) { g_lq_ck_all = true; return; }
+    g_lq_ck[g_lq_ckn++] = k;
+}
+static void lq_ck_tokens(char kind, const char *v)
+{
+    for (const char *c = v ? v : ""; *c;) {
+        while (*c == ' ' || *c == '\t' || *c == '\n' || *c == '\r' || *c == '\f') c++;
+        const char *e = c;
+        while (*e && *e != ' ' && *e != '\t' && *e != '\n' && *e != '\r' && *e != '\f') e++;
+        if (e > c) lq_ck_add(css_layout_has_key(kind, c, (size_t)(e - c)));
+        c = e;
+    }
+}
+static void lq_ck_attrs(const HtmlAttribute *a)
+{
+    for (; a; a = a->next) {
+        if (!a->name) continue;
+        lq_ck_add(css_layout_has_key('[', a->name, strlen(a->name)));
+        if (!strcmp(a->name, "class")) lq_ck_tokens('.', a->value);
+        else if (!strcmp(a->name, "id")) lq_ck_tokens('#', a->value);
+    }
+}
+static void lq_ck_node(NodeId id)
+{
+    if (!id || !dom_valid(id)) { g_lq_ck_all = true; return; }
+    if (dom_kind(id) != DOM_K_ELEMENT) return;
+    const char *t = dom_tag_name(id);
+    if (t) lq_ck_add(css_layout_has_key('t', t, strlen(t)));
+    int na = dom_attr_count(id);
+    for (int k = 0; k < na; k++) {
+        const char *ln = dom_attr_local_name(dom_attr_at(id, k));
+        if (ln) lq_ck_add(css_layout_has_key('[', ln, strlen(ln)));
+    }
+    lq_ck_tokens('.', dom_get_attr_str(id, "class"));
+    lq_ck_tokens('#', dom_get_attr_str(id, "id"));
+}
+/* The keys of change c (box idx holds it; inside: idx an ancestor's). */
+static void lq_ck_build(const HtmlMirrorChange *c, int idx, bool inside)
+{
+    g_lq_ckn = 0;
+    g_lq_ck_all = false;
+    if (c->kind == HTML_MIRROR_ATTRS) {
+        lq_ck_attrs(c->old_attrs);
+        lq_ck_attrs(c->new_attrs);
+        if (c->id && dom_valid(c->id) && dom_tag_name(c->id)) lq_ck_add(css_layout_has_key('t', dom_tag_name(c->id), strlen(dom_tag_name(c->id))));
+        return;
+    }
+    if (c->kind != HTML_MIRROR_CHILDREN || inside || idx < 0 || !g_lq_pos_ok || !g_lq_ids) { g_lq_ck_all = true; return; }
+    /* (what it holds now, and what its box held when laid out: added and removed both) */
+    int seen = 0;
+    NodeId root = c->id;
+    for (NodeId x = dom_first_child(root); x && !g_lq_ck_all;) {
+        if (++seen > 4000) { g_lq_ck_all = true; break; }
+        lq_ck_node(x);
+        NodeId f = dom_first_child(x);
+        if (f) { x = f; continue; }
+        while (x && x != root && !dom_next_sibling(x)) x = dom_parent(x);
+        x = x && x != root ? dom_next_sibling(x) : 0;
+    }
+    const LayoutNodeRef *nodes = g_lq_layout.tree.nodes;
+    for (int b = nodes[idx].first_child_idx; b >= 0 && !g_lq_ck_all;) {
+        if (++seen > 8000) { g_lq_ck_all = true; break; }
+        if (!(g_lq_kind[b] & LQ_KIND_TEXT) && b < g_lq_pos_cap) lq_ck_node(g_lq_ids[b]);
+        if (nodes[b].first_child_idx >= 0) { b = nodes[b].first_child_idx; continue; }
+        while (b >= 0 && b != idx && nodes[b].next_sibling_idx < 0) b = nodes[b].parent_idx;
+        b = b >= 0 && b != idx ? nodes[b].next_sibling_idx : -1;
+    }
+}
+/* Can the change whose keys lq_ck_build noted flip a :has() rule with box s its subject? */
+static bool lq_ck_flips(int s)
+{
+    if (g_lq_ck_all) return true;
+    uint64_t k[64];
+    int n = css_layout_has_flip_keys(&g_lq_layout, s, k, 64);
+    if (n < 0) return true;
+    for (int i = 0; i < n; i++)
+        for (int j = 0; j < g_lq_ckn; j++) if (k[i] == g_lq_ck[j]) return true;
+    return false;
+}
+
 /* What change `c` can alter in the cached layout: -2 nothing, -1 more than a
  * subtree, else the layout index of the subtree it stays in (*move: where
  * boxes only move).  *anchor is the box whose subtree, ancestors and
@@ -543,8 +636,10 @@ static int lq_change_reach(const HtmlMirrorChange *c, char *why, size_t cap, boo
     /* What :has() can restyle: from an attribute change, the ancestors (and
      * their earlier siblings); from changed children (or a new element's
      * attributes), the box holding them too. */
+    if (idx >= 0) { lq_ck_build(c, idx, inside); g_lq_ck_on = true; }
     bool has = idx < 0 ? css_layout_has_any(&g_lq_layout)
                        : lq_has_reach(idx, c->kind == HTML_MIRROR_CHILDREN || inside);
+    g_lq_ck_on = false;
     *has_out = has;
     /* Inside a display:none subtree (or under its own display:none box,
      * unless :empty flips with it), only :has() could see a change. */
@@ -877,6 +972,17 @@ static bool lq_has_subject(int i)
     if (g_lq_kind[i] & LQ_KIND_TEXT) return false;
     return !g_lq_layout.has_flags || (g_lq_layout.has_flags[i] & LAYOUT_HAS_SUBJECT);
 }
+/* (lq_has_subject, and one the change lq_ck_build noted can flip) */
+static bool lq_has_subject_ck(int i)
+{
+    if (!lq_has_subject(i)) return false;
+    bool r = !g_lq_ck_on || lq_ck_flips(i);
+    if (g_lq_log > 1 && g_lq_pos_ok && g_lq_ids && g_lq_ids[i] && dom_valid(g_lq_ids[i])) {
+        const char *cl = dom_get_attr_str(g_lq_ids[i], "class");
+        fprintf(stderr, "[LQ] :has subject <%s.%.60s>%s\n", dom_tag_name(g_lq_ids[i]), cl ? cl : "", r ? "" : " (not flipped by this change)");
+    }
+    return r;
+}
 
 /* Can a change at box i (below it, or with `self` to i itself) restyle,
  * through :has(), anything outside i's subtree: an ancestor (or i) that
@@ -887,14 +993,23 @@ static bool lq_has_subject(int i)
 static bool lq_has_reach(int i, bool self)
 {
     if (!css_layout_has_any(&g_lq_layout)) return false;
-    if (!g_lq_layout.has_flags || g_lq_layout.has_target_first < g_lq_layout.tree.count) return true;
+    if (!g_lq_layout.has_flags || g_lq_layout.has_target_first < g_lq_layout.tree.count) {
+        if (g_lq_log > 1) fprintf(stderr, "[LQ] has reach: flags %d, target first %d of %d\n", g_lq_layout.has_flags != NULL, g_lq_layout.has_target_first, g_lq_layout.tree.count);
+        return true;
+    }
     bool sib = css_layout_has_sibling_relative(&g_lq_layout);
+    /* (sibling arguments reading no sibling's subtree: only the siblings of what changed, i's
+     * earlier ones, and for its children, they themselves) */
+    bool deep = sib && css_layout_has_sibling_deep(&g_lq_layout);
     const LayoutNodeRef *nodes = g_lq_layout.tree.nodes;
     for (int a = i; a >= 0; a = nodes[a].parent_idx) {
-        if ((a != i || self) && lq_has_subject(a)) return true;
-        for (int s = sib ? nodes[a].prev_sibling_idx : -1; s >= 0; s = nodes[s].prev_sibling_idx)
-            if (lq_has_subject(s)) return true;
+        if ((a != i || self) && lq_has_subject_ck(a)) return true;
+        for (int s = sib && (deep || a == i) ? nodes[a].prev_sibling_idx : -1; s >= 0; s = nodes[s].prev_sibling_idx)
+            if (lq_has_subject_ck(s)) return true;
     }
+    if (sib && !deep && self)
+        for (int c = nodes[i].first_child_idx; c >= 0; c = nodes[c].next_sibling_idx)
+            if (lq_has_subject_ck(c)) return true;
     return false;
 }
 
@@ -913,7 +1028,8 @@ static bool lq_has_free(int qi, int top, int sq, int sc)
     if (!css_layout_has_sibling_relative(&g_lq_layout)) return true;
     for (int s = sc >= 0 ? nodes[sc].prev_sibling_idx : -1; s >= 0; s = nodes[s].prev_sibling_idx)
         if (g_lq_pos[s] <= g_lq_pos[sq] && lq_has_subject(s)) LQ_NO(":has() sibling subject");
-    for (int a = top; a >= 0; a = lq_parent(a))
+    bool deep = css_layout_has_sibling_deep(&g_lq_layout);
+    for (int a = top; a >= 0 && (deep || a == top); a = lq_parent(a))
         for (int s = nodes[a].prev_sibling_idx; s >= 0; s = nodes[s].prev_sibling_idx)
             if (lq_has_subject(s)) LQ_NO(":has() sibling subject above");
     return true;
@@ -3112,6 +3228,79 @@ static GCValue js_shift_exempt(JSContextHandle ctx, GCValue this_val, int argc, 
                            s->visibility == CSS_VISIBILITY_HIDDEN || (s->opacity_set && s->opacity <= 0.0));
 }
 
+/* __cyberShiftSnap(): the layout-shift observer's look at the page (platform_api.js):
+ * the elements whose border boxes (as laid out: no transform, no scroll, as
+ * Chromium's shift tracking) moved by half a pixel or more since the last
+ * look, as [el, x0, y0, w0, h0, x1, y1, w1, h1] in document coordinates, those
+ * exempt (__cyberShiftExempt) left out.  The first look notes them and returns
+ * none.  One layout and a walk of its boxes: getBoundingClientRect on each
+ * element was 10-130 ms a look on github.com. */
+typedef struct { NodeId id; float x, y, w, h; } ShiftRec;
+static ShiftRec *g_sh_tab;
+static uint32_t g_sh_cap;   /* (a power of two; 0 none yet) */
+static JSContextHandle g_sh_ctx;   /* (the realm whose look it is: another's starts over) */
+static const ShiftRec *sh_find(const ShiftRec *t, uint32_t cap, NodeId id)
+{
+    if (!cap) return NULL;
+    for (uint32_t h = (uint32_t)(id * 2654435761u) & (cap - 1);; h = (h + 1) & (cap - 1)) {
+        if (!t[h].id) return NULL;
+        if (t[h].id == id) return &t[h];
+    }
+}
+static GCValue js_shift_snap(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv)
+{
+    (void)this_val; (void)argc; (void)argv;
+    GCValue out = JS_NewArray(ctx);
+    GCValue doc = JS_GetPropertyStr(ctx, JS_GetGlobalObject(ctx), "document");
+    GCValue root = JS_IsObject(doc) ? JS_GetPropertyStr(ctx, doc, "documentElement") : JS_UNDEFINED;
+    if (!JS_IsObject(root) || lq_query(ctx, root) < 0 || !g_lq_pos_ok || !g_lq_ids) return out;
+    int n = g_lq_layout.tree.count;
+    uint32_t cap = 1024;
+    while (cap < (uint32_t)(n > 3000 ? 3000 : n) * 2u + 2u) cap <<= 1;
+    ShiftRec *t = (ShiftRec *)calloc(cap, sizeof(ShiftRec));
+    unsigned char *in_svg = (unsigned char *)calloc((size_t)n + 1, 1);
+    if (!t || !in_svg) { free(t); free(in_svg); return out; }
+    extern GCValue dom_js(JSContextHandle ctx, NodeId id);
+    const LayoutNodeRef *nodes = g_lq_layout.tree.nodes;
+    const int *pre = g_lq_layout.tree.preorder;
+    int taken = 0;
+    uint32_t k = 0;
+    for (int q = 0; q < n && taken < 3000; q++) {
+        int i = pre ? pre[q] : q;
+        int p = nodes[i].parent_idx;
+        if (p >= 0 && p < g_lq_pos_cap) {
+            NodeId pid = g_lq_ids[p];
+            in_svg[i] = in_svg[p] || (pid && dom_valid(pid) && dom_kind(pid) == DOM_K_ELEMENT && !strcasecmp(dom_tag_name(pid), "svg"));
+        }
+        if (i >= g_lq_pos_cap || (g_lq_kind[i] & LQ_KIND_TEXT) || in_svg[i]) continue;
+        NodeId id = g_lq_ids[i];
+        if (!id || !dom_valid(id) || dom_kind(id) != DOM_K_ELEMENT || !lq_rendered(i)) continue;
+        const LayoutBox *b = &g_lq_layout.boxes[i];
+        if (!(b->width > 0.0 || b->height > 0.0)) continue;
+        taken++;
+        uint32_t h = (uint32_t)(id * 2654435761u) & (cap - 1);
+        while (t[h].id && t[h].id != id) h = (h + 1) & (cap - 1);
+        if (t[h].id) continue;   /* (one box per element: its first) */
+        t[h] = (ShiftRec){ id, (float)b->x, (float)b->y, (float)b->width, (float)b->height };
+        const ShiftRec *o = g_sh_ctx == ctx ? sh_find(g_sh_tab, g_sh_cap, id) : NULL;
+        if (!o || (fabsf(o->x - t[h].x) < 0.5f && fabsf(o->y - t[h].y) < 0.5f)) continue;
+        const LayoutStyle *s = b->s;
+        if (s && (s->position == CSS_POSITION_FIXED || s->position == CSS_POSITION_STICKY ||
+                  s->visibility == CSS_VISIBILITY_HIDDEN || (s->opacity_set && s->opacity <= 0.0))) continue;
+        GCValue e = JS_NewArray(ctx);
+        float v[8] = { o->x, o->y, o->w, o->h, t[h].x, t[h].y, t[h].w, t[h].h };
+        JS_SetPropertyUint32(ctx, e, 0, dom_js(ctx, id));
+        for (int j = 0; j < 8; j++) JS_SetPropertyUint32(ctx, e, (uint32_t)j + 1, JS_NewFloat64(ctx, v[j]));
+        JS_SetPropertyUint32(ctx, out, k++, e);
+    }
+    free(in_svg);
+    free(g_sh_tab);
+    g_sh_tab = t;
+    g_sh_cap = cap;
+    g_sh_ctx = ctx;
+    return out;
+}
+
 /* __cyberDisplayNone(el): el's computed display is none (computed_style.c's
  * memo: the SVG geometry helpers ask it up every ancestor). */
 static GCValue js_display_none(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv)
@@ -3229,6 +3418,8 @@ void layout_api_install(JSContextHandle ctx, GCValue element_proto)
                               JS_NewCFunction(ctx, js_shown, "__cyberShown", 1), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, JS_GetGlobalObject(ctx), "__cyberAnyScrolled",
                               JS_NewCFunction(ctx, js_any_scrolled, "__cyberAnyScrolled", 0), JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, JS_GetGlobalObject(ctx), "__cyberShiftSnap",
+                              JS_NewCFunction(ctx, js_shift_snap, "__cyberShiftSnap", 0), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, JS_GetGlobalObject(ctx), "__cyberShiftExempt",
                               JS_NewCFunction(ctx, js_shift_exempt, "__cyberShiftExempt", 1), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, JS_GetGlobalObject(ctx), "__cyberDisplayNone",
