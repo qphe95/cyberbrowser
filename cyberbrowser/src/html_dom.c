@@ -2158,6 +2158,9 @@ static bool snapshot_serialize(JSContextHandle ctx, GCValue doc_elem, SerializeB
 HtmlDocument *html_mirror_document(JSContextHandle ctx, GCValue js_doc, bool full,
                                    uint64_t *version, bool *changed);
 
+/* (a frame's update: what the dirty bits name, and the native-state elements read again, as a full
+ * update would; html_document_from_js_dom_frame -> mirror_update) */
+static bool g_mir_frame_next;
 static HtmlDocument *snapshot_build(JSContextHandle ctx, GCValue js_doc, uint64_t *key, bool *unchanged,
                                     bool reuse) {
     if (unchanged) *unchanged = false;
@@ -2297,6 +2300,16 @@ HtmlDocument *html_document_from_js_dom_incremental(JSContextHandle ctx, GCValue
     return snapshot_build(ctx, js_doc, key, unchanged, true);
 }
 
+HtmlDocument *html_document_from_js_dom_frame(JSContextHandle ctx, GCValue js_doc) {
+    static int env = -1;
+    if (env < 0) { const char *e = cyber_getenv("CYBER_FRAME_MIRROR_FULL"); env = e && e[0] == '1'; }
+    if (env) return html_document_from_js_dom(ctx, js_doc);
+    g_mir_frame_next = true;
+    HtmlDocument *d = snapshot_build(ctx, js_doc, NULL, NULL, true);
+    g_mir_frame_next = false;
+    return d;
+}
+
 void html_snapshot_stats(uint64_t *reused_bytes, uint64_t *reused_elements) {
     if (reused_bytes) *reused_bytes = g_snap.reused_bytes;
     if (reused_elements) *reused_elements = g_snap.reused_elems;
@@ -2359,6 +2372,12 @@ static struct {
     bool structure;             /* nodes added, removed or moved: reorder */
     int building;               /* inside a new subtree: no change records */
     uint64_t updates, rebuilds, nodes_built;
+    int n_upd, n_rec, n_items;   /* (per update, CYBER_MIRROR_LOG) */
+    /* The elements whose state lives on their JS objects too (ser_has_native_props: form controls,
+     * media, images, frames): a frame's update reads them again, the rest by their dirty bits */
+    NodeId *natives;
+    int nnatives, cap_natives;
+    bool natives_ok;
     /* Change log (html_mirror_changes): log[i] has position log_base + i;
      * positions before log_reset are unknown. */
     HtmlMirrorChange *log;
@@ -2942,7 +2961,7 @@ static void mir_touch_nested_slots(NodeId sid) {
     uint32_t r = dom_slot(sid);
     for (uint32_t x = g_dom.first[r]; x; x = dom_next_in_subtree(x, r))
         if (g_dom.kind[x] == DOM_K_ELEMENT && mir_is_tag(dom_id_of(x), "slot"))
-            dom_mark_dirty(dom_id_of(x), DOMF_DIRTY_CHILDREN);
+            dom_mark_dirty_quiet(dom_id_of(x), DOMF_DIRTY_CHILDREN);   /* (visited in this update: a new version would keep every dirty bit) */
 }
 
 /* (a slot in a shadow tree: does anything flatten into it?) */
@@ -3130,6 +3149,8 @@ static void mir_reconcile(NodeId s, int m, bool child_svg) {
     NodeList items = {0};
     mir_compose(s, m, &items);
     if (g_mir.unsupported) { free(items.v); return; }
+    g_mir.n_rec++;
+    g_mir.n_items += items.n;
     /* Detach the current children; the ones that stay are linked again. */
     int old_local[64];
     int *old = old_local, nold = 0, cap_old = 64;
@@ -3247,6 +3268,7 @@ static bool mir_children_dirty(NodeId s, int m) {
 static void mir_update_element(NodeId s, int m, bool in_svg) {
     uint16_t f = dom_flags(s);
     if (!(f & DOMF_DIRTY_MASK) && !g_mir.full) return;
+    g_mir.n_upd++;
     char tag_lower[64];
     mir_tag_lower(s, tag_lower);
     /* (A full update re-reads what only JS objects hold: an element that
@@ -3354,7 +3376,33 @@ static void mir_reorder(void) {
 /* Bring the mirror up to date; NULL when this page needs the serializer
  * (then the next update rebuilds).  *changed: anything differs from the
  * previous update. */
+/* (the mirror's elements ser_has_native_props names, found again after nodes were added or moved) */
+static void mir_natives_scan(void) {
+    g_mir.nnatives = 0;
+    g_mir.natives_ok = false;
+    HtmlDocument *d = g_mir.doc;
+    if (!d) return;
+    for (int i = 0; i < (int)d->array.count; i++) {
+        if (!po_array_is_active(&d->array, i)) continue;
+        HtmlNode *hn = (HtmlNode *)po_array_payload(&d->array, i);
+        if (!hn || hn->type != HTML_NODE_ELEMENT || !hn->store_id || !hn->tag_name) continue;
+        if (!ser_has_native_props(hn->tag_name)) continue;
+        if (g_mir.nnatives == g_mir.cap_natives) {
+            int nc = g_mir.cap_natives ? g_mir.cap_natives * 2 : 64;
+            NodeId *nn = (NodeId *)realloc(g_mir.natives, (size_t)nc * sizeof(NodeId));
+            if (!nn) return;
+            g_mir.natives = nn;
+            g_mir.cap_natives = nc;
+        }
+        g_mir.natives[g_mir.nnatives++] = hn->store_id;
+    }
+    g_mir.natives_ok = true;
+}
+
 static HtmlDocument *mirror_update(JSContextHandle ctx, GCValue js_doc, bool full, bool *changed) {
+    bool frame_ = g_mir_frame_next;
+    g_mir_frame_next = false;
+    if (frame_ && (legacy_limits() || !g_mir.valid || !g_mir.natives_ok)) { full = true; frame_ = false; }
     if (changed) *changed = false;
     GCValue doc_elem = render_root_element(ctx, js_doc);
     NodeId root = dom_node_of(doc_elem);
@@ -3366,6 +3414,10 @@ static HtmlDocument *mirror_update(JSContextHandle ctx, GCValue js_doc, bool ful
     g_mir.changed = false;
     g_mir.unsupported = false;
     g_mir.structure = false;
+    g_mir.n_upd = g_mir.n_rec = g_mir.n_items = 0;
+    static int mlog = -1;
+    if (mlog < 0) mlog = cyber_getenv("CYBER_MIRROR_LOG") ? 1 : 0;
+    double mt0 = mlog ? platform_get_time_ms() : 0.0;
     {
         CP_ACC("mirror: ShadyDOM check");
         GCValue sd = JS_GetPropertyStr(ctx, JS_GetGlobalObject(ctx), "ShadyDOM");
@@ -3392,6 +3444,20 @@ static HtmlDocument *mirror_update(JSContextHandle ctx, GCValue js_doc, bool ful
         int ri = mir_map_get(root);
         if (ri < 0) g_mir.valid = mir_rebuild(root);
         else mir_update_element(root, ri, false);
+        /* (a frame's: the native-state elements read again, as a full update reads every wrapped one) */
+        if (frame_ && ri >= 0 && !g_mir.unsupported) {
+            for (int k = 0; k < g_mir.nnatives && !g_mir.unsupported; k++) {
+                NodeId s = g_mir.natives[k];
+                if (!dom_valid(s) || !g_dom.wrapper[dom_slot(s)]) continue;
+                int m = mir_map_get(s);
+                HtmlNode *hn = m >= 0 ? (HtmlNode *)po_array_payload(&g_mir.doc->array, m) : NULL;
+                if (!hn || hn->store_id != s || hn->type != HTML_NODE_ELEMENT) continue;
+                /* (as a full update visits it: its attributes, a textarea's text, a select's options) */
+                g_mir.full = true;
+                mir_update_element(s, m, false);
+                g_mir.full = false;
+            }
+        }
     }
     g_mir.updates++;
     NodeId dn = dom_node_of(js_doc);
@@ -3407,6 +3473,7 @@ static HtmlDocument *mirror_update(JSContextHandle ctx, GCValue js_doc, bool ful
     {
         CP_ACC("mirror: reorder + sheets");
         if (g_mir.structure) mir_reorder();
+        if (g_mir.structure || rebuild || full || !g_mir.natives_ok) mir_natives_scan();
         if (g_mir.structure || !g_mir.sheet_sig_valid) mir_note_sheets();
         html_document_find_roots(g_mir.doc);
     }
@@ -3415,9 +3482,11 @@ static HtmlDocument *mirror_update(JSContextHandle ctx, GCValue js_doc, bool ful
     {
         CP_ACC("mirror: clear dirty bits");
         if (g_dom.dirty_version == dirty0) dom_clear_dirty(dn);
+        else if (mlog) fprintf(stderr, "[mirror] dirty bits kept: version %llu -> %llu during the update\n", (unsigned long long)dirty0, (unsigned long long)g_dom.dirty_version);
     }
     if (g_mir.changed) g_mir.version++;
     if (changed) *changed = g_mir.changed;
+    if (mlog) fprintf(stderr, "[mirror] %.2f ms%s: %d elements, %d child lists (%d items)%s\n", platform_get_time_ms() - mt0, full ? " full" : frame_ ? " frame" : "", g_mir.n_upd, g_mir.n_rec, g_mir.n_items, g_mir.structure ? ", structure" : "");
     static int verify = -1;
     if (verify < 0) verify = cyber_getenv("CYBER_MIRROR_VERIFY") ? 1 : 0;
     if (verify) mir_verify(ctx, js_doc);

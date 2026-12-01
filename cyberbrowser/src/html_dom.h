@@ -211,6 +211,10 @@ HtmlDocument *html_document_from_js_dom_if_changed(JSContextHandle ctx, GCValue 
  * a full snapshot. */
 HtmlDocument *html_document_from_js_dom_incremental(JSContextHandle ctx, GCValue js_doc,
                                                     uint64_t *key, bool *unchanged);
+/* A frame's: the mirror updated from the dirty bits, and the elements whose state lives on their JS
+ * objects (form controls, media, images, frames) read again; what a full update reads besides is
+ * tracked by the store.  CYBER_FRAME_MIRROR_FULL=1: a full update. */
+HtmlDocument *html_document_from_js_dom_frame(JSContextHandle ctx, GCValue js_doc);
 /* The layout mirror (html_dom.c): the document as layout reads it, kept in
  * step with the live DOM in place.  The snapshot functions above return it
  * (each caller holds a reference; html_document_free drops it).  NULL when

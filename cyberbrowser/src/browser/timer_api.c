@@ -842,6 +842,13 @@ void timer_microtask_checkpoint(JSContextHandle ctx) {
 unsigned long long g_task_deadline_ms;
 char g_timer_desc[200];   /* (the running timer, CYBER_LOAD_TRACE) */
 
+/* (CYBER_LOAD_TRACE: the tasks longer than this traced; CYBER_LOAD_TRACE_TASK_MS, 20 ms by default) */
+static double load_trace_task_ms(void) {
+    static double v = -1.0;
+    if (v < 0.0) { const char *e = cyber_getenv("CYBER_LOAD_TRACE_TASK_MS"); v = e && *e ? atof(e) : 20.0; }
+    return v;
+}
+
 int timer_process_due(JSContextHandle ctx) {
     g_anim_task_ms = 0;
     fflush(stderr);   /* logs reach the file at least once a turn (see main) */
@@ -902,7 +909,7 @@ int timer_process_due(JSContextHandle ctx) {
         processed++;
         /* each timer is a task: the microtasks it queued run before the next */
         timer_microtask_checkpoint(ctx);
-        if (te0 > 0.0 && page_load_trace_clock() - te0 > 20.0) fprintf(stderr, "[load-trace] %.1f timer %d: %.1f ms, %s\n", te0, due_id, page_load_trace_clock() - te0, g_timer_desc);
+        if (te0 > 0.0 && page_load_trace_clock() - te0 > load_trace_task_ms()) fprintf(stderr, "[load-trace] %.1f timer %d: %.1f ms, %s\n", te0, due_id, page_load_trace_clock() - te0, g_timer_desc);
     }
 
     /* A rendering opportunity: scrolls fire their events, transitions and
@@ -927,7 +934,7 @@ int timer_process_due(JSContextHandle ctx) {
     processed += layout_render_tick(ctx);
     tk[8] = page_load_trace_clock();
     /* (CYBER_LOAD_TRACE: a rendering opportunity's steps that took long) */
-    if (tk[0] > 0.0 && tk[8] - tk[0] > 20.0)
+    if (tk[0] > 0.0 && tk[8] - tk[0] > load_trace_task_ms())
         fprintf(stderr, "[load-trace] %.1f ticks: scroll %.1f, anim %.1f, image %.1f, worker %.1f, intersection %.1f, resize %.1f, frames %.1f, render %.1f ms\n",
                 tk[0], tk[1] - tk[0], tk[2] - tk[1], tk[3] - tk[2], tk[4] - tk[3], tk[5] - tk[4], tk[6] - tk[5], tk[7] - tk[6], tk[8] - tk[7]);
     return processed;

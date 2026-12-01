@@ -419,6 +419,7 @@ void dom_note_connected_change(uint32_t s);
  * DOMF_DIRTY_CHILDREN: a structural change at s). */
 void dom_note_mutation(uint32_t s, uint16_t bits);
 void dom_mark_dirty(NodeId id, uint16_t bits);
+void dom_mark_dirty_quiet(NodeId id, uint16_t bits);
 void dom_clear_dirty(NodeId root);
 
 #ifdef __cplusplus

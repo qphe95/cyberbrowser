@@ -2418,7 +2418,7 @@ void page_turn(bool run_timers, bool wait, int width, int height, PageTurn *out)
         HtmlDocument *new_doc = NULL;
         {
             CP_SCOPE("rebuild-doc");
-            new_doc = html_document_from_js_dom(g_ctx, js_doc);
+            new_doc = html_document_from_js_dom_frame(g_ctx, js_doc);
         }
         if (frame_log()) {
             fprintf(stderr, "[frame] at %llu ms: image scan %.1f ms, mirror update %.1f ms\n",

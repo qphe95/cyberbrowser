@@ -1131,6 +1131,19 @@ void dom_mark_dirty(NodeId id, uint16_t bits) {
     }
 }
 
+/* (the mirror's own mark, inside its update: the bits and the path to them, no new version, so the
+ * update that set them still clears them all when it ends; html_dom.c mir_touch_nested_slots) */
+void dom_mark_dirty_quiet(NodeId id, uint16_t bits) {
+    if (!dom_valid(id)) return;
+    uint32_t s = dom_slot(id);
+    g_dom.flags[s] |= bits;
+    for (uint32_t p = g_dom.parent[s] ? g_dom.parent[s] : g_dom.host[s]; p;
+         p = g_dom.parent[p] ? g_dom.parent[p] : g_dom.host[p]) {
+        if (g_dom.flags[p] & DOMF_DIRTY_DESCENDANT) break;
+        g_dom.flags[p] |= DOMF_DIRTY_DESCENDANT;
+    }
+}
+
 void dom_clear_dirty(NodeId root) {
     if (!dom_valid(root)) return;
     uint32_t r = dom_slot(root);

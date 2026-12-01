@@ -1355,7 +1355,13 @@ static void dl_slot_note(const LayoutContext *ctx, DisplayList *dl, int from, in
     if (p >= 0 && p < t_slot_n && t_slot[p] != 0xff) k = t_slot[p];
     while (m > 0) {
         int q = chain[--m];
-        if (!k) k = css_layout_slot_of_box(ctx, q);
+        if (!k) {
+            /* (its parent's slot is known, 0: only what is between their DOM nodes looked at) */
+            int pq = ctx->tree.nodes[q].parent_idx;
+            int stop = pq >= 0 && pq < t_slot_n && t_slot[pq] != 0xff ? ctx->tree.nodes[pq].dom_node_idx : -1;
+            extern int css_layout_slot_of_box_upto(const LayoutContext *ctx, int idx, int stop_di);
+            k = css_layout_slot_of_box_upto(ctx, q, stop);
+        }
         t_slot[q] = (unsigned char)k;
     }
     if (!k) return;
@@ -9783,9 +9789,9 @@ static bool build_display_list_once(LayoutContext *ctx, DisplayList *dl)
                 if (in_cols) { c[0] = c[1] = -1e30f; c[2] = c[3] = 1e30f; }
                 if (((pb->s->overflow != 0 && pb->s->display != CSS_DISPLAY_INLINE) || dl_paint_contained(pb)) && !in_cols &&   /* (overflow: not an inline's) */
                     pb->s->display != CSS_DISPLAY_NONE && !viewport_box) {
-                    if (getenv("CYBER_DEBUG_CLIP") && ctx->tree.nodes[i].prev_sibling_idx < 0)
+                    { static int dclip_ = -1; if (dclip_ < 0) dclip_ = getenv("CYBER_DEBUG_CLIP") ? 1 : 0; if (dclip_ && ctx->tree.nodes[i].prev_sibling_idx < 0)
                         fprintf(stderr, "[CLIP] box %d by parent %d: %.0f,%.0f %.0fx%.0f\n", i, p,
-                                pb->x, pb->y, pb->width, pb->height);
+                                pb->x, pb->y, pb->width, pb->height); }
                     float px0 = (float)(pb->x + pb->s->border_left), py0 = (float)(pb->y + pb->s->border_top);
                     float px1 = (float)(pb->x + pb->width - pb->s->border_right);
                     float py1 = (float)(pb->y + pb->height - pb->s->border_bottom);

@@ -47799,6 +47799,36 @@ static void layout_anim_opacity_down(LayoutContext *ctx, int idx, const LayoutSt
 
 static void layout_anim_frame(void *ud, const void *decls, int n, AnimVal out[ANIM_NPROP], bool has[ANIM_NPROP]);
 
+/* (a box whose transform can't reach any scroller's range: an ancestor clips it on both axes, hidden or
+ * clip, and isn't the root or the body (the viewport's); no fixed box between, and an absolute one's
+ * containing block below that ancestor or the ancestor itself.  What it moves stays inside a box that
+ * shows no scrollbars, so the frame paints as a layout would; the layout's next run sets its ranges) */
+static bool po_transform_clipped(const LayoutContext *ctx, int bi)
+{
+    static int env = -1;
+    if (env < 0) { const char *e = cyber_getenv("CYBER_PAINT_ONLY_CLIPPED"); env = !(e && e[0] == '0'); }
+    if (!env) return false;
+    bool need_pos = false;
+    for (int i = bi, steps = 0; i >= 0 && steps < 256; steps++) {
+        const LayoutStyle *s = ctx->boxes[i].s;
+        if (!s) return false;
+        if (i != bi) {
+            bool clips = s->overflow == 1 && (!s->overflow_clip || s->ovf_clip_axes == 0 || s->ovf_clip_axes == 3);
+            bool pos = s->position != CSS_POSITION_STATIC || s->abs_cb;
+            if (clips) {
+                int pi = ctx->tree.nodes[i].parent_idx;
+                if (pi < 0 || ctx->tree.nodes[pi].parent_idx < 0) return false;   /* (the root's or the body's: the viewport's) */
+                return !need_pos || pos;
+            }
+            if (pos) need_pos = false;
+        }
+        if (s->position == CSS_POSITION_FIXED) return false;
+        if (s->position == CSS_POSITION_ABSOLUTE) need_pos = true;
+        i = ctx->tree.nodes[i].parent_idx;
+    }
+    return false;
+}
+
 static int g_po_log = -1;
 #define PO_WHY(w_, n_, id_) do { if (g_po_log < 0) g_po_log = cyber_getenv("CYBER_PAINT_ONLY_LOG") ? 1 : 0; if (g_po_log) fprintf(stderr, "[paint-only] no: %s (%zu changes; <%s>)\n", (w_), (size_t)(n_), (id_) ? dom_tag_name(id_) : "-"); } while (0)
 bool css_layout_paint_only(LayoutContext *ctx, HtmlDocument *doc, double vw, double vh)
@@ -47844,7 +47874,7 @@ bool css_layout_paint_only(LayoutContext *ctx, HtmlDocument *doc, double vw, dou
                 int k = -1;
                 for (int z = 0; z < 3; z++) if (!strcasecmp(p, k_po_prop[z])) k = z;
                 /* (a transform: what it moves can reach past its scroller's edge, the scrollable overflow a layout's) */
-                if (k == 2 && !moved_) { PO_WHY("transform", nch, c->id); ok = false; }
+                if (k == 2 && !moved_ && !po_transform_clipped(ctx, bi)) { PO_WHY("transform", nch, c->id); ok = false; }
                 if (k < 0) { PO_WHY(p, nch, c->id); ok = false; }
                 else chg[k] = true;
             }
@@ -48437,12 +48467,14 @@ int css_layout_slot_mark(const LayoutContext *ctx, int idx) {
     for (int k = 0; k < g_slot_n; k++) if (g_slot[k].el == el && g_slot[k].ps == ps) return k + 1;
     return 0;
 }
-int css_layout_slot_of_box(const LayoutContext *ctx, int idx) {
+/* (stop_di: the DOM node to stop at, its layout parent's, whose slot the caller has: only the elements
+ * between, boxless ones (display: contents), looked at; -1 all the way up) */
+int css_layout_slot_of_box_upto(const LayoutContext *ctx, int idx, int stop_di) {
     if (ctx != g_comp_ctx || !g_slot_n || idx < 0 || idx >= ctx->tree.count || !ctx->doc) return 0;
     int k = css_layout_slot_mark(ctx, idx);
     if (k) return k;
     int di = ctx->tree.nodes[idx].dom_node_idx;
-    for (int d = 0; di >= 0 && di < LAYOUT_PSEUDO_DOM0 && d < 256; d++) {
+    for (int d = 0; di >= 0 && di < LAYOUT_PSEUDO_DOM0 && d < 256 && di != stop_di; d++) {
         HtmlNode *n = (HtmlNode *)po_array_payload(&ctx->doc->array, di);
         if (!n) break;
         for (int q = 0; q < g_slot_n; q++) if (g_slot[q].ps == 0 && n->store_id && g_slot[q].el == n->store_id) return q + 1;
@@ -48450,6 +48482,7 @@ int css_layout_slot_of_box(const LayoutContext *ctx, int idx) {
     }
     return 0;
 }
+int css_layout_slot_of_box(const LayoutContext *ctx, int idx) { return css_layout_slot_of_box_upto(ctx, idx, -1); }
 static bool comp_sample_at(LayoutContext *ctx, uint32_t el_, int ps_, int (*mark)(const LayoutContext *, int), int k, double t, float out[7], int *hint);
 static const char *t_sample_text;   /* (comp_sample_at: the values from these declarations, not the store's) */
 bool css_layout_slot_sample(LayoutContext *ctx, int k, double t, float out[7]) {
