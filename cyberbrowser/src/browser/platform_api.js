@@ -8428,8 +8428,11 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             try {
                 if (!fcp && now - lastPaintCheck >= 100) { lastPaintCheck = now; checkPaint(now); }
                 /* (at most every 250 ms, LCP for the page's first 20 s) */
-                if ((fcp || fp) && now - lastProc >= 250 && ((lcpOn && now - (lcpT0 < 0 ? (lcpT0 = now) : lcpT0) < 20000) || elOn || doc.querySelector('[elementtiming]'))) { lastProc = now; process(); }
-                else if ((lcpOn || elOn) && now - lastProc < 250) again = true;
+                /* (every 250 ms its first 3 s, then each second: each look lays the page out for its queries, 20-40 ms of
+                 * a page animating its start (github.com's), four times a second) */
+                var gap = lcpT0 >= 0 && now - lcpT0 > 3000 ? 1000 : 250;
+                if ((fcp || fp) && now - lastProc >= gap && ((lcpOn && now - (lcpT0 < 0 ? (lcpT0 = now) : lcpT0) < 20000) || elOn || doc.querySelector('[elementtiming]'))) { lastProc = now; process(); }
+                else if ((lcpOn || elOn) && now - lastProc < gap) again = true;
             } catch (e) { }
             if (again) { again = false; kick(); }
             else if (!fcp && doc.readyState !== 'complete') kick();

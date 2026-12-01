@@ -3951,9 +3951,12 @@ typedef struct SvgTextEntry { SvgTextKey k; char *s; size_t n; } SvgTextEntry;
 enum { SVG_TEXT_N = 512 };
 static __thread SvgTextEntry *t_svg_text;
 
-/* (a hash of its elements' style attributes; false: not to be kept) */
-static bool svg_text_cacheable(PreOrderCompactionArray *arr, int idx, uint64_t *attrs)
+/* (a hash of all its subtree says: its elements' attributes, its text, each element's style and custom
+ * properties as the layout has them (what rules over it from outside give it), its slots; false: not to be
+ * kept) */
+static bool svg_text_cacheable(LayoutContext *ctx, PreOrderCompactionArray *arr, int idx, uint64_t *attrs)
 {
+    LayoutContext *comp_ = css_layout_comp_target_get();
     extern bool anim_has(NodeId el, int ps);
     extern const char *anim_api_web_style(uint32_t el);
     uint64_t h = 1469598103934665603ull;
@@ -3968,12 +3971,23 @@ static bool svg_text_cacheable(PreOrderCompactionArray *arr, int idx, uint64_t *
             if (!strcasecmp(t, "use") || !strcasecmp(t, "animate") || !strcasecmp(t, "set") || !strcasecmp(t, "animateTransform") ||
                 !strcasecmp(t, "animateMotion") || !strcasecmp(t, "animateColor") || !strcasecmp(t, "foreignObject"))
                 return false;
-            if (n->store_id && (anim_has(n->store_id, 0) || anim_api_web_style(n->store_id)) &&
-                !css_layout_slot_of_el(css_layout_comp_target_get(), n->store_id)) return false;   /* (a slot's: painted at rest) */
-            for (HtmlAttribute *a = n->attributes; a; a = a->next)
-                if (a->name && !strcasecmp(a->name, "style"))
-                    for (const char *v = a->value ? a->value : "";; v++) { h = (h ^ (unsigned char)*v) * 1099511628211ull; if (!*v) break; }
+            int sk_ = n->store_id ? css_layout_slot_of_el(comp_, n->store_id) : 0;
+            if (n->store_id && (anim_has(n->store_id, 0) || anim_api_web_style(n->store_id)) && !sk_) return false;   /* (a slot's: painted at rest) */
+            for (HtmlAttribute *a = n->attributes; a; a = a->next) {
+                for (const char *v = a->name ? a->name : "";; v++) { h = (h ^ (unsigned char)*v) * 1099511628211ull; if (!*v) break; }
+                for (const char *v = a->value ? a->value : "";; v++) { h = (h ^ (unsigned char)*v) * 1099511628211ull; if (!*v) break; }
+            }
             h = (h ^ (uint64_t)c) * 1099511628211ull;
+            h = (h ^ (uint64_t)(unsigned)sk_) * 1099511628211ull;
+            LayoutBox *eb_ = ctx ? css_layout_box_for_node(ctx, c) : NULL;
+            if (eb_) {
+                int bi_ = (int)(eb_ - ctx->boxes);
+                h = (h ^ (uint64_t)(uintptr_t)eb_->s) * 1099511628211ull;
+                if (ctx->custom_props && bi_ >= 0 && bi_ < ctx->tree.count) h = (h ^ (uint64_t)(uintptr_t)ctx->custom_props[bi_]) * 1099511628211ull;
+            }
+        } else if (n && n->type == HTML_NODE_TEXT) {
+            for (size_t q = 0; q < n->text_len && n->text_content; q++) h = (h ^ (unsigned char)n->text_content[q]) * 1099511628211ull;
+            h = (h ^ 0x9e3779b97f4a7c15ull) * 1099511628211ull;
         }
         for (int ch = po_array_first_child(arr, c); ch >= 0; ch = po_array_next_sibling(arr, ch)) {
             if (sn >= 512) return false;   /* (too wide to walk: not kept) */
@@ -3994,28 +4008,34 @@ static void svg_serialize_kept(LayoutContext *ctx, const LayoutBox *box, int dom
     HtmlNode *rn = (HtmlNode *)po_array_payload(&ctx->doc->array, dom_idx);
     SvgTextKey k;
     memset(&k, 0, sizeof k);
-    bool can = on && rn && rn->store_id && svg_text_cacheable(&ctx->doc->array, dom_idx, &k.attrs);
+    bool can = on && rn && rn->store_id && svg_text_cacheable(ctx, &ctx->doc->array, dom_idx, &k.attrs);
     if (can) {
         int bi = (int)(box - ctx->boxes);
         k.node = rn->store_id; k.w = w; k.h = h; k.color = color;
         k.style = box->s;
         k.props = ctx->custom_props && bi >= 0 && bi < ctx->tree.count ? ctx->custom_props[bi] : NULL;
-        k.epoch = g_html_match_epoch; k.style_gen = ctx->style_gen;
+        /* (not the document's match epoch: any change anywhere moved it, and an SVG's text with it; what can
+         * change this one's is in its subtree's hash) */
+        (void)g_html_match_epoch;
+        k.style_gen = ctx->style_gen;
         k.img_gen = image_cache_size_generation(); k.cq_gen = css_layout_cq_gen(); k.font_gen = font_registry_face_generation();
-        k.slots = css_layout_slots_hash();
+        k.slots = 0;   /* (its own slots: in the subtree's hash) */
         for (const char *p = root_style ? root_style : ""; *p; p++) k.root_style = (k.root_style ^ (unsigned char)*p) * 1099511628211ull;
         if (!t_svg_text) t_svg_text = (SvgTextEntry *)calloc(SVG_TEXT_N, sizeof(SvgTextEntry));
         if (t_svg_text) {
             SvgTextEntry *e = &t_svg_text[(k.node * 2654435761u >> 7) % SVG_TEXT_N];
             static int lg = -1;
-            static unsigned nh, nm[8];
+            static unsigned nh, nm[16];
             if (lg < 0) lg = getenv("CYBER_SVG_TEXT_LOG") ? 1 : 0;
             if (lg) {
                 int why = !e->s || e->k.node != k.node ? 1 : e->k.epoch != k.epoch ? 2 : e->k.style != k.style ? 3 : e->k.props != k.props ? 4 :
-                          e->k.attrs != k.attrs ? 5 : memcmp(&e->k, &k, sizeof k) ? 6 : 0;
+                          e->k.attrs != k.attrs ? 5 : e->k.style_gen != k.style_gen ? 7 : e->k.img_gen != k.img_gen ? 8 : e->k.cq_gen != k.cq_gen ? 9 :
+                          e->k.font_gen != k.font_gen ? 10 : e->k.slots != k.slots ? 11 : memcmp(&e->k, &k, sizeof k) ? 6 : 0;
                 if (why) nm[why]++; else nh++;
-                if ((nh + nm[1] + nm[2] + nm[3] + nm[4] + nm[5] + nm[6]) % 500 == 0)
-                    fprintf(stderr, "[svg-text] kept %u; new %u, epoch %u, style %u, props %u, attrs %u, other %u\n", nh, nm[1], nm[2], nm[3], nm[4], nm[5], nm[6]);
+                unsigned tot_ = nh;
+                for (int q_ = 1; q_ < 16; q_++) tot_ += nm[q_];
+                if (tot_ % 500 == 0)
+                    fprintf(stderr, "[svg-text] kept %u; new %u, epoch %u, style %u, props %u, attrs %u, style_gen %u, img_gen %u, cq_gen %u, font_gen %u, slots %u, other %u\n", nh, nm[1], nm[2], nm[3], nm[4], nm[5], nm[7], nm[8], nm[9], nm[10], nm[11], nm[6]);
             }
             if (e->s && !memcmp(&e->k, &k, sizeof k)) {
                 b->s = (char *)malloc(e->n + 1);

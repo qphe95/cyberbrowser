@@ -2415,9 +2415,14 @@ static GCValue lq_scroll_read(JSContextHandle ctx, GCValue this_val, bool top)
     NodeId own = dom_owner(dom_node_of(this_val));
     if (own != looked && !capturing) { looked = own; lq_ensure(ctx); }
     if ((g_css_render_features & CSS_FEAT_SNAP) && !capturing) {
-        lq_ensure(ctx);
-        int idx = g_lq_valid ? lq_box_index(dom_node_of(this_val)) : -1;
-        snaps = idx >= 0 && g_lq_layout.boxes[idx].s && (g_lq_layout.boxes[idx].s->render_features & CSS_FEAT_SNAP);
+        /* (whether it snaps: as the last layout of queries had it, when that has its box; a page snapping
+         * anywhere laid itself out again for every scroll position it read, github.com's every frame) */
+        int idx = g_lq_layout.tree.count > 0 ? lq_box_index(dom_node_of(this_val)) : -1;
+        if (idx < 0) {
+            lq_ensure(ctx);
+            idx = g_lq_valid ? lq_box_index(dom_node_of(this_val)) : -1;
+        }
+        snaps = idx >= 0 && idx < g_lq_layout.tree.count && g_lq_layout.boxes[idx].s && (g_lq_layout.boxes[idx].s->render_features & CSS_FEAT_SNAP);
     }
     if (snaps) {
         capturing = true;

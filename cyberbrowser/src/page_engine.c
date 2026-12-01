@@ -2479,8 +2479,8 @@ void page_turn(bool run_timers, bool wait, int width, int height, PageTurn *out)
     if (turn_log) {
         uint64_t tl2_ = gc_os_now_ns();
         if (tl2_ - tl0_ > 20000000ull)
-            fprintf(stderr, "[turn] %.0f ms: tasks %.0f ms (%d turns), frame %.0f ms%s\n", (double)(tl2_ - tl0_) / 1e6, (double)(tl1_ - tl0_) / 1e6,
-                    g_pump_iterations, (double)(tl2_ - tl1_) / 1e6, out->new_frame ? " (built)" : "");
+            fprintf(stderr, "[turn] %.0f ms: tasks %.0f ms (%d turns), frame %.0f ms%s at %llu\n", (double)(tl2_ - tl0_) / 1e6, (double)(tl1_ - tl0_) / 1e6,
+                    g_pump_iterations, (double)(tl2_ - tl1_) / 1e6, out->new_frame ? " (built)" : "", (unsigned long long)(tl0_ / 1000000ull));
     }
 }
 

@@ -56526,6 +56526,12 @@ int css_layout_client_rects(const LayoutContext *ctx, int idx, double (*out)[4],
 LayoutBox* css_layout_box_for_node(LayoutContext *ctx, int dom_node_idx)
 {
     if (!ctx) return NULL;
+    /* (by the layout's map of the document's nodes to its boxes, where it has one and it holds; an SVG's
+     * serialization asks for each of its elements, a scan of every box each time) */
+    if (ctx->dom_map && dom_node_idx >= 0 && dom_node_idx < ctx->dom_map_n) {
+        int li = ctx->dom_map[dom_node_idx];
+        if (li >= 0 && li < ctx->tree.count && ctx->tree.nodes[li].dom_node_idx == dom_node_idx) return &ctx->boxes[li];
+    }
     for (int i = 0; i < ctx->tree.count; i++) {
         if (ctx->tree.nodes[i].dom_node_idx == dom_node_idx) {
             return &ctx->boxes[i];
