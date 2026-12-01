@@ -23,5 +23,7 @@ void webgpu_bridge_set(const WebgpuBridge *b);
 bool webgpu_canvas_dirty_take(void);
 /* Whether a canvas has a frame to draw ("cyber-canvas:<node>" in the image cache). */
 bool webgpu_canvas_has_frame(uint32_t node);
+/* Presents' frames still coming, waited for and taken (before a frame is built). */
+void webgpu_present_flush(void);
 
 #endif

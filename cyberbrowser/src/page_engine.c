@@ -1344,6 +1344,13 @@ static void page_frames_build(void) {
 }
 
 void page_frame_build(PageFrame *f, HtmlDocument *doc, ImageCache *images, int width, int height) {
+    /* (CYBER_LAYOUT_PHASES=n: every layout's phase times kept, their medians printed each n layouts) */
+    {
+        static int ph_ = -1;
+        static uint64_t ph_at_;
+        if (ph_ < 0) { const char *e_ = cyber_getenv("CYBER_LAYOUT_PHASES"); ph_ = e_ ? atoi(e_) : 0; if (ph_ > 0) { css_layout_bench_record(true); ph_at_ = g_layout_runs; } }
+        if (ph_ > 0 && g_layout_runs - ph_at_ >= (uint64_t)ph_) { css_layout_bench_report("tab"); css_layout_bench_record(true); ph_at_ = g_layout_runs; }
+    }
     extern void dom_validity_refresh(void);
     dom_validity_refresh();
     page_frames_build();
@@ -1445,6 +1452,8 @@ void page_frame_build(PageFrame *f, HtmlDocument *doc, ImageCache *images, int w
             if (!ok) { css_layout_tree_free(&f->layout); return; }
         }
     }
+    /* (the canvases' presented frames, sent off while the page ran on and laid out: here before it is drawn) */
+    { extern void webgpu_present_flush(void); webgpu_present_flush(); }
     display_list_init(&f->dl);
     {
         CP_SCOPE("build-display-list");
@@ -2481,6 +2490,7 @@ void page_turn(bool run_timers, bool wait, int width, int height, PageTurn *out)
     }
     /* (only scrolled: the same layout, a new list) */
     if (g_dom_scrolls.paint && g_rendering && g_frame.valid) {
+        { extern void webgpu_present_flush(void); webgpu_present_flush(); }
         display_list_free(&g_frame.dl);
         g_frame.valid = css_layout_build_display_list(&g_frame.layout, &g_frame.dl);
         g_frame_dl_gen = g_frame.layout.layout_gen;

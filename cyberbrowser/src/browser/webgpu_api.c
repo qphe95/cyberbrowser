@@ -77,6 +77,14 @@ static bool connected(void) {
     return g_state > 0;
 }
 
+/* Presents sent and not yet taken (present below): their frames come while the page runs on, taken at the
+ * canvas's next present or before a frame is built (webgpu_present_flush); one that comes while another reply
+ * is waited for is kept here. */
+typedef struct PendPresent { uint32_t cid, seq, node; uint8_t *reply; uint32_t len; } PendPresent;
+static PendPresent g_pend[16];
+static int g_npend;
+static bool g_present_broke;   /* (a present's frame never came: the channel broke; the next present says so) */
+
 /* Wait for a reply of `type` to seq; its body copied (malloc'd).  Lost
  * contexts noted on the way.  NULL if the channel broke. */
 static uint8_t *wait_reply(uint16_t type, uint32_t ctx, uint32_t seq, uint32_t *len) {
@@ -94,10 +102,21 @@ static uint8_t *wait_reply(uint16_t type, uint32_t ctx, uint32_t seq, uint32_t *
             if (g_nlost < 64) g_lost[g_nlost++] = x.ctx;
             continue;
         }
-        if (t != type || n < 8) continue;
+        if (n < 8) continue;
         uint32_t c, s;
         memcpy(&c, b, 4);
         memcpy(&s, b + 4, 4);
+        /* (a pending present's frame, not the one waited for: kept for when it's taken) */
+        if (t == WT_FRAME && !(type == WT_FRAME && c == ctx && s == seq)) {
+            for (int i = 0; i < g_npend; i++)
+                if (g_pend[i].cid == c && g_pend[i].seq == s && !g_pend[i].reply) {
+                    g_pend[i].reply = (uint8_t *)malloc(n);
+                    if (g_pend[i].reply) { memcpy(g_pend[i].reply, b, n); g_pend[i].len = n; }
+                    break;
+                }
+            continue;
+        }
+        if (t != type) continue;
         if (c != ctx || (type != WT_GL_CREATED && s != seq)) continue;
         uint8_t *copy = (uint8_t *)malloc(n ? n : 1);
         if (copy) memcpy(copy, b, n);
@@ -234,17 +253,8 @@ static GCValue n_destroy(JSContextHandle ctx, GCValue this_val, int argc, GCValu
 
 /* present(ctx, canvas): its pixels from the web-GPU process into the image
  * cache, for the canvas to be drawn with.  False if lost. */
-static GCValue n_present(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
-    (void)this_val;
-    if (argc < 2 || !connected()) return JS_FALSE;
-    uint32_t cid = 0;
-    JS_ToUint32(ctx, &cid, argv[0]);
-    NodeId node = dom_node_of(argv[1]);
-    TwPresent q = { cid, ++g_seq };
-    if (!node || !g_bridge->send(TW_PRESENT, &q, sizeof(q), NULL, 0)) return JS_FALSE;
-    uint32_t len = 0;
-    uint8_t *r = wait_reply(WT_FRAME, cid, q.seq, &len);
-    if (!r) return JS_FALSE;
+/* (a present's frame into the image cache, for the canvas it was of) */
+static void present_take(uint32_t node, uint8_t *r, uint32_t len) {
     WtFrame f;
     memcpy(&f, r, sizeof(f));
     ImageCache *cache = display_list_get_image_cache();
@@ -266,6 +276,46 @@ static GCValue n_present(JSContextHandle ctx, GCValue this_val, int argc, GCValu
         }
     }
     free(r);
+}
+
+/* (pending present i: its frame, waited for if it hasn't come, taken; the slot freed) */
+static void present_finish(int i) {
+    PendPresent p = g_pend[i];
+    g_pend[i] = g_pend[--g_npend];
+    uint8_t *r = p.reply;
+    uint32_t len = p.len;
+    if (!r && g_state > 0) r = wait_reply(WT_FRAME, p.cid, p.seq, &len);
+    if (!r) { g_present_broke = true; return; }
+    present_take(p.node, r, len);
+}
+
+/* (every present's frame taken: before a frame is built, so it shows what the page presented) */
+void webgpu_present_flush(void) {
+    while (g_npend > 0) present_finish(g_npend - 1);
+}
+
+static GCValue n_present(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    (void)this_val;
+    if (argc < 2) return JS_FALSE;
+    uint32_t cid = 0;
+    JS_ToUint32(ctx, &cid, argv[0]);
+    NodeId node = dom_node_of(argv[1]);
+    /* (its last one first: one in flight a canvas) */
+    for (int i = g_npend - 1; i >= 0; i--) if (g_pend[i].cid == cid) present_finish(i);
+    if (g_present_broke) { g_present_broke = false; return JS_FALSE; }
+    if (!connected()) return JS_FALSE;
+    TwPresent q = { cid, ++g_seq };
+    if (!node || !g_bridge->send(TW_PRESENT, &q, sizeof(q), NULL, 0)) return JS_FALSE;
+    static int sync_ = -1;
+    if (sync_ < 0) { const char *e = getenv("CYBER_PRESENT_SYNC"); sync_ = e && e[0] == '1'; }
+    if (sync_ || g_npend >= (int)(sizeof g_pend / sizeof g_pend[0])) {
+        uint32_t len = 0;
+        uint8_t *r = wait_reply(WT_FRAME, cid, q.seq, &len);
+        if (!r) return JS_FALSE;
+        present_take(node, r, len);
+        return JS_TRUE;
+    }
+    g_pend[g_npend++] = (PendPresent){ cid, q.seq, (uint32_t)node, NULL, 0 };
     return JS_TRUE;
 }
 

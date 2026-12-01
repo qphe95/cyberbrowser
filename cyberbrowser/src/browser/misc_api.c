@@ -3721,7 +3721,8 @@ static bool io_clips(JSContextHandle ctx, GCValue el) {
     }
     return clip;
 }
-static GCValue io_compute(JSContextHandle ctx, GCValue observer, GCValue target, int *state) {
+/* (pst: the state last reported; the same again, JS_UNDEFINED: no entry made) */
+static GCValue io_compute(JSContextHandle ctx, GCValue observer, GCValue target, int *state, int pst) {
     IntersectionObserverDataHandle io = JS_GetOpaqueHandle2(ctx, observer, js_intersection_observer_class_id);
     LayoutQueryBox tb;
     bool has_box = layout_query_element_box(ctx, target, &tb);
@@ -3787,6 +3788,7 @@ static GCValue io_compute(JSContextHandle ctx, GCValue observer, GCValue target,
         }
     }
     *state = st;
+    if (st == pst) return JS_UNDEFINED;
 
     /* An IntersectionObserverEntry: own data properties (its prototype has
      * accessors for feature checks, which plain assignment would hit). */
@@ -3826,10 +3828,10 @@ static bool io_update(JSContextHandle ctx, GCValue observer) {
     for (uint32_t i = 0; i < len; i++) {
         GCValue target = JS_GetPropertyUint32(ctx, targets, i);
         int st = -1;
-        GCValue entry = io_compute(ctx, observer, target, &st);
         GCValue prev = JS_GetPropertyUint32(ctx, states, i);
         int32_t pst = -2;   /* never reported */
         if (JS_IsNumber(prev)) JS_ToInt32(ctx, &pst, prev);
+        GCValue entry = io_compute(ctx, observer, target, &st, pst);
         if (pst == st) continue;
         JS_SetPropertyUint32(ctx, states, i, JS_NewInt32(ctx, st));
         JS_SetPropertyUint32(ctx, entries, n++, entry);
