@@ -938,6 +938,14 @@ bool anim_has(NodeId el, int ps)
     return false;
 }
 
+/* (a transition or animation on el: not only the rows an element with a transition keeps of its values
+ * while none runs, which change nothing it shows) */
+bool anim_has_running(NodeId el, int ps)
+{
+    FOR_ROWS(r, el) if (A.ps[r] == ps && (A.kind[r] == K_TRANS || A.kind[r] == K_ANIM)) return true;
+    return false;
+}
+
 /* (something running or waiting to on el of a property that makes a stacking context: a transform, rotate, scale, opacity) */
 bool anim_makes_context(NodeId el, int ps)
 {
@@ -1276,11 +1284,21 @@ void anim_box(NodeId el, int ps, const char *spec, const AnimVal base[ANIM_NPROP
             if (A.kind[r] == K_BASE && brow[A.prop[r]] < 0) brow[A.prop[r]] = r;
             else if (A.kind[r] == K_TRANS && trow[A.prop[r]] < 0) trow[A.prop[r]] = r;
         }
+        /* (each list entry's duration and delay parsed once: "all" has every property ask for the same one,
+         * and parsing them per property per element was most of a layout's animate step) */
+        enum { JT_N = 16 };
+        double jt_dur[JT_N], jt_delay[JT_N];
+        unsigned jt_have = 0;
         for (int p = 0; p < ANIM_NPROP; p++) {
             int b = brow[p], t = trow[p];
             int j = cover[p];
-            double dur = j >= 0 ? parse_time(list_item(&L[ANIM_F_TDUR], j, "0s", buf, sizeof buf)) : 0;
-            double delay = j >= 0 ? parse_time(list_item(&L[ANIM_F_TDELAY], j, "0s", buf, sizeof buf)) : 0;
+            double dur = 0, delay = 0;
+            if (j >= 0 && j < JT_N && (jt_have >> j & 1u)) { dur = jt_dur[j]; delay = jt_delay[j]; }
+            else if (j >= 0) {
+                dur = parse_time(list_item(&L[ANIM_F_TDUR], j, "0s", buf, sizeof buf));
+                delay = parse_time(list_item(&L[ANIM_F_TDELAY], j, "0s", buf, sizeof buf));
+                if (j < JT_N) { jt_dur[j] = dur; jt_delay[j] = delay; jt_have |= 1u << j; }
+            }
             if (j < 0 || dur + (delay > 0 ? delay : 0) <= 0) {
                 /* (not transitioned: what ran is cancelled) */
                 if (t >= 0) { note_cancel(t, ANIM_EV_TCANCEL, now); row_free(t); }

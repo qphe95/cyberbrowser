@@ -3965,10 +3965,29 @@ static bool svg_ext_url(const char *v)
 /* (a hash of all its subtree says: its elements' attributes, its text, each element's style and custom
  * properties as the layout has them (what rules over it from outside give it), its slots; false: not to be
  * kept) */
+static bool svg_text_cacheable_in(LayoutContext *ctx, PreOrderCompactionArray *arr, int idx, uint64_t *attrs, int *why);
 static bool svg_text_cacheable(LayoutContext *ctx, PreOrderCompactionArray *arr, int idx, uint64_t *attrs)
 {
+    static int lg = -1;
+    static unsigned nr[8], tot;
+    if (lg < 0) lg = getenv("CYBER_SVG_TEXT_LOG") ? 1 : 0;
+    int why = 0;
+    bool ok = svg_text_cacheable_in(ctx, arr, idx, attrs, &why);
+    if (lg && !ok) {
+        nr[why & 7]++;
+        if (++tot % 200 == 0) {
+            HtmlNode *n = (HtmlNode *)po_array_payload(arr, idx);
+            const char *cl = NULL;
+            for (HtmlAttribute *a = n ? n->attributes : NULL; a; a = a->next) if (a->name && !strcmp(a->name, "class")) cl = a->value;
+            fprintf(stderr, "[svg-text] not kept %u: tag %u, anim %u, ext %u, wide %u (last: class %.60s)\n", tot, nr[1], nr[2], nr[3], nr[4], cl ? cl : "");
+        }
+    }
+    return ok;
+}
+static bool svg_text_cacheable_in(LayoutContext *ctx, PreOrderCompactionArray *arr, int idx, uint64_t *attrs, int *why)
+{
     LayoutContext *comp_ = css_layout_comp_target_get();
-    extern bool anim_has(NodeId el, int ps);
+    extern bool anim_has_running(NodeId el, int ps);
     extern const char *anim_api_web_style(uint32_t el);
     uint64_t h = 1469598103934665603ull;
     int stack[512], sn = 0, guard = 0;
@@ -3981,18 +4000,18 @@ static bool svg_text_cacheable(LayoutContext *ctx, PreOrderCompactionArray *arr,
             const char *t = n->tag_name ? n->tag_name : "";
             if (!strcasecmp(t, "use") || !strcasecmp(t, "animate") || !strcasecmp(t, "set") || !strcasecmp(t, "animateTransform") ||
                 !strcasecmp(t, "animateMotion") || !strcasecmp(t, "animateColor") || !strcasecmp(t, "foreignObject"))
-                return false;
+                { *why = 1; return false; }
             int sk_ = n->store_id ? css_layout_slot_of_el(comp_, n->store_id) : 0;
-            if (n->store_id && (anim_has(n->store_id, 0) || anim_api_web_style(n->store_id)) && !sk_) return false;   /* (a slot's: painted at rest) */
+            if (n->store_id && (anim_has_running(n->store_id, 0) || anim_api_web_style(n->store_id)) && !sk_) { *why = 2; return false; }   /* (a slot's: painted at rest) */
             for (HtmlAttribute *a = n->attributes; a; a = a->next) {
-                if (svg_ext_url(a->value)) return false;   /* (another document's: not kept) */
+                if (svg_ext_url(a->value)) { *why = 3; return false; }   /* (another document's: not kept) */
                 for (const char *v = a->name ? a->name : "";; v++) { h = (h ^ (unsigned char)*v) * 1099511628211ull; if (!*v) break; }
                 for (const char *v = a->value ? a->value : "";; v++) { h = (h ^ (unsigned char)*v) * 1099511628211ull; if (!*v) break; }
             }
             h = (h ^ (uint64_t)c) * 1099511628211ull;
             h = (h ^ (uint64_t)(unsigned)sk_) * 1099511628211ull;
             LayoutBox *eb_ = ctx ? css_layout_box_for_node(ctx, c) : NULL;
-            if (eb_ && eb_->s && (svg_ext_url(eb_->s->clip_path) || svg_ext_url(eb_->s->mask_image))) return false;
+            if (eb_ && eb_->s && (svg_ext_url(eb_->s->clip_path) || svg_ext_url(eb_->s->mask_image))) { *why = 3; return false; }
             if (eb_) {
                 int bi_ = (int)(eb_ - ctx->boxes);
                 h = (h ^ (uint64_t)(uintptr_t)eb_->s) * 1099511628211ull;
@@ -4003,7 +4022,7 @@ static bool svg_text_cacheable(LayoutContext *ctx, PreOrderCompactionArray *arr,
             h = (h ^ 0x9e3779b97f4a7c15ull) * 1099511628211ull;
         }
         for (int ch = po_array_first_child(arr, c); ch >= 0; ch = po_array_next_sibling(arr, ch)) {
-            if (sn >= 512) return false;   /* (too wide to walk: not kept) */
+            if (sn >= 512) { *why = 4; return false; }   /* (too wide to walk: not kept) */
             stack[sn++] = ch;
         }
     }
@@ -12709,7 +12728,28 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
             if (!box->s->cv_hidden && media_video_frame_for_node(node->store_id, &px, &vw, &vh, &frame_id)) {
                 char key[48];
                 snprintf(key, sizeof(key), "cyber-video-frame:%u", node->store_id);
-                image_cache_put_rgba(g_image_cache, key, vw, vh, px);
+                /* (the frame the cache has already, by its id: a page frame between video frames copied the
+                 * whole frame again, ~1.5 ms a build for github.com's 1080p ones) */
+                enum { VF_N = 64 };
+                /* (and by the document and the frame's pixels: ids start again with each player, node ids with
+                 * each page) */
+                static __thread struct { uint32_t node; uint64_t id; int w, h; const void *doc, *px; } vf_last[VF_N];
+                unsigned vs_ = (node->store_id * 2654435761u >> 8) % VF_N;
+                bool have_ = frame_id && vf_last[vs_].node == node->store_id && vf_last[vs_].id == frame_id &&
+                             vf_last[vs_].doc == (const void *)ctx->doc && vf_last[vs_].px == (const void *)px &&
+                             vf_last[vs_].w == vw && vf_last[vs_].h == vh && image_cache_status(g_image_cache, key) == 1;
+                {
+                    static int vlg_ = -1;
+                    static unsigned vput_, vskip_;
+                    if (vlg_ < 0) vlg_ = getenv("CYBER_VF_LOG") ? 1 : 0;
+                    if (vlg_ && (have_ ? ++vskip_ : ++vput_) % 50 == 0)
+                        fprintf(stderr, "[video-frame] put %u, kept %u (id %llu, %dx%d)\n", vput_, vskip_, (unsigned long long)frame_id, vw, vh);
+                }
+                if (!have_) {
+                    image_cache_put_rgba(g_image_cache, key, vw, vh, px);
+                    vf_last[vs_].node = node->store_id; vf_last[vs_].id = frame_id; vf_last[vs_].w = vw; vf_last[vs_].h = vh;
+                    vf_last[vs_].doc = ctx->doc; vf_last[vs_].px = px;
+                }
                 LayoutBox vbox = *box;
                 LayoutStyle vstyle = *box->s;
                 vbox.s = &vstyle;

@@ -21482,7 +21482,125 @@ static void layout_pseudo_text(const char *v, const HtmlNode *owner, char *out, 
  * its rules' declarations over the defaults, then what the element's final
  * style gives it. */
 const char *anim_api_web_style(uint32_t el);
+/* (what layout_pseudo_style made, by what it made it of: most of a page's pseudo-elements are the same
+ * rules over the same parent style, and making each again from its declarations was ~7 ms a layout of
+ * github.com's 2600; CYBER_PSEUDO_MEMO=0 off) */
+typedef struct {
+    uint64_t key, owner_h, dh, url_h;
+    const void *props;
+    uint32_t pgen;
+    int n;
+    double vw;
+    bool em_defer, set;
+    LayoutStyle st;
+} PseudoMemo;
+/* (entries made as first used: as many as the page's distinct pseudo styles, up to the table's size) */
+enum { PSEUDO_MEMO_N = 4096 };
+static __thread PseudoMemo **t_pmemo;
+static uint64_t pmemo_hash(const void *p, size_t n, uint64_t h)
+{
+    const unsigned char *b = (const unsigned char *)p;
+    for (size_t i = 0; i < n; i++) h = (h ^ b[i]) * 1099511628211ull;
+    return h;
+}
+/* (a style's, by 8 bytes at a time: the byte one was 1/4 of the memo's cost) */
+static uint64_t pmemo_hash_style(const LayoutStyle *s)
+{
+    const unsigned char *b = (const unsigned char *)s;
+    uint64_t h = 1469598103934665603ull, w;
+    size_t i = 0;
+    for (; i + 8 <= sizeof(LayoutStyle); i += 8) {
+        memcpy(&w, b + i, 8);
+        h = (h ^ w) * 0x9E3779B97F4A7C15ull;
+        h ^= h >> 29;
+    }
+    return pmemo_hash(b + i, sizeof(LayoutStyle) - i, h);
+}
+/* (the declarations' key: where each is and what it says, so a sheet made again at the same addresses
+ * can't match what another said; false: one the element itself decides, attr(), sibling-index(), counters) */
+/* (a var() declaration by what it comes to with the element's variables: the maps are made again
+ * with each restyle of it, the same values at a new address) */
+static bool pmemo_decls(const PseudoSide *ps, const CssCustomProps *props, uint64_t *h)
+{
+    uint64_t k = 1469598103934665603ull;
+    for (int d = 0; d < ps->n; d++) {
+        const CssDeclaration *dc = ps->decls[d];
+        const char *v = dc->value, *p = dc->property;
+        if (v && (strstr(v, "attr(") || strstr(v, "sibling-") || strstr(v, "counter") || strstr(v, "quote") || strstr(v, "random("))) return false;
+        k = pmemo_hash(&dc, sizeof(dc), k);
+        if (p) k = pmemo_hash(p, strlen(p) + 1, k);
+        if (v) k = pmemo_hash(v, strlen(v) + 1, k);
+        k = pmemo_hash(&dc->important, sizeof(dc->important), k);
+        if (v && p && !(p[0] == '-' && p[1] == '-') && strstr(v, "var(")) {
+            t_var_failed = false;
+            t_subst_prop = p;
+            char *r = css_var_resolve(v, props);
+            unsigned char f = t_var_failed ? 1 : r ? 2 : 3;
+            k = pmemo_hash(&f, 1, k);
+            if (r) k = pmemo_hash(r, strlen(r) + 1, k);
+            free(r);
+        }
+    }
+    *h = k;
+    return true;
+}
+static void layout_pseudo_style_in(LayoutContext *ctx, int pe, int owner, const PseudoSide *ps, bool em_defer);
 static void layout_pseudo_style(LayoutContext *ctx, int pe, int owner, const PseudoSide *ps, bool em_defer)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = cyber_getenv("CYBER_PSEUDO_MEMO"); on = !(e && e[0] == '0'); }
+    LayoutBox *box = &ctx->boxes[pe], *ob = &ctx->boxes[owner];
+    uint64_t dh = 0;
+    if (!on || !ob->s || !pmemo_decls(ps, ctx->custom_props[owner], &dh)) { layout_pseudo_style_in(ctx, pe, owner, ps, em_defer); return; }
+    if (!t_pmemo) t_pmemo = (PseudoMemo **)calloc(PSEUDO_MEMO_N, sizeof(PseudoMemo *));
+    if (!t_pmemo) { layout_pseudo_style_in(ctx, pe, owner, ps, em_defer); return; }
+    const void *props = NULL;
+    uint32_t pgen = 0;
+    uint64_t oh = pmemo_hash_style(ob->s);
+    /* (the base URL by what it says: the layout's copy is made again each run) */
+    uint64_t uh = ctx->base_url ? pmemo_hash(ctx->base_url, strlen(ctx->base_url), 7) : 0;
+    uint64_t k = oh ^ uh;
+    k = pmemo_hash(&dh, sizeof(dh), k);
+    k = pmemo_hash(&pgen, sizeof(pgen), k);
+    k = pmemo_hash(&ps->n, sizeof(ps->n), k);
+    k = pmemo_hash(&props, sizeof(props), k);
+    k = pmemo_hash(&ctx->viewport_width, sizeof(double), k);
+    k = (k ^ (uint64_t)em_defer) * 1099511628211ull;
+    PseudoMemo **mp = &t_pmemo[(k >> 7) % PSEUDO_MEMO_N];
+    if (!*mp) *mp = (PseudoMemo *)calloc(1, sizeof(PseudoMemo));
+    PseudoMemo *m = *mp;
+    if (!m) { layout_pseudo_style_in(ctx, pe, owner, ps, em_defer); return; }
+    static int lg = -1;
+    static unsigned hits, misses;
+    if (lg < 0) lg = cyber_getenv("CYBER_PSEUDO_MEMO_LOG") ? atoi(cyber_getenv("CYBER_PSEUDO_MEMO_LOG")) : 0;
+    if (m->set && m->key == k && m->owner_h == oh && m->dh == dh && m->pgen == pgen && m->n == ps->n && m->props == props &&
+        m->vw == ctx->viewport_width && m->em_defer == em_defer && m->url_h == uh) {
+        layout_box_init(ctx, pe);
+        *box->s = m->st;
+        if (lg && (++hits + misses) % 2000 == 0) fprintf(stderr, "[pseudo-memo] %u hits, %u misses\n", hits, misses);
+        return;
+    }
+    if (lg > 1) {
+        HtmlNode *on_ = layout_node_dom(ctx, ctx->tree.nodes[owner].dom_node_idx);
+        const char *cl = on_ ? layout_node_attribute(on_, "class") : NULL;
+        fprintf(stderr, "[pseudo-memo] miss %s.%.40s n %d em %d/%d vw %d url %d k %d was %s\n", on_ && on_->tag_name ? on_->tag_name : "?", cl ? cl : "",
+                ps->n, em_defer, m->em_defer, m->vw == ctx->viewport_width, m->url_h == uh, m->key == k, !m->set ? "empty" : m->dh == dh ? (m->owner_h == oh ? "same decls, owner" : "same decls, owner differs") : m->owner_h == oh ? "same owner, decls differ" : "other");
+    }
+    layout_pseudo_style_in(ctx, pe, owner, ps, em_defer);
+    if (lg && (hits + ++misses) % 2000 == 0) fprintf(stderr, "[pseudo-memo] %u hits, %u misses\n", hits, misses);
+    m->key = k;
+    m->owner_h = oh;
+    m->dh = dh;
+    m->pgen = pgen;
+    m->n = ps->n;
+    m->props = props;
+    m->vw = ctx->viewport_width;
+    m->em_defer = em_defer;
+    m->url_h = uh;
+    m->st = *box->s;
+    m->set = true;
+}
+static void layout_pseudo_style_in(LayoutContext *ctx, int pe, int owner, const PseudoSide *ps, bool em_defer)
 {
     LayoutBox *box = &ctx->boxes[pe], *ob = &ctx->boxes[owner];
     layout_box_init(ctx, pe);

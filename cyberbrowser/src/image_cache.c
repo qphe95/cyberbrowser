@@ -79,7 +79,36 @@ typedef struct ImagePixels {
     bool p3;            /* (one the GPU draws, decoded for a display-p3 canvas: its pixels read back taken to P3) */
     bool canvas;        /* (image_cache_put_canvas: a 2D canvas's bitmap, drawn in the GPU process, changing) */
     bool opaque;        /* (every pixel's alpha 255: a video's frame, "cyber-video-frame:" keys) */
+    bool big;           /* (data from big_take, width * height * 4 bytes: back to it when freed) */
 } ImagePixels;
+
+/* (the last big pixel buffers freed, for the next of their size: a video's frame each page frame was a
+ * fresh allocation of many MB, its pages faulted in by the copy and given back to the system after) */
+enum { BIG_MIN = 4 << 20, BIG_N = 2 };
+static pthread_mutex_t g_big_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct { uint8_t *p; size_t n; } g_big[BIG_N];
+static uint8_t *big_take(size_t n)
+{
+    uint8_t *p = NULL;
+    pthread_mutex_lock(&g_big_mu);
+    for (int i = 0; i < BIG_N && !p; i++)
+        if (g_big[i].p && g_big[i].n == n) { p = g_big[i].p; g_big[i].p = NULL; }
+    pthread_mutex_unlock(&g_big_mu);
+    return p;
+}
+static void big_give(uint8_t *p, size_t n)
+{
+    pthread_mutex_lock(&g_big_mu);
+    int at = -1;
+    for (int i = 0; i < BIG_N && at < 0; i++) if (!g_big[i].p) at = i;
+    if (at < 0) at = 0;   /* (the oldest out: a size no longer asked for doesn't stay) */
+    uint8_t *old = g_big[at].p;
+    if (at == 0 && old) { g_big[0] = g_big[1]; at = 1; }
+    g_big[at].p = p;
+    g_big[at].n = n;
+    pthread_mutex_unlock(&g_big_mu);
+    free(old);
+}
 
 static _Atomic uint64_t g_pixels_gen;
 
@@ -155,7 +184,8 @@ static uint64_t hash_str(const char *s)
 static void pixels_free(ImagePixels *p)
 {
     if (!p) return;
-    free(p->data);
+    if (p->big && p->data) big_give(p->data, (size_t)p->width * (size_t)p->height * 4);
+    else free(p->data);
     if (p->dl) { free(p->dl->cmds); free(p->dl->masks); free(p->dl); }
     free(p->fx);
     free(p);
@@ -1920,9 +1950,12 @@ int image_cache_put_rgba(ImageCache *c, const char *key, int w, int h, const uin
     if (!c || !key || !key[0] || w <= 0 || h <= 0 || !rgba) return -1;
     ImagePixels *px = (ImagePixels *)calloc(1, sizeof(*px));
     if (!px) return -1;
-    px->data = (uint8_t *)malloc((size_t)w * (size_t)h * 4);
+    size_t n_ = (size_t)w * (size_t)h * 4;
+    px->big = n_ >= BIG_MIN;
+    px->data = px->big ? big_take(n_) : NULL;
+    if (!px->data) px->data = (uint8_t *)malloc(n_);
     if (!px->data) { free(px); return -1; }
-    memcpy(px->data, rgba, (size_t)w * (size_t)h * 4);
+    memcpy(px->data, rgba, n_);
     px->width = w;
     px->height = h;
     px->opaque = !strncmp(key, "cyber-video-frame:", 18);
