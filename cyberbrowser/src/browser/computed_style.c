@@ -1109,12 +1109,34 @@ static char *transform_matrix(const char *list, double w, double h)
 /* What the properties script animates last read as, by element: a transition
  * starts from it, when the change comes before the element has one. */
 #define BEFORE_N 8192
-static struct { NodeId el; const CssPropDef *p; char *v, *spec; bool held; } g_before[BEFORE_N];
+#define BEFORE_WAYS 4
+static struct { NodeId el; const CssPropDef *p; char *v, *spec; bool held; uint32_t used; } g_before[BEFORE_N];
+static uint32_t g_before_tick;
+
+/* (its slot: in a set of BEFORE_WAYS by the element and the property's index, the one it has, else an
+ * empty one, else the one used longest ago (create).  Was one slot by the property's address: which
+ * element and property collided moved with every build, and a collision lost the value a transition
+ * starts from) */
+static int before_slot(NodeId el, const CssPropDef *p, bool create)
+{
+    size_t set = ((((size_t)el * 2654435761u) ^ ((size_t)prop_idx(p) * 40503u)) % (BEFORE_N / BEFORE_WAYS)) * BEFORE_WAYS;
+    int empty = -1, old = (int)set;
+    for (int w = 0; w < BEFORE_WAYS; w++) {
+        int k = (int)set + w;
+        if (g_before[k].el == el && g_before[k].p == p) { g_before[k].used = ++g_before_tick; return k; }
+        if (!g_before[k].p) { if (empty < 0) empty = k; }
+        else if ((int32_t)(g_before[k].used - g_before[old].used) < 0) old = k;
+    }
+    if (!create) return -1;
+    int k = empty >= 0 ? empty : old;
+    g_before[k].used = ++g_before_tick;
+    return k;
+}
 
 /* (and what it was declared as: sizes interpolate by that) */
 static char *before_swap(NodeId el, const CssPropDef *p, const char *now, const char *spec, char **old_spec)
 {
-    size_t k = (((size_t)el * 2654435761u) ^ ((size_t)p >> 4)) % BEFORE_N;
+    int k = before_slot(el, p, true);
     bool same = g_before[k].el == el && g_before[k].p == p;
     char *old = same ? g_before[k].v : NULL;
     if (!old) free(g_before[k].v);
@@ -1132,13 +1154,13 @@ static char *before_swap(NodeId el, const CssPropDef *p, const char *now, const 
  * the last read saw) */
 static bool before_held(NodeId el, const CssPropDef *p)
 {
-    size_t k = (((size_t)el * 2654435761u) ^ ((size_t)p >> 4)) % BEFORE_N;
-    return g_before[k].el == el && g_before[k].p == p && g_before[k].held;
+    int k = before_slot(el, p, false);
+    return k >= 0 && g_before[k].held;
 }
 static void before_hold(NodeId el, const CssPropDef *p, bool on)
 {
-    size_t k = (((size_t)el * 2654435761u) ^ ((size_t)p >> 4)) % BEFORE_N;
-    if (g_before[k].el == el && g_before[k].p == p) g_before[k].held = on;
+    int k = before_slot(el, p, false);
+    if (k >= 0) g_before[k].held = on;
 }
 
 /* A size that takes more than a number to interpolate. */
@@ -1161,8 +1183,8 @@ static bool color_spec_wide(const char *s)
 
 static bool before_color_wide(NodeId el, const CssPropDef *p)
 {
-    size_t k = (((size_t)el * 2654435761u) ^ ((size_t)p >> 4)) % BEFORE_N;
-    return g_before[k].el == el && g_before[k].p == p && color_spec_wide(g_before[k].spec);
+    int k = before_slot(el, p, false);
+    return k >= 0 && color_spec_wide(g_before[k].spec);
 }
 
 /* Whether what el's size was last read as was such a size. */
@@ -1184,15 +1206,15 @@ static bool inset_anim_pct(JSContextHandle ctx, NodeId el, const char *n, const 
 
 static bool before_pct(NodeId el, const CssPropDef *p)
 {
-    size_t k = (((size_t)el * 2654435761u) ^ ((size_t)p >> 4)) % BEFORE_N;
-    return g_before[k].el == el && g_before[k].p == p && g_before[k].spec &&
+    int k = before_slot(el, p, false);
+    return k >= 0 && g_before[k].spec &&
            (strchr(g_before[k].spec, '%') || !strcasecmp(g_before[k].spec, "auto"));
 }
 
 static bool before_size_special(NodeId el, const CssPropDef *p)
 {
-    size_t k = (((size_t)el * 2654435761u) ^ ((size_t)p >> 4)) % BEFORE_N;
-    return g_before[k].el == el && g_before[k].p == p && size_spec_special(g_before[k].spec);
+    int k = before_slot(el, p, false);
+    return k >= 0 && size_spec_special(g_before[k].spec);
 }
 
 static int g_in_calc;
@@ -1350,8 +1372,7 @@ void computed_style_after_restyle(JSContextHandle ctx)
                     const char *wn = p->longhands ? lnames[li] : one;
                     const CssPropDef *lp = p->longhands ? css_prop_find(wn, strlen(wn)) : p;
                     if (!lp || lp->longhands || anim_prop_of(wn) >= 0) continue;
-                    size_t h = (((size_t)el * 2654435761u) ^ ((size_t)lp >> 4)) % BEFORE_N;
-                    if (!(g_before[h].el == el && g_before[h].p == lp)) {
+                    if (before_slot(el, lp, false) < 0) {
                         const char *cur = computed_of(ctx, t, wn);
                         char *old_spec = NULL;
                         free(before_swap(el, lp, cur, t->spec[prop_idx(lp)], &old_spec));
