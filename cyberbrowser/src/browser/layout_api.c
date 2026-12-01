@@ -566,6 +566,7 @@ static int lq_change_reach(const HtmlMirrorChange *c, char *why, size_t cap, boo
         }
         /* (its inline style alone, which no selector tests (reach 3 when one
          * does): :has() reads attributes, not styles, and sees nothing) */
+        if (g_lq_log > 1) fprintf(stderr, "[LQ] attrs <%s>: other %d, self %d, reach %d, has %d\n", tag, (int)other, (int)self, reach, (int)has);
         if (has && !other && reach < 3) {
             has = *has_out = false;
             if (hidden) return -2;

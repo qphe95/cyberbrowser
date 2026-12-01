@@ -72,6 +72,7 @@ static LayoutPar g_lpar;
 
 /* CSS_LOG=1: per-stage times on stderr. */
 static int g_css_log = -1;
+static int g_sl_why = -1;   /* (CYBER_FLOW_WHY: why the last restyle left no style_left, bits) */
 static double layout_now_ms(void) { return (double)gc_os_now_ns() / 1e6; }
 /* Layout benchmark: per-layout phase times while recording. */
 #define LPH_MAX 40
@@ -15531,6 +15532,10 @@ typedef struct StyleMentions {
      * element's own */
     bool style_nonsubj;
     bool style_in_has;          /* a [style] test inside :has(): a style attribute change can flip it */
+    /* The strings of [style*="..."] tests (our UA sheet's appearance: base ones): a style attribute
+     * containing none of them before or after flips none.  -1: a [style] test of another kind. */
+    char style_subs[8][48];
+    int style_subs_n;
 } StyleMentions;
 
 #define STYLE_MENTIONS_SLOTS 4
@@ -15700,6 +15705,7 @@ static void mentions_scan(StyleMentions *m, const char *s, bool layout)
             mentions_add(m, '[', buf, n, sizeof(buf), &fail);
             if (n == 5 && !strncasecmp(buf, "style", 5)) {
                 style_pend = true;
+                if (cyber_getenv("CYBER_STYLE_SEL_LOG")) fprintf(stderr, "[mentions] [style] in: %.200s\n", s);
                 /* (inside a :has(): the text before it opens one not yet closed) */
                 int open_ = 0;
                 for (const char *q_ = s; q_ < p; q_++) {
@@ -15707,6 +15713,30 @@ static void mentions_scan(StyleMentions *m, const char *s, bool layout)
                     if (*q_ == ')' && open_ > 0) open_--;
                 }
                 if (open_ > 0) m->style_in_has = true;
+                /* (*= and a value: its string kept, else any change may flip it) */
+                const char *q_ = p;
+                while (*q_ == ' ' || *q_ == '\t') q_++;
+                bool sub_ok = false;
+                if (m->style_subs_n >= 0 && q_[0] == '*' && q_[1] == '=') {
+                    q_ += 2;
+                    while (*q_ == ' ' || *q_ == '\t') q_++;
+                    char qc = (*q_ == '"' || *q_ == '\'') ? *q_++ : 0;
+                    const char *v0 = q_;
+                    while (*q_ && (qc ? *q_ != qc : (*q_ != ']' && *q_ != ' ')) && *q_ != '\\') q_++;
+                    size_t vl = (size_t)(q_ - v0);
+                    if ((qc ? *q_ == qc : true) && *q_ != '\\' && vl > 0 && vl < sizeof m->style_subs[0]) {
+                        int k_ = 0;
+                        for (; k_ < m->style_subs_n; k_++)
+                            if (strlen(m->style_subs[k_]) == vl && !strncasecmp(m->style_subs[k_], v0, vl)) break;
+                        if (k_ < m->style_subs_n) sub_ok = true;
+                        else if (m->style_subs_n < 8) {
+                            memcpy(m->style_subs[m->style_subs_n], v0, vl);
+                            m->style_subs[m->style_subs_n++][vl] = 0;
+                            sub_ok = true;
+                        }
+                    }
+                }
+                if (!sub_ok) m->style_subs_n = -1;
             }
             if (n && n <= sizeof(buf)) MENTION_ATTR(has_key('[', buf, n));
             if (n && n <= sizeof(buf)) MENTION_SUBJ(has_key('[', buf, n));
@@ -15996,12 +16026,32 @@ static bool attr_tested(const StyleMentions *m, const LayoutAttrOwner *o, const 
     return false;
 }
 
+/* (t holds s, ignoring case) */
+static bool str_has_ci(const char *t, const char *s)
+{
+    size_t n = strlen(s);
+    for (; t && *t; t++) if (!strncasecmp(t, s, n)) return true;
+    return false;
+}
+/* Can the style attribute going a -> b flip a [style] test?  Not when each is a substring one
+  * whose string neither holds (CYBER_STYLE_SUBS=0: any change can). */
+static bool style_tests_flip(const StyleMentions *m, const char *a, const char *b)
+{
+    static int env = -1;
+    /* (opt in: no faster on github.com's reveal in 12 interleaved pairs, 2026-12-01) */
+    if (env < 0) { const char *e = cyber_getenv("CYBER_STYLE_SUBS"); env = e && e[0] == '1'; }
+    if (!env || m->style_subs_n <= 0) return true;
+    for (int i = 0; i < m->style_subs_n; i++)
+        if (str_has_ci(a, m->style_subs[i]) || str_has_ci(b, m->style_subs[i])) return true;
+    return false;
+}
+
 int css_layout_inline_style_reach(const LayoutContext *ctx, const LayoutAttrOwner *owner, const char *a,
                                   const char *b, unsigned *sides)
 {
     if (sides) *sides = 0;
     const StyleMentions *m = mentions_of(ctx);
-    if (!m || attr_tested(m, owner, "style")) return 3;
+    if (!m || (attr_tested(m, owner, "style") && style_tests_flip(m, a, b))) return 3;
     return inline_style_reach(a, b, sides);
 }
 
@@ -16017,7 +16067,7 @@ bool css_layout_attr_change_matters(const LayoutContext *ctx, const LayoutAttrOw
     const StyleMentions *m = mentions_of(ctx);
     if (!m || !name) return true;
     if (strcasecmp(name, "style") == 0)
-        return attr_tested(m, owner, "style") || inline_style_change_matters(old_v, new_v);
+        return (attr_tested(m, owner, "style") && style_tests_flip(m, old_v, new_v)) || inline_style_change_matters(old_v, new_v);
     if (layout_reads_attr(name)) return true;
     if (attr_tested(m, owner, name)) return true;
     if (strcasecmp(name, "class") == 0)
@@ -17462,6 +17512,13 @@ static void style_cache_store(StylePass *P, uint64_t global, const StyleGenAfter
             style_cache_set(e, P, idx, after[idx], tab, cap);
             style_slot_note(P, idx, sc_row_of(e), e, true);
         }
+    }
+    {
+        static int scl_ = -1;
+        if (scl_ < 0) scl_ = cyber_getenv("CYBER_SC_LOG") ? 1 : 0;
+        if (scl_ && g_sc_own_maps > 20)
+            fprintf(stderr, "[sc] store %p: %u maps copied, keep %d, maps_kept %d, flip %d, global %s, full %d, n %d\n", (void *)ctx, g_sc_own_maps, (int)keep,
+                    (int)P->maps_kept, (int)P->flip, g_sc.global == global ? "same" : "differs", (int)style_maps_full(), n);
     }
     if (g_css_log > 1) fprintf(stderr, "[css] store: %u maps copied (%u of a pass's arena), %u properties; maps kept %d\n", g_sc_own_maps, g_sc_own_pass, g_sc_own_props, (int)P->maps_kept);
     g_sc_own_maps = g_sc_own_props = g_sc_own_pass = 0;
@@ -25780,6 +25837,8 @@ static void layout_apply_stylesheet(LayoutContext *ctx, CssStylesheet *sheet)
                         * block a thread that styled anything: its blocks, not
                         * what is used of them, bound it) */
                        ctx->arena.cap < ((size_t)64 << 20);     /* (64 MB: a 16k-box page passes 16) */
+            g_sl_why = (ctx->tree_kept ? 0 : 1) | (ctx->style_all ? 2 : 0) | (ctx->sc_entry ? 0 : 4) | (ctx->dom_map ? 0 : 8) |
+                       (g_sc.order && ctx->sc_order == g_sc.order ? 0 : 16) | (ctx->sc_global == sc_global ? 0 : 32) | (ctx->arena.cap < ((size_t)64 << 20) ? 0 : 64);
             if (!P.retain && g_css_log > 1)
                 fprintf(stderr, "[css] not retained: kept %d, style_all %d, entries %d, map %d, order %u/%u, global %s, arena %zu KB\n",
                         ctx->tree_kept, ctx->style_all, ctx->sc_entry != NULL, ctx->dom_map != NULL, (unsigned)ctx->sc_order,
@@ -50019,6 +50078,17 @@ static uint64_t layout_gen_hash(LayoutContext *ctx, int i)
 }
 
 static int g_flow_gen_cmp = -1;
+static int g_flow_fixed_pin = -1, g_flow_grid_abs_all = -1, g_flow_float_bfc = -1;
+static void flow_env_init(void)
+{
+    if (g_flow_fixed_pin >= 0) return;
+    const char *e = cyber_getenv("CYBER_FLOW_FIXED_PIN");
+    g_flow_fixed_pin = !(e && e[0] == '0');
+    e = cyber_getenv("CYBER_FLOW_GRID_ABS_ALL");
+    g_flow_grid_abs_all = e && e[0] == '1';
+    e = cyber_getenv("CYBER_FLOW_FLOAT_BFC");   /* (=0: a float anywhere below holds back every box above) */
+    g_flow_float_bfc = !(e && e[0] == '0');
+}
 /* Before the flow pass (styles final): this layout's record, and which
  * subtrees are as recorded. */
 /* (the layout bench's check: the next layouts lay every subtree out, recording as usual) */
@@ -50096,6 +50166,8 @@ static void layout_flow_begin(LayoutContext *ctx)
         fprintf(stderr, "[flow] no reuse: record %d, epoch %s, viewport %s, style_left %d, old map %d (rec %d, now %d)\n",
                 F->rec_valid, F->epoch == g_flow_epoch ? "same" : "moved", F->vw == ctx->viewport_width && F->vh == ctx->viewport_height ? "same" : "changed",
                 ctx->style_left != NULL, ctx->flow_old != NULL, F->rec.n, n);
+    if (!F->reuse && cyber_getenv("CYBER_FLOW_WHY") && F->pass == 1 && !ctx->style_left)
+        fprintf(stderr, "[flow] style_left none: retain why %d, kept %d\n", g_sl_why, ctx->tree_kept);
     if (!F->reuse) return;
     /* (CYBER_FLOW_GEN_CMP=0: any text the layout made counts as changed, as before) */
     if (g_flow_gen_cmp < 0) { const char *e = cyber_getenv("CYBER_FLOW_GEN_CMP"); g_flow_gen_cmp = !(e && e[0] == '0'); }
@@ -50418,6 +50490,7 @@ static bool flow_stray(const LayoutBox *g, int p, int c, CssDisplay display)
  * parent (flow_stray). */
 static void layout_flow_end(LayoutContext *ctx)
 {
+    flow_env_init();
     LayoutFlow *F = ctx->flow;
     free(ctx->flow_old);
     ctx->flow_old = NULL;
@@ -50468,8 +50541,13 @@ static void layout_flow_end(LayoutContext *ctx)
         /* (left unstyled inside display:none: nothing lays it out, and its
          * style slot holds only display) */
         if (b->flags & LAYOUT_STYLE_SKIPPED) { C->ok[i] = 7; C->cb[i] = FLOW_NO_CB; continue; }
+        /* (display: none: nothing inside it flows, a float or a fixed box no more than the rest) */
+        if (g_flow_float_bfc && b->s->display == CSS_DISPLAY_NONE) { C->ok[i] = 7; C->cb[i] = FLOW_NO_CB; continue; }
         bool ok = !(C->noreuse[i] & 1) && b->s->float_side == 0;
         bool ok_abs = ok;
+        /* (as ok, ok_abs, floats aside: bits 16, 32 of a box whose subtree is held back only by floats,
+         * which a formatting context of its own above keeps inside it) */
+        bool nf = !(C->noreuse[i] & 1), nf_abs = nf;
         bool pin = (C->noreuse[i] & 2) != 0;
         int pin_stray = -1, pin_kid = -1;
         int cb = FLOW_NO_CB;
@@ -50481,8 +50559,13 @@ static void layout_flow_end(LayoutContext *ctx)
              * where it is as recorded, it is where that call would put it again;
              * moved with the rest, it would not be) */
             if (!pin && (flow_stray(C->snap1, i, c, cs->display) || flow_stray(C->snap2, i, c, cs->display))) { pin = true; pin_stray = c; }
-            ok = ok && (C->ok[c] & 1) && !fixed;
+            /* (a fixed child: placed against the viewport, in the absolute pass; its subtree, where
+             * it was called before, is as recorded: reused only in place. CYBER_FLOW_FIXED_PIN=0: never) */
+            ok = ok && (C->ok[c] & 1) && (!fixed || g_flow_fixed_pin);
+            if (fixed && g_flow_fixed_pin && !pin) { pin = true; pin_kid = -1; }
             ok_abs = ok_abs && (C->ok[c] & 2) && !fixed;
+            nf = nf && (C->ok[c] & 17) && (!fixed || g_flow_fixed_pin);
+            nf_abs = nf_abs && (C->ok[c] & 34) && !fixed;
             if (!pin && (C->ok[c] & 8)) pin_kid = c;
             pin = pin || (C->ok[c] & 8);
             if (C->cb[c] != FLOW_NO_CB && C->cb[c] + 1 < cb) cb = C->cb[c] + 1;
@@ -50493,7 +50576,13 @@ static void layout_flow_end(LayoutContext *ctx)
             }
         }
         C->cb[i] = cb;
-        C->ok[i] = (uint8_t)((ok ? 1 : 0) | (ok_abs ? 2 : 0) | (cb >= 0 ? 4 : 0) | (pin ? 8 : 0));
+        uint8_t fbits = 0;
+        if (g_flow_float_bfc && !ok && nf) {
+            /* (floats below, none past a formatting context of its own: this one's, or one above) */
+            if (b->s->float_side == 0 && layout_establishes_bfc(ctx, i)) { ok = true; ok_abs = nf_abs; }
+            else fbits = (uint8_t)(16 | (nf_abs ? 32 : 0));
+        }
+        C->ok[i] = (uint8_t)((ok ? 1 : 0) | (ok_abs ? 2 : 0) | (cb >= 0 ? 4 : 0) | (pin ? 8 : 0) | fbits);
         {
             /* CYBER_FLOW_PINWHY=1: where a pin (reused only in place) starts */
             static int pw = -1;
@@ -50527,14 +50616,14 @@ static void layout_flow_end(LayoutContext *ctx)
                 for (int c = ctx->tree.nodes[i].first_child_idx; c >= 0; c = ctx->tree.nodes[c].next_sibling_idx) {
                     if (ctx->boxes[c].flags & LAYOUT_STYLE_SKIPPED) continue;
                     const LayoutStyle *cs = ctx->boxes[c].s;
-                    if (!(C->ok[c] & 1)) kids = false;
-                    else if (!r && cs->position == CSS_POSITION_FIXED) { r = "fixed child"; bad = c; }
+                    if (!(C->ok[c] & 1)) { kids = false; if (!r) { r = "kid not ok"; bad = c; } }
+                    else if (!r && cs->position == CSS_POSITION_FIXED && !g_flow_fixed_pin) { r = "fixed child"; bad = c; }
                     else if (!r && flow_stray(C->snap1, i, c, cs->display)) { r = "stray child"; bad = c; }
                 }
                 if (r && (kids || bad >= 0)) {
                     HtmlNode *dn = layout_node_dom(ctx, ctx->tree.nodes[i].dom_node_idx);
                     const char *cl = dn && dn->type == HTML_NODE_ELEMENT ? layout_node_attribute(dn, "class") : NULL;
-                    fprintf(stderr, "[flow] not ok: box %d <%s.%.30s> %s %d (y %.1f)\n", i, dn && dn->tag_name ? dn->tag_name : "-", cl ? cl : "", r, bad, b->y);
+                    fprintf(stderr, "[flow] not ok: box %d <%s.%.30s> %s %d (y %.1f disp %d vis %d pos %d %.0fx%.0f)\n", i, dn && dn->tag_name ? dn->tag_name : "-", cl ? cl : "", r, bad, b->y, (int)b->s->display, (int)b->s->visibility, (int)b->s->position, b->width, b->height);
                 }
             }
         }
@@ -50741,9 +50830,12 @@ static void layout_node_serial2(LayoutContext *ctx, int idx)
         /* (a multicol container: its columns' places are absolute, not shifted with a reused subtree;
          * where it is as recorded, they are as they were) */
         bool mc_ = ctx->boxes[idx].s->column_count > 0 || ctx->boxes[idx].s->column_width_set;
+        flow_env_init();
         if (ctx->boxes[idx].s->display == CSS_DISPLAY_GRID)
             for (int c_ = ctx->tree.nodes[idx].first_child_idx; c_ >= 0; c_ = ctx->tree.nodes[c_].next_sibling_idx)
-                if (ctx->boxes[c_].s->position == CSS_POSITION_ABSOLUTE) { F->cur.noreuse[idx] |= 1; break; }
+                if (ctx->boxes[c_].s->position == CSS_POSITION_ABSOLUTE && (g_flow_grid_abs_all || ctx->boxes[c_].s->grid_rs || ctx->boxes[c_].s->grid_re ||
+                                                                            ctx->boxes[c_].s->grid_cs || ctx->boxes[c_].s->grid_ce))
+                    { F->cur.noreuse[idx] |= 1; break; }   /* (one by the grid's lines: grid_area_as_cb; CYBER_FLOW_GRID_ABS_ALL=1 any) */
         if (mc_) t_flow_mc++;
         layout_node_serial_impl(ctx, idx);
         if (mc_) t_flow_mc--;
