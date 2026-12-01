@@ -4064,6 +4064,15 @@ static void svg_serialize_kept(LayoutContext *ctx, const LayoutBox *box, int dom
                           e->k.attrs != k.attrs ? 5 : e->k.style_gen != k.style_gen ? 7 : e->k.img_gen != k.img_gen ? 8 : e->k.cq_gen != k.cq_gen ? 9 :
                           e->k.font_gen != k.font_gen ? 10 : e->k.slots != k.slots ? 11 : memcmp(&e->k, &k, sizeof k) ? 6 : 0;
                 if (why) nm[why]++; else nh++;
+                if (why == 4 || why == 5) {
+                    const char *cl_ = NULL;
+                    for (HtmlAttribute *a = rn->attributes; a; a = a->next) if (a->name && !strcmp(a->name, "class")) cl_ = a->value;
+                    HtmlNode *pn_ = (HtmlNode *)po_array_payload(&ctx->doc->array, po_array_parent(&ctx->doc->array, dom_idx));
+                    const char *pc_ = NULL;
+                    for (HtmlAttribute *a = pn_ ? pn_->attributes : NULL; a; a = a->next) if (a->name && !strcmp(a->name, "class")) pc_ = a->value;
+                    fprintf(stderr, "[svg-text] miss %s node %u %dx%d class %.40s parent %.60s\n", why == 4 ? "props" : "attrs", k.node, w, h,
+                            cl_ ? cl_ : "", pc_ ? pc_ : "");
+                }
                 unsigned tot_ = nh;
                 for (int q_ = 1; q_ < 16; q_++) tot_ += nm[q_];
                 if (tot_ % 500 == 0)

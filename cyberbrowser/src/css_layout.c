@@ -15136,6 +15136,33 @@ static void has_scan_selector(HasSubjects *hs, const char *sel)
             st = has_compound_start(sel, end);
             named = has_compound_keys(hs, &hs->self, st, end, deep);
         }
+        /* ":is(.a .b):has(...)": the subject matches the rightmost compound of one of :is()'s
+         * alternatives (github.com's universal ones restyled every ancestor of any change) */
+        if (!named) {
+            static const char *const ins[] = { ":is(", ":where(", ":matches(", ":-webkit-any(" };
+            for (size_t i = 0; !named && i < sizeof(ins) / sizeof(ins[0]); i++) {
+                size_t l = strlen(ins[i]);
+                if ((size_t)(end - st) <= l || strncasecmp(st, ins[i], l)) continue;
+                const char *a0 = st + l, *q = a0;
+                int d = 1;
+                bool all = true, any = false;
+                for (; q < end && d > 0; q++) {
+                    if (*q == '(' || *q == '[') d++;
+                    else if (*q == ')' || *q == ']') d--;
+                    if ((d == 1 && *q == ',') || d == 0) {
+                        const char *ae = q;
+                        while (ae > a0 && ae[-1] == ' ') ae--;
+                        const char *as = has_compound_start(a0, ae);
+                        if (ae > as && has_compound_keys(hs, &hs->self, as, ae, deep)) any = true;
+                        else all = false;
+                        a0 = q + 1;
+                        while (a0 < end && *a0 == ' ') a0++;
+                    }
+                }
+                /* (every alternative named: else any element may be one) */
+                if (d == 0 && all && any) named = true;
+            }
+        }
         if (!named && st > sel) {
             /* ".list :has(...)", ".list > :has(...)": an ancestor of the
              * subject must match the compound before. */
@@ -17099,6 +17126,11 @@ static void style_cache_prepare(StylePass *P, uint64_t global, const HasSubjects
                 if (!bit_get(below, idx) || P->force[idx] == 2 || !key[idx]) continue;
                 int m = has_may_match(has, ctx, idx);
                 if (m > P->force[idx]) P->force[idx] = (unsigned char)m;
+                if (m && g_css_log > 2) {
+                    HtmlNode *hn_ = layout_node_dom(ctx, ctx->tree.nodes[idx].dom_node_idx);
+                    const char *cl_ = hn_ ? layout_node_attribute(hn_, "class") : NULL;
+                    fprintf(stderr, "[has-force] below %d %s.%.50s changed %d\n", m, hn_ && hn_->tag_name ? hn_->tag_name : "?", cl_ ? cl_ : "", (int)CHANGED_HAS(idx));
+                }
             }
             /* Universal :has() subjects with more selector after them: a
              * change anywhere can flip some ancestor, so the elements the
@@ -17107,7 +17139,14 @@ static void style_cache_prepare(StylePass *P, uint64_t global, const HasSubjects
             if (any_change && has->deep_targets.n) {
                 for (int idx = 0; idx < n; idx++) {
                     if (P->force[idx] || !key[idx]) continue;
-                    if (has_memo_at(ctx, has, idx, 2)) P->force[idx] = 1;
+                    if (has_memo_at(ctx, has, idx, 2)) {
+                        P->force[idx] = 1;
+                        if (g_css_log > 2) {
+                            HtmlNode *hn_ = layout_node_dom(ctx, ctx->tree.nodes[idx].dom_node_idx);
+                            const char *cl_ = hn_ ? layout_node_attribute(hn_, "class") : NULL;
+                            fprintf(stderr, "[has-force] deep %s.%.50s\n", hn_ && hn_->tag_name ? hn_->tag_name : "?", cl_ ? cl_ : "");
+                        }
+                    }
                 }
             }
             free(below);
@@ -21531,14 +21570,25 @@ static bool pmemo_decls(const PseudoSide *ps, const CssCustomProps *props, uint6
         if (p) k = pmemo_hash(p, strlen(p) + 1, k);
         if (v) k = pmemo_hash(v, strlen(v) + 1, k);
         k = pmemo_hash(&dc->important, sizeof(dc->important), k);
-        if (v && p && !(p[0] == '-' && p[1] == '-') && strstr(v, "var(")) {
-            t_var_failed = false;
-            t_subst_prop = p;
-            char *r = css_var_resolve(v, props);
-            unsigned char f = t_var_failed ? 1 : r ? 2 : 3;
-            k = pmemo_hash(&f, 1, k);
-            if (r) k = pmemo_hash(r, strlen(r) + 1, k);
-            free(r);
+        /* (each variable it names by its value: the maps hold them resolved already, so this is what
+         * the declaration comes to; resolving it whole for the key was most of the memo's cost) */
+        if (v && p && !(p[0] == '-' && p[1] == '-')) {
+            for (const char *q = strstr(v, "var("); q; q = strstr(q + 4, "var(")) {
+                const char *n0 = q + 4;
+                while (*n0 == ' ') n0++;
+                const char *n1 = n0;
+                while (*n1 && *n1 != ',' && *n1 != ')' && *n1 != ' ') n1++;
+                char nm[128];
+                size_t nl = (size_t)(n1 - n0);
+                if (nl == 0 || nl >= sizeof nm || memchr(n0, '\\', nl)) return false;
+                memcpy(nm, n0, nl);
+                nm[nl] = 0;
+                if (css_reg_count() && css_reg_find(nm) >= 0) return false;   /* (a registered one: its initial value, its syntax) */
+                const char *val = css_custom_props_get(props, nm);
+                unsigned char f = val ? 2 : 1;
+                k = pmemo_hash(&f, 1, k);
+                if (val) k = pmemo_hash(val, strlen(val) + 1, k);
+            }
         }
     }
     *h = k;
