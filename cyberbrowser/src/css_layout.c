@@ -47666,8 +47666,13 @@ bool css_layout_paint_only(LayoutContext *ctx, HtmlDocument *doc, double vw, dou
                 if (!p) continue;
                 const char *va = inline_decl_value(d0, n0, p), *vb = inline_decl_value(d1, n1, p);
                 if (va && vb && !strcmp(va, vb)) continue;
+                /* (translate, rotate, scale: none, or not given, the same) */
+                if ((!strcasecmp(p, "translate") || !strcasecmp(p, "rotate") || !strcasecmp(p, "scale")) &&
+                    (!va || !strcasecmp(va, "none")) && (!vb || !strcasecmp(vb, "none"))) continue;
                 int k = -1;
                 for (int z = 0; z < 3; z++) if (!strcasecmp(p, k_po_prop[z])) k = z;
+                /* (a transform: what it moves can reach past its scroller's edge, the scrollable overflow a layout's) */
+                if (k == 2 && !moved_) { PO_WHY("transform", nch, c->id); ok = false; }
                 if (k < 0) { PO_WHY(p, nch, c->id); ok = false; }
                 else chg[k] = true;
             }
@@ -47720,7 +47725,7 @@ bool css_layout_paint_only(LayoutContext *ctx, HtmlDocument *doc, double vw, dou
             }
             /* (a stacking context it makes or stops making: the order things paint in moves, a layout's) */
             if (!box->s->wc_sc) {
-                if (k == 0 && ((was[ANIM_OPACITY].x < 1.0f) != (o->v.x < 1.0f))) { PO_WHY("opacity stacking", nch, c->id); ok = false; break; }
+                /* (opacity: a stacking context or not is the list's to find, from the style, display_list.c paint_is_context) */
                 if (k == 2) {
                     bool none0 = !was[ANIM_TRANSFORM].tf && was[ANIM_TRANSFORM].x == 0.0f && was[ANIM_TRANSFORM].y == 0.0f && !box->s->has_translate;
                     bool none1 = !o->v.tf && o->v.x == 0.0f && o->v.y == 0.0f && !strcasecmp(v, "none");

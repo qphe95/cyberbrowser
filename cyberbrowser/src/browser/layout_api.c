@@ -1570,8 +1570,13 @@ static __attribute__((noinline)) bool lq_ensure(JSContextHandle ctx)
         extern bool page_shared_current(int by, const HtmlDocument *doc, double vw, double vh);
         extern void page_shared_note(int by, const HtmlDocument *doc, double vw, double vh);
         if (g_lq_shared && !g_lq_layout.style_all && page_shared_current(1, doc, vw, vh)) g_lq_valid = true;
+        /* (only repainting changes since, a script's tween of opacity, color or transform: those boxes'
+         * styles made again in place, no layout (css_layout_paint_only); github.com's observers and style
+         * reads laid the page out again at each step of its hero's animation) */
+        else if (!g_lq_shared && !lq_fresh && !relayout && css_layout_paint_only(&g_lq_layout, doc, vw, vh)) g_lq_valid = true;
         else {
             g_lq_valid = css_layout_run(&g_lq_layout, doc, NULL, vw, vh);
+            if (g_lq_valid) css_layout_paint_only_note(&g_lq_layout);
             if (g_lq_shared) page_shared_note(2, doc, vw, vh);
         }
         if (g_lq_shared) {

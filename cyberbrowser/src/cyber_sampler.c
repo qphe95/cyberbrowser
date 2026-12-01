@@ -37,6 +37,7 @@ static ULONG64 g_last_cycles;
 static size_t g_skipped;
 static char *g_path;
 static unsigned g_max_ms;
+static unsigned g_start_ms;   /* (CYBER_SAMPLE_START_MS: no samples before this long after the start) */
 /* The JIT's code region (quickjs_jit.c), 0 until it has one. */
 void jit_region_bounds(uintptr_t *base, size_t *size);
 extern volatile LONG g_jit_os_busy;
@@ -198,6 +199,7 @@ static DWORD WINAPI sampler_main(LPVOID arg) {
             LONGLONG left_us = (next.QuadPart - now.QuadPart) * 1000000 / freq.QuadPart;
             Sleep(left_us > 1500 ? (DWORD)(left_us / 1000) : 0);
         }
+        if (g_start_ms && (next.QuadPart - start.QuadPart) * 1000 / freq.QuadPart < g_start_ms) continue;
         if (!reserve_sample()) break;
         if (SuspendThread(g_target) == (DWORD)-1) break;
         if (g_jit_os_busy) {
@@ -238,6 +240,8 @@ void cyber_sampler_start(void) {
     if (us && atoi(us) > 0) g_interval_us = (unsigned)atoi(us);
     const char *max_ms = getenv("CYBER_SAMPLE_MAX_MS");
     if (max_ms && atoi(max_ms) > 0) g_max_ms = (unsigned)atoi(max_ms);
+    const char *st_ms = getenv("CYBER_SAMPLE_START_MS");
+    if (st_ms && atoi(st_ms) > 0) g_start_ms = (unsigned)atoi(st_ms);
     g_path = strdup(p);
     if (getenv("CYBER_SAMPLE_ALL") && g_path) {
         /* (every process of a run samples: each to its own file, <path>.<pid>) */
