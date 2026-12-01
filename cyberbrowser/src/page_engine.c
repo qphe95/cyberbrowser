@@ -2362,7 +2362,7 @@ void page_turn(bool run_timers, bool wait, int width, int height, PageTurn *out)
     out->new_frame = false;
     /* CYBER_TURN_LOG=1: each turn's tasks and frame, ms */
     static int turn_log = -1;
-    if (turn_log < 0) turn_log = cyber_getenv("CYBER_TURN_LOG") ? 1 : 0;
+    if (turn_log < 0) turn_log = cyber_getenv("CYBER_TURN_LOG") ? atoi(cyber_getenv("CYBER_TURN_LOG")) : 0;
     uint64_t tl0_ = turn_log ? gc_os_now_ns() : 0, tl1_ = 0;
     {
         CP_SCOPE("pump-timers");
@@ -2490,9 +2490,9 @@ void page_turn(bool run_timers, bool wait, int width, int height, PageTurn *out)
     out->had_images = had_images;
     if (turn_log) {
         uint64_t tl2_ = gc_os_now_ns();
-        if (tl2_ - tl0_ > 20000000ull)
-            fprintf(stderr, "[turn] %.0f ms: tasks %.0f ms (%d turns), frame %.0f ms%s at %llu\n", (double)(tl2_ - tl0_) / 1e6, (double)(tl1_ - tl0_) / 1e6,
-                    g_pump_iterations, (double)(tl2_ - tl1_) / 1e6, out->new_frame ? " (built)" : "", (unsigned long long)(tl0_ / 1000000ull));
+        if (tl2_ - tl0_ > 20000000ull || turn_log > 1)
+            fprintf(stderr, "[turn] %.1f ms: tasks %.1f ms (%d turns), frame %.1f ms%s at %.1f\n", (double)(tl2_ - tl0_) / 1e6, (double)(tl1_ - tl0_) / 1e6,
+                    g_pump_iterations, (double)(tl2_ - tl1_) / 1e6, out->new_frame ? " (built)" : "", (double)tl0_ / 1e6);
     }
 }
 

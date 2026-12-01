@@ -852,6 +852,7 @@ typedef struct LayoutPseudoPair {
     const CssDeclaration *const *decls;
     const char *content;
     int fl_text;                /* (the pseudo node, plus 1, of the ::first-letter text cut from this one's; 0: none) */
+    unsigned char animated;     /* (a transition or animation ran on it as it was styled: its slot holds what that wrote) */
 } LayoutPseudoPair;
 
 /* A pseudo box of the last layout, kept for the next: its element (store
@@ -860,6 +861,7 @@ typedef struct LayoutPseudoPair {
 typedef struct LayoutParkedPseudo {
     uint32_t owner_id;
     unsigned char side, used;
+    unsigned char animated;     /* (styled while something ran on it: never taken back, what ran is in its slot) */
     int old_pe, n;
     const CssDeclaration *const *decls;
     const char *content;
@@ -22389,6 +22391,7 @@ static void layout_pseudo_detach_ex(LayoutContext *ctx, bool park)
                 p->decls = ds;
             }
             p->content = pp->content;
+            p->animated = pp->animated || anim_has_running(p->owner_id, p->side + 1);
             p->slot_e = ctx->slot[pe];
             p->slot_t = ctx->slot[pe + 1];
             p->e = ctx->pseudo_nodes[2 * j];
@@ -22946,11 +22949,12 @@ static void layout_pseudo_attach(LayoutContext *ctx, bool em_defer)
             /* (one with counters or quotes parked too: layout_counters writes its
              * text again, and one whose text that changes is not as it was) */
             pairs[k / 2] = (LayoutPseudoPair){ owner, (unsigned char)side, 0, dyn, ps->n, ps->decls, pcontent };
+            pairs[k / 2].animated = ctx->ids && ctx->ids[owner] && anim_has_running(ctx->ids[owner], side + 1);
             /* The last layout's box, when what it depends on is as it was:
              * its element's style slot left as it was (its attributes too,
              * which attr() reads) and the same rules. */
             /* (an animated one is styled again: what it animates changes) */
-            int j = ptab && ctx->style_left[owner] && !anim_has(ctx->ids[owner], side + 1) &&
+            int j = ptab && ctx->style_left[owner] && !anim_has_running(ctx->ids[owner], side + 1) &&
                     !(ctx->ids && ctx->ids[owner] && anim_api_web_style(ctx->ids[owner] | (side ? 0x20000000u : 0x40000000u)))
                         ? layout_parked_find(ctx, ptab, ptab_cap, ctx->ids[owner], side) : -1;
             LayoutParkedPseudo *pk = j >= 0 ? &ctx->parked[j] : NULL;
@@ -22969,7 +22973,7 @@ static void layout_pseudo_attach(LayoutContext *ctx, bool em_defer)
                     }
                 }
             }
-            if (pk && (pk->used || pk->content != pcontent || pk->n != ps->n ||
+            if (pk && (pk->used || pk->animated || pk->content != pcontent || pk->n != ps->n ||
                        (ps->n && memcmp(pk->decls, ps->decls, (size_t)ps->n * sizeof(*ps->decls)) != 0)))
                 pk = NULL;
             if (pk) {

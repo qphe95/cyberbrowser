@@ -8424,7 +8424,9 @@ static bool emit_border_shape(DisplayList *dl, const LayoutBox *box, float op)
     }
     o += (size_t)snprintf(svg + o, cap - o, "</svg>");
     if (o < cap - 1) {
-        if (getenv("CB_BS_LOG")) { FILE *lf = fopen("C:/Users/qingping/AppData/Local/Temp/bs_log.txt", "a"); if (lf) { fprintf(lf, "%s\n", svg); fclose(lf); } }
+        static int bs_log_ = -1;
+        if (bs_log_ < 0) bs_log_ = getenv("CB_BS_LOG") ? 1 : 0;
+        if (bs_log_) { FILE *lf = fopen("C:/Users/qingping/AppData/Local/Temp/bs_log.txt", "a"); if (lf) { fprintf(lf, "%s\n", svg); fclose(lf); } }
         int handle = image_cache_request(g_image_cache, svg, W, H);
         if (t_bs_ring) { t_bs_ring_h = handle; t_bs_ring_r[0] = (float)lx; t_bs_ring_r[1] = (float)ly; t_bs_ring_r[2] = (float)W; t_bs_ring_r[3] = (float)H; }
         else if (handle >= 0) display_list_add_image(dl, (float)lx, (float)ly, (float)W, (float)H, handle, 0.0f, 0.0f, 1.0f, 1.0f);
@@ -10181,7 +10183,29 @@ static void paint_input_text(LayoutContext *ctx, DisplayList *dl, int i, HtmlNod
         v = node_attribute_value(node, "placeholder");
         if (!v || !v[0]) return;
         DlPh ph = { { 117.0 / 255.0, 117.0 / 255.0, 117.0 / 255.0, 1.0 }, node, { s->color_r, s->color_g, s->color_b, s->color_a }, ctx, i, 1.0 };   /* (the UA's: #757575) */
-        css_layout_highlight_cascade(ctx, ctx->tree.nodes[i].dom_node_idx, "placeholder", dl_ph_decl, &ph);
+        /* (what the ::placeholder rules came to, by the element, its style and variables, the rules and
+         * anything a selector sees (g_html_match_epoch: attributes, children, :hover, :focus, not style
+         * attributes): cascading them for each empty input at every frame was ~1/8 of github.com's builds) */
+        extern uint64_t g_html_match_epoch;
+        enum { PH_N = 64 };
+        static __thread struct { uint32_t node; const void *style, *props; uint64_t gen, attrs; double c[4], op; bool set; } ph_memo[PH_N];
+        uint64_t ah_ = g_html_match_epoch;
+        const void *pp_ = ctx->custom_props && i < ctx->tree.count ? (const void *)ctx->custom_props[i] : NULL;
+        unsigned pk_ = (node->store_id * 2654435761u >> 8) % PH_N;
+        if (node->store_id && ph_memo[pk_].set && ph_memo[pk_].node == node->store_id && ph_memo[pk_].style == (const void *)s &&
+            ph_memo[pk_].props == pp_ && ph_memo[pk_].gen == ctx->style_gen && ph_memo[pk_].attrs == ah_) {
+            memcpy(ph.c, ph_memo[pk_].c, sizeof ph.c);
+            ph.op = ph_memo[pk_].op;
+        } else {
+            css_layout_highlight_cascade(ctx, ctx->tree.nodes[i].dom_node_idx, "placeholder", dl_ph_decl, &ph);
+            if (node->store_id) {
+                ph_memo[pk_].node = node->store_id; ph_memo[pk_].style = s; ph_memo[pk_].props = pp_;
+                ph_memo[pk_].gen = ctx->style_gen; ph_memo[pk_].attrs = ah_;
+                memcpy(ph_memo[pk_].c, ph.c, sizeof ph.c);
+                ph_memo[pk_].op = ph.op;
+                ph_memo[pk_].set = true;
+            }
+        }
         memcpy(rgba, ph.c, sizeof rgba);
         rgba[3] *= ph.op;
         if (rgba[3] <= 0.0) return;
@@ -11241,6 +11265,13 @@ static void dl_deco_reach(const LayoutContext *ctx)
     }
 }
 
+/* (once: getenv scans the whole environment, and the build asked at every frame) */
+static int dlt_log(void)
+{
+    static int on = -1;
+    if (on < 0) on = getenv("CYBER_DL_TEXT_LOG") ? 1 : 0;
+    return on;
+}
 static void dlt_begin(const LayoutContext *ctx)
 {
     static int env = -1;
@@ -11250,7 +11281,7 @@ static void dlt_begin(const LayoutContext *ctx)
     t_dlt_reuse = t_dlt_on && t_dlt_ctx == ctx && t_dlt_gen + 1 == ctx->layout_gen && t_dlt_old.e;
     if (t_dlt_on && !dlt_set_size(&t_dlt_new, ctx->tree.count)) t_dlt_on = false;
     if (t_dlt_on) dl_deco_reach(ctx);
-    if (getenv("CYBER_DL_TEXT_LOG")) {
+    if (dlt_log()) {
         int fr_ = 0, sl_ = 0, both_ = 0;
         for (int k = 0; k < ctx->tree.count; k++) {
             bool a_ = ctx->flow_reused && k < ctx->flow_reused_n && ctx->flow_reused[k], b_ = ctx->style_left && ctx->style_left[k];
@@ -11269,7 +11300,7 @@ static void dlt_end(const LayoutContext *ctx, bool ok)
     t_dlt_new = t;
     t_dlt_ctx = ctx;
     t_dlt_gen = ctx->layout_gen;
-    if (getenv("CYBER_DL_TEXT_LOG")) fprintf(stderr, "[dl-text] copied %d, kept %d\n", t_dlt_hits, t_dlt_kept);
+    if (dlt_log()) fprintf(stderr, "[dl-text] copied %d, kept %d\n", t_dlt_hits, t_dlt_kept);
 }
 
 /* Box i's key, 0 if it is not one to keep. */

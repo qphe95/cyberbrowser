@@ -2562,8 +2562,14 @@ load:
         /* Animation frame callbacks run when a frame can follow them: not
          * while one is with the GPU process (nor while hidden), as a
          * browser's run when its compositor asks for the next frame.  So
-         * what a page did before one is in the frame drawn after it. */
-        timer_set_raf_paused(g_hidden || g_in_flight);
+         * what a page did before one is in the frame drawn after it.
+         * One ahead, as Chrome's main thread runs the next frame while the
+         * compositor draws the last: callbacks run while a frame is with the
+         * GPU process, and wait only when the one they made waits too
+         * (g_need_paint).  CYBER_RAF_PIPELINE=0: none while one is in flight. */
+        static int pipe_ = -1;
+        if (pipe_ < 0) { const char *e = getenv("CYBER_RAF_PIPELINE"); pipe_ = !(e && e[0] == '0'); }
+        timer_set_raf_paused(g_hidden || (g_in_flight && (!pipe_ || g_need_paint)));
         PageTurn t;
         page_turn(true, false, (int)g_width, (int)g_height, &t);
         if (t.new_frame) trace("turn built", 0);

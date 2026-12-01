@@ -1481,10 +1481,17 @@ int anim_tick(double now, AnimEvent *out, int cap, bool *live)
     *live = false;
     (void)now;
     while (g_ncancels > 0 && n + 4 < cap) out[n++] = g_cancels[--g_ncancels];
+    /* (an element's rows are mostly together: "transition: all" keeps one per property, and walking up
+     * to the document for each was most of a tick) */
+    NodeId last_el = 0;
+    bool last_in = false;
     for (int r = 0; r < A.n; r++) {
         if (!bit(A.alive, r)) continue;
         NodeId el = A.el[r];
-        if (!dom_valid(el) || !dom_is_connected(el)) {
+        bool in_;
+        if (el && el == last_el) in_ = last_in;
+        else { in_ = dom_valid(el) && dom_is_connected(el); last_el = el; last_in = in_; }
+        if (!in_) {
             /* (the element left: what ran is cancelled, and says so) */
             if (dom_valid(el)) {
                 if (A.kind[r] == K_TRANS) note_cancel(r, ANIM_EV_TCANCEL, now);
