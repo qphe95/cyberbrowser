@@ -26,6 +26,7 @@
 bool media_poster_shown(uint32_t node);
 bool media_video_frame_for_node(uint32_t node, const uint8_t **rgba, int *w, int *h,
                                 uint64_t *frame_id);
+bool media_video_thread_has(uint32_t node);   /* (its frames the video thread's: in the cache already) */
 
 #include <stdlib.h>
 #include <string.h>
@@ -13114,6 +13115,18 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
                     if (pstyle.object_fit == 0) pstyle.object_fit = 1;
                     emit_image_async(dl, &pbox, pu_, op);
                     free(pu_);
+                }
+            } else
+            if (!box->s->cv_hidden && media_video_thread_has(node->store_id) && g_image_cache) {
+                /* (playing, the video thread's: the frame it put last, drawn by the same handle as it sends more) */
+                char key[48];
+                snprintf(key, sizeof(key), "cyber-video-frame:%u", node->store_id);
+                if (image_cache_status(g_image_cache, key) == 1) {
+                    LayoutBox vbox = *box;
+                    LayoutStyle vstyle = *box->s;
+                    vbox.s = &vstyle;
+                    if (vstyle.object_fit == 0) vstyle.object_fit = 1;
+                    emit_image_async(dl, &vbox, key, op);
                 }
             } else
             if (!box->s->cv_hidden && media_video_frame_for_node(node->store_id, &px, &vw, &vh, &frame_id)) {

@@ -1614,13 +1614,19 @@ static VidEntry g_vid[VID_MAX];
 static int g_nvid;
 static ImageCache *g_vid_cache;
 static pthread_mutex_t g_vid_mu = PTHREAD_MUTEX_INITIALIZER;
+/* (held while a buffer's frames are taken and sent: the thread's copies and sends, a page frame's
+ * media_video_frame_for_node; a buffer forgotten waits for it.  g_vid_mu only for the list, held
+ * briefly: the main thread's turn waited on the thread's 8 MB copies under it) */
+static pthread_mutex_t g_vid_busy = PTHREAD_MUTEX_INITIALIZER;
 static bool g_vid_started;
 
 static void vid_forget(MediaBuffer *mb) {
+    pthread_mutex_lock(&g_vid_busy);
     pthread_mutex_lock(&g_vid_mu);
     for (int i = 0; i < g_nvid; i++)
         if (g_vid[i].mb == mb) { g_vid[i] = g_vid[--g_nvid]; i--; }
     pthread_mutex_unlock(&g_vid_mu);
+    pthread_mutex_unlock(&g_vid_busy);
 }
 
 static bool vid_on(void) {
@@ -1650,11 +1656,17 @@ static void *vid_thread(void *arg) {
         } else {
             Sleep(4);
         }
+        /* (the list taken under g_vid_mu; the frames under g_vid_busy alone, which keeps the buffers) */
+        pthread_mutex_lock(&g_vid_busy);
         pthread_mutex_lock(&g_vid_mu);
         unsigned long long now = (unsigned long long)page_clock_now_ms();
-        for (int i = 0; i < g_nvid; i++) {
-            VidEntry *v = &g_vid[i];
-            if (v->rate <= 0.0 || !v->mb) continue;
+        VidEntry snap[VID_MAX];
+        int ns = 0;
+        for (int i = 0; i < g_nvid; i++) if (g_vid[i].rate > 0.0 && g_vid[i].mb) snap[ns++] = g_vid[i];
+        ImageCache *cache = g_vid_cache;
+        pthread_mutex_unlock(&g_vid_mu);
+        for (int i = 0; i < ns; i++) {
+            VidEntry *v = &snap[i];
             double t = v->t0 + (double)(now - v->wall0) / 1000.0 * v->rate;
             const uint8_t *px = NULL;
             int w = 0, h = 0;
@@ -1662,15 +1674,34 @@ static void *vid_thread(void *arg) {
             if (!media_buffer_frame_ready(v->mb, t, &px, &w, &h, &id) || id == v->sent_id) continue;
             char key[48];
             snprintf(key, sizeof(key), "cyber-video-frame:%u", v->node);
-            if (g_video_sink(g_vid_cache, key, w, h, px)) v->sent_id = id;
+            if (!g_video_sink(cache, key, w, h, px)) continue;
+            pthread_mutex_lock(&g_vid_mu);
+            for (int k = 0; k < g_nvid; k++) if (g_vid[k].node == v->node && g_vid[k].mb == v->mb) g_vid[k].sent_id = id;
+            pthread_mutex_unlock(&g_vid_mu);
         }
-        pthread_mutex_unlock(&g_vid_mu);
+        pthread_mutex_unlock(&g_vid_busy);
     }
     return NULL;
 }
 
+/* (the main thread's copy of which videos the thread has, playing: read with no lock, written by
+ * media_video_thread_sync on the main thread) */
+static NodeId g_vid_main[VID_MAX];
+static int g_nvid_main;
+/* Whether the video thread puts node's frames into the cache and sends them on (playing, its first
+ * frame shown): a page frame names the cached one, the thread's latest, and copies nothing.
+ * CYBER_VIDEO_PAGE_PUT=1: the page's frames put it again too, as before. Main thread only. */
+bool media_video_thread_has(NodeId node) {
+    static int put_ = -1;
+    if (put_ < 0) { const char *e = cyber_getenv("CYBER_VIDEO_PAGE_PUT"); put_ = e && e[0] == '1'; }
+    if (put_) return false;
+    for (int i = 0; i < g_nvid_main; i++) if (g_vid_main[i] == node) return true;
+    return false;
+}
+
 /* Each turn, on the main thread: the playing videos' clocks, for the thread. */
 void media_video_thread_sync(void) {
+    g_nvid_main = 0;
     if (!vid_on() || !g_vid_cache) return;
     if (!g_vid_started) {
         pthread_t th;
@@ -1701,6 +1732,7 @@ void media_video_thread_sync(void) {
         v->sent_id = p->shown_frame;
         for (int k = 0; k < nwas; k++) if (was[k].node == p->node && was[k].mb == mb && was[k].sent_id) v->sent_id = was[k].sent_id;
         p->shown_frame = v->sent_id;
+        if (v->rate > 0.0 && v->sent_id) g_vid_main[g_nvid_main++] = v->node;
     }
     pthread_mutex_unlock(&g_vid_mu);
 }
@@ -1766,9 +1798,9 @@ bool media_video_frame_for_node(NodeId node, const uint8_t **rgba,
         if (p->node != node) continue;
         MediaBuffer *mb = player_video_buffer(g_media_ctx, p);
         /* (the video thread may be taking its frames: one at a time) */
-        pthread_mutex_lock(&g_vid_mu);
+        pthread_mutex_lock(&g_vid_busy);
         bool got_ = mb && media_buffer_frame_at(mb, player_time(p), rgba, w, h, frame_id);
-        pthread_mutex_unlock(&g_vid_mu);
+        pthread_mutex_unlock(&g_vid_busy);
         return got_;
     }
     return false;
