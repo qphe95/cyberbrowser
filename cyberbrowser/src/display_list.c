@@ -1373,7 +1373,8 @@ static void dl_comp_note(const LayoutContext *ctx, DisplayList *dl, int from, in
     dl_slot_note(ctx, dl, from, b);
     const LayoutCompAnim *ca;
     if (!css_layout_comp_anims(ctx, &ca)) return;
-    int k = dl_comp_of(ctx, b);    if (!k) return;
+    int k = dl_comp_of(ctx, b);
+    if (!k) return;
     for (int q = from; q < dl->count; q++) dl->cmds[q].comp = (unsigned char)k;
 }
 
