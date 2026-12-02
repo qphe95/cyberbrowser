@@ -49064,9 +49064,16 @@ static bool comp_sample_at(LayoutContext *ctx, uint32_t el_, int ps_, int (*mark
     }
     if (!got_ && mark == css_layout_slot_mark) { *b->s = keep; layout_style_tmp_end(b, &ktq_); return false; }
     /* (the box where that translation puts it: the map takes its place as moved) */
-    b->x += b->s->translate_x + b->s->translate_xpct * b->width - tx0;
-    b->y += b->s->translate_y + b->s->translate_ypct * b->height - ty0;
+    double dtx = b->s->translate_x + b->s->translate_xpct * b->width - tx0, dty = b->s->translate_y + b->s->translate_ypct * b->height - ty0;
+    b->x += dtx;
+    b->y += dty;
     if (!css_layout_box_map(ctx, bi, -1, m1)) { m1[0] = m1[3] = 1; m1[1] = m1[2] = m1[4] = m1[5] = 0; }
+    /* (a translation alone isn't a transform the map takes, the box's place being where it puts it:
+     * the move, then the ancestors' map, as a translateX() animation's) */
+    if (!(b->s->tf_text || b->s->tf_rotate || b->s->tf_scale || b->s->op_kind)) {
+        m1[4] += m1[0] * dtx + m1[2] * dty;
+        m1[5] += m1[1] * dtx + m1[3] * dty;
+    }
     *b->s = keep;
     layout_style_tmp_end(b, &ktq_);
     b->x = x;

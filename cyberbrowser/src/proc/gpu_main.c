@@ -98,6 +98,8 @@ typedef struct Client {
         float s[TG_ANIM_SAMPLES][7];
         GpuTarget *t;
         bool live;
+        float last[7];                  /* (where the table last had it: drawn there until it says again) */
+        bool has_last;
     } anims[2][TG_ANIM_MAX];
     int anim_cur;
     double anim_shown_at;               /* (when its animations were last presented) */
@@ -305,41 +307,23 @@ static void upload_image_fx(Client *c, const uint8_t *m, uint32_t len) {
 /* TG_IMAGE_VEC: an image, new or replaced, that the GPU draws from vector
  * paths (gpu_vec_parse checked the message's shape and that every image it
  * draws from is one the tab has, not this one); counted as a drawn one. */
-/* (the slots' values m (n of them) into a vector image's ops and table (rest: the table as it came): each
- * op of a slot's moved by its element's translation in its parent's user space, its color faded) */
-static bool aff_inv(float *o, const float *m);
-static void aff_mul(float *o, const float *a, const float *b);
-static void vec_apply_values(TgVecOp *ops, uint32_t nops, float *tab, const float *rest, uint32_t ntab, const float (*m)[7], uint32_t n, uint32_t w, uint32_t h) {
+/* (the table's moves v (n slots' of them: dx dy in the image's pixels, opacity, [3] 1 when the tab wrote it)
+ * into a vector image's ops and table: each op of a slot's moved by that and its color faded; the tab
+ * worked the move out, from the element's and its parent's matrix: here it is only applied) */
+static void vec_apply_values(TgVecOp *ops, uint32_t nops, float *tab, uint32_t ntab, const float (*v)[4], uint32_t n, uint32_t w, uint32_t h) {
     for (uint32_t i = 0; i < nops; i++) {
         TgVecOp *o = &ops[i];
         uint32_t k = o->pad[0];
         if (!k || k > n || o->op != TG_VEC_FILL || o->paint != TG_VEC_SOLID) continue;
-        uint32_t at = o->pad[1];
-        if (at > ntab || ntab - at < 6) continue;
-        const float *C = &rest[at];
-        float Ci[6], T[6] = { 1, 0, 0, 1, m[k - 1][4], m[k - 1][5] }, A[6];
-        if (!aff_inv(Ci, C)) continue;
-        aff_mul(A, C, T);
-        aff_mul(A, A, Ci);
-        float a = m[k - 1][6] < 0.0f ? 0.0f : m[k - 1][6] > 1.0f ? 1.0f : m[k - 1][6];
+        const float *e = v[k - 1];
+        if (e[3] != 1.0f) continue;
+        float a = e[2] < 0.0f ? 0.0f : e[2] > 1.0f ? 1.0f : e[2], dx = e[0], dy = e[1];
         for (int j = 0; j < 4; j++) o->p[j] *= a;
-        if (A[0] == 1.0f && A[1] == 0.0f && A[2] == 0.0f && A[3] == 1.0f && A[4] == 0.0f && A[5] == 0.0f) continue;
+        if (dx == 0.0f && dy == 0.0f) continue;
         if (o->seg_off > ntab || (uint64_t)o->seg_n * 4 > ntab - o->seg_off) continue;
         float *sg = &tab[o->seg_off];
-        for (uint32_t j = 0; j < o->seg_n * 2; j++) {
-            float x = sg[2 * j], y = sg[2 * j + 1];
-            sg[2 * j] = A[0] * x + A[2] * y + A[4];
-            sg[2 * j + 1] = A[1] * x + A[3] * y + A[5];
-        }
-        float bx[4] = { 1e30f, 1e30f, -1e30f, -1e30f }, xs[2] = { o->box[0], o->box[2] }, ys[2] = { o->box[1], o->box[3] };
-        for (int u = 0; u < 2; u++)
-            for (int w = 0; w < 2; w++) {
-                float X = A[0] * xs[u] + A[2] * ys[w] + A[4], Y = A[1] * xs[u] + A[3] * ys[w] + A[5];
-                if (X < bx[0]) bx[0] = X;
-                if (Y < bx[1]) bx[1] = Y;
-                if (X > bx[2]) bx[2] = X;
-                if (Y > bx[3]) bx[3] = Y;
-            }
+        for (uint32_t j = 0; j < o->seg_n * 2; j++) { sg[2 * j] += dx; sg[2 * j + 1] += dy; }
+        float bx[4] = { o->box[0] + dx, o->box[1] + dy, o->box[2] + dx, o->box[3] + dy };
         if (bx[0] < 0) bx[0] = 0;
         if (bx[1] < 0) bx[1] = 0;
         if (bx[2] > (float)w) bx[2] = (float)w;
@@ -347,7 +331,7 @@ static void vec_apply_values(TgVecOp *ops, uint32_t nops, float *tab, const floa
         memcpy(o->box, bx, sizeof bx);
     }
 }
-static uint64_t vec_values_hash(const TgVecOp *ops, uint32_t nops, const float (*m)[7], uint32_t n) {
+static uint64_t vec_values_hash(const TgVecOp *ops, uint32_t nops, const float (*v)[4], uint32_t n) {
     uint64_t vh = 1469598103934665603ull;
     uint32_t lastk = 0;
     for (uint32_t i = 0; i < nops; i++) {
@@ -355,13 +339,13 @@ static uint64_t vec_values_hash(const TgVecOp *ops, uint32_t nops, const float (
         if (!k || k > n || k == lastk) continue;
         lastk = k;
         vh = (vh ^ k) * 1099511628211ull;
-        const unsigned char *b_ = (const unsigned char *)m[k - 1];
-        for (size_t q = 0; q < 7 * sizeof(float); q++) vh = (vh ^ b_[q]) * 1099511628211ull;
+        const unsigned char *b_ = (const unsigned char *)v[k - 1];
+        for (size_t q = 0; q < 4 * sizeof(float); q++) vh = (vh ^ b_[q]) * 1099511628211ull;
     }
     return vh ? vh : 1;
 }
 static uint32_t sl_n(const Client *c, uint32_t f);
-static bool props_read(Client *c, uint32_t f, float out[TG_SLOT_MAX][7], uint32_t *seq, uint32_t *active);
+static bool props_read(Client *c, uint32_t f, float out[TG_SLOT_MAX][7], float vec[TG_SLOT_MAX][4], uint32_t *seq, uint32_t *active);
 
 static void upload_image_vec(Client *c, const uint8_t *m, uint32_t len) {
     TgImage t;
@@ -445,11 +429,11 @@ static void upload_image_vec(Client *c, const uint8_t *m, uint32_t len) {
     }
     struct VecSlotImg *kept_ = slotted_ && c->nvsi && c->vsi[c->nvsi - 1].id == t.id ? &c->vsi[c->nvsi - 1] : NULL;
     if (kept_ && c->sl_latest) {
-        float sm_[TG_SLOT_MAX][7];
+        float sm_[TG_SLOT_MAX][7], sv_[TG_SLOT_MAX][4];
         uint32_t seq_ = 0, act_ = 0, sn_ = sl_n(c, c->sl_latest);
-        if (sn_ && props_read(c, c->sl_latest, sm_, &seq_, &act_)) {
-            vec_apply_values(ops, v.nops, tab, kept_->tab, v.ntab, (const float (*)[7])sm_, sn_, t.width, t.height);
-            kept_->vh = vec_values_hash(kept_->ops, kept_->nops, (const float (*)[7])sm_, sn_);
+        if (sn_ && props_read(c, c->sl_latest, sm_, sv_, &seq_, &act_)) {
+            vec_apply_values(ops, v.nops, tab, v.ntab, (const float (*)[4])sv_, sn_, t.width, t.height);
+            kept_->vh = vec_values_hash(kept_->ops, kept_->nops, (const float (*)[4])sv_, sn_);
         }
     }
     for (int i = 0; i < GPU_MAX_IMAGES; i++) g_images[i] = c->ns.image[i] ? c->images[i].tex : NULL;
@@ -466,7 +450,7 @@ static bool aff_inv(float *o, const float *m);
 static void aff_mul(float *o, const float *a, const float *b);
 static double stat_now(void);
 static bool gpu_trace(void);
-static bool vec_slots_apply(Client *c, const float (*m)[7], uint32_t n, const float (*old)[7]) {
+static bool vec_slots_apply(Client *c, const float (*m)[4], uint32_t n, const float (*old)[4]) {
     bool any = false;
     for (int q = 0; q < c->nvsi; q++) c->vsi[q].remade = false;
     for (int q = 0; q < c->nvsi; q++) {
@@ -493,7 +477,7 @@ static bool vec_slots_apply(Client *c, const float (*m)[7], uint32_t n, const fl
         if (e->ntab > tcap) { float *nt = (float *)realloc(tab, (size_t)e->ntab * sizeof(float)); if (!nt) continue; tab = nt; tcap = e->ntab; }
         memcpy(ops, e->ops, (size_t)e->nops * sizeof(TgVecOp));
         if (e->ntab) memcpy(tab, e->tab, (size_t)e->ntab * sizeof(float));
-        vec_apply_values(ops, e->nops, tab, e->tab, e->ntab, m, n, e->w, e->h);
+        vec_apply_values(ops, e->nops, tab, e->ntab, m, n, e->w, e->h);
         /* (only where the ops whose values changed were and are now: the rest of the image as it was.  An
          * op of a slot's changes only itself and its outline's points in the table; anything else changed: all) */
         static int part_env = -1;
@@ -943,8 +927,14 @@ static void mark_dirty(uint32_t tab) {
 /* What c shows over its layer now, at time t with its viewport at page row
  * view_y: its animations, each where its samples have it, then what stays
  * put; how many. */
+static bool anim_table(Client *c, uint32_t f, float out[TG_ANIM_MAX][8]);
 static uint32_t overlays(Client *c, double t, int64_t view_y, GpuOverlay *ov, uint32_t cap) {
     uint32_t n = 0;
+    /* (each layer where the tab's compositor thread has it for this frame's showing: the table) */
+    static int sample_env = -1;
+    if (sample_env < 0) { const char *e_ = getenv("CYBER_GPU_ANIM_SAMPLE"); sample_env = e_ && e_[0] == '1'; }
+    float tv_[TG_ANIM_MAX][8];
+    bool tab_ = !sample_env && anim_table(c, c->at.frame, tv_);
     for (int k = 0; k < TG_ANIM_MAX && n < cap; k++) {
         struct AnimLayer *L = &c->anims[c->anim_cur][k];
         if (!L->live || !L->t) continue;
@@ -974,6 +964,21 @@ static uint32_t overlays(Client *c, double t, int64_t view_y, GpuOverlay *ov, ui
                 if (dbg < 0) dbg = getenv("CYBER_STICKY_DEBUG") ? 1 : 0;
                 if (dbg) fprintf(stderr, "[sticky] %.1f k %d view %lld y %.2f\n", stat_now(), k, (long long)view_y, o->xf[5]);
             }
+            continue;
+        }
+        if (!sample_env) {
+            if (tab_ && tv_[k][7] == 1.0f) { memcpy(L->last, tv_[k], sizeof(L->last)); L->has_last = true; }
+            if (!L->has_last) {
+                float rest_[7] = { 1, 0, 0, 1, (float)L->a.x, (float)L->a.y, 1 };
+                memcpy(L->last, rest_, sizeof(rest_));
+            }
+            GpuOverlay *o = &ov[n++];
+            o->t = L->t;
+            o->xf[0] = L->last[0]; o->xf[1] = L->last[1]; o->xf[2] = L->last[2]; o->xf[3] = L->last[3];
+            o->xf[4] = L->last[4];
+            o->xf[5] = L->last[5] - (float)view_y;
+            o->alpha = L->last[6];
+            o->smooth = true;
             continue;
         }
         double ph = fmod(t - L->a.t0, L->a.cycle_ms);
@@ -1093,6 +1098,7 @@ static bool anims_live(const Client *c) {
 }
 
 static double g_show_at;           /* (wait_vsync: when the next presented frame is shown) */
+static double g_next_read, g_next_show;   /* (wait_vsync: when the loop reads the tabs' tables next, and that draw shows) */
 static double g_last_vsync, g_period = 1000.0 / 60.0;   /* (wait_vsync's: when it last returned, the display's refresh) */
 static bool g_moving;               /* (something moved at vsync the last time round) */
 
@@ -1207,6 +1213,7 @@ static void anim_header(Client *c, const uint8_t *m, uint32_t len) {
             if (!(v == v) || v > 1e6f || v < -1e6f) return;
         }
     L->live = false;
+    L->has_last = false;
     c->anim_pending = a.id;
 }
 
@@ -1221,6 +1228,27 @@ static void anim_list(Client *c, const uint8_t *m, uint32_t len) {
     struct AnimLayer *L = &c->anims[1 - c->anim_cur][id - 1];
     if (f.width != L->a.w || f.height != L->a.h || f.height > GPU_MAX_H) return;
     L->live = g_be->render_layer(&L->t, f.width, f.height, dl, g_atlases, g_images);
+}
+
+/* (frame f's compositor layers' places, as the tab's thread last wrote them: a seqlock's read) */
+static TgProps *props_of(Client *c);
+static bool anim_table(Client *c, uint32_t f, float out[TG_ANIM_MAX][8]) {
+    TgProps *p = props_of(c);
+    if (!p) return false;
+    TgPropBank *b = &p->bank[f & 1];
+    for (int tries = 0; tries < 8; tries++) {
+        uint32_t s0 = __atomic_load_n(&b->seq, __ATOMIC_ACQUIRE);
+        if (s0 & 1) { YieldProcessor(); continue; }
+        if (b->frame != f) return false;
+        memcpy(out, (const void *)b->anim, sizeof(b->anim));
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&b->seq, __ATOMIC_ACQUIRE) != s0) continue;
+        for (int k = 0; k < TG_ANIM_MAX; k++)
+            for (int q = 0; q < 7; q++)
+                if (!(out[k][q] == out[k][q]) || out[k][q] > 1e6f || out[k][q] < -1e6f) { out[k][7] = 0.0f; break; }
+        return true;
+    }
+    return false;
 }
 
 /* (the kept list moved up by dy, without what lies wholly outside rows
@@ -1361,7 +1389,7 @@ static uint32_t sl_n(const Client *c, uint32_t f) {
 
 /* The table's values for frame f, if it has them now (a seqlock's read: the
  * tab may be writing it; its numbers checked, the tab's to choose). */
-static bool props_read(Client *c, uint32_t f, float out[TG_SLOT_MAX][7], uint32_t *seq, uint32_t *active) {
+static bool props_read(Client *c, uint32_t f, float out[TG_SLOT_MAX][7], float vec[TG_SLOT_MAX][4], uint32_t *seq, uint32_t *active) {
     TgProps *p = props_of(c);
     uint32_t want = sl_n(c, f);
     if (!p || !want) return false;
@@ -1372,6 +1400,7 @@ static bool props_read(Client *c, uint32_t f, float out[TG_SLOT_MAX][7], uint32_
         uint32_t fr = b->frame, n = b->n, act = b->active;
         if (fr != f || n != want || n > TG_SLOT_MAX) return false;
         for (uint32_t k = 0; k < n; k++) memcpy(out[k], (const void *)b->m[k], 7 * sizeof(float));
+        if (vec) for (uint32_t k = 0; k < n; k++) memcpy(vec[k], (const void *)b->vec[k], 4 * sizeof(float));
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         if (__atomic_load_n(&b->seq, __ATOMIC_ACQUIRE) != s0) continue;
         for (uint32_t k = 0; k < n; k++)
@@ -1379,6 +1408,12 @@ static bool props_read(Client *c, uint32_t f, float out[TG_SLOT_MAX][7], uint32_
                 float v = out[k][q];
                 if (!(v == v) || v > 1e6f || v < -1e6f) return false;
             }
+        if (vec)
+            for (uint32_t k = 0; k < n; k++)
+                for (int q = 0; q < 4; q++) {
+                    float v = vec[k][q];
+                    if (!(v == v) || v > 1e6f || v < -1e6f) { vec[k][3] = 0.0f; break; }
+                }
         *seq = s0;
         *active = act;
         return true;
@@ -1522,9 +1557,9 @@ static bool slots_step(Client *c) {
         p->show_at = g_show_at + 2.0 * g_period;   /* (what the next read draws shows then: the tab samples for it) */
         p->shown = c->at.frame;
     }
-    float m[TG_SLOT_MAX][7];
+    float m[TG_SLOT_MAX][7], vv[TG_SLOT_MAX][4];
     uint32_t seq = 0, active = 1;
-    if (!props_read(c, c->at.frame, m, &seq, &active)) {
+    if (!props_read(c, c->at.frame, m, vv, &seq, &active)) {
         if (gpu_trace()) fprintf(stderr, "[gpu] slots: table not for frame %u (bank's %u, n %u of %u)\n", c->at.frame, p ? p->bank[c->at.frame & 1].frame : 0, p ? p->bank[c->at.frame & 1].n : 0, sn);
         return true;
     }
@@ -1537,7 +1572,7 @@ static bool slots_step(Client *c) {
     float d[4] = { 1e30f, 1e30f, -1e30f, -1e30f };
     bool was = c->slot_have && c->slot_for == c->at.frame;
     /* (an <svg>'s slots: its image made again; where the list draws it, drawn again too) */
-    bool vec_ = c->nvsi && g_images && vec_slots_apply(c, (const float (*)[7])m, sn, was ? (const float (*)[7])c->slot_m : NULL);
+    bool vec_ = c->nvsi && g_images && vec_slots_apply(c, (const float (*)[4])vv, sn, NULL);
     float D = (float)c->at.origin_y;
     for (uint32_t k = 0; k < sn; k++) {
         const float *b = c->slot_box[k];
@@ -1688,7 +1723,7 @@ static void frame(Client *c, const uint8_t *m, uint32_t len) {
         if (pp_) pp_->shown = f.frame;
         uint32_t seq_ = 0, act_ = 1;
         float sm_[TG_SLOT_MAX][7];
-        if (props_read(c, f.frame, sm_, &seq_, &act_)) {
+        if (props_read(c, f.frame, sm_, NULL, &seq_, &act_)) {
             memcpy(c->slot_m, sm_, sizeof(sm_));
             c->slot_have = true;
             c->slot_seq = seq_;
@@ -2263,6 +2298,8 @@ static void wait_vsync(void) {
         if (!flush || FAILED(flush())) Sleep((DWORD)(period + 0.5));
         g_last_vsync = stat_now();
         g_show_at = g_last_vsync + period;
+        g_next_read = g_last_vsync + period;
+        g_next_show = g_next_read + period;
         return;
     }
     /* (the last frame on the screen first, where the driver can say: no
@@ -2294,6 +2331,8 @@ static void wait_vsync(void) {
     }
     while (stat_now() < target + 0.25) YieldProcessor();
     if (gpu_trace()) fprintf(stderr, "[gpu] %.1f vsync: work %.2f since last, presented-wait %.2f, timer %.2f, target +%.2f (every %d)\n", tv0_, tv0_ - g_last_vsync, tv1_ - tv0_, stat_now() - tv1_, target - last_target, every);
+    g_next_read = target + step + 0.25;
+    g_next_show = target + step + (g_be->wait_presented ? 2.0 : 1.0) * period;
     last_target = target;
     g_last_vsync = stat_now();
     /* (presented now, after the vblank at target: shown at the next one, or
@@ -2413,6 +2452,13 @@ int main(int argc, char **argv) {
             double tw = stat_now();
             wait_vsync();
             if (gpu_trace() && stat_now() - tw > 3.0) fprintf(stderr, "[gpu] %.1f waited for vsync %.1f ms\n", tw, stat_now() - tw);
+            /* (the tabs' compositor threads: when this loop reads their tables next, for them to write just before) */
+            for (int i = 0; i < MAX_CLIENTS; i++) {
+                TgProps *p_ = g_clients[i] ? props_of(g_clients[i]) : NULL;
+                if (!p_) continue;
+                p_->read_show = g_next_show;
+                p_->read_at = g_next_read;
+            }
         }
         present_dirty();
         fflush(stderr);

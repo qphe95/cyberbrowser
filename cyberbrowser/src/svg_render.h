@@ -35,4 +35,10 @@ bool svg_render_vec(const char *data, size_t len, int w, int h, uint32_t current
                     int (*put_image)(void *ud, const uint8_t *rgba, int w, int h), void *ud,
                     uint8_t **out, size_t *out_len, int *out_w, int *out_h);
 
+/* (each slot's (an animated child's, 1 .. SVG_SLOT_LIN_MAX at k - 1) parent matrix, its linear part a b c d,
+ * as the last recording of it had it: what takes the element's move into the image's pixels; the tab's
+ * compositor thread reads it to write that move to the table) */
+#define SVG_SLOT_LIN_MAX 64
+extern float g_svg_slot_lin[SVG_SLOT_LIN_MAX][4];
+
 #endif

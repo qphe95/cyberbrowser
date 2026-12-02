@@ -282,6 +282,8 @@ static TgVecOp *vr_op(VecRec *R)
     memset(o, 0, sizeof(*o));
     return o;
 }
+float g_svg_slot_lin[SVG_SLOT_LIN_MAX][4];
+
 static uint32_t vr_tab(VecRec *R, const void *v, size_t n)
 {
     if (R->bad) return 0;
@@ -350,6 +352,10 @@ static void vr_fill(void *ud, int layer, int clip, const float *segs, int nsegs,
         else {
             o->pad[0] = (uint32_t)plutosvg_rec_slot;
             o->pad[1] = vr_tab(R, plutosvg_rec_slot_ctm, 6);
+            /* (its parent's matrix's linear part, for the tab's compositor thread: the slot's move in the
+             * image's pixels, which it writes to the table, the GPU process only moving the ops by that) */
+            if (plutosvg_rec_slot > 0 && plutosvg_rec_slot <= SVG_SLOT_LIN_MAX)
+                memcpy(g_svg_slot_lin[plutosvg_rec_slot - 1], plutosvg_rec_slot_ctm, 4 * sizeof(float));
             o = &R->ops[R->nops - 1];
         }
     }

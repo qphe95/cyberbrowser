@@ -43,6 +43,8 @@
 #include "dom_fetch.h"
 #include "code_cache.h"
 #include "gpu_client.h"
+#include "svg_render.h"      /* g_svg_slot_lin */
+static void anims_table_note(void);
 #include "dom_store.h"
 #include "browser/canvas2d.h"
 #include "image_cache.h"
@@ -652,6 +654,7 @@ static void paint(void) {
         }
     }
     if (g_comp_layers) keep |= send_anim_layers(&f->dl, layers, &hdr);
+    anims_table_note();
     if (!layered) g_fixed_sent.ok = false;
     if (keep) {
         TgKeep tk = { hdr.frame, keep };
@@ -714,6 +717,18 @@ static uint32_t g_sc_n[2], g_sc_frame[2];
 static CRITICAL_SECTION g_sc_cs;
 static HANDLE g_sc_wake;
 static bool g_sc_on;
+/* (the compositor's layers each bank's frame has (TG_ANIM): their place and samples over a cycle, as sent;
+ * the thread writes where each is at every read of the GPU process's, which draws it there) */
+typedef struct AnimCurve {
+    bool on;
+    uint32_t pad, n;
+    int32_t x, y;
+    double cycle, t0;
+    float s[TG_ANIM_SAMPLES][7];
+} AnimCurve;
+static AnimCurve g_ac[2][TG_ANIM_MAX];
+static AnimCurve g_ac_next[TG_ANIM_MAX];   /* (the frame being sent's, slots_prepare's to put in its bank) */
+static void anims_table_note(void);
 
 static void slot_at(const SlotCurve *c, double q, float out[7]) {
     double x = c->span > 0.0 ? (q - c->q0) / c->span : 1.0;
@@ -754,6 +769,35 @@ static bool slots_write(int bk, double q) {
         memcpy(b->m[k], v, sizeof(v));
         b->m[k][7] = 0.0f;
         active = active || g_sc[bk][k].loop || q < g_sc[bk][k].q0 + g_sc[bk][k].span;
+        /* (an <svg> child's: its move in the vector image's pixels, its parent's matrix's linear part
+         * taking the move in its user space there; its opacity) */
+        const float *L = k < SVG_SLOT_LIN_MAX ? g_svg_slot_lin[k] : NULL;
+        float *vo = b->vec[k];
+        if (L && (L[0] != 0.0f || L[1] != 0.0f || L[2] != 0.0f || L[3] != 0.0f)) {
+            vo[0] = L[0] * v[4] + L[2] * v[5];
+            vo[1] = L[1] * v[4] + L[3] * v[5];
+            vo[2] = v[6] < 0.0f ? 0.0f : v[6] > 1.0f ? 1.0f : v[6];
+            vo[3] = 1.0f;
+        } else vo[3] = 0.0f;
+    }
+    /* (the compositor's layers: each where its cycle has it at q, in the page; a sticky group's is the
+     * scroll's, not written here) */
+    for (int k = 0; k < TG_ANIM_MAX; k++) {
+        const AnimCurve *a = &g_ac[bk][k];
+        float *o = b->anim[k];
+        if (!a->on || a->pad == 1 || a->n < 2 || !(a->cycle > 0.0)) { o[7] = 0.0f; continue; }
+        double ph = fmod(q - a->t0, a->cycle);
+        if (ph < 0) ph += a->cycle;
+        double pos = ph / a->cycle * a->n;
+        uint32_t i0 = (uint32_t)pos % a->n, i1 = (i0 + 1) % a->n;
+        float fr = (float)(pos - floor(pos)), m[7];
+        for (int j = 0; j < 7; j++) m[j] = a->s[i0][j] + (a->s[i1][j] - a->s[i0][j]) * fr;
+        o[0] = m[0]; o[1] = m[1]; o[2] = m[2]; o[3] = m[3];
+        o[4] = m[0] * (float)a->x + m[2] * (float)a->y + m[4];
+        o[5] = m[1] * (float)a->x + m[3] * (float)a->y + m[5];
+        o[6] = m[6] < 0.0f ? 0.0f : m[6] > 1.0f ? 1.0f : m[6];
+        o[7] = 1.0f;
+        if (a->pad == 0) active = true;
     }
     b->active = active;
     __atomic_store_n(&b->seq, sq + 2, __ATOMIC_RELEASE);
@@ -765,15 +809,37 @@ static DWORD WINAPI slot_thread(LPVOID u) {
     HANDLE tm = CreateWaitableTimerExW(NULL, NULL, 0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
     if (!tm) tm = CreateWaitableTimerW(NULL, TRUE, NULL);
     bool active = false;
+    double last_ra = 0.0, period_ = 0.0;   /* (period_: between the GPU process's reads, averaged) */
+    static double lead = -1.0;
+    if (lead < 0.0) { const char *e_ = getenv("CYBER_COMP_LEAD_MS"); lead = e_ ? atof(e_) : 0.8; }
     for (;;) {
+        /* (while something moves: just before each read of the GPU process's (TgProps.read_at), for what it
+         * draws then; when it isn't pacing to the display, every 4 ms) */
+        double ra_ = 0.0;
         if (!active || !tm) {
             WaitForSingleObject(g_sc_wake, active ? 4 : INFINITE);
         } else {
-            LARGE_INTEGER due;
-            due.QuadPart = -40000;      /* (4 ms) */
-            SetWaitableTimer(tm, &due, 0, NULL, NULL, FALSE);
-            HANDLE hs[2] = { g_sc_wake, tm };
-            WaitForMultipleObjects(2, hs, FALSE, INFINITE);
+            TgProps *p0 = gpu_client_props();
+            double now0 = qpc_ms(), due_ms = 4.0;
+            ra_ = p0 ? p0->read_at : 0.0;
+            bool paced = ra_ > now0 - 1.0 && ra_ < now0 + 50.0;
+            bool fresh = paced && ra_ != last_ra;
+            if (fresh) {
+                due_ms = ra_ - lead - now0;
+                double d_ = ra_ - last_ra;
+                if (last_ra > 0.0 && d_ > 0.5 && d_ < 50.0) period_ = period_ > 0.0 ? period_ * 0.9 + d_ * 0.1 : d_;
+            }
+            /* (written for that read: until about when the GPU process says the next, then as often as that's late) */
+            else if (paced) { due_ms = last_ra + (period_ > 0.0 ? period_ : 2.0) - 1.5 * lead - now0; if (due_ms < 0.25) due_ms = 0.25; }
+            else ra_ = 0.0;
+            if (due_ms > 0.05) {
+                LARGE_INTEGER due;
+                due.QuadPart = -(LONGLONG)(due_ms * 10000.0);
+                SetWaitableTimer(tm, &due, 0, NULL, NULL, FALSE);
+                HANDLE hs[2] = { g_sc_wake, tm };
+                WaitForMultipleObjects(2, hs, FALSE, INFINITE);
+            }
+            if (paced && !fresh) continue;
         }
         EnterCriticalSection(&g_sc_cs);
         active = false;
@@ -781,10 +847,12 @@ static DWORD WINAPI slot_thread(LPVOID u) {
         double now = qpc_ms(), q = now + 8.0;
         uint32_t shown = 0;
         if (p) {
-            double sa = p->show_at;
-            if (sa > now && sa < now + 100.0) q = sa;   /* (when the GPU process's next draw shows) */
+            double rs = p->read_show, sa = p->show_at;
+            if (ra_ > 0.0 && rs > now && rs < now + 100.0) q = rs;      /* (what the GPU process draws at that read shows then) */
+            else if (sa > now && sa < now + 100.0) q = sa;              /* (when its next draw shows) */
             shown = p->shown;
         }
+        if (ra_ > 0.0) last_ra = ra_;
         /* (both banks: the frame shown and the one coming; one the GPU process has passed, not) */
         for (int bk = 0; bk < 2; bk++) {
             if (!g_sc_n[bk]) continue;
@@ -869,8 +937,10 @@ static void slots_prepare(const DisplayList *dl, unsigned char layers, uint32_t 
     const LayoutSlot *sl;
     int n = lc ? css_layout_slots(lc, &sl) : 0;
     if (n > TG_SLOT_MAX) n = TG_SLOT_MAX;
+    bool anims_ = false;
+    for (int k = 0; k < TG_ANIM_MAX; k++) anims_ = anims_ || (g_ac_next[k].on && g_ac_next[k].pad != 1);
     if (!g_sc_on) {
-        if (!n) return;
+        if (!n && !anims_) return;
         InitializeCriticalSection(&g_sc_cs);
         g_sc_wake = CreateEventW(NULL, FALSE, FALSE, NULL);
         HANDLE th = g_sc_wake ? CreateThread(NULL, 0, slot_thread, NULL, 0, NULL) : NULL;
@@ -939,7 +1009,8 @@ static void slots_prepare(const DisplayList *dl, unsigned char layers, uint32_t 
     g_sc_n[bk] = (uint32_t)n;
     g_sc_frame[bk] = frame;
     g_sc_hash[bk] = css_layout_slots_hash();
-    if (n) slots_write(bk, q0);
+    memcpy(g_ac[bk], g_ac_next, sizeof(g_ac_next));
+    if (n || anims_) slots_write(bk, q0);
     LeaveCriticalSection(&g_sc_cs);
     if (dbg && n) fprintf(stderr, "[slots] frame %u: %d slots, %d samples in %.1f ms\n", frame, n, nsamp, qpc_ms() - tw);
     if (dbg > 0 && n)
@@ -947,8 +1018,9 @@ static void slots_prepare(const DisplayList *dl, unsigned char layers, uint32_t 
             const char *cls = dom_get_attr_str(sl[k].el, "class");
             fprintf(stderr, "[slots]   %d <%s.%.40s> %s span %.0f\n", k + 1, dom_tag_name(sl[k].el), cls ? cls : "", sl[k].loop ? "loop" : "ends", sl[k].span);
         }
-    if (!n) return;
+    if (!n && !anims_) return;
     SetEvent(g_sc_wake);
+    if (!n) return;
     TgSlotsOn so = { frame, (uint32_t)n };
     gpu_client_send_slots(&so);
 }
@@ -1298,8 +1370,30 @@ static uint32_t send_anim_layers(const DisplayList *dl, unsigned char layers, co
         GpuFrame lh = { hdr->frame, ta->w, ta->h, 0, 0, (uint32_t)(ta->y < 0 ? 0 : ta->y), ta->h, 0, g_scroll_seq, g_content_height };
         gpu_client_send_anim(ta, (const float (*)[7])g_al[k].s, &g_anim_lists[k].dl, &lh);
         trace("anim layer", (unsigned)g_anim_lists[k].dl.count);
+        if (layer_debug())
+            for (uint32_t j = 0; j < ta->n; j += ta->n / 4 ? ta->n / 4 : 1)
+                fprintf(stderr, "[anim] k %d pad %u at %d,%d %ux%u cycle %.0f s[%u] %.2f %.2f %.2f %.2f %.1f %.1f a %.2f\n", k, ta->pad, ta->x, ta->y,
+                        ta->w, ta->h, ta->cycle_ms, j, g_al[k].s[j][0], g_al[k].s[j][1], g_al[k].s[j][2], g_al[k].s[j][3], g_al[k].s[j][4],
+                        g_al[k].s[j][5], g_al[k].s[j][6]);
     }
     return 0;
+}
+
+/* The compositor's layers this frame has (as last sent: TG_KEEP_ANIMS keeps them), for its bank of the table. */
+static void anims_table_note(void) {
+    for (int k = 0; k < TG_ANIM_MAX; k++) {
+        AnimCurve *a = &g_ac_next[k];
+        a->on = g_comp_layers && g_anim_sent_on[k + 1];
+        if (!a->on) continue;
+        const TgAnim *ta = &g_anim_sent_ta[k + 1];
+        a->pad = ta->pad;
+        a->n = ta->n > TG_ANIM_SAMPLES ? TG_ANIM_SAMPLES : ta->n;
+        a->x = ta->x;
+        a->y = ta->y;
+        a->cycle = ta->cycle_ms;
+        a->t0 = ta->t0;
+        memcpy(a->s, g_anim_sent_s[k + 1], (size_t)a->n * sizeof(a->s[0]));
+    }
 }
 
 /* Where a wheel is a box's, when that's changed. */

@@ -1373,8 +1373,7 @@ static void dl_comp_note(const LayoutContext *ctx, DisplayList *dl, int from, in
     dl_slot_note(ctx, dl, from, b);
     const LayoutCompAnim *ca;
     if (!css_layout_comp_anims(ctx, &ca)) return;
-    int k = dl_comp_of(ctx, b);
-    if (!k) return;
+    int k = dl_comp_of(ctx, b);    if (!k) return;
     for (int q = from; q < dl->count; q++) dl->cmds[q].comp = (unsigned char)k;
 }
 
@@ -14348,6 +14347,8 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
     if (pending_box >= 0 && off) dl_scroll_range(dl, pending_from, pending_mask, off[pending_box]);
     if (pending_box >= 0 && clip) dl_clip_range(dl, pending_from, clip[pending_box]);
     if (pending_box >= 0 && t_vfix && t_vfix[pending_box] && !pending_hidden) dl_fix_note(dl, pending_from, range_xf);
+    /* (the last box's too: a page's last painted box an animation's, its layer had nothing) */
+    if (pending_box >= 0 && !pending_hidden) dl_comp_note(ctx, dl, pending_from, pending_box);
     if (pending_box >= 0 && t_stk && t_stk[pending_box] && !pending_hidden) dl_stk_note(dl, pending_from, range_xf, t_stk[pending_box]);
     if (pending_box >= 0) dl_mark_pixelated(dl, pending_from, ctx->boxes[pending_box].s->img_px != 0);
     if (pending_box >= 0 && any_mc) {

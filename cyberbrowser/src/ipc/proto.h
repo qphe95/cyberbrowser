@@ -324,7 +324,8 @@ enum {
  * vsync while the frame is shown and draws again only what moved.  One
  * message per frame (TG_SLOTS) says the frame has n of them. */
 #define TG_SLOT_MAX 64
-#define TG_PROPS_BYTES 8192u            /* (the table: the arena's last bytes, out of the images' use) */
+#define TG_ANIM_MAX 6                   /* (as below, with TG_ANIM) */
+#define TG_PROPS_BYTES 8192u           /* (the table: the arena's last bytes, out of the images' use) */
 typedef struct TgSlotsOn {
     uint32_t frame, n;
 } TgSlotsOn;
@@ -336,12 +337,24 @@ typedef struct TgPropBank {
     uint32_t n;                 /* slots 1 .. n: m[k - 1] */
     uint32_t active;            /* 0: none will move again (until another frame) */
     float m[TG_SLOT_MAX][8];    /* the affine a b c d e f taking what was painted at rest to where it is now, in the page; opacity */
+    /* (the compositor's layers, TG_ANIM ids 1 .. TG_ANIM_MAX, k - 1: the affine a b c d e f taking the
+     * layer's pixels to the page where the tab has it now, its opacity, [7] 1 when written; the GPU
+     * process draws each where this says, no clock of its own) */
+    float anim[TG_ANIM_MAX][8];
+    /* (a slot of an <svg>'s child, k - 1: its ops' move in the vector image's own pixels, dx dy, and
+     * opacity, [3] 1 when written: the tab's sum of the element's move and its parent's matrix) */
+    float vec[TG_SLOT_MAX][4];
 } TgPropBank;
 typedef struct TgProps {
     TgPropBank bank[2];
     volatile double show_at;    /* the GPU process's: when what it draws at its next read shows, ms on the performance counter */
     volatile uint32_t shown;    /* the GPU process's: the frame it shows */
+    /* (the GPU process's, at each vsync it paces to: when it reads the table next and when what it draws
+     * then shows, ms on the performance counter; the tab's compositor thread writes just before read_at,
+     * for read_show, as Chrome's renderer compositor draws at the display compositor's BeginFrame) */
+    volatile double read_at, read_show;
 } TgProps;
+_Static_assert(sizeof(TgProps) <= TG_PROPS_BYTES, "the props table fits its arena bytes");
 typedef struct TgRedraw {
     uint32_t id;
 } TgRedraw;
