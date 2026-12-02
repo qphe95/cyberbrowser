@@ -51,7 +51,7 @@ static const uint32_t g_mask_spv[] =
     X(vkGetPhysicalDeviceSurfaceCapabilitiesKHR) X(vkCreateSwapchainKHR) X(vkDestroySwapchainKHR) \
     X(vkGetSwapchainImagesKHR) X(vkAcquireNextImageKHR) X(vkQueuePresentKHR) X(vkCreateCommandPool) \
     X(vkAllocateCommandBuffers) X(vkBeginCommandBuffer) X(vkEndCommandBuffer) X(vkResetCommandBuffer) \
-    X(vkQueueSubmit) X(vkCreateFence) X(vkWaitForFences) X(vkResetFences) X(vkCreateSemaphore) \
+    X(vkQueueSubmit) X(vkCreateFence) X(vkWaitForFences) X(vkResetFences) X(vkCreateSemaphore) X(vkDestroySemaphore) \
     X(vkCreateImage) X(vkDestroyImage) X(vkGetImageMemoryRequirements) X(vkAllocateMemory) X(vkFreeMemory) \
     X(vkBindImageMemory) X(vkCreateImageView) X(vkDestroyImageView) X(vkCreateBuffer) X(vkDestroyBuffer) \
     X(vkGetBufferMemoryRequirements) X(vkBindBufferMemory) X(vkMapMemory) X(vkUnmapMemory) \
@@ -1349,6 +1349,7 @@ typedef struct Chain {
     VkImage img[8];
     uint32_t n, w, h;
     uint64_t present_id, shown_id;      /* (VK_KHR_present_id: the last present's, the last waited to the screen) */
+    VkSemaphore done[8];                /* (an image's copy done, which its present waits for) */
 } Chain;
 
 /* VK_KHR_present_wait, where the driver has it: a present's id, and a wait
@@ -1362,8 +1363,12 @@ static Chain g_chains[MAX_CHAINS];
 
 static void chain_free(Chain *c) {
     vkDeviceWaitIdle(g_dev);
+    fence_settle();
     if (c->chain) vkDestroySwapchainKHR(g_dev, c->chain, NULL);
     c->chain = VK_NULL_HANDLE;
+    /* (made again when next wanted: one an out-of-date present left signaled can't be signaled again) */
+    for (int k = 0; k < 8; k++)
+        if (c->done[k]) { vkDestroySemaphore(g_dev, c->done[k], NULL); c->done[k] = VK_NULL_HANDLE; }
     c->w = c->h = 0;
 }
 
@@ -2953,11 +2958,20 @@ static bool vk_present(HWND hwnd, uint32_t w, uint32_t h, GpuTarget *t, int32_t 
         }
     }
     if (nov) return vk_present_over(hwnd, w, h, t, src_y, ov, nov);
+    static int sync_env = -1;
+    if (sync_env < 0) { const char *e_ = getenv("CYBER_PRESENT_SYNC"); sync_env = e_ && e_[0] == '1'; }
+    /* (the last present's copy done: g_acquired and the command buffer free again; a frame later, mostly at once) */
+    static int ptr_ = -1;
+    if (ptr_ < 0) ptr_ = getenv("CYBER_TRACE_STEPS") ? 1 : 0;
+    double pt0_ = ptr_ ? rt_now() : 0.0;
+    fence_settle();
+    double pt1_ = ptr_ ? rt_now() : 0.0;
     for (int attempt = 0; attempt < 2; attempt++) {
         Chain *c = chain_make(hwnd);
         if (!c) return false;
         uint32_t idx = 0;
         VkResult r = vkAcquireNextImageKHR(g_dev, c->chain, 2000000000ull, g_acquired, VK_NULL_HANDLE, &idx);
+        double pt2_ = ptr_ ? rt_now() : 0.0;
         if (r == VK_ERROR_OUT_OF_DATE_KHR) { chain_free(c); continue; }
         if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) return ok(r, "vkAcquireNextImageKHR");
         if (!begin()) return false;
@@ -2986,8 +3000,32 @@ static bool vk_present(HWND hwnd, uint32_t w, uint32_t h, GpuTarget *t, int32_t 
                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
         }
         barrier(g_cb, c->img[idx], &cl, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
-        if (!submit(g_acquired)) return false;
+        /* (not waited for here: the present waits on the GPU for the copy, which waits for what the queue had before it,
+         * the tab's draws among them; waited, the frame loop stood still while the GPU caught up) */
+        VkSemaphore done = VK_NULL_HANDLE;
+        if (!sync_env && idx < 8) {
+            if (!c->done[idx]) {
+                VkSemaphoreCreateInfo sci = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+                if (!ok(vkCreateSemaphore(g_dev, &sci, NULL, &c->done[idx]), "vkCreateSemaphore (present)")) c->done[idx] = VK_NULL_HANDLE;
+            }
+            done = c->done[idx];
+        }
+        if (done) {
+            if (!ok(vkEndCommandBuffer(g_cb), "vkEndCommandBuffer")) return false;
+            VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+            VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+            si.commandBufferCount = 1;
+            si.pCommandBuffers = &g_cb;
+            si.waitSemaphoreCount = 1;
+            si.pWaitSemaphores = &g_acquired;
+            si.pWaitDstStageMask = &stage;
+            si.signalSemaphoreCount = 1;
+            si.pSignalSemaphores = &done;
+            if (!ok(vkQueueSubmit(g_queue, 1, &si, g_fence), "vkQueueSubmit (present)")) return false;
+            g_fence_pending = true;
+        } else if (!submit(g_acquired)) return false;
         VkPresentInfoKHR pi = { VK_STRUCTURE_TYPE_PRESENT_INFO_KHR };
+        if (done) { pi.waitSemaphoreCount = 1; pi.pWaitSemaphores = &done; }
         pi.swapchainCount = 1;
         pi.pSwapchains = &c->chain;
         pi.pImageIndices = &idx;
@@ -2998,7 +3036,9 @@ static bool vk_present(HWND hwnd, uint32_t w, uint32_t h, GpuTarget *t, int32_t 
             pid.pPresentIds = &id;
             pi.pNext = &pid;
         }
+        double pt3_ = ptr_ ? rt_now() : 0.0;
         r = vkQueuePresentKHR(g_queue, &pi);
+        if (ptr_ && rt_now() - pt0_ > 3.0) fprintf(stderr, "[gpu] slow present: settle %.2f, acquire %.2f, copy %.2f, present %.2f ms\n", pt1_ - pt0_, pt2_ - pt1_, pt3_ - pt2_, rt_now() - pt3_);
         if (r == VK_ERROR_OUT_OF_DATE_KHR) { chain_free(c); continue; }
         if (g_present_wait && (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR)) c->present_id = id;
         return r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR;

@@ -2211,7 +2211,7 @@ static bool vsync_timing(double *period, double *vblank) {
     if (!f.QuadPart) QueryPerformanceFrequency(&f);
     *period = (double)t.qpcRefreshPeriod * 1000.0 / (double)f.QuadPart;
     *vblank = (double)t.qpcVBlank * 1000.0 / (double)f.QuadPart;
-    return *period > 2.0 && *period < 100.0;
+    return *period >= 1.0 && *period < 100.0;   /* (a 500 Hz display's is 2.000 ms, give or take a count) */
 }
 
 /* When the frame presented now reaches the screen (the curve and the
@@ -2224,9 +2224,15 @@ static bool vsync_timing(double *period, double *vblank) {
  * display queues frames whose showing then lags unevenly); else a 60 Hz
  * frame's time. */
 /* The frame cadence while something moves: every vblank, or every few at a
- * display faster than this (a 500 Hz one: every other, 250 a second), so
- * that each frame comes the same time after the last. */
-#define FRAME_MIN_MS 3.5
+ * display faster than this (a 1000 Hz one: every other, 500 a second), so
+ * that each frame comes the same time after the last.  (Presents wait for the
+ * last frame to be shown, so a faster one doesn't queue frames.)
+ * CYBER_FRAME_MIN_MS to set it (3.5 was the old: 250 a second at 500 Hz). */
+static double frame_min_ms(void) {
+    static double v = -1.0;
+    if (v < 0.0) { const char *e = getenv("CYBER_FRAME_MIN_MS"); v = e ? atof(e) : 1.5; if (v < 0.0) v = 0.0; }
+    return v;
+}
 
 /* Until the vblank the next frame is for, as Chrome's compositor begins its
  * frames on the display's own vsync, not the desktop compositor's (DwmFlush
@@ -2253,6 +2259,7 @@ static void wait_vsync(void) {
     }
     g_period = period;
     if (!timed || !timer) {
+        if (gpu_trace()) fprintf(stderr, "[gpu] %.1f vsync: untimed\n", stat_now());
         if (!flush || FAILED(flush())) Sleep((DWORD)(period + 0.5));
         g_last_vsync = stat_now();
         g_show_at = g_last_vsync + period;
@@ -2261,8 +2268,10 @@ static void wait_vsync(void) {
     /* (the last frame on the screen first, where the driver can say: no
      * frame waits in the present queue behind another, the next drawn for
      * the vblank it will be shown at) */
+    double tv0_ = stat_now();
     if (g_be->wait_presented) g_be->wait_presented(50.0);
-    int every = (int)ceil(FRAME_MIN_MS / period - 0.01);
+    double tv1_ = stat_now();
+    int every = (int)ceil(frame_min_ms() / period - 0.01);
     if (every < 1) every = 1;
     double step = period * every;
     /* (the vblank a step after the last frame's, or the next one if that has
@@ -2270,7 +2279,9 @@ static void wait_vsync(void) {
     double now = stat_now();
     /* (the first vblank on the display's grid, which DWM's last vblank, past or
      * a prediction, fixes, both after now and a step after the last frame's) */
-    double t_min = now + 0.2;
+    static double margin = -1.0;
+    if (margin < 0.0) { const char *e_ = getenv("CYBER_VSYNC_MARGIN"); margin = e_ ? atof(e_) : 0.0; if (margin < 0.0) margin = 0.0; }
+    double t_min = now + margin;   /* (0.2 was the old: a frame's work past 1.55 ms then skipped a 500 Hz vblank) */
     if (last_target + step - period * 0.5 > t_min && last_target + step - period * 0.5 < now + step + period) t_min = last_target + step - period * 0.5;
     double target = vblank + ceil((t_min - vblank) / period) * period;
     /* (the timer to a little before it, then the counter: timers wake late) */
@@ -2282,6 +2293,7 @@ static void wait_vsync(void) {
         else Sleep((DWORD)(wait_ms + 0.5));
     }
     while (stat_now() < target + 0.25) YieldProcessor();
+    if (gpu_trace()) fprintf(stderr, "[gpu] %.1f vsync: work %.2f since last, presented-wait %.2f, timer %.2f, target +%.2f (every %d)\n", tv0_, tv0_ - g_last_vsync, tv1_ - tv0_, stat_now() - tv1_, target - last_target, every);
     last_target = target;
     g_last_vsync = stat_now();
     /* (presented now, after the vblank at target: shown at the next one, or
