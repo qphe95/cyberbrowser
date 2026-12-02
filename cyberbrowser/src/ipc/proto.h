@@ -353,6 +353,7 @@ typedef struct TgProps {
      * then shows, ms on the performance counter; the tab's compositor thread writes just before read_at,
      * for read_show, as Chrome's renderer compositor draws at the display compositor's BeginFrame) */
     volatile double read_at, read_show;
+    volatile double period;     /* the GPU process's: the display's refresh, ms (0: not known); the page's frames are paced to it */
 } TgProps;
 _Static_assert(sizeof(TgProps) <= TG_PROPS_BYTES, "the props table fits its arena bytes");
 typedef struct TgRedraw {

@@ -655,6 +655,12 @@ static void paint(void) {
     }
     if (g_comp_layers) keep |= send_anim_layers(&f->dl, layers, &hdr);
     anims_table_note();
+    /* (the page's frames paced to the display's refresh, the GPU process's to say; not on a virtual clock) */
+    if (g_comp_layers) {
+        extern void timer_set_display_ms(double ms);
+        TgProps *pp_ = gpu_client_props();
+        if (pp_) timer_set_display_ms(pp_->period);
+    }
     if (!layered) g_fixed_sent.ok = false;
     if (keep) {
         TgKeep tk = { hdr.frame, keep };
@@ -710,6 +716,11 @@ typedef struct SlotCurve {
     bool loop;
     double span, q0;            /* ms; sample 0's time on the performance counter */
     float s[TG_ANIM_SAMPLES][7];
+    /* (what it was sampled of, for the next frame to keep it: the animation, and sample 0's page time) */
+    bool valid, script;
+    uint32_t el;
+    int ps;
+    double a_span, a_end, t_first;
 } SlotCurve;
 static uint64_t g_sc_hash[2];             /* (css_layout_slots_hash of the layout each bank is of) */
 static SlotCurve g_sc[2][TG_SLOT_MAX];    /* (by the frame's parity: the GPU process may show the last frame still) */
@@ -921,6 +932,48 @@ static void inline_slots_expire(void) {
  * written for now, the thread woken; TG_SLOTS before the frame.  A slot
  * painted in another layer than the page's (fixed, an animation's) can't be
  * drawn from the table: not a slot again, the page laid out anew. */
+/* Whether p, the last frame's curve of slot k, is still a's: the same animation, and two of its samples yet
+ * to come (one cycle on, for a loop) what sampling them now gives.  CYBER_SLOT_REUSE=0: every frame sampled. */
+static bool slot_curve_keep(LayoutContext *lc, int k, const LayoutSlot *a, const SlotCurve *p, bool have, double t0) {
+    static int on = -1;
+    if (on < 0) { const char *e_ = getenv("CYBER_SLOT_REUSE"); on = !(e_ && e_[0] == '0'); }
+    if (!on || !have || !p->valid || p->el != a->el || p->ps != a->ps || p->loop != a->loop || p->script != a->script ||
+        p->a_span != a->span || p->ns < 8 || !(p->span > 0.0))
+        return false;
+    if (!a->loop && p->a_end != a->t0 + a->span) return false;
+    double el = t0 - p->t_first;
+    if (!(el >= 0.0)) return false;
+    uint32_t ns = p->ns, js[2];
+    double dts[2];
+    if (p->loop) {
+        double step = p->span / ns, ph = fmod(el, p->span);
+        js[0] = ((uint32_t)floor(ph / step) + 1) % ns;
+        js[1] = (js[0] + ns / 2) % ns;
+        for (int i = 0; i < 2; i++) { dts[i] = js[i] * step - ph; if (dts[i] < 0.0) dts[i] += p->span; }
+    } else {
+        double step = p->span / (ns - 1);
+        double jf = ceil(el / step);
+        if (jf > ns - 1) return false;
+        js[0] = (uint32_t)jf;
+        js[1] = js[0] < ns - 1 ? ns - 1 : js[0];
+        for (int i = 0; i < 2; i++) dts[i] = p->t_first + js[i] * step - t0;
+    }
+    for (int i = 0; i < 2; i++) {
+        float v[7];
+        bool got;
+        if (p->script) {
+            extern bool page_web_anim_sample(uint32_t el, double dt, char *buf, size_t cap);
+            char tx[512];
+            got = page_web_anim_sample(a->el, dts[i], tx, sizeof tx) && css_layout_slot_sample_text(lc, k, tx, v);
+        } else got = css_layout_slot_sample(lc, k, t0 + dts[i], v);
+        if (!got) return false;
+        const float *w = p->s[js[i]];
+        for (int q = 0; q < 7; q++)
+            if (fabsf(v[q] - w[q]) > (q < 4 ? 1e-4f : q < 6 ? 0.02f : 1e-3f)) return false;
+    }
+    return true;
+}
+
 static void slots_prepare(const DisplayList *dl, unsigned char layers, uint32_t frame) {
     {
         static bool hooked;
@@ -961,7 +1014,7 @@ static void slots_prepare(const DisplayList *dl, unsigned char layers, uint32_t 
     double tw = qpc_ms();
     EnterCriticalSection(&g_sc_cs);
     double t0 = anim_now(), q0 = qpc_ms();
-    int nsamp = 0, bk = (int)(frame & 1);
+    int nsamp = 0, nkept = 0, nscript = 0, bk = (int)(frame & 1);
     for (int k = 0; k < n; k++) {
         SlotCurve *c = &g_sc[bk][k];
         const LayoutSlot *a = &sl[k];
@@ -972,6 +1025,16 @@ static void slots_prepare(const DisplayList *dl, unsigned char layers, uint32_t 
         /* (one svg_render.c couldn't mark, in a group's layer or not a solid color's: as one in a layer) */
         if (css_layout_slot_refused(k + 1)) bad[k + 1] = true;
         bool ok = !bad[k + 1] && c->span >= 1.0;
+        c->valid = false;
+        /* (the same animation as the last frame's curve: kept, when two of its samples still say the same;
+         * each sample a layout's worth of matching, or a call into the page's script, sixty-four a frame) */
+        if (ok && !a->inl && slot_curve_keep(lc, k, a, &g_sc[1 - bk][k], k < (int)g_sc_n[1 - bk], t0)) {
+            *c = g_sc[1 - bk][k];
+            nsamp += 2;
+            nkept++;
+            continue;
+        }
+        if (a->script) nscript++;
         /* (a script's sampled through the script, each a call into it: fewer, the curve between them straight) */
         uint32_t ns = ok ? (a->inl ? 2u : (uint32_t)(c->span / (a->script ? 50.0 : 16.0))) : 2;
         if (!a->inl) ns = ns < 8 ? 8 : ns > (a->script ? 48u : TG_ANIM_SAMPLES) ? (a->script ? 48u : TG_ANIM_SAMPLES) : ns;
@@ -997,6 +1060,15 @@ static void slots_prepare(const DisplayList *dl, unsigned char layers, uint32_t 
             else if (first >= 0) memcpy(c->s[j], c->s[j - 1], sizeof(c->s[j]));
         }
         if (ok && first > 0) for (int j = 0; j < first; j++) memcpy(c->s[j], c->s[first], sizeof(c->s[j]));
+        if (ok && first == 0 && !a->inl) {
+            c->valid = true;
+            c->script = a->script;
+            c->el = a->el;
+            c->ps = a->ps;
+            c->a_span = a->span;
+            c->a_end = a->t0 + a->span;
+            c->t_first = t0;
+        }
         if (!ok || first < 0) {
             /* (not the table's: at rest, and laid out again without it) */
             for (uint32_t j = 0; j < ns; j++) { float id[7] = { 1, 0, 0, 1, 0, 0, 1 }; memcpy(c->s[j], id, sizeof(id)); }
@@ -1012,7 +1084,7 @@ static void slots_prepare(const DisplayList *dl, unsigned char layers, uint32_t 
     memcpy(g_ac[bk], g_ac_next, sizeof(g_ac_next));
     if (n || anims_) slots_write(bk, q0);
     LeaveCriticalSection(&g_sc_cs);
-    if (dbg && n) fprintf(stderr, "[slots] frame %u: %d slots, %d samples in %.1f ms\n", frame, n, nsamp, qpc_ms() - tw);
+    if (dbg && n) fprintf(stderr, "[slots] frame %u: %d slots, %d samples in %.1f ms (kept %d, script %d)\n", frame, n, nsamp, qpc_ms() - tw, nkept, nscript);
     if (dbg > 0 && n)
         for (int k = 0; k < n; k++) {
             const char *cls = dom_get_attr_str(sl[k].el, "class");

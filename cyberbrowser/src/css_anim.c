@@ -1864,6 +1864,18 @@ static bool row_still(int r, double now)
     return bit(A.paused, a) || bit(A.ev_end, a) || now < A.start[a] + A.delay[a];
 }
 
+/* (a transition, or an animation whose values move now, on el: not one paused, held past its end, or in its
+ * delay, whose values stand still from frame to frame (an SVG's text kept then, display_list.c)) */
+bool anim_has_moving(NodeId el, int ps, double now)
+{
+    FOR_ROWS(r, el) {
+        if (A.ps[r] != ps) continue;
+        if (A.kind[r] == K_TRANS) return true;
+        if (A.kind[r] == K_ANIM && !row_still(r, now)) return true;
+    }
+    return false;
+}
+
 bool anim_live_composited_only(void)
 {
     bool any = false;

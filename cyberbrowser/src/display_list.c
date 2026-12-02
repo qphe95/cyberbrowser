@@ -4008,7 +4008,13 @@ static bool svg_text_cacheable_in(LayoutContext *ctx, PreOrderCompactionArray *a
                 !strcasecmp(t, "animateMotion") || !strcasecmp(t, "animateColor") || !strcasecmp(t, "foreignObject"))
                 { *why = 1; return false; }
             int sk_ = n->store_id ? css_layout_slot_of_el(comp_, n->store_id) : 0;
-            if (n->store_id && (anim_has_running(n->store_id, 0) || anim_api_web_style(n->store_id)) && !sk_) {
+            /* (one still now: in its delay, held at its end: its values the same each frame, in its style's hash.
+             * CYBER_SVG_CACHE_STILL=0: any refuses) */
+            static int still_ = -1;
+            if (still_ < 0) { const char *e_ = getenv("CYBER_SVG_CACHE_STILL"); still_ = !(e_ && e_[0] == '0'); }
+            extern bool anim_has_moving(NodeId el, int ps, double now);
+            bool run_ = n->store_id && (still_ ? anim_has_moving(n->store_id, 0, anim_now()) : anim_has_running(n->store_id, 0));
+            if (n->store_id && (run_ || anim_api_web_style(n->store_id)) && !sk_) {
                 static int lg2_ = -1;
                 if (lg2_ < 0) { const char *e_ = getenv("CYBER_SVG_TEXT_LOG"); lg2_ = e_ && e_[0] == '2'; }
                 if (lg2_) {
@@ -4215,8 +4221,29 @@ static void emit_inline_svg(LayoutContext *ctx, DisplayList *dl, const LayoutBox
         }
     }
     char key[96];
-    snprintf(key, sizeof(key), "cyber-svg:%016llx:%08x%s", (unsigned long long)svg_hash(b.s, b.n), color, box->s->img_orient_none ? ":n" : "");
-    if (image_cache_status(g_image_cache, key) != 1) {
+    uint64_t sh_ = svg_hash(b.s, b.n);
+    /* (by its element, as a video's frames are, its image replaced as its drawing changes: keyed by what it
+     * drew, an SVG an animation redraws every frame was a new image every frame, each kept (the GPU process's
+     * texture too), until the tab's 1 GB there was used and every new one dropped: the SVG gone.
+     * CYBER_SVG_EL_KEY=0: by its text, the old way) */
+    static int elk_ = -1;
+    if (elk_ < 0) { const char *e_ = getenv("CYBER_SVG_EL_KEY"); elk_ = !(e_ && e_[0] == '0'); }
+    HtmlNode *rn_ = elk_ ? (HtmlNode *)po_array_payload(&ctx->doc->array, dom_idx) : NULL;
+    bool fresh_ = false;
+    enum { SE_N = 256 };
+    static __thread struct { uint32_t node; const void *doc; uint64_t h; uint32_t color; } se_last[SE_N];
+    int ss_ = -1;
+    if (rn_ && rn_->store_id) {
+        snprintf(key, sizeof(key), "cyber-svg-el:%u:%p%s", rn_->store_id, (const void *)ctx->doc, box->s->img_orient_none ? ":n" : "");
+        ss_ = (int)((rn_->store_id * 2654435761u >> 8) % SE_N);
+        fresh_ = !(se_last[ss_].node == rn_->store_id && se_last[ss_].doc == (const void *)ctx->doc && se_last[ss_].h == sh_ &&
+                   se_last[ss_].color == color && image_cache_status(g_image_cache, key) == 1);
+        if (fresh_) se_last[ss_].node = 0;   /* (what it has now: set once it is recorded) */
+    } else {
+        snprintf(key, sizeof(key), "cyber-svg:%016llx:%08x%s", (unsigned long long)sh_, color, box->s->img_orient_none ? ":n" : "");
+        fresh_ = image_cache_status(g_image_cache, key) != 1;
+    }
+    if (fresh_) {
         int pw = 0, ph = 0;
         t_flt_ctx = ctx;
         t_flt_color[0] = box->s->color_r; t_flt_color[1] = box->s->color_g; t_flt_color[2] = box->s->color_b; t_flt_color[3] = box->s->color_a;
@@ -4237,7 +4264,9 @@ static void emit_inline_svg(LayoutContext *ctx, DisplayList *dl, const LayoutBox
         t_flt_ctx = NULL;
         if (svg_ok && t_flt_img_pend) svg_ok = false;   /* (an image still loading: not kept, drawn again once it is in) */
         t_flt_img_pend = t_flt_img_pend || was_pend;
-        if (svg_ok) image_cache_put_vec(g_image_cache, key, pw, ph, vec, vn);
+        if (svg_ok && image_cache_put_vec(g_image_cache, key, pw, ph, vec, vn) >= 0 && ss_ >= 0) {
+            se_last[ss_].node = rn_->store_id; se_last[ss_].doc = ctx->doc; se_last[ss_].h = sh_; se_last[ss_].color = color;
+        }
         free(vec);
     }
     free(b.s);

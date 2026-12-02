@@ -347,6 +347,7 @@ static uint64_t vec_values_hash(const TgVecOp *ops, uint32_t nops, const float (
 static uint32_t sl_n(const Client *c, uint32_t f);
 static bool props_read(Client *c, uint32_t f, float out[TG_SLOT_MAX][7], float vec[TG_SLOT_MAX][4], uint32_t *seq, uint32_t *active);
 
+static bool gpu_trace(void);
 static void upload_image_vec(Client *c, const uint8_t *m, uint32_t len) {
     TgImage t;
     TgVec v;
@@ -358,7 +359,7 @@ static void upload_image_vec(Client *c, const uint8_t *m, uint32_t len) {
     static uint8_t placeholder;
     GpuPixels cur = { r->p.px ? r->p.px : r->drawn && r->tex ? &placeholder : NULL, r->p.w, r->p.h };
     int plan = gpu_upload_plan(&c->ns.image[t.id], &c->bytes, &cur, t.width, t.height, 4, false);
-    if (plan == GPU_UP_DROP) return;
+    if (plan == GPU_UP_DROP) { if (gpu_trace()) fprintf(stderr, "[gpu] vector image %u dropped: tab at %llu bytes\n", t.id, (unsigned long long)c->bytes); return; }
     if (plan == GPU_UP_NEW) {
         res_free(r);
         r->p.w = t.width;
@@ -2458,6 +2459,15 @@ int main(int argc, char **argv) {
                 if (!p_) continue;
                 p_->read_show = g_next_show;
                 p_->read_at = g_next_read;
+            }
+        }
+        /* (the display's refresh, for the tabs' frames: requestAnimationFrame paced to it, as Chrome's begin at vsync) */
+        {
+            static double known_;
+            if (!known_) { double pr_ = 0.0, vb_ = 0.0; known_ = vsync_timing(&pr_, &vb_) ? pr_ : -1.0; if (known_ > 0.0) g_period = known_; }
+            for (int i = 0; i < MAX_CLIENTS; i++) {
+                TgProps *p_ = g_clients[i] ? props_of(g_clients[i]) : NULL;
+                if (p_ && known_ > 0.0 && p_->period != g_period) p_->period = g_period;
             }
         }
         present_dirty();

@@ -1103,17 +1103,24 @@ GCValue js_clear_interval(JSContextHandle ctx, GCValue this_val, int argc, GCVal
     return JS_UNDEFINED;
 }
 
-/* The frame interval of requestAnimationFrame, in page time: 16 ms, or
- * CYBER_RAF_MS (test runs, whose frames need no pacing to a display: a
- * callback still waits for the last frame to reach the GPU process). */
+/* The frame interval of requestAnimationFrame, in page time: the display's
+ * refresh when the tab knows it (timer_set_display_ms: 2 ms at 500 Hz, as
+ * Chrome begins its frames at vsync; a callback still waits for the last
+ * frame to reach the GPU process, so a page slower than that gets as many
+ * as it can make), else 16 ms; CYBER_RAF_MS sets it (test runs). */
+static unsigned long long g_display_ms;
+void timer_set_display_ms(double ms) {
+    long long v = ms > 0.0 ? llround(ms) : 0;
+    g_display_ms = v < 2 ? (v > 0 ? 2 : 0) : v > 16 ? 16 : (unsigned long long)v;
+}
 static unsigned long long raf_frame_ms(void) {
     static unsigned long long ms;
     if (!ms) {
         const char *e = getenv("CYBER_RAF_MS");
         int v = e ? atoi(e) : 0;
-        ms = v >= 1 && v <= 1000 ? (unsigned long long)v : 16ull;
+        ms = v >= 1 && v <= 1000 ? (unsigned long long)v : ~0ull;
     }
-    return ms;
+    return ms != ~0ull ? ms : g_display_ms ? g_display_ms : 16ull;
 }
 /* The last frame's time (performance.now()'s timeline), and the time a frame's work sees: that frame's while its
  * interval lasts, the live time once it is over (no frame is running, as when nothing asks for one) */
