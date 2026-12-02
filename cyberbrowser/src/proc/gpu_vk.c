@@ -324,6 +324,10 @@ struct GpuTexture {
     VkFramebuffer fb;
     bool yuv;                       /* (a video's frame, vk_texture_yuv's: img a storage image, its planes yp) */
     Img yp[3];
+    /* (a video's: img has the mipmaps itself, ylevels of them, made in place (no mips copy of it, 4 bytes a pixel
+     * read and written each frame, and no second image); yview its first level, which the pass writes) */
+    uint32_t ylevels;
+    VkImageView yview;
 };
 
 /* (one level's barrier: a mip chain is made a level at a time) */
@@ -548,6 +552,31 @@ static bool vk_texture_update_host(GpuTexture *t, void *hv, size_t off, uint32_t
 
 /* (an opaque image's mipmaps from its texture's rows [0, rows), recorded into g_cb) */
 static void mips_from_img(GpuTexture *t, uint32_t rows) {
+    if (t->ylevels > 1) {
+        /* (a video's: its own levels, each halved from the one before; whatever wrote the first) */
+        (void)rows;
+        barrier(g_cb, t->img.img, &t->img.layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        int32_t mw = (int32_t)t->img.w, mh = (int32_t)t->img.h;
+        for (uint32_t l = 1; l < t->ylevels; l++) {
+            level_barrier(t->img.img, l - 1, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            VkImageBlit b;
+            memset(&b, 0, sizeof(b));
+            b.srcSubresource.aspectMask = b.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            b.srcSubresource.mipLevel = l - 1;
+            b.dstSubresource.mipLevel = l;
+            b.srcSubresource.layerCount = b.dstSubresource.layerCount = 1;
+            b.srcOffsets[1].x = mw; b.srcOffsets[1].y = mh; b.srcOffsets[1].z = 1;
+            mw = mw > 1 ? mw / 2 : 1;
+            mh = mh > 1 ? mh / 2 : 1;
+            b.dstOffsets[1].x = mw; b.dstOffsets[1].y = mh; b.dstOffsets[1].z = 1;
+            vkCmdBlitImage(g_cb, t->img.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t->img.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                           1, &b, VK_FILTER_LINEAR);
+        }
+        level_barrier(t->img.img, 0, t->ylevels - 1, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        level_barrier(t->img.img, t->ylevels - 1, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        t->img.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        return;
+    }
     if (t->levels) {
         /* (opaque: premultiplied is as it came; the first level copied from the texture on the GPU, not read
          * over the bus again; the rest halved from it) */
@@ -645,27 +674,37 @@ static bool yuv_init(void) {
     return true;
 }
 
-/* (a video's texture: its image a storage image the pass writes, its mipmaps as vk_texture_new's, its planes) */
+/* (a video's texture: one image the pass writes the first level of, its mipmaps its own levels (a draw's
+ * nearest sampler reads the first alone, its mipmap sampler all: tex_set), its planes) */
 static GpuTexture *yuv_texture_new(uint32_t w, uint32_t h) {
     GpuTexture *t = (GpuTexture *)calloc(1, sizeof(*t));
     if (!t) return NULL;
     t->rgba = true;
     t->yuv = true;
     uint32_t cw = (w + 1) / 2, ch = (h + 1) / 2;
+    uint32_t levels = 1;
+    for (uint32_t m = w > h ? w : h; m > 1; m >>= 1) levels++;
     const VkImageUsageFlags pu = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    if (!img_new(&t->img, VK_FORMAT_R8G8B8A8_UNORM, w, h,
-                 VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_STORAGE_BIT) ||
+    if (!img_new_levels(&t->img, VK_FORMAT_R8G8B8A8_UNORM, w, h,
+                        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                            VK_IMAGE_USAGE_STORAGE_BIT, levels) ||
         !img_new(&t->yp[0], VK_FORMAT_R8_UNORM, w, h, pu) || !img_new(&t->yp[1], VK_FORMAT_R8_UNORM, cw, ch, pu) ||
         !img_new(&t->yp[2], VK_FORMAT_R8_UNORM, cw, ch, pu)) {
         vk_texture_free(t);
         return NULL;
     }
-    uint32_t levels = 1;
-    for (uint32_t m = w > h ? w : h; m > 1; m >>= 1) levels++;
-    if (levels > 1 &&
-        img_new_levels(&t->mips, VK_FORMAT_R8G8B8A8_UNORM, w, h,
-                       VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, levels))
-        t->levels = levels;
+    t->ylevels = levels;
+    VkImageViewCreateInfo vi = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+    vi.image = t->img.img;
+    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vi.format = VK_FORMAT_R8G8B8A8_UNORM;
+    vi.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    vi.subresourceRange.levelCount = 1;
+    vi.subresourceRange.layerCount = 1;
+    if (!ok(vkCreateImageView(g_dev, &vi, NULL, &t->yview), "vkCreateImageView (video)")) {
+        vk_texture_free(t);
+        return NULL;
+    }
     return t;
 }
 
@@ -706,7 +745,7 @@ static bool vk_texture_yuv(GpuTexture **tp, uint32_t w, uint32_t h, void *hv, si
     memset(wr, 0, sizeof(wr));
     for (int i = 0; i < 4; i++) {
         ii[i].sampler = i == 0 ? g_sampler : g_sampler_mip;
-        ii[i].imageView = i < 3 ? t->yp[i].view : t->img.view;
+        ii[i].imageView = i < 3 ? t->yp[i].view : t->yview;
         ii[i].imageLayout = i < 3 ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
         wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         wr[i].dstSet = g_yuv_set;
@@ -765,6 +804,7 @@ static void vk_target_free(GpuTarget *t);
 static void vk_texture_free(GpuTexture *t) {
     if (!t) return;
     vkDeviceWaitIdle(g_dev);
+    if (t->yview) vkDestroyImageView(g_dev, t->yview, NULL);
     img_free(&t->img);
     if (t->levels) img_free(&t->mips);
     if (t->target) vk_target_free(t->target);
