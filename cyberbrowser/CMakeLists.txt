@@ -642,7 +642,7 @@ if(BE_PLATFORM_WINDOWS)
     set(GPU_SHADER_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/proc/shaders)
     set(GPU_SHADER_OUT ${CMAKE_CURRENT_BINARY_DIR}/shaders)
     set(GPU_SHADER_INCS)
-    foreach(s gpu.vert gpu.frag mask.frag fx.vert fx.frag vec.frag can.frag yuv.comp)
+    foreach(s gpu.vert gpu.frag mask.frag fx.vert fx.frag vec.frag can.frag yuv.comp yuvb.comp)
         add_custom_command(
             OUTPUT ${GPU_SHADER_OUT}/${s}.inc
             COMMAND ${CMAKE_COMMAND} -E make_directory ${GPU_SHADER_OUT}
