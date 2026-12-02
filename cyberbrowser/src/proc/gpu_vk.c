@@ -669,27 +669,32 @@ static GpuTexture *yuv_texture_new(uint32_t w, uint32_t h) {
     return t;
 }
 
-static bool vk_texture_yuv(GpuTexture **tp, uint32_t w, uint32_t h, void *hv, size_t at, const uint32_t *off, const uint8_t *cpu,
-                           const float *m) {
+static bool vk_texture_yuv(GpuTexture **tp, uint32_t w, uint32_t h, void *hv, size_t at, const uint32_t *off, const uint32_t *stride,
+                           const uint8_t *cpu, const float *m) {
     HostBuf *hb = (HostBuf *)hv;
     if (!tp || w == 0 || h == 0 || (!hb && !cpu) || !yuv_init() || !upload_cb_ready()) return false;
     uint32_t cw = (w + 1) / 2, ch = (h + 1) / 2;
-    VkDeviceSize ps[3] = { (VkDeviceSize)w * h, (VkDeviceSize)cw * ch, (VkDeviceSize)cw * ch };
-    VkDeviceSize end = 0;
-    for (int p = 0; p < 3; p++) if (off[p] + ps[p] > end) end = off[p] + ps[p];
+    uint32_t pw[3] = { w, cw, cw }, ph[3] = { h, ch, ch };
+    VkDeviceSize span[3], poff[3];
+    for (int p = 0; p < 3; p++) {
+        if (stride[p] < pw[p]) return false;
+        span[p] = (VkDeviceSize)stride[p] * (ph[p] - 1) + pw[p];
+    }
     VkBuffer src;
-    VkDeviceSize base;
     if (hb) {
-        if (at + end > hb->usable) return false;
+        for (int p = 0; p < 3; p++) {
+            if (at + off[p] + span[p] > hb->usable) return false;
+            poff[p] = hb->skew + at + off[p];
+        }
         src = hb->buf;
-        base = hb->skew + at;
     } else {
         /* (the staging buffer, which only g_cb's work uses besides: this waited for before it returns) */
+        VkDeviceSize total = 0;
+        for (int p = 0; p < 3; p++) { poff[p] = total; total += (span[p] + 15) & ~(VkDeviceSize)15; }
         fence_settle();
-        if (!buf_need(&g_staging, end, VK_BUFFER_USAGE_TRANSFER_SRC_BIT)) return false;
-        memcpy(g_staging.map, cpu, (size_t)end);
+        if (!buf_need(&g_staging, total, VK_BUFFER_USAGE_TRANSFER_SRC_BIT)) return false;
+        for (int p = 0; p < 3; p++) memcpy((uint8_t *)g_staging.map + poff[p], cpu + off[p], (size_t)span[p]);
         src = g_staging.buf;
-        base = 0;
     }
     GpuTexture *t = *tp;
     if (t && (!t->yuv || t->img.w != w || t->img.h != h)) { vk_texture_free(t); *tp = t = NULL; }
@@ -717,7 +722,8 @@ static bool vk_texture_yuv(GpuTexture **tp, uint32_t w, uint32_t h, void *hv, si
     for (int p = 0; p < 3; p++) {
         VkBufferImageCopy c;
         memset(&c, 0, sizeof(c));
-        c.bufferOffset = base + off[p];
+        c.bufferOffset = poff[p];
+        c.bufferRowLength = stride[p];
         c.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
         c.imageSubresource.layerCount = 1;
         c.imageExtent.width = t->yp[p].w;

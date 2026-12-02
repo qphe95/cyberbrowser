@@ -523,7 +523,8 @@ bool coord_do(const CoordAction *a, const CoordOp *o) {
         /* (a tab's drawing: a transfer arena for its images' pixels, which
          * otherwise crossed the ring 16 KB at a time; a pagefile section,
          * its pages taken only as far as the biggest burst reaches) */
-        g_ch_open[o->ch] = o->ch == CH_DRAW ? chan_create_arena(&g_ch[o->ch], o->size, 64u << 20)
+        /* (and a frame pool, reserved: its pages taken only where a tab's videos are decoded, chan_create_pool) */
+        g_ch_open[o->ch] = o->ch == CH_DRAW ? chan_create_pool(&g_ch[o->ch], o->size, 64u << 20, 256u << 20)
                                             : chan_create(&g_ch[o->ch], o->size);
         return g_ch_open[o->ch];
     case OP_SPAWN_TAB:

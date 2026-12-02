@@ -155,10 +155,16 @@ typedef struct Client {
     double defer_since;
     void *host;                         /* (its arena imported, g_be->host_import; tried once) */
     bool host_pend;                     /* (a frame of it the GPU may still be reading: the arena's mark past it then) */
-    bool redraw_want;                   /* (TG_REDRAW_IMAGE of redraw_id waiting on that frame's copy) */
-    uint32_t redraw_id;
+    /* (TG_REDRAW_IMAGEs waiting on their frames' copies: each video's, not the last's alone: with two playing, the
+     * other's took the one place and a video stood still for seconds) */
+    uint32_t redraw_ids[8];
+    int nredraw;
+    double redraw_since;                /* (when the first of them came: past REDRAW_WAIT_MS, the copy waited for) */
     uint64_t host_pend_end;
     bool host_tried;                 /* (frames left waiting while a smooth scroll runs: since when) */
+    void *pool_host;                    /* (its frame pool's committed start imported: pool_host_bytes of it) */
+    uint32_t pool_host_bytes;
+    uint32_t pool_ok;                   /* (of the pool, the bytes from its start seen committed) */
 } Client;
 
 /* One of the UI's content windows. */
@@ -762,14 +768,31 @@ static void upload_image_yuv(Client *c, const uint8_t *m, uint32_t len) {
     TgImageYuv y;
     if (len != sizeof(y) || !g_be->texture_yuv) return;
     memcpy(&y, m, sizeof(y));
-    uint32_t asz = 0;
+    uint32_t asz = 0, pb = 0;
     const uint8_t *ar = chan_arena(&c->chan, &asz);
+    uint8_t *pool = chan_pool(&c->chan, &pb);
     if (!ar || y.id >= GPU_MAX_IMAGES || y.width == 0 || y.height == 0 || y.width > GPU_IMAGE_MAX || y.height > GPU_IMAGE_MAX)
         return;
+    /* (the planes inside what they name: the arena from at, or the pool's committed start; strides in reach) */
     uint64_t cw = (y.width + 1) / 2, ch = (y.height + 1) / 2;
-    uint64_t ps[3] = { (uint64_t)y.width * y.height, cw * ch, cw * ch };
+    uint64_t pw[3] = { y.width, cw, cw }, ph[3] = { y.height, ch, ch };
+    uint64_t lim = y.pool ? y.pool : asz, base = y.pool ? 0 : y.at;
+    if (y.pool && (!pool || y.pool > pb || y.pool % 65536u)) return;
     for (int p = 0; p < 3; p++)
-        if ((uint64_t)y.at + y.off[p] + ps[p] > asz) return;
+        if (y.stride[p] < pw[p] || y.stride[p] > 4 * GPU_IMAGE_MAX || base + y.off[p] + y.stride[p] * (ph[p] - 1) + pw[p] > lim) return;
+    /* (a pool frame: its pages committed, seen once (a section's pages stay so), and imported) */
+    if (y.pool && y.pool > c->pool_ok) {
+        if (!chan_pool_committed(&c->chan, 0, y.pool)) {
+            fprintf(stderr, "[gpu] tab %u: a video frame in its pool's uncommitted pages\n", c->tab);
+            return;
+        }
+        c->pool_ok = y.pool;
+    }
+    if (y.pool && g_be->host_import && c->pool_host_bytes < y.pool) {
+        if (c->pool_host) { host_settle(c, true); g_be->host_free(c->pool_host); }
+        c->pool_host = g_be->host_import(pool, y.pool);
+        c->pool_host_bytes = c->pool_host ? y.pool : 0;
+    }
     Res *r = &c->images[y.id];
     static uint8_t placeholder;
     GpuPixels cur = { r->p.px ? r->p.px : r->drawn && r->tex ? &placeholder : NULL, r->p.w, r->p.h };
@@ -789,7 +812,9 @@ static void upload_image_yuv(Client *c, const uint8_t *m, uint32_t len) {
     r->p.px = NULL;
     if (!c->host_tried && g_be->host_import) { c->host_tried = true; c->host = g_be->host_import(ar, asz); }
     GpuTexture *was = r->tex;
-    bool done_ = c->host && g_be->texture_yuv(&r->tex, y.width, y.height, c->host, y.at, y.off, NULL, y.m);
+    void *hb = y.pool ? c->pool_host : c->host;
+    const uint8_t *cpu = y.pool ? pool : ar + y.at;
+    bool done_ = hb && g_be->texture_yuv(&r->tex, y.width, y.height, hb, y.pool ? 0 : y.at, y.off, y.stride, NULL, y.m);
     if (done_) {
         /* (the GPU reads the planes after this returns: the arena's mark past them once it has, host_poll) */
         if (c->host_pend) chan_arena_set_done(&c->chan, c->host_pend_end);
@@ -797,7 +822,7 @@ static void upload_image_yuv(Client *c, const uint8_t *m, uint32_t len) {
         c->host_pend_end = y.end;
     } else {
         host_settle(c, true);
-        done_ = g_be->texture_yuv(&r->tex, y.width, y.height, NULL, 0, y.off, ar + y.at, y.m);
+        done_ = g_be->texture_yuv(&r->tex, y.width, y.height, NULL, 0, y.off, y.stride, cpu, y.m);
         chan_arena_set_done(&c->chan, y.end);
     }
     if (!done_) {
@@ -1972,6 +1997,7 @@ static void frame(Client *c, const uint8_t *m, uint32_t len) {
  * from that list, as a compositor shows a video's frames without the page's.
  * All of the window: a transform or clip can put the image elsewhere than
  * its command's box. */
+enum { REDRAW_WAIT_MS = 8 };
 static void redraw_image_id(Client *c, uint32_t id);
 static void redraw_image(Client *c, const uint8_t *m, uint32_t len) {
     TgRedraw r;
@@ -1979,7 +2005,13 @@ static void redraw_image(Client *c, const uint8_t *m, uint32_t len) {
     memcpy(&r, m, sizeof(r));
     /* (its frame still being copied by the GPU: drawn once it is, the loop presenting meanwhile; a render now
      * would wait on that copy) */
-    if (c->host_pend && g_be->host_poll && !g_be->host_poll(false)) { c->redraw_want = true; c->redraw_id = r.id; return; }
+    if (c->host_pend && g_be->host_poll && !g_be->host_poll(false)) {
+        int k = 0;
+        while (k < c->nredraw && c->redraw_ids[k] != r.id) k++;
+        if (k == c->nredraw && k < 8) { if (!c->nredraw) c->redraw_since = stat_now(); c->redraw_ids[c->nredraw++] = r.id; }
+        else if (k == c->nredraw) { host_settle(c, true); redraw_image_id(c, r.id); }   /* (no place: drawn now, after the copy) */
+        return;
+    }
     redraw_image_id(c, r.id);
 }
 static void redraw_image_id(Client *c, uint32_t rid) {
@@ -2236,6 +2268,8 @@ static void client_free(Client *c) {
     free(c->kept.masks);
     if (c->host && g_be->host_free) g_be->host_free(c->host);
     c->host = NULL;
+    if (c->pool_host && g_be->host_free) g_be->host_free(c->pool_host);
+    c->pool_host = NULL;
     for (int s = 0; s < 2; s++)
         for (int k = 0; k < TG_ANIM_MAX; k++)
             if (c->anims[s][k].t) g_be->target_free(c->anims[s][k].t);
@@ -2472,7 +2506,14 @@ int main(int argc, char **argv) {
              * no more, and a display's 500 would keep the GPU busy for it) */
             /* (the slots the tab drives: their table read, what moved drawn) */
             if (c && c->host_pend) host_settle(c, false);
-            if (c && c->redraw_want && !c->host_pend) { c->redraw_want = false; redraw_image_id(c, c->redraw_id); }
+            /* (each frame's copy starts the wait again: with a 60 fps video beside it, another's redraw waited
+             * seconds, its frames copied and never shown) */
+            if (c && c->nredraw && c->host_pend && now - c->redraw_since > REDRAW_WAIT_MS) host_settle(c, true);
+            if (c && c->nredraw && !c->host_pend) {
+                int n = c->nredraw;
+                c->nredraw = 0;
+                for (int k = 0; k < n; k++) redraw_image_id(c, c->redraw_ids[k]);
+            }
             if (c && (c->slots_live || gpu_trace())) {
                 bool st_ = slots_step(c), sh_ = false;
                 for (int k = 0; st_ && k < MAX_WINDOWS; k++)
@@ -2541,7 +2582,10 @@ int main(int argc, char **argv) {
             if (!chan_arm(&g_clients[i]->chan)) ready = true;
             waits[n++] = chan_event(&g_clients[i]->chan);
         }
-        if (!ready && !animating && !slots_moving) WaitForMultipleObjects((DWORD)n, waits, FALSE, INFINITE);   /* (slots: the table read again at the next vsync, no message comes) */
+        /* (redraws waiting on a copy: looked at again in a millisecond, not at the next message) */
+        bool redraws_ = false;
+        for (int i = 0; i < MAX_CLIENTS && !redraws_; i++) redraws_ = g_clients[i] && g_clients[i]->nredraw;
+        if (!ready && !animating && !slots_moving) WaitForMultipleObjects((DWORD)n, waits, FALSE, redraws_ ? 1 : INFINITE);   /* (slots: the table read again at the next vsync, no message comes) */
         chan_disarm(&g_ctl);
         if (g_have_ui) chan_disarm(&g_ui);
         for (int i = 0; i < MAX_CLIENTS; i++)

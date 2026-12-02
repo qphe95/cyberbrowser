@@ -73,7 +73,15 @@ typedef struct MediaYuv {
     int w, h;
     float m[12];
     uint64_t id;
+    /* (a reference keeping the planes: the consumer's, given back by release(ref) once it is done with them,
+     * the GPU process's copy made; NULL none) */
+    void *ref;
+    void (*release)(void *ref);
 } MediaYuv;
+/* (where decoders put 8-bit 4:2:0 frames a YUV consumer takes: memory the GPU process reads them from, no copy;
+ * NULL, or alloc returning NULL: ffmpeg's own. The tab's, gpu_client.c; any thread) */
+extern void *(*g_media_frame_alloc)(size_t bytes);
+extern void (*g_media_frame_free)(void *p, size_t bytes);
 /* As media_buffer_frame_ready, the frame as YUV planes, for a consumer that converts them itself (the video
  * thread's, to the GPU process): from then on the buffer's frames aren't made RGBA unless asked for.  False when
  * not decoded yet (out->w 0), or decoded but not 8-bit 4:2:0 (out->w -1: media_buffer_frame_ready has it).  Valid

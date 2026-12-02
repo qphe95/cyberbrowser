@@ -30,6 +30,8 @@ typedef struct Chan {
     uint8_t *data[2];               /* ring data, per direction */
     uint8_t *arena;                 /* the transfer arena (NULL: none) */
     uint32_t arena_bytes;
+    uint8_t *pool;                  /* the frame pool (NULL: none), 64 KB aligned */
+    uint32_t pool_bytes;
     bool broken;                    /* the peer corrupted the ring */
 } Chan;
 
@@ -44,6 +46,20 @@ bool chan_create(Chan *c, uint32_t ring_bytes);
  * peer's to rewrite at any time: a reader takes them as data, never as
  * offsets or lengths. */
 bool chan_create_arena(Chan *c, uint32_t ring_bytes, uint32_t arena_bytes);
+/* (a frame pool's size, at most) */
+#define CHAN_POOL_MAX (1024u << 20)
+/* As chan_create_arena, and after the arena a frame pool of pool_bytes (a multiple of 64 KB, from a 64 KB
+ * boundary of the section): reserved, not committed; a side commits a part of it when it first writes there
+ * (chan_pool_commit), and it stays committed (a section's committed pages can't be given back).  Video frames
+ * decoded into it are named by offset, as the arena's bytes, with no copy (SANDBOX_DESIGN.md 4.2). */
+bool chan_create_pool(Chan *c, uint32_t ring_bytes, uint32_t arena_bytes, uint32_t pool_bytes);
+/* The pool and its size (NULL, 0: none). */
+uint8_t *chan_pool(Chan *c, uint32_t *bytes);
+/* Commit bytes [off, off + n) of the pool, in this side's view (seen in every view). */
+bool chan_pool_commit(Chan *c, uint32_t off, uint32_t n);
+/* Whether bytes [off, off + n) of the pool are committed (a reader's check before it reads what the peer
+ * names there: an uncommitted page would fault). */
+bool chan_pool_committed(Chan *c, uint32_t off, uint32_t n);
 /* The arena and its size (NULL, 0: none). */
 uint8_t *chan_arena(Chan *c, uint32_t *bytes);
 /* The consumer's mark in the arena (a counter its producer allocates by),

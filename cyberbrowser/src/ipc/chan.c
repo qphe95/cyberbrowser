@@ -18,7 +18,8 @@ struct ChanShared {
     uint32_t magic;
     uint32_t ring_bytes;
     uint32_t arena_bytes;           /* the transfer arena after the rings (0: none) */
-    uint8_t pad[52];
+    uint32_t pool_bytes;            /* the frame pool after the arena, from a 64 KB boundary (0: none) */
+    uint8_t pad[48];
     ChanRing ring[2];
     uint64_t arena_done;            /* the arena's consumer's mark (chan_arena_done) */
     uint8_t pad3[56];
@@ -27,16 +28,25 @@ struct ChanShared {
 static size_t section_bytes(uint32_t ring_bytes, uint32_t arena_bytes) {
     return sizeof(ChanShared) + 2 * (size_t)ring_bytes + arena_bytes;
 }
+/* (the pool's place: the first 64 KB boundary past the arena) */
+static size_t pool_at(uint32_t ring_bytes, uint32_t arena_bytes) {
+    return (section_bytes(ring_bytes, arena_bytes) + 65535) & ~(size_t)65535;
+}
+static size_t all_bytes(uint32_t ring_bytes, uint32_t arena_bytes, uint32_t pool_bytes) {
+    return pool_bytes ? pool_at(ring_bytes, arena_bytes) + pool_bytes : section_bytes(ring_bytes, arena_bytes);
+}
 
-static bool map(Chan *c, uint32_t ring_bytes, uint32_t arena_bytes) {
+static bool map(Chan *c, uint32_t ring_bytes, uint32_t arena_bytes, uint32_t pool_bytes) {
     c->sh = (ChanShared *)MapViewOfFile(c->section, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0,
-                                        section_bytes(ring_bytes, arena_bytes));
+                                        all_bytes(ring_bytes, arena_bytes, pool_bytes));
     if (!c->sh) return false;
     c->ring_bytes = ring_bytes;
     c->data[0] = (uint8_t *)(c->sh + 1);
     c->data[1] = c->data[0] + ring_bytes;
     c->arena_bytes = arena_bytes;
     c->arena = arena_bytes ? c->data[1] + ring_bytes : NULL;
+    c->pool_bytes = pool_bytes;
+    c->pool = pool_bytes ? (uint8_t *)c->sh + pool_at(ring_bytes, arena_bytes) : NULL;
     return true;
 }
 
@@ -44,26 +54,36 @@ static bool map(Chan *c, uint32_t ring_bytes, uint32_t arena_bytes) {
 static bool arena_size_ok(uint32_t arena_bytes) {
     return arena_bytes <= CHAN_ARENA_MAX && arena_bytes % 65536u == 0;
 }
+static bool pool_size_ok(uint32_t pool_bytes) {
+    return pool_bytes <= CHAN_POOL_MAX && pool_bytes % 65536u == 0;
+}
 
 bool chan_create(Chan *c, uint32_t ring_bytes) {
     return chan_create_arena(c, ring_bytes, 0);
 }
 
 bool chan_create_arena(Chan *c, uint32_t ring_bytes, uint32_t arena_bytes) {
+    return chan_create_pool(c, ring_bytes, arena_bytes, 0);
+}
+
+bool chan_create_pool(Chan *c, uint32_t ring_bytes, uint32_t arena_bytes, uint32_t pool_bytes) {
     memset(c, 0, sizeof(*c));
-    if (!chan_ring_header_ok(CHAN_MAGIC, ring_bytes) || !arena_size_ok(arena_bytes)) return false;
-    size_t bytes = section_bytes(ring_bytes, arena_bytes);
-    c->section = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE,
+    if (!chan_ring_header_ok(CHAN_MAGIC, ring_bytes) || !arena_size_ok(arena_bytes) || !pool_size_ok(pool_bytes)) return false;
+    size_t bytes = all_bytes(ring_bytes, arena_bytes, pool_bytes);
+    /* (with a pool: reserved, the rings and the arena committed here, the pool as its users write it) */
+    c->section = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE | (pool_bytes ? SEC_RESERVE : 0),
                                     (DWORD)((uint64_t)bytes >> 32), (DWORD)bytes, NULL);
     c->ev[0] = CreateEventW(NULL, FALSE, FALSE, NULL);
     c->ev[1] = CreateEventW(NULL, FALSE, FALSE, NULL);
-    if (!c->section || !c->ev[0] || !c->ev[1] || !map(c, ring_bytes, arena_bytes)) {
+    if (!c->section || !c->ev[0] || !c->ev[1] || !map(c, ring_bytes, arena_bytes, pool_bytes) ||
+        (pool_bytes && !VirtualAlloc(c->sh, section_bytes(ring_bytes, arena_bytes), MEM_COMMIT, PAGE_READWRITE))) {
         chan_close(c);
         return false;
     }
     c->sh->magic = CHAN_MAGIC;
     c->sh->ring_bytes = ring_bytes;
     c->sh->arena_bytes = arena_bytes;
+    c->sh->pool_bytes = pool_bytes;
     c->side = 0;
     return true;
 }
@@ -84,9 +104,31 @@ bool chan_attach(Chan *c, HANDLE section, HANDLE ev0, HANDLE ev1, int side) {
     uint32_t magic = __atomic_load_n(&probe->magic, __ATOMIC_RELAXED);
     uint32_t ring_bytes = __atomic_load_n(&probe->ring_bytes, __ATOMIC_RELAXED);
     uint32_t arena_bytes = __atomic_load_n(&probe->arena_bytes, __ATOMIC_RELAXED);   /* (once, as the others) */
+    uint32_t pool_bytes = __atomic_load_n(&probe->pool_bytes, __ATOMIC_RELAXED);
     UnmapViewOfFile(probe);
-    if (!chan_ring_header_ok(magic, ring_bytes) || !arena_size_ok(arena_bytes)) return false;
-    return map(c, ring_bytes, arena_bytes);
+    if (!chan_ring_header_ok(magic, ring_bytes) || !arena_size_ok(arena_bytes) || !pool_size_ok(pool_bytes)) return false;
+    return map(c, ring_bytes, arena_bytes, pool_bytes);
+}
+
+uint8_t *chan_pool(Chan *c, uint32_t *bytes) {
+    *bytes = c->sh ? c->pool_bytes : 0;
+    return c->sh ? c->pool : NULL;
+}
+
+bool chan_pool_commit(Chan *c, uint32_t off, uint32_t n) {
+    if (!c->pool || n == 0 || off > c->pool_bytes || n > c->pool_bytes - off) return false;
+    return VirtualAlloc(c->pool + off, n, MEM_COMMIT, PAGE_READWRITE) != NULL;
+}
+
+bool chan_pool_committed(Chan *c, uint32_t off, uint32_t n) {
+    if (!c->pool || off > c->pool_bytes || n > c->pool_bytes - off) return false;
+    uint8_t *p = c->pool + off, *end = p + n;
+    while (p < end) {
+        MEMORY_BASIC_INFORMATION mi;
+        if (!VirtualQuery(p, &mi, sizeof(mi)) || mi.State != MEM_COMMIT || mi.RegionSize == 0) return false;
+        p = (uint8_t *)mi.BaseAddress + mi.RegionSize;
+    }
+    return true;
 }
 
 uint8_t *chan_arena(Chan *c, uint32_t *bytes) {

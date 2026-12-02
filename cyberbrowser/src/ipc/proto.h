@@ -371,14 +371,18 @@ typedef struct TgImageShm {
     uint32_t flags, pad;        /* TG_SHM_OPAQUE: every pixel's alpha 255 (a video's frame) */
 } TgImageShm;
 #define TG_SHM_OPAQUE 1u
-/* (TG_IMAGE_YUV: a video's frame as it was decoded, 8-bit 4:2:0: at offset `at` of the arena its Y plane, width x
- * height bytes, then at at + off[1] its U and at at + off[2] its V, each (width + 1) / 2 x (height + 1) / 2, rows
- * packed; the GPU process makes it RGB, every pixel opaque, by the matrix m (r = m[0..3] . (y, u, v, 1), g =
- * m[4..7], b = m[8..11], the samples 0..1) into the image's texture; the arena's mark then `end`, as TG_IMAGE_SHM) */
+/* (TG_IMAGE_YUV: a video's frame as it was decoded, 8-bit 4:2:0: its Y plane width x height bytes at off[0], its U
+ * and V (width + 1) / 2 x (height + 1) / 2 at off[1], off[2], each row stride[p] bytes after the one before; with
+ * pool 0 the offsets from `at` of the arena, else from the start of the channel's frame pool (chan_pool), of which
+ * the tab has committed the first `pool` bytes (the decoder wrote the frame there: nothing copied).  The GPU
+ * process makes it RGB, every pixel opaque, by the matrix m (r = m[0..3] . (y, u, v, 1), g = m[4..7], b = m[8..11],
+ * the samples 0..1) into the image's texture; the arena's mark then `end`, as TG_IMAGE_SHM (a pool frame's: the
+ * end of a few bytes taken from the arena for it, the tab's sign that the GPU is done with the frame) */
 typedef struct TgImageYuv {
     uint32_t id, width, height, at;
     uint64_t end;
-    uint32_t off[3], pad;
+    uint32_t off[3], pool;
+    uint32_t stride[3], pad;
     float m[12];
 } TgImageYuv;
 typedef struct TgRead {

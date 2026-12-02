@@ -1679,7 +1679,10 @@ static void *vid_thread(void *arg) {
             MediaYuv yv;
             yv.w = -1;
             bool yuv_ = yuv_on_ && g_video_sink_yuv && media_buffer_frame_ready_yuv(v->mb, t, &yv);
-            if (yuv_) { id = yv.id; w = yv.w; h = yv.h; if (id == v->sent_id) continue; }
+            if (yuv_) {
+                id = yv.id; w = yv.w; h = yv.h;
+                if (id == v->sent_id) { if (yv.ref) yv.release(yv.ref); continue; }
+            }
             else if (yv.w == 0) continue;   /* (not decoded yet) */
             else if (!media_buffer_frame_ready(v->mb, t, &px, &w, &h, &id) || id == v->sent_id) continue;
             char key[48];

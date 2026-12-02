@@ -122,6 +122,10 @@ static uint64_t g_arena_floor;
 
 /* (room for bytes in the arena, written by the caller: NULL when there is none) */
 static uint8_t *arena_take(uint64_t bytes, uint32_t *at, uint64_t *end);
+static void fp_attach(void);
+static void fhold_settle(bool all);
+static void *fp_alloc(size_t n);
+static void fp_free(void *ptr, size_t n);
 static bool arena_put(const uint8_t *px, uint64_t bytes, uint32_t *at, uint64_t *end) {
     uint8_t *d = arena_take(bytes, at, end);
     if (!d) return false;
@@ -163,6 +167,17 @@ bool gpu_client_attach(HANDLE section, HANDLE ev0, HANDLE ev1) {
     g_arena_pos = 0;   /* (a new channel's arena, its mark at 0) */
     g_arena_floor = 0;
     if (!g_img_cs_on) { InitializeCriticalSection(&g_img_cs); g_img_cs_on = true; }
+    {
+        /* (frames the old GPU process held given back; the pool ours from this channel) */
+        extern void *(*g_media_frame_alloc)(size_t);
+        extern void (*g_media_frame_free)(void *, size_t);
+        EnterCriticalSection(&g_img_cs);
+        fhold_settle(true);
+        fp_attach();
+        LeaveCriticalSection(&g_img_cs);
+        g_media_frame_alloc = fp_alloc;
+        g_media_frame_free = fp_free;
+    }
     gpu_client_reset();
     return g_attached;
 }
@@ -403,15 +418,149 @@ bool gpu_client_video_frame(ImageCache *cache, const char *key, int w, int h, co
     return ok;
 }
 
+/* ---- the frame pool (chan_create_pool): video frames decoded into memory the GPU process reads ----
+ * A view of the channel's pool of our own, so a GPU process gone (its channel closed, another attached) leaves the
+ * decoder's frames there valid: that view retired, unmapped when its last frame is freed.  Pages of 64 KB, a bit
+ * each; committed 16 MB at a time, from the start, as frames need them. */
+enum { FP_PAGE = 65536, FP_CHUNK = 16 << 20, FP_WORDS = (int)(CHAN_POOL_MAX / FP_PAGE / 64) };
+typedef struct FPool {
+    uint8_t *base;
+    uint32_t bytes, committed;
+    uint32_t live;                  /* (frames in it) */
+    bool retired;
+    uint64_t bits[FP_WORDS];
+} FPool;
+static FPool *g_fp, *g_fp_old[8];
+static SRWLOCK g_fp_lock = SRWLOCK_INIT;
+/* (frames sent from it, held until the GPU process's arena mark passes end: it reads them after the message) */
+typedef struct FHold { void *ref; void (*release)(void *); uint64_t end; } FHold;
+enum { FP_HOLD = 32 };
+static FHold g_fhold[FP_HOLD];
+static int g_nfhold;
+
+static bool fp_bit(const FPool *p, uint32_t i) { return (p->bits[i >> 6] >> (i & 63)) & 1; }
+
+static void *fp_alloc(size_t n) {
+    if (!n || n > (size_t)CHAN_POOL_MAX) return NULL;
+    uint32_t pages = (uint32_t)((n + FP_PAGE - 1) / FP_PAGE);
+    void *r = NULL;
+    AcquireSRWLockExclusive(&g_fp_lock);
+    FPool *p = g_fp;
+    for (int tries = 0; p && !r && tries < 2; tries++) {
+        uint32_t have = p->committed / FP_PAGE, run = 0;
+        for (uint32_t i = 0; i < have && !r; i++) {
+            run = fp_bit(p, i) ? 0 : run + 1;
+            if (run == pages) {
+                uint32_t s = i + 1 - pages;
+                for (uint32_t k = s; k <= i; k++) p->bits[k >> 6] |= 1ull << (k & 63);
+                p->live++;
+                r = p->base + (size_t)s * FP_PAGE;
+            }
+        }
+        if (r || tries) break;
+        /* (none free: the next chunks committed, as many as it takes past the free run at the end) */
+        uint32_t tail = 0;
+        while (tail < have && !fp_bit(p, have - 1 - tail)) tail++;
+        uint64_t want = (uint64_t)(have - tail + pages) * FP_PAGE;
+        want = (want + FP_CHUNK - 1) / FP_CHUNK * FP_CHUNK;
+        /* (by half at least: the GPU process imports the committed start again each time it grows, waiting for
+         * its device to idle; by 16 MB it did that ten times as github.com's video began) */
+        if (want < p->committed + p->committed / 2) want = ((uint64_t)p->committed + p->committed / 2 + FP_CHUNK - 1) / FP_CHUNK * FP_CHUNK;
+        if (want > p->bytes) want = p->bytes;
+        if (want > p->bytes) want = p->bytes;
+        if (want <= p->committed || !VirtualAlloc(p->base + p->committed, (size_t)(want - p->committed), MEM_COMMIT, PAGE_READWRITE)) break;
+        p->committed = (uint32_t)want;
+    }
+    ReleaseSRWLockExclusive(&g_fp_lock);
+    return r;
+}
+
+static void fp_free(void *ptr, size_t n) {
+    uint8_t *q = (uint8_t *)ptr;
+    uint32_t pages = (uint32_t)((n + FP_PAGE - 1) / FP_PAGE);
+    AcquireSRWLockExclusive(&g_fp_lock);
+    FPool *p = g_fp && q >= g_fp->base && q < g_fp->base + g_fp->bytes ? g_fp : NULL;
+    int old = -1;
+    for (int k = 0; !p && k < 8; k++)
+        if (g_fp_old[k] && q >= g_fp_old[k]->base && q < g_fp_old[k]->base + g_fp_old[k]->bytes) { p = g_fp_old[k]; old = k; }
+    if (p) {
+        uint32_t s = (uint32_t)((q - p->base) / FP_PAGE);
+        for (uint32_t k = s; k < s + pages && k < p->bytes / FP_PAGE; k++) p->bits[k >> 6] &= ~(1ull << (k & 63));
+        if (p->live) p->live--;
+        if (old >= 0 && !p->live) { UnmapViewOfFile(p->base); free(p); g_fp_old[old] = NULL; }
+    }
+    ReleaseSRWLockExclusive(&g_fp_lock);
+}
+
+/* (the channel's pool, ours to allocate from: the last retired, its frames left where they are) */
+static void fp_attach(void) {
+    AcquireSRWLockExclusive(&g_fp_lock);
+    if (g_fp) {
+        if (!g_fp->live) { UnmapViewOfFile(g_fp->base); free(g_fp); }
+        else {
+            int k = 0;
+            while (k < 8 && g_fp_old[k]) k++;
+            if (k < 8) { g_fp->retired = true; g_fp_old[k] = g_fp; }   /* (else left mapped: 8 GPU processes gone with frames out) */
+        }
+        g_fp = NULL;
+    }
+    uint32_t pb = 0;
+    uint8_t *pool = g_attached ? chan_pool(&g_ch, &pb) : NULL;
+    static int off_env = -1;
+    if (off_env < 0) off_env = getenv("CYBER_VIDEO_POOL") && getenv("CYBER_VIDEO_POOL")[0] == '0';
+    if (pool && pb && !off_env) {
+        uint64_t at = (uint64_t)(pool - (uint8_t *)g_ch.sh);
+        FPool *p = (FPool *)calloc(1, sizeof(*p));
+        uint8_t *v = p ? (uint8_t *)MapViewOfFile(g_ch.section, FILE_MAP_READ | FILE_MAP_WRITE, (DWORD)(at >> 32), (DWORD)at, pb) : NULL;
+        if (v) { p->base = v; p->bytes = pb; g_fp = p; }
+        else free(p);
+    }
+    ReleaseSRWLockExclusive(&g_fp_lock);
+}
+
+/* (the held frames the GPU process is done with, given back; all: a GPU process gone) */
+static void fhold_settle(bool all) {
+    uint64_t done = chan_arena_done(&g_ch);
+    int n = 0;
+    for (int i = 0; i < g_nfhold; i++) {
+        if (all || g_fhold[i].end <= done) g_fhold[i].release(g_fhold[i].ref);
+        else g_fhold[n++] = g_fhold[i];
+    }
+    g_nfhold = n;
+}
+
+/* (y's planes' offsets in the pool, and its committed bytes; false: not all in it) */
+static bool fp_offsets(const MediaYuv *y, uint32_t *off, uint32_t *committed) {
+    bool ok = false;
+    AcquireSRWLockShared(&g_fp_lock);
+    FPool *p = g_fp;
+    if (p) {
+        ok = true;
+        uint32_t cw = ((uint32_t)y->w + 1) / 2, ch = ((uint32_t)y->h + 1) / 2;
+        for (int k = 0; k < 3 && ok; k++) {
+            uint32_t pw = k ? cw : (uint32_t)y->w, ph = k ? ch : (uint32_t)y->h;
+            const uint8_t *q = y->plane[k];
+            uint64_t span = (uint64_t)y->stride[k] * (ph - 1) + pw;
+            ok = y->stride[k] >= (int)pw && q >= p->base && (uint64_t)(q - p->base) + span <= p->committed;
+            if (ok) off[k] = (uint32_t)(q - p->base);
+        }
+        *committed = p->committed;
+    }
+    ReleaseSRWLockShared(&g_fp_lock);
+    return ok;
+}
+
 bool gpu_client_video_frame_yuv(ImageCache *cache, const char *key, const MediaYuv *y) {
-    if (!g_attached || !g_img_cs_on || !cache || !y || y->w <= 0 || y->h <= 0) return false;
+    if (!g_attached || !g_img_cs_on || !cache || !y || y->w <= 0 || y->h <= 0) {
+        if (y && y->ref) y->release(y->ref);
+        return false;
+    }
     uint32_t w = (uint32_t)y->w, h = (uint32_t)y->h, cw = (w + 1) / 2, ch = (h + 1) / 2;
-    /* (each plane from a 16-byte boundary) */
-    uint64_t o1 = ((uint64_t)w * h + 15) & ~(uint64_t)15, o2 = (o1 + (uint64_t)cw * ch + 15) & ~(uint64_t)15;
-    uint64_t bytes = o2 + (uint64_t)cw * ch;
     EnterCriticalSection(&g_img_cs);
+    fhold_settle(false);
     int handle = image_cache_put_gpu(cache, key, (int)w, (int)h);
     bool ok = handle >= 0 && handle < GPU_MAX_IMAGES;
+    bool kept = false;
     if (ok) {
         uint64_t gen = image_cache_generation(cache, handle);
         TgImageYuv m;
@@ -419,31 +568,64 @@ bool gpu_client_video_frame_yuv(ImageCache *cache, const char *key, const MediaY
         m.id = (uint32_t)handle;
         m.width = w;
         m.height = h;
-        m.off[0] = 0;
-        m.off[1] = (uint32_t)o1;
-        m.off[2] = (uint32_t)o2;
         memcpy(m.m, y->m, sizeof(m.m));
-        uint8_t *d = arena_take(bytes, &m.at, &m.end);
+        /* (decoded into the pool: named where they are, the frame held until the GPU has copied it) */
+        bool zc = y->ref && g_nfhold < FP_HOLD && fp_offsets(y, m.off, &m.pool);
+        {
+            /* (CYBER_VID_TIME=1: how many went from the pool, every 200) */
+            static int lg_ = -1;
+            static unsigned n_, z_, held_;
+            if (lg_ < 0) lg_ = getenv("CYBER_VID_TIME") ? 1 : 0;
+            if (lg_) {
+                n_++; z_ += zc; held_ += (unsigned)g_nfhold;
+                if (n_ % 200 == 0) {
+                    fprintf(stderr, "[vid-pool] %u of 200 frames from the pool (held %.1f on average, committed %u MB)\n", z_, held_ / 200.0,
+                            g_fp ? g_fp->committed >> 20 : 0);
+                    z_ = held_ = 0;
+                }
+            }
+        }
+        uint8_t *d;
+        if (zc) {
+            for (int p = 0; p < 3; p++) m.stride[p] = (uint32_t)y->stride[p];
+            d = arena_take(64, &m.at, &m.end);
+        } else {
+            /* (each plane from a 16-byte boundary, rows packed: the one copy of the frame here) */
+            uint64_t o1 = ((uint64_t)w * h + 15) & ~(uint64_t)15, o2 = (o1 + (uint64_t)cw * ch + 15) & ~(uint64_t)15;
+            m.off[0] = 0;
+            m.off[1] = (uint32_t)o1;
+            m.off[2] = (uint32_t)o2;
+            m.stride[0] = w;
+            m.stride[1] = m.stride[2] = cw;
+            d = arena_take(o2 + (uint64_t)cw * ch, &m.at, &m.end);
+            uint32_t pw[3] = { w, cw, cw }, ph[3] = { h, ch, ch };
+            for (int p = 0; d && p < 3; p++) {
+                uint8_t *o = d + m.off[p];
+                const uint8_t *s = y->plane[p];
+                if (y->stride[p] == (int)pw[p]) memcpy(o, s, (size_t)pw[p] * ph[p]);
+                else for (uint32_t r = 0; r < ph[p]; r++) memcpy(o + (size_t)r * pw[p], s + (ptrdiff_t)r * y->stride[p], pw[p]);
+            }
+        }
         if (!d) {
             g_image_gen[handle] = gen;   /* (dropped, as gpu_client_video_frame's) */
-            LeaveCriticalSection(&g_img_cs);
-            return false;
-        }
-        /* (the planes' rows, the decoder's strides to packed: the one copy of the frame here) */
-        uint32_t pw[3] = { w, cw, cw }, ph[3] = { h, ch, ch };
-        for (int p = 0; p < 3; p++) {
-            uint8_t *o = d + m.off[p];
-            const uint8_t *s = y->plane[p];
-            if (y->stride[p] == (int)pw[p]) memcpy(o, s, (size_t)pw[p] * ph[p]);
-            else for (uint32_t r = 0; r < ph[p]; r++) memcpy(o + (size_t)r * pw[p], s + (ptrdiff_t)r * y->stride[p], pw[p]);
-        }
-        ok = gsend(TG_IMAGE_YUV, &m, sizeof(m), NULL, 0, NULL, 0, 5000);
-        if (ok) {
-            g_image_gen[handle] = gen;
-            TgRedraw r = { (uint32_t)handle };
-            ok = gsend(TG_REDRAW_IMAGE, &r, sizeof(r), NULL, 0, NULL, 0, 1000);
+            ok = false;
+        } else {
+            ok = gsend(TG_IMAGE_YUV, &m, sizeof(m), NULL, 0, NULL, 0, 5000);
+            if (ok && zc) {
+                g_fhold[g_nfhold].ref = y->ref;
+                g_fhold[g_nfhold].release = y->release;
+                g_fhold[g_nfhold].end = m.end;
+                g_nfhold++;
+                kept = true;
+            }
+            if (ok) {
+                g_image_gen[handle] = gen;
+                TgRedraw r = { (uint32_t)handle };
+                ok = gsend(TG_REDRAW_IMAGE, &r, sizeof(r), NULL, 0, NULL, 0, 1000);
+            }
         }
     }
+    if (!kept && y->ref) y->release(y->ref);
     LeaveCriticalSection(&g_img_cs);
     return ok;
 }

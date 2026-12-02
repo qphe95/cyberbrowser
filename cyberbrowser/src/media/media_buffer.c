@@ -754,6 +754,7 @@ void media_buffer_video_size(const MediaBuffer *mb, int *w, int *h)
 
 /* ---- video decode ---- */
 
+static int frame_get_buffer(AVCodecContext *ctx, AVFrame *f, int flags);
 static bool decoder_open(MediaBuffer *mb)
 {
     if (mb->dec) return true;
@@ -765,6 +766,8 @@ static bool decoder_open(MediaBuffer *mb)
     if (avcodec_parameters_to_context(mb->dec, mb->par) < 0) { decoder_free(mb); return false; }
     mb->dec->pkt_timebase = (AVRational){ 1, 1000000 };
     mb->dec->thread_count = 0;
+    mb->dec->opaque = mb;
+    mb->dec->get_buffer2 = frame_get_buffer;
     if (avcodec_open2(mb->dec, codec, NULL) < 0) { decoder_free(mb); return false; }
     mb->frame = av_frame_alloc();
     mb->next_feed = -1;
@@ -812,6 +815,46 @@ static int64_t frame_pts(const AVFrame *f)
 }
 
 static bool yuv_kept(int fmt) { return fmt == AV_PIX_FMT_YUV420P || fmt == AV_PIX_FMT_YUVJ420P; }
+
+void *(*g_media_frame_alloc)(size_t bytes);
+void (*g_media_frame_free)(void *p, size_t bytes);
+
+static void frame_mem_free(void *opaque, uint8_t *data) {
+    if (g_media_frame_free) g_media_frame_free(data, (size_t)(uintptr_t)opaque);
+}
+
+/* The decoder's frame buffers (its get_buffer2, any of its threads): 8-bit 4:2:0 frames in g_media_frame_alloc's
+ * memory, laid out as ffmpeg's own (its aligned size, 64-byte strides, each plane padded); else, or with no room
+ * there, ffmpeg's.  (From the first frame, not once a YUV consumer comes: ffmpeg's pool keeps the buffers it made,
+ * and both held a decoder's worth, ~130 MB more for github.com's video) */
+static int frame_get_buffer(AVCodecContext *ctx, AVFrame *f, int flags) {
+    MediaBuffer *mb = (MediaBuffer *)ctx->opaque;
+    if (!mb || !g_media_frame_alloc || !yuv_kept(f->format) || f->width <= 0 || f->height <= 0)
+        return avcodec_default_get_buffer2(ctx, f, flags);
+    int w = f->width, h = f->height, la[AV_NUM_DATA_POINTERS];
+    avcodec_align_dimensions2(ctx, &w, &h, la);
+    size_t ls0 = ((size_t)w + 63) & ~(size_t)63, ls1 = ((size_t)(w + 1) / 2 + 63) & ~(size_t)63;
+    size_t ch = (size_t)(h + 1) / 2, pad = 128;
+    size_t o1 = (ls0 * (size_t)h + pad + 63) & ~(size_t)63;
+    size_t o2 = (o1 + ls1 * ch + pad + 63) & ~(size_t)63;
+    size_t total = o2 + ls1 * ch + pad;
+    uint8_t *p = (uint8_t *)g_media_frame_alloc(total);
+    if (!p) return avcodec_default_get_buffer2(ctx, f, flags);
+    f->buf[0] = av_buffer_create(p, total, frame_mem_free, (void *)(uintptr_t)total, 0);
+    if (!f->buf[0]) { g_media_frame_free(p, total); return avcodec_default_get_buffer2(ctx, f, flags); }
+    f->data[0] = p;
+    f->data[1] = p + o1;
+    f->data[2] = p + o2;
+    f->linesize[0] = (int)ls0;
+    f->linesize[1] = f->linesize[2] = (int)ls1;
+    f->extended_data = f->data;
+    return 0;
+}
+
+static void yuv_ref_release(void *r) {
+    AVBufferRef *b = (AVBufferRef *)r;
+    av_buffer_unref(&b);
+}
 
 /* f into slot v (worker, mu not held): a reference to it when it is 8-bit 4:2:0, and its RGBA unless a consumer
  * takes the frames as YUV (yuv_out, read when it began). */
@@ -1136,6 +1179,8 @@ bool media_buffer_frame_ready_yuv(MediaBuffer *mb, double t, MediaYuv *out)
         out->h = f->height;
         out->id = mb->slot[k].id;
         yuv_matrix(f, out->m);
+        out->ref = av_buffer_ref(f->buf[0]);
+        out->release = yuv_ref_release;
         pthread_cond_broadcast(&mb->wake);   /* it may decode further ahead now */
     }
     pthread_mutex_unlock(&mb->mu);
