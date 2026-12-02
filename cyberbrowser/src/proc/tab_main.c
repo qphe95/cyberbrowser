@@ -1900,6 +1900,21 @@ static bool webgpu_recv(uint16_t *type, const uint8_t **body, uint32_t *len) {
 
 static const WebgpuBridge g_webgpu_bridge = { webgpu_connect, webgpu_send, webgpu_recv };
 
+/* (a canvas's present the size of the last, to the GPU process with no page frame: where the main layer last
+ * sent draws it (a fixed or animated layer's isn't redrawn so); CYBER_CANVAS_PAGE_FRAMES=1: page frames as before.
+ * With rAF at the display's refresh github.com's WebGPU canvas made a page frame every turn, the main thread
+ * building them and the GPU process drawing each, 190 a second, under a scroll) */
+static bool canvas_sink(ImageCache *cache, int handle, int w, int h, const uint8_t *px) {
+    static int off_ = -1;
+    if (off_ < 0) { const char *e = getenv("CYBER_CANVAS_PAGE_FRAMES"); off_ = e && e[0] == '1'; }
+    if (off_ || g_hidden || !g_prev_ok) return false;
+    const DisplayList *dl = &g_main_layer.dl;
+    bool shown = false;
+    for (int i = 0; i < dl->count && !shown; i++)
+        shown = dl->cmds[i].type == DL_IMAGE && dl->cmds[i].u.image.image_handle == handle;
+    return shown && gpu_client_canvas_frame(cache, handle, w, h, px);
+}
+
 static bool drain(void) {
     static ChanMsg m;
     bool any = false;
@@ -2619,6 +2634,7 @@ int main(int argc, char **argv) {
     page_set_frame_image_wait(getenv("CYBER_FRAME_IMAGE_WAIT") != NULL);
     { extern bool g_io_per_frame; g_io_per_frame = !(getenv("CYBER_IO_PER_FRAME") && getenv("CYBER_IO_PER_FRAME")[0] == '0'); }   /* (intersection observers once a frame, misc_api.c) */
     { extern bool (*g_video_sink)(ImageCache *, const char *, int, int, const uint8_t *); g_video_sink = gpu_client_video_frame; }
+    { extern bool (*g_webgpu_canvas_sink)(ImageCache *, int, int, int, const uint8_t *); g_webgpu_canvas_sink = canvas_sink; }
     { extern bool (*g_video_sink_yuv)(ImageCache *, const char *, const struct MediaYuv *); g_video_sink_yuv = gpu_client_video_frame_yuv; }   /* (playing videos' frames from a thread, media_source_api.c) */
     /* (a browser's tab, not a test run's: CYBER_NO_ANIM_THROTTLE=1 keeps every animation frame) */
     page_set_anim_throttle(!page_clock_virtual() && !getenv("CYBER_REFTEST_HOOKS") && !getenv("CYBER_NO_ANIM_THROTTLE"));

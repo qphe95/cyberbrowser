@@ -418,6 +418,28 @@ bool gpu_client_video_frame(ImageCache *cache, const char *key, int w, int h, co
     return ok;
 }
 
+/* A canvas's presented frame (handle, w x h, the size it had) straight to the GPU process, drawn where the last
+ * list shows it (TG_REDRAW_IMAGE), no page frame built for it.  False where the GPU process hasn't the image
+ * yet or the arena has no room: the page's next frame sends it then. */
+bool gpu_client_canvas_frame(ImageCache *cache, int handle, int w, int h, const uint8_t *px) {
+    if (!g_attached || !g_img_cs_on || !cache || handle < 0 || handle >= GPU_MAX_IMAGES || w <= 0 || h <= 0) return false;
+    EnterCriticalSection(&g_img_cs);
+    bool ok = g_image_gen[handle] != 0;
+    if (ok) {
+        uint64_t gen = image_cache_generation(cache, handle);
+        TgImageShm sh = { (uint32_t)handle, (uint32_t)w, (uint32_t)h, 0, 0,
+                          TG_SHM_REDRAWN | (image_cache_opaque(cache, handle) ? TG_SHM_OPAQUE : 0u), 0 };
+        ok = arena_put(px, (uint64_t)w * h * 4, &sh.at, &sh.end) && gsend(TG_IMAGE_SHM, &sh, sizeof(sh), NULL, 0, NULL, 0, 5000);
+        if (ok) {
+            g_image_gen[handle] = gen;
+            TgRedraw r = { (uint32_t)handle };
+            ok = gsend(TG_REDRAW_IMAGE, &r, sizeof(r), NULL, 0, NULL, 0, 1000);
+        }
+    }
+    LeaveCriticalSection(&g_img_cs);
+    return ok;
+}
+
 /* ---- the frame pool (chan_create_pool): video frames decoded into memory the GPU process reads ----
  * A view of the channel's pool of our own, so a GPU process gone (its channel closed, another attached) leaves the
  * decoder's frames there valid: that view retired, unmapped when its last frame is freed.  Pages of 64 KB, a bit

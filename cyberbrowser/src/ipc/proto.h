@@ -371,6 +371,9 @@ typedef struct TgImageShm {
     uint32_t flags, pad;        /* TG_SHM_OPAQUE: every pixel's alpha 255 (a video's frame) */
 } TgImageShm;
 #define TG_SHM_OPAQUE 1u
+/* (TG_REDRAW_IMAGE follows: an image the last list draws, its next frame the size of the last (a WebGPU or WebGL
+ * canvas's present), put in its texture as it is, not made anew with the window drawn whole) */
+#define TG_SHM_REDRAWN 2u
 /* (TG_IMAGE_YUV: a video's frame as it was decoded, 8-bit 4:2:0: its Y plane width x height bytes at off[0], its U
  * and V (width + 1) / 2 x (height + 1) / 2 at off[1], off[2], each row stride[p] bytes after the one before; with
  * pool 0 the offsets from `at` of the arena, else from the start of the channel's frame pool (chan_pool), of which

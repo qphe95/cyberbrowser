@@ -52,6 +52,10 @@ static int g_nlive;          /* (the live WebGL contexts, live_add below) */
 
 void webgpu_bridge_set(const WebgpuBridge *b) { g_bridge = b; }
 
+/* (set by the tab: a presented frame the size of the last straight to the GPU process, drawn where the last frame
+ * shows it, as a compositor shows a canvas's frames without the page's; false: not so, a page frame then) */
+bool (*g_webgpu_canvas_sink)(ImageCache *cache, int handle, int w, int h, const uint8_t *px);
+
 bool webgpu_canvas_dirty_take(void) {
     bool d = g_dirty;
     g_dirty = false;
@@ -261,7 +265,7 @@ static void present_take(uint32_t node, uint8_t *r, uint32_t len) {
     if (cache && f.width && f.height && (uint64_t)f.width * f.height * 4 == len - sizeof(f)) {
         char key[48];
         snprintf(key, sizeof(key), "cyber-canvas:%u", (unsigned)node);
-        image_cache_put_rgba(cache, key, (int)f.width, (int)f.height, r + sizeof(f));
+        int handle = image_cache_put_rgba(cache, key, (int)f.width, (int)f.height, r + sizeof(f));
         int i = 0;
         while (i < g_nshown && g_shown[i].node != node) i++;
         bool fresh = i == g_nshown;
@@ -271,7 +275,8 @@ static void present_take(uint32_t node, uint8_t *r, uint32_t len) {
             g_shown[i].w = f.width;
             g_shown[i].h = f.height;
             dom_request_layout();           /* a new canvas, or a new size: lay out */
-        } else {
+        } else if (!(g_webgpu_canvas_sink && handle >= 0 &&
+                     g_webgpu_canvas_sink(cache, handle, (int)f.width, (int)f.height, r + sizeof(f)))) {
             g_dirty = true;                 /* the same: paint again */
         }
     }

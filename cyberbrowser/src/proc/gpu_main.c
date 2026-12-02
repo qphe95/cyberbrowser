@@ -731,6 +731,14 @@ static void upload_image_shm(Client *c, const uint8_t *m, uint32_t len) {
         /* (not images_changed: that drew the next frame's window whole; TG_REDRAW_IMAGE follows, drawing where it shows) */
         return;
     }
+    /* (a canvas's next frame, the size of the last, alpha and all: into its texture (its mipmaps premultiplied
+     * there), the arena's mark past it once the frames before are taken; TG_REDRAW_IMAGE follows) */
+    if ((s.flags & TG_SHM_REDRAWN) && r->drawn && r->tex && r->p.w == t.width && r->p.h == t.height && c->ns.image[t.id]) {
+        g_be->texture_update(r->tex, 0, t.height, ar + s.at);
+        host_settle(c, true);
+        chan_arena_set_done(&c->chan, s.end);
+        return;
+    }
     if (r->drawn) {
         uint64_t old = (uint64_t)r->p.w * r->p.h * 4;
         c->bytes -= old < c->bytes ? old : c->bytes;
