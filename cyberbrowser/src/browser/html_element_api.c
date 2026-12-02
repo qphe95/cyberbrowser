@@ -550,6 +550,8 @@ static GCValue js_live_value(JSContextHandle ctx, GCValue this_val, int argc, GC
     if (!el) return JS_UNDEFINED;
     const char *v = argc > 1 && !JS_IsNull(argv[1]) && !JS_IsUndefined(argv[1]) ? JS_ToCString(ctx, argv[1]) : NULL;
     dom_live_value_set(el, v);
+    extern uint64_t g_dom_validity_gen;
+    g_dom_validity_gen++;
     (void)0;   /* (the string is the collector's) */
     dom_mark_dirty(el, DOMF_DIRTY_ATTR);
     dom_request_layout();
@@ -559,6 +561,8 @@ static GCValue js_live_value(JSContextHandle ctx, GCValue this_val, int argc, GC
 static GCValue js_validity_dirty(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv)
 {
     (void)ctx; (void)this_val; (void)argc; (void)argv;
+    extern uint64_t g_dom_validity_gen;
+    g_dom_validity_gen++;
     dom_request_layout();
     return JS_UNDEFINED;
 }
@@ -596,6 +600,8 @@ static GCValue js_el_state(JSContextHandle ctx, GCValue this_val, int argc, GCVa
             }
         }
         if (now != was) {
+            extern uint64_t g_dom_validity_gen;
+            g_dom_validity_gen++;
             g_dom.state[s] = now;
             dom_mark_dirty(el, DOMF_DIRTY_ATTR);
             dom_request_layout();

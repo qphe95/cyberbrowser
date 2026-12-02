@@ -13027,7 +13027,7 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             op('setFormValue', 1, function (el, v, state) { if (!isFACE(el)) notFACE(); this.__value = v; this.__state = state; });
             /* (form_controls.js: a form-associated custom element's submission value) */
             Object.defineProperty(global, '__cyberFaceValue', { configurable: true, value: function (el) { var i = el && el[ATT]; return i ? i.__value : undefined; } });
-            op('setValidity', 0, function (el, flags, msg) { if (!isFACE(el)) notFACE(); var v = { valid: true }; if (flags) for (var k in flags) if (flags[k]) { v[k] = true; v.valid = false; } this.__validity = v; this.__vmsg = v.valid ? '' : String(msg === undefined ? '' : msg); });
+            op('setValidity', 0, function (el, flags, msg) { if (!isFACE(el)) notFACE(); var v = { valid: true }; if (flags) for (var k in flags) if (flags[k]) { v[k] = true; v.valid = false; } this.__validity = v; this.__vmsg = v.valid ? '' : String(msg === undefined ? '' : msg); if (global.__cyberValidityDirty) global.__cyberValidityDirty(); });
             op('checkValidity', 0, function (el) { if (!isFACE(el)) notFACE(); var ok = !this.__validity || this.__validity.valid; if (!ok) el.dispatchEvent(new global.Event('invalid', { cancelable: true })); return ok; });
             op('reportValidity', 0, function (el) { return eip.checkValidity.call(this); });
             /* (ARIAMixin on ElementInternals: the element's default semantics, kept here; the accessibility tree reads them) */

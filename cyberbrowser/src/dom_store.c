@@ -712,6 +712,10 @@ static void attrs_make_owned(DomAttrList *l, int need) {
     l->blk = 0;
 }
 
+/* (what validity depends on changed: any attribute but the two scripts write at every frame, dom_validity_refresh) */
+uint64_t g_dom_validity_gen;
+static void validity_note(const char *nm) { if (!nm || (strcmp(nm, "style") && strcmp(nm, "class"))) g_dom_validity_gen++; }
+
 void dom_set_attr(NodeId id, CssAtom name, const char *value, size_t n) {
     if (!dom_valid(id) || !name) return;
     uint32_t s = dom_slot(id);
@@ -739,6 +743,7 @@ void dom_set_attr(NodeId id, CssAtom name, const char *value, size_t n) {
     }
     if (name == class_name) dom_cls_note(s, value, n);
     if (name == id_name || name == class_name) g_dom.class_version++;
+    validity_note(css_atom_str(name));
     dom_note_mutation(s, DOMF_DIRTY_ATTR);
     g_dom.attr_version++;
 }
@@ -797,6 +802,7 @@ bool dom_remove_attr(NodeId id, CssAtom name) {
         memmove(&l->a[i], &l->a[i + 1], (size_t)(l->n - i - 1) * sizeof(DomAttr));
         l->n--;
         const char *nm = css_atom_str(name);
+        validity_note(nm);
         if (nm && strcmp(nm, "id") == 0) g_dom.id_atom[s] = CSS_ATOM_NONE;
         if (nm && strcmp(nm, "class") == 0) dom_cls_note(s, NULL, 0);
         if (nm && (strcmp(nm, "id") == 0 || strcmp(nm, "class") == 0)) g_dom.class_version++;
@@ -875,6 +881,7 @@ int dom_set_attr_at(NodeId id, int i, uint32_t ns, const char *qn, size_t qnl, c
     }
     if (nm && !strcmp(nm, "class")) dom_cls_note(s, value, n);
     if (nm && (!strcmp(nm, "id") || !strcmp(nm, "class"))) g_dom.class_version++;
+    if (l->a[i].ns) g_dom_validity_gen++; else validity_note(nm);
     dom_note_mutation(s, DOMF_DIRTY_ATTR);
     g_dom.attr_version++;
     return i;
@@ -888,6 +895,7 @@ void dom_remove_attr_at(NodeId id, int i) {
     attrs_make_owned(l, l->n);
     const char *nm = l->a[i].ns ? NULL : css_atom_str(l->a[i].name);
     bool idc = nm && (!strcmp(nm, "id") || !strcmp(nm, "class"));
+    if (l->a[i].ns) g_dom_validity_gen++; else validity_note(nm);
     if (nm && !strcmp(nm, "id")) g_dom.id_atom[s] = CSS_ATOM_NONE;
     if (nm && !strcmp(nm, "class")) dom_cls_note(s, NULL, 0);
     dom_str_release(&l->a[i].value);

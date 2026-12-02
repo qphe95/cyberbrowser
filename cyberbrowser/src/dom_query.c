@@ -913,6 +913,18 @@ bool g_css_saw_validity;
 void dom_validity_refresh(void)
 {
     if (!g_css_saw_validity || !g_dom_query_validity) return;
+    /* (each control's validity asks script: only again once what it depends on may have changed, an
+     * attribute but style or class, the tree, a value, a state or a custom validity set from script;
+     * CYBER_VALIDITY_EVERY=1: each time) */
+    {
+        extern uint64_t g_dom_validity_gen;
+        static int every_ = -1;
+        static uint64_t last_ = ~0ull;
+        if (every_ < 0) { const char *e_ = getenv("CYBER_VALIDITY_EVERY"); every_ = e_ && e_[0] == '1'; }
+        uint64_t k_ = g_dom_validity_gen * 0x9e3779b97f4a7c15ull ^ g_dom.structure_version * 0xc2b2ae3d27d4eb4full ^ g_dom.connected_version ^ (uint64_t)g_dom.count << 40;
+        if (!every_ && k_ == last_) return;
+        last_ = k_;
+    }
     atoms_init();
     if (g_validity_cap < g_dom.count) {
         uint8_t *nv = (uint8_t *)realloc(g_validity, g_dom.count);

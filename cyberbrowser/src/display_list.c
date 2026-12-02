@@ -4008,7 +4008,22 @@ static bool svg_text_cacheable_in(LayoutContext *ctx, PreOrderCompactionArray *a
                 !strcasecmp(t, "animateMotion") || !strcasecmp(t, "animateColor") || !strcasecmp(t, "foreignObject"))
                 { *why = 1; return false; }
             int sk_ = n->store_id ? css_layout_slot_of_el(comp_, n->store_id) : 0;
-            if (n->store_id && (anim_has_running(n->store_id, 0) || anim_api_web_style(n->store_id)) && !sk_) { *why = 2; return false; }   /* (a slot's: painted at rest) */
+            if (n->store_id && (anim_has_running(n->store_id, 0) || anim_api_web_style(n->store_id)) && !sk_) {
+                static int lg2_ = -1;
+                if (lg2_ < 0) { const char *e_ = getenv("CYBER_SVG_TEXT_LOG"); lg2_ = e_ && e_[0] == '2'; }
+                if (lg2_) {
+                    const char *cl_ = NULL;
+                    for (HtmlAttribute *a = n->attributes; a; a = a->next) if (a->name && !strcmp(a->name, "class")) cl_ = a->value;
+                    const char *ws_ = anim_api_web_style(n->store_id);
+                    fprintf(stderr, "[svg-text] anim <%s class=%.40s> running %d web %.80s props:", t, cl_ ? cl_ : "", (int)anim_has_running(n->store_id, 0), ws_ ? ws_ : "-");
+                    for (int p_ = 0; p_ < ANIM_NPROP; p_++) {
+                        AnimVal av_;
+                        if (anim_value(n->store_id, 0, p_, anim_now(), &av_)) fprintf(stderr, " %d=(%g,%g,%g,%g,%s)", p_, av_.x, av_.y, av_.z, av_.w, av_.tf ? av_.tf : "");
+                    }
+                    fprintf(stderr, "\n");
+                }
+                *why = 2; return false;
+            }   /* (a slot's: painted at rest) */
             for (HtmlAttribute *a = n->attributes; a; a = a->next) {
                 if (svg_ext_url(a->value)) { *why = 3; return false; }   /* (another document's: not kept) */
                 for (const char *v = a->name ? a->name : "";; v++) { h = (h ^ (unsigned char)*v) * 1099511628211ull; if (!*v) break; }
