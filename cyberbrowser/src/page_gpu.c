@@ -130,7 +130,7 @@ static bool pg_image(int handle, int depth) {
                     }
                 }
                 if (good) ok = g_be->texture_vec(&g_img[handle], (uint32_t)w, (uint32_t)h, (const uint32_t (*)[2])lay, v.nlayers, v.nclips,
-                                                 ops, v.nops, tab, v.ntab, g_img);
+                                                 ops, v.nops, tab, v.ntab, g_img, NULL);
             }
             free(lay);
             free(ops);

@@ -144,6 +144,10 @@ typedef struct Client {
         const void *tex;
         uint64_t vh;                    /* (a hash of the values its ops were last made with; 0: as uploaded, at rest) */
         double made_at;
+        TgVecOp *last_ops;              /* (its ops and table as last made with the slots' values; NULL: not known) */
+        float *last_tab;
+        int32_t dmg[4];                 /* (the part last made again, in its pixels; x1 <= x0: all of it) */
+        bool remade;                    /* (made again by the last vec_slots_apply) */
     } vsi[8];
     int nvsi;
     double defer_since;
@@ -413,6 +417,7 @@ static void upload_image_vec(Client *c, const uint8_t *m, uint32_t len) {
     for (int q = 0; q < c->nvsi; q++)
         if (c->vsi[q].id == t.id) {
             free(c->vsi[q].layers); free(c->vsi[q].ops); free(c->vsi[q].tab);
+            free(c->vsi[q].last_ops); free(c->vsi[q].last_tab);
             c->vsi[q] = c->vsi[--c->nvsi];
             break;
         }
@@ -432,6 +437,9 @@ static void upload_image_vec(Client *c, const uint8_t *m, uint32_t len) {
             e->tex = NULL;
             e->vh = 0;
             e->made_at = 0.0;
+            e->last_ops = NULL;
+            e->last_tab = NULL;
+            e->dmg[0] = e->dmg[2] = 0;
             c->nvsi++;
         } else { free(e->layers); free(e->ops); free(e->tab); }
     }
@@ -445,7 +453,7 @@ static void upload_image_vec(Client *c, const uint8_t *m, uint32_t len) {
         }
     }
     for (int i = 0; i < GPU_MAX_IMAGES; i++) g_images[i] = c->ns.image[i] ? c->images[i].tex : NULL;
-    if (!g_be->texture_vec(&r->tex, t.width, t.height, (const uint32_t (*)[2])layers, v.nlayers, v.nclips, ops, v.nops, tab, v.ntab, g_images)) return;
+    if (!g_be->texture_vec(&r->tex, t.width, t.height, (const uint32_t (*)[2])layers, v.nlayers, v.nclips, ops, v.nops, tab, v.ntab, g_images, NULL)) return;
     c->ns.image[t.id] = 1;
     c->images_changed = true; img_changed(c, t.id);
     if (kept_) kept_->tex = r->tex;
@@ -457,8 +465,10 @@ static void upload_image_vec(Client *c, const uint8_t *m, uint32_t len) {
 static bool aff_inv(float *o, const float *m);
 static void aff_mul(float *o, const float *a, const float *b);
 static double stat_now(void);
+static bool gpu_trace(void);
 static bool vec_slots_apply(Client *c, const float (*m)[7], uint32_t n, const float (*old)[7]) {
     bool any = false;
+    for (int q = 0; q < c->nvsi; q++) c->vsi[q].remade = false;
     for (int q = 0; q < c->nvsi; q++) {
         struct VecSlotImg *e = &c->vsi[q];
         Res *r = &c->images[e->id];
@@ -484,11 +494,53 @@ static bool vec_slots_apply(Client *c, const float (*m)[7], uint32_t n, const fl
         memcpy(ops, e->ops, (size_t)e->nops * sizeof(TgVecOp));
         if (e->ntab) memcpy(tab, e->tab, (size_t)e->ntab * sizeof(float));
         vec_apply_values(ops, e->nops, tab, e->tab, e->ntab, m, n, e->w, e->h);
+        /* (only where the ops whose values changed were and are now: the rest of the image as it was.  An
+         * op of a slot's changes only itself and its outline's points in the table; anything else changed: all) */
+        static int part_env = -1;
+        if (part_env < 0) { const char *pe_ = getenv("CYBER_VEC_PART"); part_env = !(pe_ && pe_[0] == '0'); }
+        float d[4] = { 1e30f, 1e30f, -1e30f, -1e30f };
+        bool whole = !part_env || !e->last_ops || !e->last_tab || e->nlayers != 1;
+        for (uint32_t k = 0; k < e->nops && !whole; k++) {
+            const TgVecOp *a = &ops[k], *b = &e->last_ops[k];
+            bool seg_ok = a->seg_off <= e->ntab && (uint64_t)a->seg_n * 4 <= e->ntab - a->seg_off;
+            if (!a->pad[0]) { if (memcmp(a, b, sizeof(*a))) whole = true; continue; }
+            if (!memcmp(a, b, sizeof(*a)) && (!seg_ok || !memcmp(&tab[a->seg_off], &e->last_tab[a->seg_off], (size_t)a->seg_n * 4 * sizeof(float)))) continue;
+            if (a->op != TG_VEC_FILL) { whole = true; continue; }
+            const float *bx[2] = { a->box, b->box };
+            for (int u = 0; u < 2; u++) {
+                if (bx[u][0] < d[0]) d[0] = bx[u][0];
+                if (bx[u][1] < d[1]) d[1] = bx[u][1];
+                if (bx[u][2] > d[2]) d[2] = bx[u][2];
+                if (bx[u][3] > d[3]) d[3] = bx[u][3];
+            }
+        }
+        int32_t R[4] = { 0, 0, (int32_t)e->w, (int32_t)e->h };
+        if (!whole) {
+            R[0] = (int32_t)floorf(d[0]) - 2; R[1] = (int32_t)floorf(d[1]) - 2;
+            R[2] = (int32_t)ceilf(d[2]) + 2; R[3] = (int32_t)ceilf(d[3]) + 2;
+            if (R[0] < 0) R[0] = 0;
+            if (R[1] < 0) R[1] = 0;
+            if (R[2] > (int32_t)e->w) R[2] = (int32_t)e->w;
+            if (R[3] > (int32_t)e->h) R[3] = (int32_t)e->h;
+            if (R[2] <= R[0] || R[3] <= R[1]) continue;   /* (nothing it draws changed) */
+        }
         for (int i = 0; i < GPU_MAX_IMAGES; i++) g_images[i] = c->ns.image[i] ? c->images[i].tex : NULL;
-        if (g_be->texture_vec(&r->tex, e->w, e->h, (const uint32_t (*)[2])e->layers, e->nlayers, e->nclips, ops, e->nops, tab, e->ntab, g_images)) {
+        if (g_be->texture_vec(&r->tex, e->w, e->h, (const uint32_t (*)[2])e->layers, e->nlayers, e->nclips, ops, e->nops, tab, e->ntab, g_images, whole ? NULL : R)) {
+            if (r->tex != e->tex) whole = true;
             e->tex = r->tex;
             any = true;
+            e->remade = true;
+            if (!e->last_ops) e->last_ops = (TgVecOp *)malloc((size_t)e->nops * sizeof(TgVecOp));
+            if (!e->last_tab) e->last_tab = (float *)malloc((size_t)(e->ntab ? e->ntab : 1) * sizeof(float));
+            if (e->last_ops) memcpy(e->last_ops, ops, (size_t)e->nops * sizeof(TgVecOp));
+            if (e->last_tab && e->ntab) memcpy(e->last_tab, tab, (size_t)e->ntab * sizeof(float));
+            if (whole) e->dmg[0] = e->dmg[2] = 0;
+            else memcpy(e->dmg, R, sizeof(R));
+        } else {
+            free(e->last_ops); e->last_ops = NULL;
         }
+        if (gpu_trace()) fprintf(stderr, "[gpu] %.1f vector image %u remade (%ux%u, %u ops, %u layers, %u clips) %d,%d-%d,%d: %.1f ms\n", now_, e->id, e->w, e->h, e->nops, e->nlayers, e->nclips,
+                                 R[0], R[1], R[2], R[3], stat_now() - now_);
     }
     return any;
 }
@@ -1504,9 +1556,15 @@ static bool slots_step(Client *c) {
             const DisplayListCmd *q = &c->kept.cmds[i];
             if (q->type == DL_XFORM) { memcpy(xf_, q->u.xf, sizeof(xf_)); continue; }
             if (q->type != DL_IMAGE) continue;
-            bool mine_ = false;
-            for (int v = 0; v < c->nvsi && !mine_; v++) mine_ = q->u.image.image_handle == (int)c->vsi[v].id;
-            if (mine_) aff_box(d, xf_, q->x - 1, q->y - 1, q->x + q->w + 1, q->y + q->h + 1);
+            const struct VecSlotImg *e_ = NULL;
+            for (int v = 0; v < c->nvsi && !e_; v++)
+                if (q->u.image.image_handle == (int)c->vsi[v].id && c->vsi[v].remade) e_ = &c->vsi[v];
+            if (!e_) continue;
+            if (e_->dmg[2] > e_->dmg[0] && e_->w && e_->h) {
+                /* (only the part made again, where the image draws it) */
+                float sx_ = q->w / (float)e_->w, sy_ = q->h / (float)e_->h;
+                aff_box(d, xf_, q->x + e_->dmg[0] * sx_ - 1, q->y + e_->dmg[1] * sy_ - 1, q->x + e_->dmg[2] * sx_ + 1, q->y + e_->dmg[3] * sy_ + 1);
+            } else aff_box(d, xf_, q->x - 1, q->y - 1, q->x + q->w + 1, q->y + q->h + 1);
         }
     }
     memcpy(c->slot_m, m, sizeof(m));

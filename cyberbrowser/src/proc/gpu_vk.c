@@ -256,11 +256,32 @@ static void barrier(VkCommandBuffer cb, VkImage img, VkImageLayout *layout, VkIm
     *layout = to;
 }
 
+/* (a submit of g_cb not waited for: a vector image made, which the queue's later work sees in order) */
+static bool g_fence_pending;
+static void fence_settle(void) {
+    if (!g_fence_pending) return;
+    g_fence_pending = false;
+    vkWaitForFences(g_dev, 1, &g_fence, VK_TRUE, 10000000000ull);
+    vkResetFences(g_dev, 1, &g_fence);
+}
+
 static bool begin(void) {
+    fence_settle();
     vkResetCommandBuffer(g_cb, 0);
     VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     return ok(vkBeginCommandBuffer(g_cb, &bi), "vkBeginCommandBuffer");
+}
+
+/* End and submit g_cb, not waiting: the next begin() (or fence_settle()) does. */
+static bool submit_async(void) {
+    if (!ok(vkEndCommandBuffer(g_cb), "vkEndCommandBuffer")) return false;
+    VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &g_cb;
+    if (!ok(vkQueueSubmit(g_queue, 1, &si, g_fence), "vkQueueSubmit")) return false;
+    g_fence_pending = true;
+    return true;
 }
 
 /* End, submit (after `wait`, if any) and wait for it. */
@@ -1911,6 +1932,16 @@ static FxImg *vec_img(FxImg *f, uint32_t w, uint32_t h, bool eight) {
     if (!ok(vkCreateFramebuffer(g_dev, &fi, NULL, &f->fb), "vkCreateFramebuffer (vec)")) { img_free(&f->img); memset(f, 0, sizeof(*f)); return NULL; }
     return f;
 }
+/* (vec_img; fit: one at least w x h will do, a larger one made when not) */
+static FxImg *vec_img_fit(FxImg *f, uint32_t w, uint32_t h, bool eight, bool fit) {
+    if (!fit) return vec_img(f, w, h, eight);
+    if (f->img.img && f->img.w >= w && f->img.h >= h) return f;
+    if (f->img.img) {
+        if (f->img.w > w) w = f->img.w;
+        if (f->img.h > h) h = f->img.h;
+    }
+    return vec_img(f, w, h, eight);
+}
 static void vec_clear(FxImg *f) {
     barrier(g_cb, f->img.img, &f->img.layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     VkClearColorValue z;
@@ -1935,15 +1966,18 @@ static VkDescriptorSet vec_set0(VkDeviceSize ob, VkDeviceSize tb) {
     return s0;
 }
 
-/* (src's w x h into the texture t, msrc's into its mipmaps; in the command buffer begun) */
-static void vec_blit_into(Img *src, Img *msrc, GpuTexture *t, uint32_t w, uint32_t h) {
+/* (src's part R (x0 y0 x1 y1) of w x h into the texture t, msrc's into its mipmaps (each level made
+ * again whole from the one above); in the command buffer begun) */
+static void vec_blit_into(Img *src, Img *msrc, GpuTexture *t, uint32_t w, uint32_t h, const int32_t *R) {
     barrier(g_cb, src->img, &src->layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     VkImageBlit b;
     memset(&b, 0, sizeof(b));
     b.srcSubresource.aspectMask = b.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     b.srcSubresource.layerCount = b.dstSubresource.layerCount = 1;
-    b.srcOffsets[1].x = b.dstOffsets[1].x = (int32_t)w;
-    b.srcOffsets[1].y = b.dstOffsets[1].y = (int32_t)h;
+    b.srcOffsets[0].x = b.dstOffsets[0].x = R[0];
+    b.srcOffsets[0].y = b.dstOffsets[0].y = R[1];
+    b.srcOffsets[1].x = b.dstOffsets[1].x = R[2];
+    b.srcOffsets[1].y = b.dstOffsets[1].y = R[3];
     b.srcOffsets[1].z = b.dstOffsets[1].z = 1;
     barrier(g_cb, t->img.img, &t->img.layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     vkCmdBlitImage(g_cb, src->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t->img.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, VK_FILTER_NEAREST);
@@ -1976,10 +2010,11 @@ static void vec_blit_into(Img *src, Img *msrc, GpuTexture *t, uint32_t w, uint32
 static float vec_fin(float v, float lo, float hi) { return !isfinite(v) ? lo : v < lo ? lo : v > hi ? hi : v; }
 
 static bool vk_texture_vec(GpuTexture **tp, uint32_t w, uint32_t h, const uint32_t (*layers)[2], uint32_t nlayers, uint32_t nclips,
-                           const TgVecOp *ops_in, uint32_t nops, const float *tab, uint32_t ntab, GpuTexture *const *images) {
+                           const TgVecOp *ops_in, uint32_t nops, const float *tab, uint32_t ntab, GpuTexture *const *images, const int32_t *rect) {
     if (nops == 0 || nops > TG_VEC_MAX_OPS || nlayers == 0 || nlayers > TG_VEC_MAX_LAYERS || nclips > TG_VEC_MAX_CLIPS ||
         layers[0][0] != w || layers[0][1] != h)
         return false;
+    fence_settle();   /* (the last one's ops, table, pool and images free to be written) */
     VkDeviceSize ob = (VkDeviceSize)nops * sizeof(TgVecOp), tb = (VkDeviceSize)(ntab ? ntab : 1) * sizeof(float);
     if (!buf_need(&g_vec_ops, ob, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) || !buf_need(&g_vec_tab, tb, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT))
         return false;
@@ -2001,21 +2036,33 @@ static bool vk_texture_vec(GpuTexture **tp, uint32_t w, uint32_t h, const uint32
      * the page as one, the colors at its edges the same as the CPU's drawing of it gave) */
     GpuTexture *t = *tp;
     if (t && (t->img.w != w || t->img.h != h || t->premul)) { vk_texture_free(t); t = *tp = NULL; }
+    /* (the part drawn again: R, x0 y0 x1 y1; all of it unless the texture is kept and one layer drawn) */
+    int32_t R[4] = { 0, 0, (int32_t)w, (int32_t)h };
+    if (rect && t && nlayers == 1) {
+        R[0] = rect[0] < 0 ? 0 : rect[0];
+        R[1] = rect[1] < 0 ? 0 : rect[1];
+        R[2] = rect[2] > (int32_t)w ? (int32_t)w : rect[2];
+        R[3] = rect[3] > (int32_t)h ? (int32_t)h : rect[3];
+        if (R[2] <= R[0] || R[3] <= R[1]) return true;
+    }
     if (!t) {
         t = vk_texture_new(true, w, h);
         if (!t) return false;
         t->premul = false;
         *tp = t;
     }
-    for (uint32_t k = 0; k < nlayers; k++) if (!vec_img(&g_vec_lay[k], layers[k][0], layers[k][1], false)) return false;
-    if (!vec_img(&g_vec_out, w, h, true)) return false;
+    /* (one layer: none read as another's paint, every read at its own pixel, so the pool's images may be larger:
+     * kept as they are for images of other sizes, not made again at each, a wait for the device and an allocation) */
+    bool fit = nlayers == 1;
+    for (uint32_t k = 0; k < nlayers; k++) if (!vec_img_fit(&g_vec_lay[k], layers[k][0], layers[k][1], false, fit)) return false;
+    if (!vec_img_fit(&g_vec_out, w, h, true, fit)) return false;
     static uint8_t made[TG_VEC_MAX_CLIPS];
     static uint16_t clip_layer[TG_VEC_MAX_CLIPS];
     memset(made, 0, nclips ? nclips : 1);
     /* (clips' images, each its layer's size, made first: not while the command buffer is recorded) */
     for (uint32_t k = 0; k < nops; k++) {
         const TgVecOp *o = &ops[k];
-        if (o->op == TG_VEC_CLIP && o->out < nclips && !vec_img(&g_vec_clip[o->out], layers[o->layer][0], layers[o->layer][1], false)) return false;
+        if (o->op == TG_VEC_CLIP && o->out < nclips && !vec_img_fit(&g_vec_clip[o->out], layers[o->layer][0], layers[o->layer][1], false, fit)) return false;
     }
     if (!begin()) return false;
     for (uint32_t k = 0; k < nlayers; k++) {
@@ -2106,11 +2153,21 @@ static bool vk_texture_vec(GpuTexture **tp, uint32_t w, uint32_t h, const uint32
         vkCmdPushConstants(g_cb, g_vec_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pu), &pu);
         VkViewport vp = { 0, 0, (float)lw, (float)lh, 0, 1 };
         VkRect2D sc = { { 0, 0 }, { lw, lh } };
-        if (o->op == TG_VEC_FILL) {
-            sc.offset.x = (int32_t)o->box[0];
-            sc.offset.y = (int32_t)o->box[1];
-            sc.extent.width = (uint32_t)(o->box[2] - o->box[0]);
-            sc.extent.height = (uint32_t)(o->box[3] - o->box[1]);
+        {
+            /* (its box, or the layer's, inside the part drawn again) */
+            int32_t s0_ = 0, s1_ = 0, s2_ = (int32_t)lw, s3_ = (int32_t)lh;
+            if (o->op == TG_VEC_FILL) { s0_ = (int32_t)o->box[0]; s1_ = (int32_t)o->box[1]; s2_ = (int32_t)o->box[2]; s3_ = (int32_t)o->box[3]; }
+            if (L == 0) {
+                if (s0_ < R[0]) s0_ = R[0];
+                if (s1_ < R[1]) s1_ = R[1];
+                if (s2_ > R[2]) s2_ = R[2];
+                if (s3_ > R[3]) s3_ = R[3];
+            }
+            if (s2_ <= s0_ || s3_ <= s1_) { vkCmdEndRenderPass(g_cb); continue; }
+            sc.offset.x = s0_;
+            sc.offset.y = s1_;
+            sc.extent.width = (uint32_t)(s2_ - s0_);
+            sc.extent.height = (uint32_t)(s3_ - s1_);
         }
         vkCmdSetViewport(g_cb, 0, 1, &vp);
         vkCmdSetScissor(g_cb, 0, 1, &sc);
@@ -2154,16 +2211,19 @@ static bool vk_texture_vec(GpuTexture **tp, uint32_t w, uint32_t h, const uint32
         VecPush pu = { 0, 1, 0, 2 };
         vkCmdPushConstants(g_cb, g_vec_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pu), &pu);
         VkViewport vp = { 0, 0, (float)w, (float)h, 0, 1 };
-        VkRect2D sc = { { 0, 0 }, { w, h } };
+        VkRect2D sc = { { R[0], R[1] }, { (uint32_t)(R[2] - R[0]), (uint32_t)(R[3] - R[1]) } };
         vkCmdSetViewport(g_cb, 0, 1, &vp);
         vkCmdSetScissor(g_cb, 0, 1, &sc);
         vkCmdDraw(g_cb, 3, 1, 0, 0);
         vkCmdEndRenderPass(g_cb);
     }
-    vec_blit_into(&g_vec_out.img, &g_vec_lay[0].img, t, w, h);
+    vec_blit_into(&g_vec_out.img, &g_vec_lay[0].img, t, w, h, R);
     barrier(g_cb, g_vec_lay[0].img.img, &g_vec_lay[0].img.layout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     barrier(g_cb, g_vec_out.img.img, &g_vec_out.img.layout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-    return submit(VK_NULL_HANDLE);
+    /* (not waited for: what draws it is submitted after it, to the same queue, past its barriers) */
+    static int sync_env = -1;
+    if (sync_env < 0) { const char *e_ = getenv("CYBER_VEC_SYNC"); sync_env = e_ && e_[0] == '1'; }
+    return sync_env ? submit(VK_NULL_HANDLE) : submit_async();
 }
 
 /* ---- 2D canvases (TG_CANVAS) ----------------------------------------------------------- */

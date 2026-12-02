@@ -43,9 +43,12 @@ typedef struct GpuBackend {
                        GpuTexture *source, GpuTexture *const *images, uint32_t flags);
     /* Make *t (w x h, an image's texture) by drawing a vector recording
      * (TG_IMAGE_VEC: checked by gpu_vec_parse; the rest the backend checks),
-     * layers[] its layers' sizes, images[] the tab's images by id. */
+     * layers[] its layers' sizes, images[] the tab's images by id.  rect (x0 y0 x1 y1 in
+     * its pixels; NULL: all of it): only that part drawn again, the rest of *t kept as it
+     * was (the whole drawn when *t isn't one of this size, or the recording has more than
+     * one layer: a layer read by another may be read beside the pixel). */
     bool (*texture_vec)(GpuTexture **t, uint32_t w, uint32_t h, const uint32_t (*layers)[2], uint32_t nlayers, uint32_t nclips,
-                        const TgVecOp *ops, uint32_t nops, const float *tab, uint32_t ntab, GpuTexture *const *images);
+                        const TgVecOp *ops, uint32_t nops, const float *tab, uint32_t ntab, GpuTexture *const *images, const int32_t *rect);
     /* An image's texture's pixels, straight RGBA, into out (cap bytes; false
      * if its w * h * 4 don't fit or it isn't an image's). */
     bool (*texture_read)(GpuTexture *t, uint8_t *out, size_t cap, uint32_t *w, uint32_t *h);
