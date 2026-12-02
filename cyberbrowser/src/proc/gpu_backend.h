@@ -101,6 +101,12 @@ typedef struct GpuBackend {
     bool (*texture_update_host)(GpuTexture *t, void *h, size_t off, uint32_t rows);
     /* Whether the last texture_update_host has been carried out (wait: once it has). */
     bool (*host_poll)(bool wait);
+    /* Make *t (w x h, an image's texture; made or made again here) a video's frame from its 8-bit 4:2:0 planes
+     * (proto.h TG_IMAGE_YUV): Y w x h at off[0], U and V (w + 1) / 2 x (h + 1) / 2 at off[1], off[2], rows packed,
+     * taken to RGB by the matrix m (12 floats), opaque.  From an imported arena h at offset at (the GPU reads them
+     * after this returns: host_poll), or with h NULL from cpu (taken before this returns).  False where it can't. */
+    bool (*texture_yuv)(GpuTexture **t, uint32_t w, uint32_t h, void *host, size_t at, const uint32_t *off, const uint8_t *cpu,
+                        const float *m);
 } GpuBackend;
 
 /* The Vulkan backend, or NULL if Vulkan can't be used here. */

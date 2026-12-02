@@ -75,6 +75,7 @@ bool media_buffer_frame_at(MediaBuffer *mb, double t, const uint8_t **p, int *w,
 { (void)mb; (void)t; (void)p; (void)w; (void)h; (void)id; return false; }
 bool media_buffer_frame_ready(MediaBuffer *mb, double t, const uint8_t **p, int *w, int *h, uint64_t *id)
 { (void)mb; (void)t; (void)p; (void)w; (void)h; (void)id; return false; }
+bool media_buffer_frame_ready_yuv(MediaBuffer *mb, double t, MediaYuv *out) { (void)mb; (void)t; (void)out; return false; }
 &
 bool media_codec_supported(int video, const char *codec) { (void)video; (void)codec; return false; }
 MediaCodec *media_codec_open(int video, const char *codec, const uint8_t *extra, size_t extra_n, int rate, int channels)
@@ -147,7 +148,13 @@ struct MediaBuffer {
         int w, h;
         int64_t pts;            /* us, INT64_MIN = empty */
         uint64_t id;
+        AVFrame *yuv;           /* (the decoder's frame, a reference: 8-bit 4:2:0 ones; else empty) */
+        bool rgba_ok;           /* (rgba is this frame's: made by the worker, or when first asked for) */
     } slot[4];
+    bool yuv_out;               /* (a consumer takes the frames as YUV: the worker makes no RGBA of them) */
+    uint64_t rgba_seen;         /* (frame_id when an RGBA consumer last took one: the worker makes them again a while,
+                                 * so a canvas drawing a playing video doesn't convert each frame on its thread) */
+    struct SwsContext *sws_late;   /* (RGBA made when asked for, under mu, not the worker's) */
     int shown;                  /* the slot painting holds (until its next call), -1 */
     uint64_t frame_id;
 };
@@ -564,7 +571,8 @@ void media_buffer_destroy(MediaBuffer *mb)
     free(mb->init);
     free(mb->pending);
     free(mb->ranges);
-    for (int i = 0; i < VSLOTS; i++) free(mb->slot[i].rgba);
+    for (int i = 0; i < VSLOTS; i++) { free(mb->slot[i].rgba); if (mb->slot[i].yuv) av_frame_free(&mb->slot[i].yuv); }
+    if (mb->sws_late) sws_freeContext(mb->sws_late);
     decoder_free(mb);
     pthread_mutex_destroy(&mb->mu);
     pthread_cond_destroy(&mb->wake);
@@ -763,14 +771,14 @@ static bool decoder_open(MediaBuffer *mb)
     return mb->frame != NULL;
 }
 
-/* f as RGBA into slot v (worker). */
-static bool frame_to_rgba(MediaBuffer *mb, const AVFrame *f, struct VFrame *v)
+/* f as RGBA into slot v (the worker's, with *sws mb->sws; or a frame's when asked for, mb->sws_late). */
+static bool frame_to_rgba(struct SwsContext **sws, const AVFrame *f, struct VFrame *v)
 {
     int w = f->width, h = f->height;
     if (w <= 0 || h <= 0) return false;
-    mb->sws = sws_getCachedContext(mb->sws, w, h, (enum AVPixelFormat)f->format,
-                                   w, h, AV_PIX_FMT_RGBA, SWS_BILINEAR, NULL, NULL, NULL);
-    if (!mb->sws) return false;
+    *sws = sws_getCachedContext(*sws, w, h, (enum AVPixelFormat)f->format,
+                                w, h, AV_PIX_FMT_RGBA, SWS_BILINEAR, NULL, NULL, NULL);
+    if (!*sws) return false;
     /* (the frame's own matrix and range: BT.709 / 601 / 2020, full or limited; to full-range RGB) */
     {
         int cs = SWS_CS_DEFAULT;
@@ -783,7 +791,7 @@ static bool frame_to_rgba(MediaBuffer *mb, const AVFrame *f, struct VFrame *v)
         default: cs = h >= 720 ? SWS_CS_ITU709 : SWS_CS_ITU601; break;   /* (untagged: by its size, as engines guess) */
         }
         int full = f->color_range == AVCOL_RANGE_JPEG || f->format == AV_PIX_FMT_YUVJ420P || f->format == AV_PIX_FMT_YUVJ444P || f->format == AV_PIX_FMT_YUVJ422P;
-        sws_setColorspaceDetails(mb->sws, sws_getCoefficients(cs), full, sws_getCoefficients(SWS_CS_DEFAULT), 1, 0, 1 << 16, 1 << 16);
+        sws_setColorspaceDetails(*sws, sws_getCoefficients(cs), full, sws_getCoefficients(SWS_CS_DEFAULT), 1, 0, 1 << 16, 1 << 16);
     }
     if (w != v->w || h != v->h || !v->rgba) {
         free(v->rgba);
@@ -794,13 +802,76 @@ static bool frame_to_rgba(MediaBuffer *mb, const AVFrame *f, struct VFrame *v)
     }
     uint8_t *dst[4] = { v->rgba, NULL, NULL, NULL };
     int stride[4] = { w * 4, 0, 0, 0 };
-    sws_scale(mb->sws, (const uint8_t *const *)f->data, f->linesize, 0, h, dst, stride);
+    sws_scale(*sws, (const uint8_t *const *)f->data, f->linesize, 0, h, dst, stride);
     return true;
 }
 
 static int64_t frame_pts(const AVFrame *f)
 {
     return f->best_effort_timestamp != AV_NOPTS_VALUE ? f->best_effort_timestamp : f->pts;
+}
+
+static bool yuv_kept(int fmt) { return fmt == AV_PIX_FMT_YUV420P || fmt == AV_PIX_FMT_YUVJ420P; }
+
+/* f into slot v (worker, mu not held): a reference to it when it is 8-bit 4:2:0, and its RGBA unless a consumer
+ * takes the frames as YUV (yuv_out, read when it began). */
+static bool fill_slot(MediaBuffer *mb, AVFrame *f, struct VFrame *v, bool yuv_out)
+{
+    v->rgba_ok = false;
+    if (v->yuv) av_frame_unref(v->yuv);
+    else v->yuv = av_frame_alloc();
+    bool kept = v->yuv && yuv_kept(f->format) && f->width > 0 && f->height > 0 && av_frame_ref(v->yuv, f) == 0;
+    if (kept && yuv_out) {
+        /* (its RGBA buffer let go: 4 of them, 70 MB for github.com's 2560x1726 video) */
+        free(v->rgba);
+        v->rgba = NULL;
+        v->w = f->width;
+        v->h = f->height;
+        return true;
+    }
+    if (!frame_to_rgba(&mb->sws, f, v)) return false;
+    v->rgba_ok = true;
+    return true;
+}
+
+/* Slot k's RGBA, made now if the worker didn't (mu held). */
+static bool slot_rgba(MediaBuffer *mb, int k)
+{
+    struct VFrame *v = &mb->slot[k];
+    if (v->rgba_ok) return true;
+    if (!v->yuv || !v->yuv->buf[0] || !frame_to_rgba(&mb->sws_late, v->yuv, v)) return false;
+    v->rgba_ok = true;
+    return true;
+}
+
+/* The matrix from f's samples to RGB, as frame_to_rgba's conversion has it (its colorspace, or by its size when
+ * untagged; full or limited range). */
+static void yuv_matrix(const AVFrame *f, float *m)
+{
+    double kr = 0.2126, kb = 0.0722;
+    switch (f->colorspace) {
+    case AVCOL_SPC_BT709: break;
+    case AVCOL_SPC_BT470BG: case AVCOL_SPC_SMPTE170M: kr = 0.299; kb = 0.114; break;
+    case AVCOL_SPC_SMPTE240M: kr = 0.212; kb = 0.087; break;
+    case AVCOL_SPC_FCC: kr = 0.30; kb = 0.11; break;
+    case AVCOL_SPC_BT2020_NCL: case AVCOL_SPC_BT2020_CL: kr = 0.2627; kb = 0.0593; break;
+    default: if (f->height < 720) { kr = 0.299; kb = 0.114; } break;
+    }
+    double kg = 1.0 - kr - kb;
+    bool full = f->color_range == AVCOL_RANGE_JPEG || f->format == AV_PIX_FMT_YUVJ420P;
+    double ys = full ? 1.0 : 255.0 / 219.0, yo = full ? 0.0 : 16.0 / 255.0;
+    double cs = full ? 1.0 : 255.0 / 224.0, co = 128.0 / 255.0;
+    /* (rows: r, g, b; columns: y, u, v, 1) */
+    double c[3][2] = { { 0.0, 2.0 * (1.0 - kr) },
+                       { -2.0 * kb * (1.0 - kb) / kg, -2.0 * kr * (1.0 - kr) / kg },
+                       { 2.0 * (1.0 - kb), 0.0 } };
+    for (int r = 0; r < 3; r++) {
+        double cu = c[r][0] * cs, cv = c[r][1] * cs;
+        m[r * 4 + 0] = (float)ys;
+        m[r * 4 + 1] = (float)cu;
+        m[r * 4 + 2] = (float)cv;
+        m[r * 4 + 3] = (float)(-ys * yo - cu * co - cv * co);
+    }
 }
 
 /* The pts (us) of the sample on screen at t: the latest one presented by
@@ -938,8 +1009,9 @@ static void *worker_main(void *arg)
             if (k >= 0) {
                 struct VFrame *v = &mb->slot[k];
                 v->pts = INT64_MIN;     /* being written */
+                bool yo_ = mb->yuv_out && mb->frame_id - mb->rgba_seen > 2 * VSLOTS;
                 pthread_mutex_unlock(&mb->mu);
-                bool ok = frame_to_rgba(mb, tmp, v);
+                bool ok = fill_slot(mb, tmp, v, yo_);
                 pthread_mutex_lock(&mb->mu);
                 if (ok) {
                     v->pts = fp;
@@ -975,8 +1047,9 @@ static void *worker_main(void *arg)
             if (k >= 0) {
                 struct VFrame *v = &mb->slot[k];
                 v->pts = INT64_MIN;
+                bool yo_ = mb->yuv_out && mb->frame_id - mb->rgba_seen > 2 * VSLOTS;
                 pthread_mutex_unlock(&mb->mu);
-                bool ok = frame_to_rgba(mb, prev, v);
+                bool ok = fill_slot(mb, prev, v, yo_);
                 pthread_mutex_lock(&mb->mu);
                 if (ok) {
                     v->pts = want;
@@ -1045,6 +1118,30 @@ bool media_buffer_frame_ready(MediaBuffer *mb, double t, const uint8_t **rgba, i
     return frame_at(mb, t, rgba, w, h, frame_id, false);
 }
 
+bool media_buffer_frame_ready_yuv(MediaBuffer *mb, double t, MediaYuv *out)
+{
+    if (!mb || mb->kind != MEDIA_KIND_VIDEO || mb->n == 0 || !worker_start(mb)) return false;
+    out->w = 0;
+    pthread_mutex_lock(&mb->mu);
+    mb->yuv_out = true;
+    int64_t want = request_frame(mb, t);
+    int k = want == INT64_MIN ? -1 : slot_of(mb, want);
+    const AVFrame *f = k >= 0 ? mb->slot[k].yuv : NULL;
+    bool got = f && f->buf[0] && yuv_kept(f->format) && f->width > 0 && f->height > 0;
+    if (k >= 0 && !got) out->w = -1;
+    if (got) {
+        mb->shown = k;
+        for (int p = 0; p < 3; p++) { out->plane[p] = f->data[p]; out->stride[p] = f->linesize[p]; }
+        out->w = f->width;
+        out->h = f->height;
+        out->id = mb->slot[k].id;
+        yuv_matrix(f, out->m);
+        pthread_cond_broadcast(&mb->wake);   /* it may decode further ahead now */
+    }
+    pthread_mutex_unlock(&mb->mu);
+    return got;
+}
+
 
 static bool frame_at(MediaBuffer *mb, double t, const uint8_t **rgba, int *w, int *h, uint64_t *frame_id, bool wait)
 {
@@ -1058,7 +1155,9 @@ static bool frame_at(MediaBuffer *mb, double t, const uint8_t **rgba, int *w, in
     mb->shown = -1;
     while ((k = slot_of(mb, want)) < 0 && !mb->want_failed)
         pthread_cond_wait(&mb->ready, &mb->mu);
+    if (k >= 0 && !slot_rgba(mb, k)) k = -1;   /* (the worker made none: a YUV consumer's) */
     if (k >= 0) {
+        mb->rgba_seen = mb->frame_id;
         mb->shown = k;
         *rgba = mb->slot[k].rgba;
         *w = mb->slot[k].w;

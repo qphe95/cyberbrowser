@@ -1602,6 +1602,9 @@ bool media_video_natural_size(NodeId node, int *w, int *h) {
  * the first frame of each, stay the page's frames'. g_video_sink, set by the
  * tab: the frame to the GPU process. CYBER_VIDEO_THREAD=0: off. */
 bool (*g_video_sink)(ImageCache *cache, const char *key, int w, int h, const uint8_t *px);
+/* (the same with the frame's YUV planes, which the GPU process makes RGB: no conversion here, 1.5 bytes a
+ * pixel sent, not 4. CYBER_VIDEO_YUV=0: RGBA, g_video_sink's) */
+bool (*g_video_sink_yuv)(ImageCache *cache, const char *key, const MediaYuv *y);
 enum { VID_MAX = 8 };
 typedef struct VidEntry {
     NodeId node;
@@ -1671,10 +1674,35 @@ static void *vid_thread(void *arg) {
             const uint8_t *px = NULL;
             int w = 0, h = 0;
             uint64_t id = 0;
-            if (!media_buffer_frame_ready(v->mb, t, &px, &w, &h, &id) || id == v->sent_id) continue;
+            static int yuv_on_ = -1;
+            if (yuv_on_ < 0) { const char *e = cyber_getenv("CYBER_VIDEO_YUV"); yuv_on_ = !(e && e[0] == '0'); }
+            MediaYuv yv;
+            yv.w = -1;
+            bool yuv_ = yuv_on_ && g_video_sink_yuv && media_buffer_frame_ready_yuv(v->mb, t, &yv);
+            if (yuv_) { id = yv.id; w = yv.w; h = yv.h; if (id == v->sent_id) continue; }
+            else if (yv.w == 0) continue;   /* (not decoded yet) */
+            else if (!media_buffer_frame_ready(v->mb, t, &px, &w, &h, &id) || id == v->sent_id) continue;
             char key[48];
             snprintf(key, sizeof(key), "cyber-video-frame:%u", v->node);
-            if (!g_video_sink(cache, key, w, h, px)) continue;
+            /* (CYBER_VID_TIME=1: the sink's time per frame, every 200 frames) */
+            static int vt_ = -1;
+            static double vt_sum_, vt_max_;
+            static unsigned vt_n_, vt_drop_;
+            if (vt_ < 0) { const char *e = getenv("CYBER_VID_TIME"); vt_ = e && e[0] == '1'; }
+            struct timespec t0_, t1_;
+            if (vt_) clock_gettime(CLOCK_MONOTONIC, &t0_);
+            bool sent_ = yuv_ ? g_video_sink_yuv(cache, key, &yv) : g_video_sink(cache, key, w, h, px);
+            if (vt_) {
+                clock_gettime(CLOCK_MONOTONIC, &t1_);
+                double ms_ = (t1_.tv_sec - t0_.tv_sec) * 1e3 + (t1_.tv_nsec - t0_.tv_nsec) / 1e6;
+                vt_sum_ += ms_; if (ms_ > vt_max_) vt_max_ = ms_;
+                if (!sent_) vt_drop_++;
+                if (++vt_n_ % 200 == 0) {
+                    fprintf(stderr, "[vid-time] %u frames %dx%d: sink mean %.2f ms, max %.2f, dropped %u\n", vt_n_, w, h, vt_sum_ / 200, vt_max_, vt_drop_);
+                    vt_sum_ = vt_max_ = 0; vt_drop_ = 0;
+                }
+            }
+            if (!sent_) continue;
             pthread_mutex_lock(&g_vid_mu);
             for (int k = 0; k < g_nvid; k++) if (g_vid[k].node == v->node && g_vid[k].mb == v->mb) g_vid[k].sent_id = id;
             pthread_mutex_unlock(&g_vid_mu);

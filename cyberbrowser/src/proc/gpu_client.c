@@ -11,6 +11,7 @@
 #include "gpu_decode.h"
 #include "text_shaper.h"
 #include "image_cache.h"
+#include "media/media_buffer.h"
 
 _Static_assert(sizeof(GpuFrame) == WIRE_FRAME_BYTES, "the decoder reads GpuFrame byte by byte");
 _Static_assert(sizeof(WireCmd) == WIRE_CMD_BYTES, "the decoder reads WireCmd byte by byte");
@@ -114,29 +115,42 @@ static bool gsend(uint16_t type, const void *a, uint32_t alen, const void *b, ui
  * all is taken it starts over at offset 0, so only the biggest burst's pages
  * are ever touched. CYBER_GPU_ARENA=0: never. */
 static uint64_t g_arena_pos;
+/* (where the last start from the beginning put it: everything before it taken then, so none of it in use,
+ * though the GPU process's mark isn't past it yet. Counted in use, the lap's unused end let a second frame in
+ * only after the first was taken: a video's frames dropped one in three on github.com) */
+static uint64_t g_arena_floor;
 
+/* (room for bytes in the arena, written by the caller: NULL when there is none) */
+static uint8_t *arena_take(uint64_t bytes, uint32_t *at, uint64_t *end);
 static bool arena_put(const uint8_t *px, uint64_t bytes, uint32_t *at, uint64_t *end) {
+    uint8_t *d = arena_take(bytes, at, end);
+    if (!d) return false;
+    memcpy(d, px, (size_t)bytes);
+    return true;
+}
+static uint8_t *arena_take(uint64_t bytes, uint32_t *at, uint64_t *end) {
     static int off_env = -1;
     if (off_env < 0) off_env = getenv("CYBER_GPU_ARENA") && getenv("CYBER_GPU_ARENA")[0] == '0';
     uint32_t asz = 0;
     uint8_t *ar = off_env || !g_attached ? NULL : chan_arena(&g_ch, &asz);
     if (ar && asz >= 2 * TG_PROPS_BYTES) asz -= TG_PROPS_BYTES;   /* (its end: the slots' table, proto.h) */
     else ar = NULL;
-    if (!ar || !bytes || bytes > asz) return false;
+    if (!ar || !bytes || bytes > asz) return NULL;
     uint64_t done = chan_arena_done(&g_ch);
     if (done > g_arena_pos) done = g_arena_pos;   /* (the peer's mark: a hint, never past what was given) */
+    if (done < g_arena_floor) done = g_arena_floor;
     uint64_t start = g_arena_pos;
     if (done == g_arena_pos) {
         if (start % asz) start += asz - start % asz;   /* (all taken: from the start again) */
+        g_arena_floor = start;
     } else {
         if (start % asz + bytes > asz) start += asz - start % asz;   /* (not across the end) */
-        if (start + bytes - done > asz) return false;
+        if (start + bytes - done > asz) return NULL;
     }
-    memcpy(ar + start % asz, px, (size_t)bytes);
     g_arena_pos = start + bytes;
     *at = (uint32_t)(start % asz);
     *end = g_arena_pos;
-    return true;
+    return ar + *at;
 }
 
 bool gpu_client_attach(HANDLE section, HANDLE ev0, HANDLE ev1) {
@@ -147,6 +161,7 @@ bool gpu_client_attach(HANDLE section, HANDLE ev0, HANDLE ev1) {
     memset(&g_rx, 0, sizeof(g_rx));
     g_attached = chan_attach(&g_ch, section, ev0, ev1, 0);
     g_arena_pos = 0;   /* (a new channel's arena, its mark at 0) */
+    g_arena_floor = 0;
     if (!g_img_cs_on) { InitializeCriticalSection(&g_img_cs); g_img_cs_on = true; }
     gpu_client_reset();
     return g_attached;
@@ -356,7 +371,12 @@ bool gpu_client_send_slots(const TgSlotsOn *s) {
 bool gpu_client_video_frame(ImageCache *cache, const char *key, int w, int h, const uint8_t *px) {
     if (!g_attached || !g_img_cs_on || !cache) return false;
     EnterCriticalSection(&g_img_cs);
-    int handle = image_cache_put_rgba(cache, key, w, h, px);
+    /* (the pixels straight from the decoder's slot to the arena: the cache keeps the size and a new
+     * generation only, nothing here reads a playing video's frame from it. CYBER_VIDEO_CACHE_COPY=1:
+     * a copy in the cache too, as before) */
+    static int copy_ = -1;
+    if (copy_ < 0) { const char *e = getenv("CYBER_VIDEO_CACHE_COPY"); copy_ = e && e[0] == '1'; }
+    int handle = copy_ ? image_cache_put_rgba(cache, key, w, h, px) : image_cache_put_gpu(cache, key, w, h);
     bool ok = handle >= 0 && handle < GPU_MAX_IMAGES;
     if (ok) {
         uint64_t gen = image_cache_generation(cache, handle);
@@ -373,6 +393,51 @@ bool gpu_client_video_frame(ImageCache *cache, const char *key, int w, int h, co
             return false;
         }
         ok = gsend(TG_IMAGE_SHM, &sh, sizeof(sh), NULL, 0, NULL, 0, 5000);
+        if (ok) {
+            g_image_gen[handle] = gen;
+            TgRedraw r = { (uint32_t)handle };
+            ok = gsend(TG_REDRAW_IMAGE, &r, sizeof(r), NULL, 0, NULL, 0, 1000);
+        }
+    }
+    LeaveCriticalSection(&g_img_cs);
+    return ok;
+}
+
+bool gpu_client_video_frame_yuv(ImageCache *cache, const char *key, const MediaYuv *y) {
+    if (!g_attached || !g_img_cs_on || !cache || !y || y->w <= 0 || y->h <= 0) return false;
+    uint32_t w = (uint32_t)y->w, h = (uint32_t)y->h, cw = (w + 1) / 2, ch = (h + 1) / 2;
+    /* (each plane from a 16-byte boundary) */
+    uint64_t o1 = ((uint64_t)w * h + 15) & ~(uint64_t)15, o2 = (o1 + (uint64_t)cw * ch + 15) & ~(uint64_t)15;
+    uint64_t bytes = o2 + (uint64_t)cw * ch;
+    EnterCriticalSection(&g_img_cs);
+    int handle = image_cache_put_gpu(cache, key, (int)w, (int)h);
+    bool ok = handle >= 0 && handle < GPU_MAX_IMAGES;
+    if (ok) {
+        uint64_t gen = image_cache_generation(cache, handle);
+        TgImageYuv m;
+        memset(&m, 0, sizeof(m));
+        m.id = (uint32_t)handle;
+        m.width = w;
+        m.height = h;
+        m.off[0] = 0;
+        m.off[1] = (uint32_t)o1;
+        m.off[2] = (uint32_t)o2;
+        memcpy(m.m, y->m, sizeof(m.m));
+        uint8_t *d = arena_take(bytes, &m.at, &m.end);
+        if (!d) {
+            g_image_gen[handle] = gen;   /* (dropped, as gpu_client_video_frame's) */
+            LeaveCriticalSection(&g_img_cs);
+            return false;
+        }
+        /* (the planes' rows, the decoder's strides to packed: the one copy of the frame here) */
+        uint32_t pw[3] = { w, cw, cw }, ph[3] = { h, ch, ch };
+        for (int p = 0; p < 3; p++) {
+            uint8_t *o = d + m.off[p];
+            const uint8_t *s = y->plane[p];
+            if (y->stride[p] == (int)pw[p]) memcpy(o, s, (size_t)pw[p] * ph[p]);
+            else for (uint32_t r = 0; r < ph[p]; r++) memcpy(o + (size_t)r * pw[p], s + (ptrdiff_t)r * y->stride[p], pw[p]);
+        }
+        ok = gsend(TG_IMAGE_YUV, &m, sizeof(m), NULL, 0, NULL, 0, 5000);
         if (ok) {
             g_image_gen[handle] = gen;
             TgRedraw r = { (uint32_t)handle };

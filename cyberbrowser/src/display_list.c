@@ -3012,7 +3012,8 @@ static void dl_video_put(const LayoutContext *ctx, uint32_t node, const uint8_t 
     unsigned vs_ = (node * 2654435761u >> 8) % VF_N;
     bool have_ = frame_id && vf_last[vs_].node == node && vf_last[vs_].id == frame_id &&
                  vf_last[vs_].doc == (const void *)ctx->doc && vf_last[vs_].px == (const void *)px &&
-                 vf_last[vs_].w == vw && vf_last[vs_].h == vh && image_cache_status(g_image_cache, key) == 1;
+                 vf_last[vs_].w == vw && vf_last[vs_].h == vh && image_cache_status(g_image_cache, key) == 1 &&
+                 !image_cache_gpu_only(g_image_cache, key);   /* (the video thread's last, no pixels here: put once) */
     {
         static int vlg_ = -1;
         static unsigned vput_, vskip_;

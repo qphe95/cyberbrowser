@@ -41,6 +41,9 @@ static const uint32_t g_vecf_spv[] =
 static const uint32_t g_mask_spv[] =
 #include "mask.frag.inc"
 ;
+static const uint32_t g_yuv_spv[] =
+#include "yuv.comp.inc"
+;
 
 /* ---- the functions, loaded from vulkan-1.dll ------------------------------------- */
 
@@ -61,7 +64,8 @@ static const uint32_t g_mask_spv[] =
     X(vkCmdPipelineBarrier) X(vkCmdCopyBufferToImage) X(vkCmdCopyImage) X(vkCmdCopyImageToBuffer) X(vkCmdClearAttachments) \
     X(vkCmdClearColorImage) X(vkCmdBeginRenderPass) X(vkCmdEndRenderPass) X(vkCmdBindPipeline) \
     X(vkCmdBindDescriptorSets) X(vkCmdPushConstants) X(vkCmdDraw) X(vkCmdSetViewport) X(vkCmdSetScissor) \
-    X(vkDeviceWaitIdle) X(vkCmdBlitImage) X(vkGetPhysicalDeviceSurfacePresentModesKHR)
+    X(vkDeviceWaitIdle) X(vkCmdBlitImage) X(vkGetPhysicalDeviceSurfacePresentModesKHR) \
+    X(vkCreateComputePipelines) X(vkCmdDispatch)
 
 #define DECLARE(f) static PFN_##f f;
 VK_FUNCS(DECLARE)
@@ -318,6 +322,8 @@ struct GpuTexture {
     GpuTarget *target;              /* (texture_draw's: what it is drawn in first) */
     bool canvas, opaque;            /* (a 2D canvas's bitmap (TG_CANVAS): drawn into, its framebuffer fb) */
     VkFramebuffer fb;
+    bool yuv;                       /* (a video's frame, vk_texture_yuv's: img a storage image, its planes yp) */
+    Img yp[3];
 };
 
 /* (one level's barrier: a mip chain is made a level at a time) */
@@ -508,6 +514,7 @@ static bool vk_host_poll(bool wait) {
     return true;
 }
 
+static void mips_from_img(GpuTexture *t, uint32_t rows);
 static bool vk_texture_update_host(GpuTexture *t, void *hv, size_t off, uint32_t rows) {
     HostBuf *h = (HostBuf *)hv;
     if (!t || !h || !t->rgba || rows == 0 || rows > t->img.h) return false;
@@ -526,6 +533,21 @@ static bool vk_texture_update_host(GpuTexture *t, void *hv, size_t off, uint32_t
     c.imageExtent.depth = 1;
     barrier(g_cb, t->img.img, &t->img.layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     vkCmdCopyBufferToImage(g_cb, h->buf, t->img.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+    mips_from_img(t, rows);
+    barrier(g_cb, t->img.img, &t->img.layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    bool done = vkEndCommandBuffer(g_cb) == VK_SUCCESS;
+    g_cb = keep;
+    if (!done) return false;
+    VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &g_ucb;
+    if (vkQueueSubmit(g_queue, 1, &si, g_ufence) != VK_SUCCESS) return false;
+    g_upending = true;
+    return true;
+}
+
+/* (an opaque image's mipmaps from its texture's rows [0, rows), recorded into g_cb) */
+static void mips_from_img(GpuTexture *t, uint32_t rows) {
     if (t->levels) {
         /* (opaque: premultiplied is as it came; the first level copied from the texture on the GPU, not read
          * over the bus again; the rest halved from it) */
@@ -559,6 +581,167 @@ static bool vk_texture_update_host(GpuTexture *t, void *hv, size_t off, uint32_t
         level_barrier(t->mips.img, t->levels - 1, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         t->mips.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     }
+}
+
+/* ---- a video's frame from its YUV planes (TG_IMAGE_YUV): a compute pass into a storage image ---- */
+static void vk_texture_free(GpuTexture *t);
+static VkShaderModule shader(const uint32_t *code, size_t bytes);
+static VkDescriptorSetLayout g_yuv_dl;
+static VkPipelineLayout g_yuv_layout;
+static VkPipeline g_yuv_pipe;
+static VkDescriptorPool g_yuv_pool;
+static VkDescriptorSet g_yuv_set;
+static int g_yuv_state;             /* (0 not tried, 1 made, -1 can't) */
+typedef struct YuvPush { float r[4], g[4], b[4]; int32_t size[2]; } YuvPush;
+
+static bool yuv_init(void) {
+    if (g_yuv_state) return g_yuv_state > 0;
+    g_yuv_state = -1;
+    VkFormatProperties fp;
+    PFN_vkGetPhysicalDeviceFormatProperties gfp = (PFN_vkGetPhysicalDeviceFormatProperties)g_gipa(g_inst, "vkGetPhysicalDeviceFormatProperties");
+    if (!gfp) return false;
+    gfp(g_pd, VK_FORMAT_R8G8B8A8_UNORM, &fp);
+    if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) return false;
+    VkDescriptorSetLayoutBinding b[4];
+    memset(b, 0, sizeof(b));
+    for (uint32_t i = 0; i < 4; i++) {
+        b[i].binding = i;
+        b[i].descriptorType = i < 3 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        b[i].descriptorCount = 1;
+        b[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    }
+    VkDescriptorSetLayoutCreateInfo lci = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+    lci.bindingCount = 4;
+    lci.pBindings = b;
+    if (!ok(vkCreateDescriptorSetLayout(g_dev, &lci, NULL, &g_yuv_dl), "vkCreateDescriptorSetLayout (yuv)")) return false;
+    VkPushConstantRange pr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(YuvPush) };
+    VkPipelineLayoutCreateInfo li = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+    li.setLayoutCount = 1;
+    li.pSetLayouts = &g_yuv_dl;
+    li.pushConstantRangeCount = 1;
+    li.pPushConstantRanges = &pr;
+    if (!ok(vkCreatePipelineLayout(g_dev, &li, NULL, &g_yuv_layout), "vkCreatePipelineLayout (yuv)")) return false;
+    VkShaderModule cs = shader(g_yuv_spv, sizeof(g_yuv_spv));
+    if (!cs) return false;
+    VkComputePipelineCreateInfo ci = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
+    ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    ci.stage.module = cs;
+    ci.stage.pName = "main";
+    ci.layout = g_yuv_layout;
+    if (!ok(vkCreateComputePipelines(g_dev, VK_NULL_HANDLE, 1, &ci, NULL, &g_yuv_pipe), "vkCreateComputePipelines (yuv)")) return false;
+    VkDescriptorPoolSize sizes[2] = { { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3 }, { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1 } };
+    VkDescriptorPoolCreateInfo dp = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+    dp.maxSets = 1;
+    dp.poolSizeCount = 2;
+    dp.pPoolSizes = sizes;
+    if (!ok(vkCreateDescriptorPool(g_dev, &dp, NULL, &g_yuv_pool), "descriptor pool (yuv)")) return false;
+    VkDescriptorSetAllocateInfo ai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+    ai.descriptorPool = g_yuv_pool;
+    ai.descriptorSetCount = 1;
+    ai.pSetLayouts = &g_yuv_dl;
+    if (!ok(vkAllocateDescriptorSets(g_dev, &ai, &g_yuv_set), "descriptor set (yuv)")) return false;
+    g_yuv_state = 1;
+    return true;
+}
+
+/* (a video's texture: its image a storage image the pass writes, its mipmaps as vk_texture_new's, its planes) */
+static GpuTexture *yuv_texture_new(uint32_t w, uint32_t h) {
+    GpuTexture *t = (GpuTexture *)calloc(1, sizeof(*t));
+    if (!t) return NULL;
+    t->rgba = true;
+    t->yuv = true;
+    uint32_t cw = (w + 1) / 2, ch = (h + 1) / 2;
+    const VkImageUsageFlags pu = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if (!img_new(&t->img, VK_FORMAT_R8G8B8A8_UNORM, w, h,
+                 VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_STORAGE_BIT) ||
+        !img_new(&t->yp[0], VK_FORMAT_R8_UNORM, w, h, pu) || !img_new(&t->yp[1], VK_FORMAT_R8_UNORM, cw, ch, pu) ||
+        !img_new(&t->yp[2], VK_FORMAT_R8_UNORM, cw, ch, pu)) {
+        vk_texture_free(t);
+        return NULL;
+    }
+    uint32_t levels = 1;
+    for (uint32_t m = w > h ? w : h; m > 1; m >>= 1) levels++;
+    if (levels > 1 &&
+        img_new_levels(&t->mips, VK_FORMAT_R8G8B8A8_UNORM, w, h,
+                       VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, levels))
+        t->levels = levels;
+    return t;
+}
+
+static bool vk_texture_yuv(GpuTexture **tp, uint32_t w, uint32_t h, void *hv, size_t at, const uint32_t *off, const uint8_t *cpu,
+                           const float *m) {
+    HostBuf *hb = (HostBuf *)hv;
+    if (!tp || w == 0 || h == 0 || (!hb && !cpu) || !yuv_init() || !upload_cb_ready()) return false;
+    uint32_t cw = (w + 1) / 2, ch = (h + 1) / 2;
+    VkDeviceSize ps[3] = { (VkDeviceSize)w * h, (VkDeviceSize)cw * ch, (VkDeviceSize)cw * ch };
+    VkDeviceSize end = 0;
+    for (int p = 0; p < 3; p++) if (off[p] + ps[p] > end) end = off[p] + ps[p];
+    VkBuffer src;
+    VkDeviceSize base;
+    if (hb) {
+        if (at + end > hb->usable) return false;
+        src = hb->buf;
+        base = hb->skew + at;
+    } else {
+        /* (the staging buffer, which only g_cb's work uses besides: this waited for before it returns) */
+        fence_settle();
+        if (!buf_need(&g_staging, end, VK_BUFFER_USAGE_TRANSFER_SRC_BIT)) return false;
+        memcpy(g_staging.map, cpu, (size_t)end);
+        src = g_staging.buf;
+        base = 0;
+    }
+    GpuTexture *t = *tp;
+    if (t && (!t->yuv || t->img.w != w || t->img.h != h)) { vk_texture_free(t); *tp = t = NULL; }
+    if (!t && !(t = *tp = yuv_texture_new(w, h))) return false;
+    /* (the set names this texture's images: no submit still reads it, upload_cb_ready waited for the last) */
+    VkDescriptorImageInfo ii[4];
+    memset(ii, 0, sizeof(ii));
+    VkWriteDescriptorSet wr[4];
+    memset(wr, 0, sizeof(wr));
+    for (int i = 0; i < 4; i++) {
+        ii[i].sampler = i == 0 ? g_sampler : g_sampler_mip;
+        ii[i].imageView = i < 3 ? t->yp[i].view : t->img.view;
+        ii[i].imageLayout = i < 3 ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+        wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        wr[i].dstSet = g_yuv_set;
+        wr[i].dstBinding = (uint32_t)i;
+        wr[i].descriptorCount = 1;
+        wr[i].descriptorType = i < 3 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        wr[i].pImageInfo = &ii[i];
+    }
+    vkUpdateDescriptorSets(g_dev, 4, wr, 0, NULL);
+    VkCommandBuffer keep = g_cb;
+    g_cb = g_ucb;
+    if (!begin()) { g_cb = keep; return false; }
+    for (int p = 0; p < 3; p++) {
+        VkBufferImageCopy c;
+        memset(&c, 0, sizeof(c));
+        c.bufferOffset = base + off[p];
+        c.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        c.imageSubresource.layerCount = 1;
+        c.imageExtent.width = t->yp[p].w;
+        c.imageExtent.height = t->yp[p].h;
+        c.imageExtent.depth = 1;
+        barrier(g_cb, t->yp[p].img, &t->yp[p].layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        vkCmdCopyBufferToImage(g_cb, src, t->yp[p].img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+        barrier(g_cb, t->yp[p].img, &t->yp[p].layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    }
+    barrier(g_cb, t->img.img, &t->img.layout, VK_IMAGE_LAYOUT_GENERAL);
+    YuvPush pc;
+    for (int i = 0; i < 4; i++) {
+        /* (the tab's numbers: kept finite and in reach; the result is clamped in the shader) */
+        float v[3] = { m[i], m[4 + i], m[8 + i] };
+        for (int k = 0; k < 3; k++) if (!(v[k] > -64.0f && v[k] < 64.0f)) v[k] = 0.0f;
+        pc.r[i] = v[0]; pc.g[i] = v[1]; pc.b[i] = v[2];
+    }
+    pc.size[0] = (int32_t)w;
+    pc.size[1] = (int32_t)h;
+    vkCmdBindPipeline(g_cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_yuv_pipe);
+    vkCmdBindDescriptorSets(g_cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_yuv_layout, 0, 1, &g_yuv_set, 0, NULL);
+    vkCmdPushConstants(g_cb, g_yuv_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+    vkCmdDispatch(g_cb, (w + 15) / 16, (h + 15) / 16, 1);
+    mips_from_img(t, h);
     barrier(g_cb, t->img.img, &t->img.layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     bool done = vkEndCommandBuffer(g_cb) == VK_SUCCESS;
     g_cb = keep;
@@ -568,6 +751,7 @@ static bool vk_texture_update_host(GpuTexture *t, void *hv, size_t off, uint32_t
     si.pCommandBuffers = &g_ucb;
     if (vkQueueSubmit(g_queue, 1, &si, g_ufence) != VK_SUCCESS) return false;
     g_upending = true;
+    if (!hb) vk_host_poll(true);   /* (the staging buffer's: done before it is used again) */
     return true;
 }
 
@@ -579,6 +763,7 @@ static void vk_texture_free(GpuTexture *t) {
     if (t->levels) img_free(&t->mips);
     if (t->target) vk_target_free(t->target);
     if (t->fb) vkDestroyFramebuffer(g_dev, t->fb, NULL);
+    for (int p = 0; p < 3; p++) if (t->yp[p].img) img_free(&t->yp[p]);
     free(t);
 }
 
@@ -3444,6 +3629,7 @@ static bool pipelines(void) {
 static const GpuBackend g_vk = {
     "Vulkan", vk_texture_new, vk_texture_update, vk_texture_free, vk_texture_draw, vk_texture_fx, vk_texture_vec, vk_texture_read, vk_canvas_run, vk_texture_size, vk_render, vk_render_layer, vk_target_free, vk_present, vk_composite, vk_readback,
     vk_window_gone, vk_set_damage, vk_wait_presented, vk_host_import, vk_host_free, vk_texture_update_host, vk_host_poll,
+    vk_texture_yuv,
 };
 
 const GpuBackend *gpu_vk_backend(void) {

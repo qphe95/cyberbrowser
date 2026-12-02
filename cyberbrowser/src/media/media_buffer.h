@@ -64,6 +64,22 @@ bool media_buffer_frame_at(MediaBuffer *mb, double t, const uint8_t **rgba, int 
  * and it is asked for, when not); the frame returned before stays valid then. */
 bool media_buffer_frame_ready(MediaBuffer *mb, double t, const uint8_t **rgba, int *w, int *h,
                               uint64_t *frame_id);
+/* A decoded frame's planes as they came, 8-bit 4:2:0 (Y w x h, U and V (w+1)/2 x (h+1)/2), and the matrix taking
+ * its samples (0..1, as an 8-bit texture reads them) to RGB: r = m[0..3] . (y, u, v, 1), g = m[4..7], b = m[8..11],
+ * its own colorspace and range, as media_buffer_frame_at's conversion makes them. */
+typedef struct MediaYuv {
+    const uint8_t *plane[3];
+    int stride[3];
+    int w, h;
+    float m[12];
+    uint64_t id;
+} MediaYuv;
+/* As media_buffer_frame_ready, the frame as YUV planes, for a consumer that converts them itself (the video
+ * thread's, to the GPU process): from then on the buffer's frames aren't made RGBA unless asked for.  False when
+ * not decoded yet (out->w 0), or decoded but not 8-bit 4:2:0 (out->w -1: media_buffer_frame_ready has it).  Valid
+ * as media_buffer_frame_ready's. */
+bool media_buffer_frame_ready_yuv(MediaBuffer *mb, double t, MediaYuv *out);
+
 /* Called with a buffer about to be destroyed (another thread's use of it ends first). */
 extern void (*g_media_buffer_destroy_hook)(MediaBuffer *mb);
 

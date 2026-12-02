@@ -117,6 +117,10 @@ int image_cache_put_vec(ImageCache *cache, const char *key, int w, int h, const 
 /* A 2D canvas's bitmap under key (browser/canvas2d.c): drawn and kept in the
  * GPU process (TG_CANVAS, the handle its target), never here; w x h. */
 int image_cache_put_canvas(ImageCache *c, const char *key, int w, int h);
+/* (a video's frame the video thread sent the GPU process itself: its size and a new generation here, the
+ * pixels only there; image_cache_gpu_only says so, by key) */
+int image_cache_put_gpu(ImageCache *c, const char *key, int w, int h);
+bool image_cache_gpu_only(ImageCache *c, const char *key);
 /* An image's pixels as the GPU process has them now, read back (straight
  * RGBA, malloc'ed): on the reader's thread only, false elsewhere. */
 bool image_cache_read_now(int handle, int *w, int *h, uint8_t **rgba);

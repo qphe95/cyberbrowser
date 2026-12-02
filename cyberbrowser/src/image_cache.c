@@ -79,6 +79,7 @@ typedef struct ImagePixels {
     bool p3;            /* (one the GPU draws, decoded for a display-p3 canvas: its pixels read back taken to P3) */
     bool canvas;        /* (image_cache_put_canvas: a 2D canvas's bitmap, drawn in the GPU process, changing) */
     bool opaque;        /* (every pixel's alpha 255: a video's frame, "cyber-video-frame:" keys) */
+    bool gpu_only;      /* (image_cache_put_gpu: the pixels only in the GPU process, sent there by the video thread) */
     bool big;           /* (data from big_take, width * height * 4 bytes: back to it when freed) */
 } ImagePixels;
 
@@ -2037,6 +2038,29 @@ int image_cache_put_canvas(ImageCache *c, const char *key, int w, int h)
     return put_pixels(c, key, w, h, px);
 }
 
+int image_cache_put_gpu(ImageCache *c, const char *key, int w, int h)
+{
+    if (!c || !key || !key[0] || w <= 0 || h <= 0) return -1;
+    ImagePixels *px = (ImagePixels *)calloc(1, sizeof(*px));
+    if (!px) return -1;
+    px->gpu_only = true;
+    px->width = w;
+    px->height = h;
+    px->opaque = !strncmp(key, "cyber-video-frame:", 18);
+    return put_pixels(c, key, w, h, px);
+}
+
+bool image_cache_gpu_only(ImageCache *c, const char *key)
+{
+    if (!c || !key || !key[0]) return false;
+    pthread_mutex_lock(&c->mu);
+    ImageEntry *e = find_locked(c, key, hash_str(key));
+    ImagePixels *px = e ? atomic_load(&e->pixels) : NULL;
+    bool r = px && px->gpu_only;
+    pthread_mutex_unlock(&c->mu);
+    return r;
+}
+
 bool image_cache_read_now(int handle, int *w, int *h, uint8_t **rgba)
 {
     *rgba = NULL;
@@ -2051,7 +2075,7 @@ bool image_cache_ready(ImageCache *c, int handle, int *w, int *h)
     ImageEntry *e = handle < c->count ? c->entries[handle] : NULL;
     pthread_mutex_unlock(&c->mu);
     ImagePixels *px = e ? atomic_load(&e->pixels) : NULL;
-    if (!px || (!px->data && !px->dl && !px->fx && !px->canvas)) return false;
+    if (!px || (!px->data && !px->dl && !px->fx && !px->canvas && !px->gpu_only)) return false;
     if (w) *w = px->width;
     if (h) *h = px->height;
     return true;

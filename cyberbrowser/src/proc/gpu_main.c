@@ -755,6 +755,61 @@ static void upload_image_shm(Client *c, const uint8_t *m, uint32_t len) {
     c->images_changed = true; img_changed(c, t.id);
 }
 
+/* TG_IMAGE_YUV: a video's frame as its YUV planes in the arena, made RGB by the GPU into the image's texture
+ * (the tab neither converts nor sends 4 bytes a pixel).  The planes are the tab's to rewrite while they are
+ * read, as TG_IMAGE_SHM's pixels: only this image wrong then. */
+static void upload_image_yuv(Client *c, const uint8_t *m, uint32_t len) {
+    TgImageYuv y;
+    if (len != sizeof(y) || !g_be->texture_yuv) return;
+    memcpy(&y, m, sizeof(y));
+    uint32_t asz = 0;
+    const uint8_t *ar = chan_arena(&c->chan, &asz);
+    if (!ar || y.id >= GPU_MAX_IMAGES || y.width == 0 || y.height == 0 || y.width > GPU_IMAGE_MAX || y.height > GPU_IMAGE_MAX)
+        return;
+    uint64_t cw = (y.width + 1) / 2, ch = (y.height + 1) / 2;
+    uint64_t ps[3] = { (uint64_t)y.width * y.height, cw * ch, cw * ch };
+    for (int p = 0; p < 3; p++)
+        if ((uint64_t)y.at + y.off[p] + ps[p] > asz) return;
+    Res *r = &c->images[y.id];
+    static uint8_t placeholder;
+    GpuPixels cur = { r->p.px ? r->p.px : r->drawn && r->tex ? &placeholder : NULL, r->p.w, r->p.h };
+    int plan = gpu_upload_plan(&c->ns.image[y.id], &c->bytes, &cur, y.width, y.height, 4, false);
+    if (plan == GPU_UP_DROP) {
+        host_settle(c, true);
+        chan_arena_set_done(&c->chan, y.end);
+        return;
+    }
+    if (plan == GPU_UP_NEW) {
+        res_free(r);
+        r->p.w = y.width;
+        r->p.h = y.height;
+        c->bytes += (uint64_t)y.width * y.height * 4;
+    }
+    free(r->p.px);
+    r->p.px = NULL;
+    if (!c->host_tried && g_be->host_import) { c->host_tried = true; c->host = g_be->host_import(ar, asz); }
+    GpuTexture *was = r->tex;
+    bool done_ = c->host && g_be->texture_yuv(&r->tex, y.width, y.height, c->host, y.at, y.off, NULL, y.m);
+    if (done_) {
+        /* (the GPU reads the planes after this returns: the arena's mark past them once it has, host_poll) */
+        if (c->host_pend) chan_arena_set_done(&c->chan, c->host_pend_end);
+        c->host_pend = true;
+        c->host_pend_end = y.end;
+    } else {
+        host_settle(c, true);
+        done_ = g_be->texture_yuv(&r->tex, y.width, y.height, NULL, 0, y.off, ar + y.at, y.m);
+        chan_arena_set_done(&c->chan, y.end);
+    }
+    if (!done_) {
+        if (!r->tex) c->ns.image[y.id] = 0;
+        return;
+    }
+    r->drawn = true;
+    c->ns.image[y.id] = 1;
+    /* (a texture new or made again: what draws it, anew; else TG_REDRAW_IMAGE follows, drawing where it shows) */
+    if (r->tex != was) { c->images_changed = true; img_changed(c, y.id); }
+}
+
 /* ---- frames -------------------------------------------------------------------- */
 
 static float len_px(int32_t v) { return (float)v / (float)WIRE_UNIT; }
@@ -1989,6 +2044,7 @@ static void client_message(Client *c) {
         }
         break;
     case TG_IMAGE_SHM: { double t0 = stat_now(); upload_image_shm(c, c->rx.buf, c->rx.total); stat_add(ST_IMAGE, t0); if (gpu_trace()) fprintf(stderr, "[gpu] %.1f image in (arena)\n", stat_now()); break; }
+    case TG_IMAGE_YUV: { double t0 = stat_now(); upload_image_yuv(c, c->rx.buf, c->rx.total); stat_add(ST_IMAGE, t0); if (gpu_trace()) fprintf(stderr, "[gpu] %.1f video frame in (yuv)\n", stat_now()); break; }
     case TG_IMAGE_DL: { double t0 = stat_now(); upload_image_dl(c, c->rx.buf, c->rx.total); stat_add(ST_IMAGE, t0); break; }
     case TG_IMAGE_FX: { double t0 = stat_now(); upload_image_fx(c, c->rx.buf, c->rx.total); stat_add(ST_IMAGE, t0); break; }
     case TG_IMAGE_VEC: { double t0 = stat_now(); upload_image_vec(c, c->rx.buf, c->rx.total); stat_add(ST_IMAGE, t0); break; }

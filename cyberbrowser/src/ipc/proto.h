@@ -314,6 +314,7 @@ enum {
     TG_IMAGE_SHM,       /* TgImageShm: an image, new or replaced, its pixels in the channel's arena (below) */
     TG_REDRAW_IMAGE,    /* TgRedraw: draw again, from the last list, where it shows this image (a video's new frame) */
     TG_SLOTS,           /* TgSlotsOn: just before the frame of its number, which has slots (below) */
+    TG_IMAGE_YUV,       /* TgImageYuv: a video's frame, new or replaced, its YUV planes in the channel's arena (below) */
 };
 /* Animations the tab drives (as HarmonyOS's render service takes property
  * changes of the nodes it keeps, not new display lists): the frame's list
@@ -370,6 +371,16 @@ typedef struct TgImageShm {
     uint32_t flags, pad;        /* TG_SHM_OPAQUE: every pixel's alpha 255 (a video's frame) */
 } TgImageShm;
 #define TG_SHM_OPAQUE 1u
+/* (TG_IMAGE_YUV: a video's frame as it was decoded, 8-bit 4:2:0: at offset `at` of the arena its Y plane, width x
+ * height bytes, then at at + off[1] its U and at at + off[2] its V, each (width + 1) / 2 x (height + 1) / 2, rows
+ * packed; the GPU process makes it RGB, every pixel opaque, by the matrix m (r = m[0..3] . (y, u, v, 1), g =
+ * m[4..7], b = m[8..11], the samples 0..1) into the image's texture; the arena's mark then `end`, as TG_IMAGE_SHM) */
+typedef struct TgImageYuv {
+    uint32_t id, width, height, at;
+    uint64_t end;
+    uint32_t off[3], pad;
+    float m[12];
+} TgImageYuv;
 typedef struct TgRead {
     uint32_t req, id;
 } TgRead;

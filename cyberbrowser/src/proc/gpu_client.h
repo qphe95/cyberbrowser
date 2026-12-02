@@ -17,6 +17,9 @@ bool gpu_client_attach(HANDLE section, HANDLE ev0, HANDLE ev1);
 /* A playing video's frame from the video thread (media_source_api.c g_video_sink). */
 struct ImageCache;
 bool gpu_client_video_frame(struct ImageCache *cache, const char *key, int w, int h, const uint8_t *px);
+/* (the same as YUV planes, media_buffer.h's MediaYuv: the GPU process makes them RGB, TG_IMAGE_YUV) */
+struct MediaYuv;
+bool gpu_client_video_frame_yuv(struct ImageCache *cache, const char *key, const struct MediaYuv *y);
 
 /* A new GPU process: forget what the old one had, so everything goes again. */
 void gpu_client_reset(void);
