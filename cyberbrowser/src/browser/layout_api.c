@@ -1261,6 +1261,7 @@ static bool lq_anim_moved(void)
 static bool lq_note_changes(HtmlDocument *doc, char *why, size_t cap)
 {
     snprintf(why, cap, "?");
+    css_layout_has_flip_reset();
     if (g_dom_relayout_requests != g_lq_relayouts || lq_anim_moved()) { snprintf(why, cap, "%s", g_dom_relayout_requests != g_lq_relayouts ? "relayout request" : "animations moved"); return false; }
     const HtmlMirrorChange *ch = NULL;
     size_t n = 0;

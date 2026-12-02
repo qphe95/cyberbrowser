@@ -1300,6 +1300,25 @@ void computed_style_after_restyle(JSContextHandle ctx)
     }
     ComputedStyle *t = NULL;
     NodeId t_el = 0;
+    static int blog = -1;
+    if (blog < 0) blog = getenv("CYBER_BEFORE_LOG") ? 1 : 0;
+    if (blog) {
+        int specs = 0, els_ = 0;
+        NodeId last = 0;
+        for (int w = 0; w < nt; w++) {
+            NodeId el = g_before[todo[w].i].el;
+            if (el == last) continue;
+            last = el;
+            els_++;
+            if (anim_has(el, 0) || layout_query_has_anim_spec(el)) specs++;
+        }
+        fprintf(stderr, "[before] %s: %d restyled, %d entries, %d elements, %d with transitions or animations\n", g_frame_pass ? "frame" : "layout", n, nt, els_, specs);
+        for (int w = 0; w < nt && w < 3; w++) {
+            NodeId el = g_before[todo[w].i].el;
+            const char *cl = dom_get_attr_str(el, "class");
+            fprintf(stderr, "[before]   <%s.%.50s> %s\n", dom_tag_name(el), cl ? cl : "", g_before[todo[w].i].p->name);
+        }
+    }
     for (int w = 0; w < nt; w++) {
         int i = todo[w].i;
         NodeId el = g_before[i].el;

@@ -256,4 +256,15 @@ if (process.env.UNDER) {
         add(leaf, all[0] ? all[0].fn + '  <-  ' + (all[1] ? all[1].fn : '?') : '?');
     }
     show(`under ${focus}, by leaf`, leaf, +process.env.UNDER_N || 30);
+    // (inclusive, below it: each function once per sample)
+    const incl = new Map();
+    for (const s of samples) {
+        const all = [];
+        s.forEach((rva, d) => { for (const f of frames(rva, d)) all.push(f); });
+        const i = all.findIndex(f => f.fn === focus);
+        if (i < 0) continue;
+        for (const fn of new Set(all.slice(0, i).map(f => f.fn))) add(incl, fn);
+        add(incl, focus);
+    }
+    show(`under ${focus}, inclusive`, incl, +process.env.UNDER_N || 30);
 }

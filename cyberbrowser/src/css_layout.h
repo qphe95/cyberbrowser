@@ -1230,6 +1230,7 @@ typedef struct LayoutContext {
     int *flow_old;
     /* DOM index -> layout index (-1: not in the tree), dom_map_n of them. */
     uint64_t po_img_gen, po_font_gen;   /* (css_layout_paint_only: what the last full layout saw) */
+    uint64_t po_seq, po_base;           /* (css_layout_paint_only: the change log as far as it has written, from tree_seq po_base) */
     int *dom_map;
     int dom_map_n;
     /* What the last style cache store recorded per layout index, for a
@@ -1325,7 +1326,8 @@ bool css_layout_has_any(const LayoutContext *ctx);
 bool css_layout_has_sibling_relative(const LayoutContext *ctx);
 bool css_layout_has_sibling_deep(const LayoutContext *ctx);   /* (one also reaching into a sibling's subtree) */
 uint64_t css_layout_has_key(char kind, const char *s, size_t n);
-int css_layout_has_flip_keys(LayoutContext *ctx, int idx, uint64_t *out, int cap);   /* (what a change must carry to flip a :has() with box idx its subject; -1 anything) */
+int css_layout_has_flip_keys(LayoutContext *ctx, int idx, uint64_t *out, int cap);
+void css_layout_has_flip_reset(void);   /* (the document or tree moved: css_layout_has_flip_keys' memo of ancestors' keys dropped) */   /* (what a change must carry to flip a :has() with box idx its subject; -1 anything) */
 /* How far replacing inline style `a` by `b` on an element can reach:
  *   0 nothing but painting;
  *   1 the element's offsets (left/top/right/bottom/inset, transform,

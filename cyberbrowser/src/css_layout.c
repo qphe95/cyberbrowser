@@ -817,6 +817,7 @@ static bool layout_tree_build_ex(LayoutContext *ctx, HtmlDocument *doc, bool pru
     bool ok = layout_build_nodes(ctx, map, count, carry);
     double tb2 = layout_now_ms();
     if (ok) ok = layout_build_orders(ctx);
+    if (g_lph_on) { lph_note("t: index map", tb1 - tb0); lph_note("t: nodes", tb2 - tb1); lph_note("t: orders", layout_now_ms() - tb2); }
     if (g_css_log > 0)
         fprintf(stderr, "[css] tree: index map %8.3f ms\n[css] tree: nodes %8.3f ms\n"
                 "[css] tree: orders %8.3f ms\n[css] tree: doc nodes %d, boxes %d\n",
@@ -15450,10 +15451,9 @@ static int has_match_keys(const HasKeySet *ks, const HtmlNode *hn)
 /* Does element hn carry every feature of one of rl's compounds (the full
  * test has_match_keys approximates with one feature each)?  2 when that
  * compound has more selector after it, else 1. */
-static int has_reqs_node(const HasReqList *rl, const HtmlNode *hn)
+/* (the keys of an element's tag, attribute names, id and classes into have[64]: false past 64) */
+static bool has_node_keys(const HtmlNode *hn, uint64_t *have, int *nh_out)
 {
-    if (!rl->n) return 0;
-    uint64_t have[64];
     int nh = 0;
     bool overflow = false;
     if (hn->tag_name) have[nh++] = has_key('t', hn->tag_name, strlen(hn->tag_name));
@@ -15474,17 +15474,29 @@ static int has_reqs_node(const HasReqList *rl, const HtmlNode *hn)
             }
         }
     }
-    if (overflow) return 2;
+    *nh_out = nh;
+    return !overflow;
+}
+/* (whether an element with keys have[nh] has all of q's) */
+static bool has_req_keys_in(const HasReq *q, const uint64_t *have, int nh)
+{
+    for (int k = 0; k < q->n; k++) {
+        bool found = false;
+        for (int h = 0; h < nh && !found; h++) found = have[h] == q->keys[k];
+        if (!found) return false;
+    }
+    return true;
+}
+static int has_reqs_node(const HasReqList *rl, const HtmlNode *hn)
+{
+    if (!rl->n) return 0;
+    uint64_t have[64];
+    int nh = 0;
+    if (!has_node_keys(hn, have, &nh)) return 2;
     int r = 0;
     for (int i = 0; i < rl->n && r < 2; i++) {
         const HasReq *q = &rl->v[i];
-        bool all = true;
-        for (int k = 0; k < q->n && all; k++) {
-            bool found = false;
-            for (int h = 0; h < nh && !found; h++) found = have[h] == q->keys[k];
-            all = found;
-        }
-        if (all) r = q->deep ? 2 : 1;
+        if (has_req_keys_in(q, have, nh)) r = q->deep ? 2 : 1;
     }
     return r;
 }
@@ -15616,10 +15628,14 @@ static bool layout_prune_root(HtmlDocument *doc, int i)
  * test), added to out; false when one of them can match without (arg_any). */
 static bool has_reqs_args(const HasReqList *rl, const HtmlNode *hn, uint64_t *out, int cap, int *n)
 {
+    if (!rl->n) return true;
+    /* (the element's keys once, not once per requirement) */
+    uint64_t have[64];
+    int nh = 0;
+    bool all_ = !has_node_keys(hn, have, &nh);
     for (int i = 0; i < rl->n; i++) {
         const HasReq *q = &rl->v[i];
-        HasReqList one = { (HasReq *)q, 1, 1 };
-        if (!has_reqs_node(&one, hn)) continue;
+        if (!all_ && !has_req_keys_in(q, have, nh)) continue;
         if (q->arg_any) return false;
         for (int k = 0; k < q->narg; k++) {
             int j = 0;
@@ -15688,6 +15704,7 @@ static void rs_ck_build(const LayoutContext *ctx, const HtmlMirrorChange *ch, si
     static int env = -1;
     if (env < 0) { const char *e = cyber_getenv("CYBER_HAS_RESTYLE_KEYS"); env = !(e && e[0] == '0'); }
     g_rs_ck_ctx = NULL;
+    css_layout_has_flip_reset();
     if (!env || !g_has.any) return;
     g_rs_ckn = 0;
     g_rs_ck_all = false;
@@ -15741,6 +15758,79 @@ static bool rs_ck_flips(LayoutContext *ctx, int idx)
 /* What a change must carry (css_layout_has_key of a tag, id, class or
  * attribute name) to flip a :has() rule with layout box idx as its subject:
  * their number in out, -1 when anything can (CYBER_HAS_ARG_KEYS=0: always). */
+/* (the ancestor-side argument keys of box x and every ancestor of it, by
+ * box, while the document holds still: a subject's keys took a walk over
+ * all its ancestors, and the subjects checked are a chain of ancestors,
+ * depth squared.  css_layout_has_flip_reset starts them over; ctx and its
+ * tree size are checked too.  CYBER_HAS_FLIP_MEMO=0: none kept.) */
+#define HFK_N 1024
+#define HFK_K 64
+typedef struct HasFlipMemo { const LayoutContext *ctx; uint32_t gen; int idx, count, n; uint64_t k[HFK_K]; } HasFlipMemo;
+static HasFlipMemo *g_hfk;
+static uint32_t g_hfk_gen = 1;
+void css_layout_has_flip_reset(void) { g_hfk_gen++; }
+static int has_anc_keys_direct(LayoutContext *ctx, const HasSubjects *hs, int x, uint64_t *out, int cap, int n)
+{
+    for (int a = x; hs->anc_req.n && a >= 0; a = ctx->tree.nodes[a].parent_idx) {
+        HtmlNode *an = layout_node_dom(ctx, ctx->tree.nodes[a].dom_node_idx);
+        if (an && an->type == HTML_NODE_ELEMENT && !has_reqs_args(&hs->anc_req, an, out, cap, &n)) return -1;
+    }
+    return n;
+}
+/* (x and its ancestors' anc_req keys added to out[0..n): the new n, -1 too many or any) */
+static int has_anc_keys(LayoutContext *ctx, const HasSubjects *hs, int x, uint64_t *out, int cap, int n)
+{
+    static int env = -1;
+    if (env < 0) { const char *e = cyber_getenv("CYBER_HAS_FLIP_MEMO"); env = !(e && e[0] == '0'); }
+    if (x < 0 || !hs->anc_req.n) return n;
+    if (!env || !g_hfk) {
+        if (env && !g_hfk) g_hfk = (HasFlipMemo *)calloc(HFK_N, sizeof(HasFlipMemo));
+        if (!g_hfk) return has_anc_keys_direct(ctx, hs, x, out, cap, n);
+    }
+#define HFK_AT(i) (&g_hfk[((uint32_t)(i) * 2654435761u) >> 22])
+#define HFK_HIT(e, i) ((e)->gen == g_hfk_gen && (e)->ctx == ctx && (e)->idx == (i) && (e)->count == ctx->tree.count)
+    /* (up to one known, or the root) */
+    int chain[512], m = 0, top = x;
+    while (top >= 0 && !HFK_HIT(HFK_AT(top), top)) {
+        if (m == 512) return has_anc_keys_direct(ctx, hs, x, out, cap, n);
+        chain[m++] = top;
+        top = ctx->tree.nodes[top].parent_idx;
+    }
+    uint64_t k[HFK_K];
+    int kn = 0;
+    if (top >= 0) {
+        const HasFlipMemo *e = HFK_AT(top);
+        kn = e->n;
+        if (kn > 0) memcpy(k, e->k, (size_t)kn * sizeof(uint64_t));
+    }
+    /* (down the chain: each box's own keys over its parent's) */
+    for (int j = m - 1; j >= 0; j--) {
+        int a = chain[j];
+        if (kn >= 0) {
+            HtmlNode *an = layout_node_dom(ctx, ctx->tree.nodes[a].dom_node_idx);
+            if (an && an->type == HTML_NODE_ELEMENT && !has_reqs_args(&hs->anc_req, an, k, HFK_K, &kn)) kn = -1;
+        }
+        HasFlipMemo *e = HFK_AT(a);
+        e->ctx = ctx;
+        e->gen = g_hfk_gen;
+        e->idx = a;
+        e->count = ctx->tree.count;
+        e->n = kn;
+        if (kn > 0) memcpy(e->k, k, (size_t)kn * sizeof(uint64_t));
+    }
+#undef HFK_AT
+#undef HFK_HIT
+    if (kn < 0) return -1;
+    for (int i = 0; i < kn; i++) {
+        int j = 0;
+        while (j < n && out[j] != k[i]) j++;
+        if (j < n) continue;
+        if (n >= cap) return -1;
+        out[n++] = k[i];
+    }
+    return n;
+}
+
 int css_layout_has_flip_keys(LayoutContext *ctx, int idx, uint64_t *out, int cap)
 {
     static int env = -1;
@@ -15751,11 +15841,7 @@ int css_layout_has_flip_keys(LayoutContext *ctx, int idx, uint64_t *out, int cap
     HtmlNode *hn = layout_node_dom(ctx, ctx->tree.nodes[idx].dom_node_idx);
     if (!hn || hn->type != HTML_NODE_ELEMENT) return -1;
     if (hs->self_req.n && !has_reqs_args(&hs->self_req, hn, out, cap, &n)) return -1;
-    for (int a = ctx->tree.nodes[idx].parent_idx; hs->anc_req.n && a >= 0; a = ctx->tree.nodes[a].parent_idx) {
-        HtmlNode *an = layout_node_dom(ctx, ctx->tree.nodes[a].dom_node_idx);
-        if (an && an->type == HTML_NODE_ELEMENT && !has_reqs_args(&hs->anc_req, an, out, cap, &n)) return -1;
-    }
-    return n;
+    return has_anc_keys(ctx, hs, ctx->tree.nodes[idx].parent_idx, out, cap, n);
 }
 
 static int has_may_match(const HasSubjects *hs, LayoutContext *ctx, int idx)
@@ -26219,6 +26305,7 @@ static void layout_apply_stylesheet(LayoutContext *ctx, CssStylesheet *sheet)
                 bool has_changed = false;
                 if (!(g_has_gen && styleset_base_of(set_gen, &base_gen, &first) && base_gen == g_has_gen)) {
                     has_free(&g_has);
+                    css_layout_has_flip_reset();
                     ctx_features_free(&cf);
                     first = 0;
                     has_changed = true;
@@ -48435,7 +48522,17 @@ bool css_layout_paint_only(LayoutContext *ctx, HtmlDocument *doc, double vw, dou
     if (!env || !ctx || ctx->doc != doc || !ctx->tree.count || !ctx->ids || ctx->viewport_width != vw || ctx->viewport_height != vh) return false;
     const HtmlMirrorChange *ch = NULL;
     size_t nch = 0;
-    if (!html_mirror_changes(doc, ctx->tree_seq, &ch, &nch) || nch == 0 || nch > 96) { PO_WHY("changes", nch, 0); return false; }
+    /* (from where the last one that wrote left the log: those before are in the styles already, and
+     * each call took them all again, the more the longer the paint-only run went.  CYBER_PAINT_ONLY_RESUME=0: all) */
+    static int resume_env = -1;
+    if (resume_env < 0) { const char *e = cyber_getenv("CYBER_PAINT_ONLY_RESUME"); resume_env = !(e && e[0] == '0'); }
+    uint64_t from = resume_env && ctx->po_base == ctx->tree_seq && ctx->po_seq > ctx->tree_seq ? ctx->po_seq : ctx->tree_seq;
+    if (!html_mirror_changes(doc, from, &ch, &nch) || nch > 96) { PO_WHY("changes", nch, 0); return false; }
+    if (nch == 0) {
+        if (from != ctx->tree_seq) return true;   /* (all of them written already) */
+        PO_WHY("changes", nch, 0);
+        return false;
+    }
     /* (nothing else moved under it: images' sizes, fonts, container queries) */
     if (image_cache_size_generation() != ctx->po_img_gen || font_registry_face_generation() != ctx->po_font_gen) { PO_WHY("images or fonts", nch, 0); return false; }
     PoWrite *w = (PoWrite *)calloc(nch * 3, sizeof(PoWrite));
@@ -48583,6 +48680,8 @@ bool css_layout_paint_only(LayoutContext *ctx, HtmlDocument *doc, double vw, dou
             if (ctx->slot_ver && w[i].box < ctx->base_count) ctx->slot_ver[w[i].box] = 0;
         }
         ctx->layout_gen++;
+        ctx->po_base = ctx->tree_seq;
+        ctx->po_seq = from + nch;
         static int lg = -1;
         if (lg < 0) lg = cyber_getenv("CYBER_PAINT_ONLY_LOG") ? 1 : 0;
         if (lg) fprintf(stderr, "[paint-only] %zu changes, %d values written, no layout\n", nch, nw);
@@ -50950,11 +51049,23 @@ static void layout_flow_begin(LayoutContext *ctx)
     /* (only one whose attributes are as they were, its style attribute too: layout reads some apart from
      * the style, a textarea's rows, a cell's rowspan, a select's size, a grid's tracks as computed; what
      * this is for are animations, which change no attribute) */
+    /* (CYBER_FLOW_STY_ATTR=0: a style attribute change too, as before) */
+    static int sty_attr = -1;
+    if (sty_attr < 0) { const char *e = cyber_getenv("CYBER_FLOW_STY_ATTR"); sty_attr = !(e && e[0] == '0'); }
+    int an_ = sty_attr ? ctx->nsattr_n : ctx->attr_n;
+    const uint32_t *aid_ = sty_attr ? ctx->nsattr_ids : ctx->attr_ids;
     unsigned char *nsattr = ctx->attr_n > 0 && F->sty_rec ? (unsigned char *)calloc((size_t)n + 1, 1) : NULL;
-    for (int k = 0; nsattr && k < ctx->attr_n; k++) {
-        int d = html_mirror_index_of(ctx->doc, ctx->attr_ids[k]);
+    for (int k = 0; nsattr && k < an_; k++) {
+        int d = html_mirror_index_of(ctx->doc, aid_[k]);
         int li = d >= 0 && d < ctx->dom_map_n ? ctx->dom_map[d] : -1;
         if (li >= 0 && li < n) nsattr[li] = 1;
+    }
+    /* (a grid whose style attribute changed: what getComputedStyle reports of its tracks is recorded as it is
+     * laid out, grid-layout-properties) */
+    for (int k = 0; nsattr && sty_attr && k < ctx->attr_n; k++) {
+        int d = html_mirror_index_of(ctx->doc, ctx->attr_ids[k]);
+        int li = d >= 0 && d < ctx->dom_map_n ? ctx->dom_map[d] : -1;
+        if (li >= 0 && li < n && ctx->boxes[li].s && ctx->boxes[li].s->display == CSS_DISPLAY_GRID) nsattr[li] = 1;
     }
     bool sty_ok = !(ctx->attr_n > 0 && !nsattr);
     /* Children before parents. */
@@ -55882,7 +55993,9 @@ static bool layout_tree_carry(LayoutContext *ctx, HtmlDocument *doc, bool prune)
 {
     LayoutContext old = *ctx;
     int on = old.tree.count;
+    STAGE_BEGIN();
     bool ok = layout_tree_build_ex(ctx, doc, prune, true) && old.slot && old.ids;
+    STAGE("t: build");
     int n = ok ? ctx->tree.count : 0;
     uint32_t cap = 64;
     while (cap < 2u * (uint32_t)on + 2) cap <<= 1;
@@ -55996,7 +56109,9 @@ static bool layout_tree_carry(LayoutContext *ctx, HtmlDocument *doc, bool prune)
         if (!used[o]) { layout_slot_give(ctx, old.slot[o]); old.slot[o] = NULL; }
     free(tab);
     free(used);
+    STAGE("t: remap");
     css_layout_tree_free(&old);
+    STAGE("t: free old");
     if (!ok) { css_layout_tree_free(ctx); return false; }
     return true;
 }
@@ -56016,9 +56131,12 @@ static bool layout_tree_keep(LayoutContext *ctx, HtmlDocument *doc, bool prune)
                 html_mirror_changes(doc, ctx->tree_seq, &ch, &nch);
     g_rs_ck_ctx = NULL;
     if (!keep) { css_layout_tree_free(ctx); return false; }
+    STAGE_BEGIN();
     rs_ck_build(ctx, ch, nch);
+    STAGE("t: rs ck");
     /* (its pseudo-element boxes come again after the style pass) */
     layout_pseudo_detach(ctx);
+    STAGE("t: detach");
 
     /* The elements whose attributes, and whose children, changed: where a
      * style pass on the kept tree starts (layout_apply_stylesheet). */
@@ -56298,11 +56416,14 @@ static bool css_layout_run_in(LayoutContext *ctx, HtmlDocument *doc, CssStyleshe
     int cq_passes = 0, colmark_passes = 0, fl_passes = 0;
 again:
     g_flm_n = 0;
+    double _tk0 = layout_now_ms();
     kept_tree = layout_tree_keep(ctx, doc, prune);
     if (kept_tree) g_tree_kept++;
     else if (layout_tree_build(ctx, doc, prune)) g_tree_built++;
     else return false;
+    if (g_lph_on) lph_note("t: keep", layout_now_ms() - _tk0), lph_note("t: before keep", _tk0 - _run_t0);
     layout_style_check(ctx, kept_tree ? "tree kept" : "tree built");
+    if (g_lph_on) lph_note("t: style check", layout_now_ms() - _tk0);
     GC_SET(ctx->js_ctx, saved_js_ctx);
     ctx->dump_path = saved_dump_path;
     ctx->style_all = saved_style_all;
@@ -56324,8 +56445,10 @@ again:
                     ctx->boxes[ctx->tree.root_idx].s->overflow == 3 && !ctx->boxes[ctx->tree.root_idx].s->overflow_clip ? 15.0 : 0.0;
     /* Base URL for resolving relative stylesheet/image URLs: the URL of the
      * document's realm (a frame's page has its own), else the start URL. */
+    double _tk1 = layout_now_ms();
     layout_origin_base(ctx->base_url, sizeof(ctx->base_url));
     layout_realm_base(ctx);
+    if (g_lph_on) lph_note("t: base urls", layout_now_ms() - _tk1);
     if (g_css_log < 0) { const char *e = getenv("CSS_LOG"); g_css_log = e ? atoi(e) : 0; }
     if (g_css_log > 0) fprintf(stderr, "[css] tree build + setup  %8.3f ms\n", layout_now_ms() - _run_t0);
     if (g_lph_on) lph_note("tree build + setup", layout_now_ms() - _run_t0 - lph_tree_prev);
