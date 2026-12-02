@@ -165,7 +165,12 @@ typedef struct CssCustomProps {
     uint32_t *index;
     uint32_t index_cap;
     uint32_t gen;               /* g_cp_gen when it and its strings live as long as the style entries (0: a pass's) */
+    /* The parent's map, under these entries: what props doesn't name is base's (a value NULL there hides
+     * base's).  depth: the layers under it, flattened past CP_DEPTH_MAX so a lookup walks few. */
+    const struct CssCustomProps *base;
+    int depth;
 } CssCustomProps;
+#define CP_DEPTH_MAX 8
 
 
 static inline HtmlNode* layout_node_dom(LayoutContext *ctx, int dom_idx)
@@ -9164,7 +9169,7 @@ static uint32_t cp_hash(const char *s)
     return h;
 }
 
-/* Position of `name` in m, or -1. */
+/* Position of `name` in m's own entries, or -1. */
 static int cp_find(const CssCustomProps *m, const char *name)
 {
     if (!m->index) {
@@ -9179,6 +9184,16 @@ static int cp_find(const CssCustomProps *m, const char *name)
         if (strcmp(m->props[v - 1].name, name) == 0) return (int)v - 1;
         h = (h + 1) & mask;
     }
+}
+
+/* The entry naming `name` in m or the layers under it (the uppermost), or NULL. */
+static const CssCustomProp *cp_lookup(const CssCustomProps *m, const char *name)
+{
+    for (; m; m = m->base) {
+        int i = cp_find(m, name);
+        if (i >= 0) return &m->props[i];
+    }
+    return NULL;
 }
 
 static void cp_index_insert(CssCustomProps *m, int pos)
@@ -9198,7 +9213,7 @@ static void cp_index_build(FrameArena *a, CssCustomProps *m, const CssCustomProp
     while (cap < 2u * (uint32_t)m->capacity) cap *= 2;
     m->index = (uint32_t *)frame_arena_alloc(a, cap * sizeof(uint32_t));
     m->index_cap = cap;
-    if (base && base->index && base->index_cap == cap && base->count == m->count) {
+    if (base && base->index && base->index_cap == cap && base->count == m->count && !m->base && !base->base) {
         memcpy(m->index, base->index, cap * sizeof(uint32_t));   /* same entries, same slots */
         return;
     }
@@ -9209,22 +9224,76 @@ static void cp_index_build(FrameArena *a, CssCustomProps *m, const CssCustomProp
 static const char* css_custom_props_get(const CssCustomProps *props, const char *name)
 {
     if (!props || !name) return NULL;
-    int i = cp_find(props, name);
-    return i >= 0 ? props->props[i].value : NULL;
+    const CssCustomProp *e = cp_lookup(props, name);
+    return e ? e->value : NULL;
 }
 
-/* New map holding `base`'s entries with room for `extra` more. */
+/* (calls fn for each entry m shows: the uppermost of each name, those with no value too) */
+static void cp_each(const CssCustomProps *m, void (*fn)(void *ud, const CssCustomProp *e), void *ud)
+{
+    for (const CssCustomProps *l = m; l; l = l->base)
+        for (int i = 0; i < l->count; i++)
+            if (l == m || cp_lookup(m, l->props[i].name) == &l->props[i]) fn(ud, &l->props[i]);
+}
+
+/* m's entries as one layer (no base) in arena a, with room for extra more. */
+typedef struct { CssCustomProp *out; int n; } CpFlat;
+static void cp_flat_one(void *ud, const CssCustomProp *e) { CpFlat *f = (CpFlat *)ud; f->out[f->n++] = *e; }
+static int cp_total(const CssCustomProps *m)
+{
+    int n = 0;
+    for (const CssCustomProps *l = m; l; l = l->base) n += l->count;
+    return n;
+}
+
+/* CYBER_CP_LAYERS=0: every map a full copy of its parent's (the old way) */
+static bool cp_layers_on(void)
+{
+    static int env = -1;
+    if (env < 0) { const char *e = cyber_getenv("CYBER_CP_LAYERS"); env = !(e && e[0] == '0'); }
+    return env != 0;
+}
+
+/* New map over `base` (its entries seen through it) with room for `extra` of its own; a full
+ * copy of base's when the layers under it would pass CP_DEPTH_MAX. */
 static CssCustomProps *css_custom_props_fork(FrameArena *a, const CssCustomProps *base, int extra)
 {
-    int n = base ? base->count : 0;
     CssCustomProps *m = (CssCustomProps *)frame_arena_alloc(a, sizeof(CssCustomProps));
-    m->props = (CssCustomProp *)frame_arena_alloc(a, (size_t)(n + extra) * sizeof(CssCustomProp));
-    if (n) memcpy(m->props, base->props, (size_t)n * sizeof(CssCustomProp));
-    m->count = n;
-    m->capacity = n + extra;
     m->gen = 0;
+    if (!base || (cp_layers_on() && base->depth < CP_DEPTH_MAX)) {
+        m->props = (CssCustomProp *)frame_arena_alloc(a, (size_t)(extra > 0 ? extra : 1) * sizeof(CssCustomProp));
+        m->count = 0;
+        m->capacity = extra;
+        m->base = base;
+        m->depth = base ? base->depth + 1 : 0;
+        cp_index_build(a, m, NULL);
+        return m;
+    }
+    int n = cp_total(base);
+    m->props = (CssCustomProp *)frame_arena_alloc(a, (size_t)(n + extra + 1) * sizeof(CssCustomProp));
+    CpFlat fl = { m->props, 0 };
+    cp_each(base, cp_flat_one, &fl);
+    m->count = fl.n;
+    m->capacity = fl.n + extra;
+    m->base = NULL;
+    m->depth = 0;
     cp_index_build(a, m, base);
     return m;
+}
+
+/* Take away name's value in m (an entry of its own with none, hiding base's); nothing when m
+ * shows none.  (m's capacity: one per custom declaration, which name is one of) */
+static void cp_clear(CssCustomProps *m, const char *name)
+{
+    int i = cp_find(m, name);
+    if (i >= 0) { m->props[i].value = NULL; return; }
+    const CssCustomProp *e = cp_lookup(m->base, name);
+    if (!e || !e->value || m->count >= m->capacity) return;
+    m->props[m->count].name = e->name;
+    m->props[m->count].value = NULL;
+    m->props[m->count].tainted = 0;
+    if (m->index) cp_index_insert(m, m->count);
+    m->count++;
 }
 
 /* (attr() substituted into the value being worked out, directly or by a var() of a value it was) */
@@ -9264,10 +9333,7 @@ static void css_custom_prop_declare(FrameArena *a, CssCustomProps *m, const CssC
         if (initial || inherit) {
             const char *up = inherit && parent ? css_custom_props_get(parent, prop) : NULL;
             if (up) css_custom_props_put(a, m, prop, up);
-            else {
-                int i = cp_find(m, prop);
-                if (i >= 0) m->props[i].value = NULL;
-            }
+            else cp_clear(m, prop);
             return;
         }
         css_custom_props_put(a, m, prop, value);
@@ -9447,7 +9513,7 @@ static char* css_var_subst(const char *value, const CssCustomProps *props)
             }
         }
         const char *resolved = fn_prop_lookup(props, name);
-        if (resolved && props) { int ti_ = cp_find(props, name); if (ti_ >= 0 && props->props[ti_].tainted) t_attr_hit = true; }
+        if (resolved && props) { const CssCustomProp *te_ = cp_lookup(props, name); if (te_ && te_->tainted) t_attr_hit = true; }
         /* (an empty value of an unregistered property is a value: it substitutes nothing) */
         bool empty_val = resolved && !resolved[0] && name[0] == '-' && css_reg_find(name) < 0;
         free(name);
@@ -14760,16 +14826,43 @@ static uint64_t style_mix(uint64_t h, const void *p, size_t n)
     return h;
 }
 
+/* (the same entries, layer by layer, in the same order: true; false says nothing) */
+static bool style_props_same_layers(const CssCustomProps *a, const CssCustomProps *b)
+{
+    for (; a || b; a = a->base, b = b->base) {
+        if (a == b) return true;
+        if (!a || !b || a->count != b->count || !a->base != !b->base) return false;
+        for (int i = 0; i < a->count; i++) {
+            if (a->props[i].name != b->props[i].name && strcmp(a->props[i].name, b->props[i].name) != 0) return false;
+            const char *va = a->props[i].value ? a->props[i].value : "", *vb = b->props[i].value ? b->props[i].value : "";
+            if (va != vb && strcmp(va, vb) != 0) return false;
+        }
+    }
+    return true;
+}
+typedef struct { const CssCustomProps *other; int n; bool differ; } CpEq;
+static void cp_eq_one(void *ud, const CssCustomProp *e)
+{
+    CpEq *q = (CpEq *)ud;
+    if (q->differ) return;
+    q->n++;
+    const CssCustomProp *o = cp_lookup(q->other, e->name);
+    const char *va = e->value ? e->value : "", *vb = o && o->value ? o->value : "";
+    if (!o || strcmp(va, vb) != 0) q->differ = true;
+}
+static void cp_count_one(void *ud, const CssCustomProp *e) { (void)e; (*(int *)ud)++; }
+/* Whether a and b show the same entries (a name with no value as one). */
 static bool style_props_equal(const CssCustomProps *a, const CssCustomProps *b)
 {
     if (a == b) return true;
-    if (!a || !b || a->count != b->count) return false;
-    for (int i = 0; i < a->count; i++) {
-        if (strcmp(a->props[i].name, b->props[i].name) != 0) return false;
-        if (strcmp(a->props[i].value ? a->props[i].value : "", b->props[i].value ? b->props[i].value : "") != 0)
-            return false;
-    }
-    return true;
+    if (!a || !b) return false;
+    if (style_props_same_layers(a, b)) return true;
+    CpEq q = { b, 0, false };
+    cp_each(a, cp_eq_one, &q);
+    if (q.differ) return false;
+    int nb = 0;
+    cp_each(b, cp_count_one, &nb);
+    return nb == q.n;
 }
 
 /* What :has() rules can match as their subject: the tags, ids and classes
@@ -17585,26 +17678,39 @@ static const CssCustomProps *style_cache_own(const CssCustomProps *m, StyleProps
 {
     if (!m || m->gen == g_cp_gen) return m;
     uint32_t h = (uint32_t)(((uintptr_t)m >> 4) * 2654435761u) & (uint32_t)(cap - 1);
+    int probes = 0;
     for (;;) {
         if (!tab[h].from) break;
         if (tab[h].from == m) return tab[h].to;
         h = (h + 1) & (uint32_t)(cap - 1);
+        if (++probes >= cap) { h = (uint32_t)cap; break; }   /* (full: copied without a note) */
+    }
+    /* (the layers under it first: each shared one copied once) */
+    const CssCustomProps *cb = m->base ? style_cache_own(m->base, tab, cap) : NULL;
+    if (h < (uint32_t)cap && tab[h].from) {   /* (the base's copy took its slot: find another) */
+        while (tab[h].from && probes++ < cap) h = (h + 1) & (uint32_t)(cap - 1);
+        if (tab[h].from) h = (uint32_t)cap;
     }
     g_sc_own_maps++; g_sc_own_props += m->count; if (m->gen == 0) g_sc_own_pass++;
     CssCustomProps *c = (CssCustomProps *)frame_arena_alloc(&g_sc.arena, sizeof(CssCustomProps));
+    c->base = cb;
+    c->depth = m->depth;
     c->count = m->count;
     c->capacity = m->count;
     c->props = (CssCustomProp *)frame_arena_alloc(&g_sc.arena, ((size_t)m->count + 1) * sizeof(CssCustomProp));
     for (int i = 0; i < m->count; i++) {
         const char *nm = m->props[i].name ? m->props[i].name : "";
-        const char *vl = m->props[i].value ? m->props[i].value : "";
+        const char *vl = m->props[i].value;   /* (none stays none: it hides the base's) */
         c->props[i].name = (char *)layout_intern(nm, strlen(nm));
-        c->props[i].value = (char *)layout_intern(vl, strlen(vl));
+        c->props[i].value = vl ? (char *)layout_intern(vl, strlen(vl)) : NULL;
+        c->props[i].tainted = m->props[i].tainted;
     }
     cp_index_build(&g_sc.arena, c, NULL);
     c->gen = g_cp_gen;
-    tab[h].from = m;
-    tab[h].to = c;
+    if (h < (uint32_t)cap) {
+        tab[h].from = m;
+        tab[h].to = c;
+    }
     return c;
 }
 
@@ -19941,7 +20047,7 @@ static void style_node(StylePass *P, StyleThread *T, int pos, int idx)
                     css_custom_prop_declare(ma, m, pv, (PROP), resolved_ ? resolved_ : (VAL)); \
                     t_put_taint = false; \
                     /* (an ident() of what isn't an identifier's makings: guaranteed-invalid) */ \
-                    if (!resolved_ && t_var_failed && strstr((VAL), "ident(")) { int i_ = cp_find(m, (PROP)); if (i_ >= 0) m->props[i_].value = NULL; } \
+                    if (!resolved_ && t_var_failed && strstr((VAL), "ident(")) cp_clear(m, (PROP)); \
                     free(resolved_); \
                 } \
             } while (0)
@@ -19951,7 +20057,7 @@ static void style_node(StylePass *P, StyleThread *T, int pos, int idx)
                 const char *val = applied[d].decl->value;
                 if (!(prop && prop[0] == '-' && prop[1] == '-')) continue;
                 if ((int)applied[d].decl->important != pass) continue;
-                if (css_var_is_self_reference(prop, val) || style_query_cycle(prop, val, m)) { int i_ = cp_find(m, prop); if (i_ >= 0) m->props[i_].value = NULL; continue; }   /* (a cycle: no value, an earlier declaration's gone too) */
+                if (css_var_is_self_reference(prop, val) || style_query_cycle(prop, val, m)) { cp_clear(m, prop); continue; }   /* (a cycle: no value, an earlier declaration's gone too) */
                 CP_DECL(prop, val);
             }
             for (int b = 0; b < ninl; b++) {
@@ -19959,7 +20065,7 @@ static void style_node(StylePass *P, StyleThread *T, int pos, int idx)
                     const char *prop = inl[b].decls[i].property;
                     if (!(prop && prop[0] == '-' && prop[1] == '-')) continue;
                     if ((int)inl[b].decls[i].important != pass) continue;
-                    if (css_var_is_self_reference(prop, inl[b].decls[i].value) || style_query_cycle(prop, inl[b].decls[i].value, m)) { int i_ = cp_find(m, prop); if (i_ >= 0) m->props[i_].value = NULL; continue; }
+                    if (css_var_is_self_reference(prop, inl[b].decls[i].value) || style_query_cycle(prop, inl[b].decls[i].value, m)) { cp_clear(m, prop); continue; }
                     CP_DECL(prop, inl[b].decls[i].value);
                 }
             }
@@ -19984,8 +20090,7 @@ static void style_node(StylePass *P, StyleThread *T, int pos, int idx)
                     t_var_failed = held_f;
                     if (failed && css_reg_find(late[q]) < 0) {
                         /* (a var() with no value and no fallback: guaranteed-invalid, no value at all) */
-                        int i_ = cp_find(m, late[q]);
-                        if (i_ >= 0) { m->props[i_].value = NULL; any = true; }
+                        if (css_custom_props_get(m, late[q])) { cp_clear(m, late[q]); any = true; }
                     } else if (r && strcmp(r, v)) { t_put_taint = tainted_; css_custom_prop_declare(ma, m, pv, late[q], r); t_put_taint = false; any = true; }
                     free(r);
                 }
@@ -20000,8 +20105,7 @@ static void style_node(StylePass *P, StyleThread *T, int pos, int idx)
                     size_t L = strlen(late[q2]);
                     if (hit && hit >= v + 4 && !strncmp(hit - 4, "var(", 4) &&
                         !(isalnum((unsigned char)hit[L]) || hit[L] == '-' || hit[L] == '_')) {
-                        int i = cp_find(m, late[q]);
-                        if (i >= 0) m->props[i].value = NULL;
+                        cp_clear(m, late[q]);
                         break;
                     }
                 }
