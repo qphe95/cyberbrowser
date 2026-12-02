@@ -146,6 +146,10 @@ bool image_cache_get(ImageCache *cache, int handle,
  * or replacement (a video frame), 0 while there are none.  A copy of the
  * pixels taken at generation g is current while this stays g. */
 uint64_t image_cache_generation(ImageCache *cache, int handle);
+/* (moves when an image gets its first pixels, or pixels of another size: what a display list
+ * painted of the images can change; new pixels of the same size, a video's or a canvas's next
+ * frame, are drawn by the same handle) */
+uint64_t image_cache_shape_generation(void);
 
 /* The fetched bytes of url_or_path (an SVG document's text, say), once in; false before
  * then or never asked for.  They stay while the cache does. */

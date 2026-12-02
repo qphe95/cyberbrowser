@@ -1363,6 +1363,46 @@ void page_frame_build(PageFrame *f, HtmlDocument *doc, ImageCache *images, int w
         if (f->valid && f->layout.doc == doc && f == page_frame() && !(anim_any() && !anim_live_composited_only()))
             po_ = css_layout_paint_only(&f->layout, doc, (double)width, (double)height);
     }
+    /* (only transforms that move, or nothing: the last list patched, css_layout_paint_only_moved;
+     * CYBER_DL_PATCH_CHECK=1: built again too, and the two compared) */
+    if (po_ && f == &g_frame && f->valid) {
+        const int *mv_;
+        int nmv_ = css_layout_paint_only_moved(&f->layout, &mv_);
+        unsigned long long p0_ = gc_os_now_ns() / 1000;
+        if (nmv_ >= 0 && display_list_patch(&f->layout, &f->dl, mv_, nmv_)) {
+            g_frame_dl_gen = f->layout.layout_gen;
+            { extern void webgpu_present_flush(void); webgpu_present_flush(); }
+            static int chk_ = -1;
+            if (chk_ < 0) chk_ = cyber_getenv("CYBER_DL_PATCH_CHECK") ? 1 : 0;
+            if (chk_) {
+                DisplayList ref_;
+                display_list_init(&ref_);
+                display_list_patch_target(&f->layout);
+                bool rok_ = css_layout_build_display_list(&f->layout, &ref_);
+                int bad_ = -1;
+                if (rok_ && ref_.count == f->dl.count) {
+                    for (int q = 0; q < ref_.count && bad_ < 0; q++) if (memcmp(&ref_.cmds[q], &f->dl.cmds[q], sizeof ref_.cmds[q])) bad_ = q;
+                } else bad_ = -2;
+                if (bad_ == -1 && ref_.mask_count != f->dl.mask_count) bad_ = -3;
+                for (int q = 0; bad_ == -1 && q < ref_.mask_count; q++) if (memcmp(&ref_.masks[q], &f->dl.masks[q], sizeof ref_.masks[q])) bad_ = -4;
+                if (bad_ != -1) {
+                    fprintf(stderr, "[dl-patch] CHECK differs: %d (counts %d / %d, masks %d / %d)", bad_, f->dl.count, ref_.count, f->dl.mask_count, ref_.mask_count);
+                    if (bad_ >= 0) {
+                        const DisplayListCmd *a_ = &f->dl.cmds[bad_], *b_ = &ref_.cmds[bad_];
+                        fprintf(stderr, ": type %d / %d, at %.2f,%.2f / %.2f,%.2f", a_->type, b_->type, a_->x, a_->y, b_->x, b_->y);
+                        if (a_->type == DL_XFORM && b_->type == DL_XFORM) fprintf(stderr, ", xf e,f %.3f,%.3f / %.3f,%.3f", a_->u.xf[4], a_->u.xf[5], b_->u.xf[4], b_->u.xf[5]);
+                    }
+                    fprintf(stderr, "\n");
+                } else fprintf(stderr, "[dl-patch] CHECK same (%d commands)\n", ref_.count);
+                /* (the list built: what is drawn, and what is recorded for the next) */
+                display_list_free(&f->dl);
+                f->dl = ref_;
+                if (!rok_) { f->valid = false; return; }
+            }
+            if (frame_log()) fprintf(stderr, "[frame] layout 0.0 ms, display list patched %.2f ms (%d commands)\n", (double)(gc_os_now_ns() / 1000 - p0_) / 1000.0, f->dl.count);
+            return;
+        }
+    }
     /* The same document again (the layout mirror, updated in place): the
      * layout keeps its tree, restyles what changed and reuses the subtrees
      * that did not (css_layout_run); only the display list starts over. */
@@ -1457,6 +1497,7 @@ void page_frame_build(PageFrame *f, HtmlDocument *doc, ImageCache *images, int w
     display_list_init(&f->dl);
     {
         CP_SCOPE("build-display-list");
+        display_list_patch_target(f == &g_frame ? &f->layout : NULL);
         ok = css_layout_build_display_list(&f->layout, &f->dl);
         if (f == &g_frame) g_frame_dl_gen = f->layout.layout_gen;
     }

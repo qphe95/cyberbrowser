@@ -8,6 +8,7 @@
 #include "platform.h"
 #include "url_utils.h"
 #include "text_shaper.h"
+#include "glyph_atlas.h"
 #include "font_registry.h"
 #include "url_whatwg.h"
 #include "image_cache.h"
@@ -34,6 +35,8 @@ bool media_video_frame_for_node(uint32_t node, const uint8_t **rgba, int *w, int
 #include <pthread.h>
 #include "css_props.h"
 #include "bidi.h"
+static unsigned g_hl_gen;   /* (highlights set: display_list_patch) */
+static void dlp_dyn(const char *why);
 
 #define LOG_TAG "display_list"
 #define LOG_ERROR(...) platform_log(LOG_LEVEL_ERROR, LOG_TAG, __VA_ARGS__)
@@ -2957,6 +2960,7 @@ static char *dl_anim_frame_url(char *url, uint32_t node, unsigned char mode)
     int d[64];
     int n = image_cache_anim_frames(g_image_cache, url, d, 64);
     if (n <= 1) return url;
+    dlp_dyn("animated image");
     enum { NS = 256 };
     static struct { uint32_t node; double acc, start; unsigned char mode, run; unsigned gen; const void *bctx; } st[NS];
     static int nst;
@@ -2991,6 +2995,35 @@ static char *dl_anim_frame_url(char *url, uint32_t node, unsigned char mode)
     sprintf(key, "cbgif%d:%s", f, url);
     free(url);
     return key;
+}
+
+/* (a video's frame into the image cache, unless the cache has it already) */
+static void dl_video_put(const LayoutContext *ctx, uint32_t node, const uint8_t *px, int vw, int vh, uint64_t frame_id)
+{
+    char key[48];
+    snprintf(key, sizeof(key), "cyber-video-frame:%u", node);
+    /* (the frame the cache has already, by its id: a page frame between video frames copied the
+     * whole frame again, ~1.5 ms a build for github.com's 1080p ones) */
+    enum { VF_N = 64 };
+    /* (and by the document and the frame's pixels: ids start again with each player, node ids with
+     * each page) */
+    static __thread struct { uint32_t node; uint64_t id; int w, h; const void *doc, *px; } vf_last[VF_N];
+    unsigned vs_ = (node * 2654435761u >> 8) % VF_N;
+    bool have_ = frame_id && vf_last[vs_].node == node && vf_last[vs_].id == frame_id &&
+                 vf_last[vs_].doc == (const void *)ctx->doc && vf_last[vs_].px == (const void *)px &&
+                 vf_last[vs_].w == vw && vf_last[vs_].h == vh && image_cache_status(g_image_cache, key) == 1;
+    {
+        static int vlg_ = -1;
+        static unsigned vput_, vskip_;
+        if (vlg_ < 0) vlg_ = getenv("CYBER_VF_LOG") ? 1 : 0;
+        if (vlg_ && (have_ ? ++vskip_ : ++vput_) % 50 == 0)
+            fprintf(stderr, "[video-frame] put %u, kept %u (id %llu, %dx%d)\n", vput_, vskip_, (unsigned long long)frame_id, vw, vh);
+    }
+    if (!have_) {
+        image_cache_put_rgba(g_image_cache, key, vw, vh, px);
+        vf_last[vs_].node = node; vf_last[vs_].id = frame_id; vf_last[vs_].w = vw; vf_last[vs_].h = vh;
+        vf_last[vs_].doc = ctx->doc; vf_last[vs_].px = px;
+    }
 }
 
 static void emit_image(DisplayList *dl, float x, float y, float w, float h, int handle)
@@ -3993,6 +4026,7 @@ static bool svg_text_cacheable(LayoutContext *ctx, PreOrderCompactionArray *arr,
     if (lg < 0) lg = getenv("CYBER_SVG_TEXT_LOG") ? 1 : 0;
     int why = 0;
     bool ok = svg_text_cacheable_in(ctx, arr, idx, attrs, &why);
+    if (!ok && (why == 1 || why == 2)) dlp_dyn("svg animating");
     if (lg && !ok) {
         nr[why & 7]++;
         if (++tot % 200 == 0) {
@@ -4975,7 +5009,7 @@ void display_list_frame_set(uint32_t node, const DisplayList *src, float sx, flo
 }
 static bool dl_frame_has(uint32_t node)
 {
-    for (int k = 0; k < g_dl_nframes; k++) if (g_dl_frames[k].node == node) return true;
+    for (int k = 0; k < g_dl_nframes; k++) if (g_dl_frames[k].node == node) { dlp_dyn("frame"); return true; }
     return false;
 }
 static bool dl_put_xform(DisplayList *dl, const float xf[6]);
@@ -8800,6 +8834,17 @@ static int *g_hl_prio;
 void display_list_highlights_set(const char *const *names, const int *prios, int nh, const uint32_t *seg, int nseg)
 {
     pthread_mutex_lock(&g_hl_mu);
+    {
+        /* (what is set, not that it was: a page's selection is set again at each turn) */
+        static uint64_t last_;
+        uint64_t h_ = 1469598103934665603ull;
+#define HL_MIX(p_, n_) do { const unsigned char *b_ = (const unsigned char *)(p_); for (size_t z_ = 0; z_ < (size_t)(n_); z_++) h_ = (h_ ^ b_[z_]) * 1099511628211ull; } while (0)
+        HL_MIX(&nh, sizeof nh); HL_MIX(&nseg, sizeof nseg);
+        for (int i = 0; i < nh; i++) { const char *nm_ = names && names[i] ? names[i] : ""; HL_MIX(nm_, strlen(nm_) + 1); int pr_ = prios ? prios[i] : 0; HL_MIX(&pr_, sizeof pr_); }
+        if (seg && nseg > 0) HL_MIX(seg, (size_t)nseg * 4 * sizeof(uint32_t));
+#undef HL_MIX
+        if (h_ != last_) { last_ = h_; g_hl_gen++; }
+    }
     free(g_hl_seg); free(g_hl_name); free(g_hl_prio);
     g_hl_seg = NULL; g_hl_name = NULL; g_hl_prio = NULL; g_hl_nseg = g_hl_n = 0;
     if (nh > 0 && nseg > 0) {
@@ -9598,6 +9643,64 @@ static void dl_viewport_scroll(LayoutContext *ctx, float *x, float *y)
 unsigned g_dl_build_gen;
 const void *g_dl_build_ctx;
 static bool build_display_list_once(LayoutContext *ctx, DisplayList *dl);
+
+/* ---- A paint-only frame's list: the last one patched, not built again (CYBER_DL_PATCH=0: built) ----
+ * The page's build records, for each entry of its paint order, its box, where its commands start, the
+ * DL_XFORM it began with (-1 none) and the transform it was painted under.  A frame whose only changes
+ * are transforms (css_layout_paint_only_moved) that move what they apply to and turn or scale nothing
+ * gets the new transforms written into those DL_XFORMs, when everything moved is painted without a
+ * clip, a mask of its place or other state of the walk that a transform reaches. */
+typedef struct { int box, start, xfc; float f[6], adj[2]; unsigned char ok; } DlpEnt;
+#define DLP_VID 8
+static __thread struct {
+    const LayoutContext *ctx;        /* (the layout recorded; NULL none) */
+    const DisplayListCmd *cmds;
+    int count, mask_count, end;
+    DlpEnt *e;
+    int n, cap;
+    bool ok, dyn;                    /* (patchable at all; painted what changes with no DOM change) */
+    const char *why;                 /* (CYBER_DL_PATCH_LOG: why not) */
+    uint64_t px_gen, atlas_ev, size_gen, font_gen;
+    unsigned hl_gen;
+    int nvid;
+    uint32_t vid[DLP_VID];
+    int vw[DLP_VID], vh[DLP_VID];
+} t_dlp;
+static __thread const LayoutContext *t_dlp_target;   /* (the page's layout: the one recorded) */
+static __thread bool t_dlp_rec;
+static void dlp_no(const char *why) { t_dlp.ok = false; if (!t_dlp.why) t_dlp.why = why; }
+static DlpEnt *dlp_push(void)
+{
+    if (t_dlp.n == t_dlp.cap) {
+        int nc = t_dlp.cap ? t_dlp.cap * 2 : 4096;
+        DlpEnt *ne = (DlpEnt *)realloc(t_dlp.e, (size_t)nc * sizeof(DlpEnt));
+        if (!ne) { dlp_no("memory"); return NULL; }
+        t_dlp.e = ne; t_dlp.cap = nc;
+    }
+    return &t_dlp.e[t_dlp.n++];
+}
+void display_list_patch_target(const LayoutContext *ctx) { t_dlp_target = ctx; }
+static bool dlp_env(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("CYBER_DL_PATCH"); on = !(e && e[0] == '0'); }
+    return on != 0;
+}
+static int dlp_log(void)
+{
+    static int lg = -1;
+    if (lg < 0) { const char *e = getenv("CYBER_DL_PATCH_LOG"); lg = e ? atoi(e) > 0 ? atoi(e) : 1 : 0; }
+    return lg;
+}
+static void dlp_dyn(const char *why) { if (t_dlp_rec) { t_dlp.dyn = true; if (!t_dlp.why) t_dlp.why = why; } }
+static void dlp_note_video(uint32_t node, int w, int h)
+{
+    if (!t_dlp_rec) return;
+    if (t_dlp.nvid >= DLP_VID) { dlp_dyn("videos"); return; }
+    t_dlp.vid[t_dlp.nvid] = node; t_dlp.vw[t_dlp.nvid] = w; t_dlp.vh[t_dlp.nvid] = h; t_dlp.nvid++;
+}
+static void dl_video_put(const LayoutContext *ctx, uint32_t node, const uint8_t *px, int vw, int vh, uint64_t frame_id);
+
 static void dlt_begin(const LayoutContext *ctx);
 static void dlt_end(const LayoutContext *ctx, bool ok);
 static __thread const void *t_dl_last_ctx;   /* (the last build: its layout and how many commands it made) */
@@ -9616,7 +9719,133 @@ bool css_layout_build_display_list(LayoutContext *ctx, DisplayList *dl)
     }
     t_dl_last_ctx = ctx;
     t_dl_last_n = dl->count;
+    if (t_dlp_rec) {
+        t_dlp_rec = false;
+        t_dlp.ctx = ok && t_dlp.ok ? ctx : NULL;
+        t_dlp.cmds = dl->cmds;
+        t_dlp.count = dl->count;
+        t_dlp.mask_count = dl->mask_count;
+        t_dlp.px_gen = image_cache_shape_generation();
+        GlyphAtlas *ga_ = text_shaper_glyph_atlas();
+        t_dlp.atlas_ev = ga_ ? glyph_atlas_evictions(ga_) : 0;
+        t_dlp.hl_gen = g_hl_gen;
+        t_dlp.size_gen = image_cache_size_generation();
+        t_dlp.font_gen = (uint64_t)font_registry_face_generation();
+        t_dlp.end = dl->count;
+        if (dlp_log() >= 2 && !t_dlp.ctx) fprintf(stderr, "[dl-patch] build not patchable: %s\n", t_dlp.why ? t_dlp.why : "?");
+    }
     return ok;
+}
+
+/* (the transform of box i as the build finds it, there being no top layer, no 3D and no drawn canvas child) */
+static bool dlp_ent_f(LayoutContext *ctx, const DlpEnt *e, float out[6])
+{
+    double m[6] = { 1, 0, 0, 1, 0, 0 };
+    if (!css_layout_box_map(ctx, e->box, -1, m)) { m[0] = m[3] = 1.0; m[1] = m[2] = m[4] = m[5] = 0.0; }
+    for (int q = 0; q < 6; q++) out[q] = (float)m[q];
+    /* (moved, not turned or scaled: the scroll offset's share the same) */
+    if (out[0] != e->f[0] || out[1] != e->f[1] || out[2] != e->f[2] || out[3] != e->f[3]) return false;
+    out[4] += e->adj[0];
+    out[5] += e->adj[1];
+    return true;
+}
+
+/* The last list of ctx, dl, made right for a paint-only frame that moved boxes bx[0..nb) by their
+ * transforms alone; false (dl as it was) when it can't be. */
+bool display_list_patch(LayoutContext *ctx, DisplayList *dl, const int *bx, int nb)
+{
+    const char *why = NULL;
+#define DLP_FAIL(w_) do { why = (w_); goto fail; } while (0)
+    unsigned char *aff = NULL;
+    float (*nf)[6] = NULL;
+    int *wr = NULL;
+    if (!dlp_env()) return false;
+    if (!ctx || t_dlp.ctx != ctx || ctx != t_dlp_target) DLP_FAIL(t_dlp.ctx ? "another layout" : t_dlp.why ? t_dlp.why : "not recorded");
+    if (t_dlp.dyn) DLP_FAIL(t_dlp.why ? t_dlp.why : "dynamic");
+    if (dl->cmds != t_dlp.cmds || dl->count != t_dlp.count || dl->mask_count != t_dlp.mask_count) DLP_FAIL("list changed");
+    if (nb < 0) DLP_FAIL("not transforms");
+    if (g_dom_scrolls.paint) DLP_FAIL("scrolled");
+    if (image_cache_shape_generation() != t_dlp.px_gen) DLP_FAIL("images");
+    {
+        GlyphAtlas *ga_ = text_shaper_glyph_atlas();
+        if ((ga_ ? glyph_atlas_evictions(ga_) : 0) != t_dlp.atlas_ev) DLP_FAIL("glyphs");
+    }
+    if (g_hl_gen != t_dlp.hl_gen) DLP_FAIL("highlights");
+    if (image_cache_size_generation() != t_dlp.size_gen || (uint64_t)font_registry_face_generation() != t_dlp.font_gen) DLP_FAIL("sizes or fonts");
+    int n = ctx->tree.count;
+    for (int k = 0; k < nb; k++) if (bx[k] < 0 || bx[k] >= n) DLP_FAIL("box");
+    /* (videos: their frames now, the same size) */
+    const uint8_t *vpx[DLP_VID];
+    uint64_t vid_[DLP_VID];
+    for (int v = 0; v < t_dlp.nvid; v++) {
+        int w_ = 0, h_ = 0;
+        vid_[v] = 0;
+        if (!media_video_frame_for_node(t_dlp.vid[v], &vpx[v], &w_, &h_, &vid_[v]) || w_ != t_dlp.vw[v] || h_ != t_dlp.vh[v] ||
+            media_poster_shown(t_dlp.vid[v]))
+            DLP_FAIL("video");
+    }
+    int nw = 0;
+    if (nb > 0) {
+        /* (each box: 1 moved with one of them, 2 not, 0 not known yet) */
+        aff = (unsigned char *)calloc((size_t)n + 1, 1);
+        nf = (float (*)[6])malloc(((size_t)t_dlp.n + 1) * sizeof(*nf));
+        wr = (int *)malloc(((size_t)t_dlp.n + 1) * sizeof(int));
+        if (!aff || !nf || !wr) DLP_FAIL("memory");
+        for (int k = 0; k < nb; k++) aff[bx[k]] = 1;
+        float cur[6] = { 1, 0, 0, 1, 0, 0 };
+        for (int k = 0; k < t_dlp.n; k++) {
+            const DlpEnt *e = &t_dlp.e[k];
+            int b = e->box;
+            if (b < 0 || b >= n) DLP_FAIL("box");
+            if (!aff[b]) {
+                int chain[512], m = 0, p;
+                for (p = b; p >= 0 && p < n && !aff[p] && m < 512; p = ctx->tree.nodes[p].parent_idx) chain[m++] = p;
+                unsigned char v = p >= 0 && p < n && aff[p] ? aff[p] : 2;
+                if (m == 512) v = 1;   /* (too deep to tell: as moved, checked) */
+                while (m > 0) aff[chain[--m]] = v;
+            }
+            const float *f = e->f;
+            if (aff[b] == 1) {
+                if (!e->ok) DLP_FAIL("clipped or masked");
+                if (!dlp_ent_f(ctx, e, nf[k])) DLP_FAIL("turned or scaled");
+                f = nf[k];
+                /* (what it paints: no transform of its own in it, no mask of a place) */
+                int end_ = k + 1 < t_dlp.n ? t_dlp.e[k + 1].start : t_dlp.end;
+                for (int q = e->start; q < end_ && q < dl->count; q++) {
+                    const DisplayListCmd *c = &dl->cmds[q];
+                    if (c->type == DL_XFORM && q != e->xfc) DLP_FAIL("transform inside");
+                    if (c->type == DL_MASK_BEGIN && c->u.mask_index >= 0 && c->u.mask_index < dl->mask_count) {
+                        const DisplayMask *mk = &dl->masks[c->u.mask_index];
+                        if (!(mk->kind == 9 && mk->w >= 100000.0f && mk->h >= 100000.0f)) DLP_FAIL("mask inside");
+                    }
+                }
+            }
+            /* (where its transform differs from the one before: a DL_XFORM there to take it) */
+            if (memcmp(f, cur, sizeof cur)) {
+                if (e->xfc < 0) DLP_FAIL("no transform to take it");
+                if (aff[b] == 1) wr[nw++] = k;
+                memcpy(cur, f, sizeof cur);
+            } else if (e->xfc >= 0 && aff[b] == 1) wr[nw++] = k;
+        }
+    }
+    /* (nothing refused: written) */
+    for (int v = 0; v < t_dlp.nvid; v++) dl_video_put(ctx, t_dlp.vid[v], vpx[v], t_dlp.vw[v], t_dlp.vh[v], vid_[v]);
+    for (int w = 0; w < nw; w++) {
+        DlpEnt *e = &t_dlp.e[wr[w]];
+        memcpy(dl->cmds[e->xfc].u.xf, nf[wr[w]], sizeof e->f);
+        memcpy(e->f, nf[wr[w]], sizeof e->f);
+    }
+    /* (and the entries moved with no DL_XFORM of their own: their transform kept for the next) */
+    if (aff) for (int k = 0; k < t_dlp.n; k++) if (aff[t_dlp.e[k].box] == 1 && t_dlp.e[k].xfc < 0) memcpy(t_dlp.e[k].f, nf[k], sizeof nf[k]);
+    t_dlp.px_gen = image_cache_shape_generation();
+    if (dlp_log()) fprintf(stderr, "[dl-patch] patched: %d boxes moved, %d transforms written, %d videos\n", nb, nw, t_dlp.nvid);
+    free(aff); free(nf); free(wr);
+    return true;
+fail:
+    if (dlp_log()) fprintf(stderr, "[dl-patch] no: %s (%d boxes)\n", why ? why : "?", nb);
+    free(aff); free(nf); free(wr);
+    return false;
+#undef DLP_FAIL
 }
 
 /* Sticky box a on the viewport, its scrolling shift as a function of the
@@ -9734,6 +9963,10 @@ static bool build_display_list_once(LayoutContext *ctx, DisplayList *dl)
         g_dl_build_ctx = ctx;
     }
     display_list_init(dl);
+    t_dlp_rec = dlp_env() && ctx == t_dlp_target;
+    if (t_dlp_rec) {
+        t_dlp.ctx = NULL; t_dlp.n = 0; t_dlp.ok = true; t_dlp.dyn = false; t_dlp.why = NULL; t_dlp.nvid = 0; t_dlp.end = 0;
+    }
     /* (the sticky groups numbered on from the page's compositor animations,
      * after the init, which starts them at 0: numbered from 1 they took the
      * animations' numbers, and Wikipedia's pulsing dot went into the sidebar's layer) */
@@ -11633,6 +11866,13 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
         if (ks && ks->display != CSS_DISPLAY_NONE) any3d = css_layout_style_3d(ks);
     }
     t_mc_flat = !any3d;
+    if (t_dlp_rec) {
+        if (!any_tf) dlp_no("no transforms");
+        if (any3d) dlp_no("3D");
+        if (dc_any || dc_root) dlp_no("canvas children");
+        if (tl_root) dlp_no("top layer");
+        if (any_mc) dlp_no("columns");
+    }
     if (any3d) any_tf = true;
     if (dc_any) any_tf = true;
     bool pending_hidden = false;
@@ -11687,7 +11927,6 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
         if (pending_box >= 0 && off) dl_scroll_range(dl, pending_from, pending_mask, off[pending_box]);
         if (pending_box >= 0 && clip) dl_clip_range(dl, pending_from, clip[pending_box]);
         if (pending_box >= 0 && t_vfix && t_vfix[pending_box] && !pending_hidden) dl_fix_note(dl, pending_from, range_xf);
-    if (pending_box >= 0 && !pending_hidden) dl_comp_note(ctx, dl, pending_from, pending_box);
         if (pending_box >= 0 && t_stk && t_stk[pending_box] && !pending_hidden) dl_stk_note(dl, pending_from, range_xf, t_stk[pending_box]);
         if (pending_box >= 0 && !pending_hidden) dl_comp_note(ctx, dl, pending_from, pending_box);
         if (pending_box >= 0) dl_mark_pixelated(dl, pending_from, ctx->boxes[pending_box].s->img_px != 0);
@@ -11734,6 +11973,8 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
             mask_idx[nmask] = reg_idx[r];
             nmask++;
         }
+        int dlp_start_ = dl->count, dlp_xfc_ = -1;
+        float dlp_adj_[2] = { 0.0f, 0.0f };
         if (any_tf) {
             double m[6] = { 1, 0, 0, 1, 0, 0 };
             if (any3d) css_layout_box_map3d(ctx, i, m, &pending_hidden);
@@ -11765,10 +12006,13 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
                     b[0] = b[3] = 1.0; b[1] = b[2] = 0.0;
                 }
                 const float *o = off[i];
-                f[4] += (float)((m[0] - b[0]) * o[0] + (m[2] - b[2]) * o[1]);
-                f[5] += (float)((m[1] - b[1]) * o[0] + (m[3] - b[3]) * o[1]);
+                dlp_adj_[0] = (float)((m[0] - b[0]) * o[0] + (m[2] - b[2]) * o[1]);
+                dlp_adj_[1] = (float)((m[1] - b[1]) * o[0] + (m[3] - b[3]) * o[1]);
+                f[4] += dlp_adj_[0];
+                f[5] += dlp_adj_[1];
             }
             if (memcmp(f, cur_xf, sizeof f) && display_list_reserve(dl, 1)) {
+                dlp_xfc_ = dl->count;
                 DisplayListCmd *xc = &dl->cmds[dl->count++];
                 memset(xc, 0, sizeof *xc);
                 xc->type = DL_XFORM;
@@ -11777,6 +12021,22 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
             }
         }
         memcpy(range_xf, cur_xf, sizeof range_xf);
+        if (t_dlp_rec && t_dlp.ok) {
+            DlpEnt *pe_ = dlp_push();
+            if (pe_) {
+                pe_->box = i; pe_->start = dlp_start_; pe_->xfc = dlp_xfc_;
+                memcpy(pe_->f, cur_xf, sizeof pe_->f);
+                pe_->adj[0] = dlp_adj_[0]; pe_->adj[1] = dlp_adj_[1];
+                bool ok_ = !pending_hidden && ncb == 0 && n_ct == 0 && !mc_hold && !(t_vfix && t_vfix[i]) &&
+                           !(t_flt_clip && t_flt_clip[i][2] > t_flt_clip[i][0]) &&
+                           (!clip || (clip[i][0] < -1e8f && clip[i][1] < -1e8f && clip[i][2] > 1e8f && clip[i][3] > 1e8f));
+                for (int q_ = 0; q_ < nmask && ok_; q_++) {
+                    int mi_ = mask_idx[q_];
+                    ok_ = mi_ >= 0 && mi_ < dl->mask_count && dl->masks[mi_].kind == 9 && dl->masks[mi_].w >= 100000.0f && dl->masks[mi_].h >= 100000.0f;
+                }
+                pe_->ok = ok_;
+            }
+        }
         if (dc_root && dc_root[i] >= 0 && !dc_drawn[dc_root[i]]) pending_hidden = true;   /* (a canvas child not drawn: nothing) */
         /* (a canvas child drawn through the context's filter or shadow: its subtree through that, outside its own) */
         /* (a canvas child drawn source-atop: only where the canvas has something, its bitmap's alpha a mask over it) */
@@ -12843,6 +13103,7 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
             const char *lz_ = node_attribute_value(node, "loading");
             bool lzoff_ = lz_ && !strcasecmp(lz_, "lazy") && ctx->viewport_height > 0 && box->y > ctx->viewport_height;   /* (a lazy one far off: not fetched) */
             if (!box->s->cv_hidden && pa_ && pa_[0] && !lzoff_ && media_poster_shown(node->store_id)) {
+                dlp_dyn("poster");
                 t_dl_poster = true;
                 char *pu_ = display_list_image_source(ctx->base_url, node, (float)box->width);
                 t_dl_poster = false;
@@ -12858,28 +13119,8 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
             if (!box->s->cv_hidden && media_video_frame_for_node(node->store_id, &px, &vw, &vh, &frame_id)) {
                 char key[48];
                 snprintf(key, sizeof(key), "cyber-video-frame:%u", node->store_id);
-                /* (the frame the cache has already, by its id: a page frame between video frames copied the
-                 * whole frame again, ~1.5 ms a build for github.com's 1080p ones) */
-                enum { VF_N = 64 };
-                /* (and by the document and the frame's pixels: ids start again with each player, node ids with
-                 * each page) */
-                static __thread struct { uint32_t node; uint64_t id; int w, h; const void *doc, *px; } vf_last[VF_N];
-                unsigned vs_ = (node->store_id * 2654435761u >> 8) % VF_N;
-                bool have_ = frame_id && vf_last[vs_].node == node->store_id && vf_last[vs_].id == frame_id &&
-                             vf_last[vs_].doc == (const void *)ctx->doc && vf_last[vs_].px == (const void *)px &&
-                             vf_last[vs_].w == vw && vf_last[vs_].h == vh && image_cache_status(g_image_cache, key) == 1;
-                {
-                    static int vlg_ = -1;
-                    static unsigned vput_, vskip_;
-                    if (vlg_ < 0) vlg_ = getenv("CYBER_VF_LOG") ? 1 : 0;
-                    if (vlg_ && (have_ ? ++vskip_ : ++vput_) % 50 == 0)
-                        fprintf(stderr, "[video-frame] put %u, kept %u (id %llu, %dx%d)\n", vput_, vskip_, (unsigned long long)frame_id, vw, vh);
-                }
-                if (!have_) {
-                    image_cache_put_rgba(g_image_cache, key, vw, vh, px);
-                    vf_last[vs_].node = node->store_id; vf_last[vs_].id = frame_id; vf_last[vs_].w = vw; vf_last[vs_].h = vh;
-                    vf_last[vs_].doc = ctx->doc; vf_last[vs_].px = px;
-                }
+                dl_video_put(ctx, node->store_id, px, vw, vh, frame_id);
+                dlp_note_video(node->store_id, vw, vh);
                 LayoutBox vbox = *box;
                 LayoutStyle vstyle = *box->s;
                 vbox.s = &vstyle;
@@ -12908,12 +13149,14 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
             (!strcasecmp(node->tag_name, "iframe") || !strcasecmp(node->tag_name, "object") || !strcasecmp(node->tag_name, "embed") || !strcasecmp(node->tag_name, "frame")))
         {
             int ff_ = dl->count;
+            dlp_dyn("frame");
             dl_emit_frame(dl, box, node->store_id);
             if (t_ol_def && i < t_ol_def_n && (t_ol_def[i] & 2)) ol_keep(dl, i, ff_);   /* (kept for later: over the blocks after it) */
         }
         /* (a 2D canvas with a bitmap (browser/canvas2d.c): that image, placed as an image is) */
         if (node && node->type == HTML_NODE_ELEMENT && node->store_id && g_image_cache && !box->s->cv_hidden &&
             strcasecmp(node->tag_name, "canvas") == 0 && canvas2d_has(node->store_id)) {
+            dlp_dyn("canvas");
             char key[48];
             if (canvas2d_paint_key(node->store_id, key, sizeof key)) {
                 LayoutBox cbox = *box;
@@ -13840,7 +14083,7 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
                 uint32_t o16;
                 if (cn && cn->type == HTML_NODE_TEXT && cn->store_id && dl_caret_in(cn->store_id, &o16)) {
                     const char *raw = css_layout_node_text(ctx, (HtmlNode *)cn), *pt = css_layout_box_text(ctx, c, raw);
-                    if (raw && pt) { tc = c; cb_at = dl_hl_painted_at(raw, pt, o16); }
+                    if (raw && pt) { tc = c; cb_at = dl_hl_painted_at(raw, pt, o16); dlp_dyn("caret"); }
                 }
             }
             const HtmlNode *tn = css_layout_box_node(ctx, tc);

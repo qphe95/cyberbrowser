@@ -115,6 +115,7 @@ static _Atomic uint64_t g_pixels_gen;
 typedef enum { FMT_UNKNOWN = 0, FMT_JPEG, FMT_PNG, FMT_GIF, FMT_WEBP, FMT_BMP, FMT_SVG } ImageFormat;
 
 static _Atomic uint64_t g_size_generation;
+static _Atomic uint64_t g_shape_gen;   /* (an image's first pixels, or pixels of another size: image_cache_shape_generation) */
 uint64_t image_cache_size_generation(void) { return atomic_load(&g_size_generation); }
 
 typedef struct ImageEntry {
@@ -1244,7 +1245,7 @@ static void work_entry(ImageCache *c, ImageEntry *e)
         }
         if (!ok) {
             pthread_mutex_lock(&c->mu);
-            atomic_store(&e->state, ST_ERROR);
+            { atomic_store(&e->state, ST_ERROR); atomic_fetch_add(&g_shape_gen, 1); }
             notify_locked(c, e);
             pthread_mutex_unlock(&c->mu);
             return;
@@ -1288,13 +1289,14 @@ static void work_entry(ImageCache *c, ImageEntry *e)
     if (!px) {
         if (!atomic_load(&e->pixels)) {
             LOG_ERROR("Failed to decode image %.120s", e->source);
-            atomic_store(&e->state, ST_ERROR);
+            { atomic_store(&e->state, ST_ERROR); atomic_fetch_add(&g_shape_gen, 1); }
         } else {
-            atomic_store(&e->state, prev == ST_READY ? ST_READY : ST_ERROR);
+            { atomic_store(&e->state, prev == ST_READY ? ST_READY : ST_ERROR); atomic_fetch_add(&g_shape_gen, 1); }
         }
     } else {
         px->gen = atomic_fetch_add(&g_pixels_gen, 1) + 1;
         ImagePixels *old = atomic_exchange(&e->pixels, px);
+        if (!old || old->width != px->width || old->height != px->height) atomic_fetch_add(&g_shape_gen, 1);
         if (old) {
             if (c->nretired == c->capretired) {
                 c->capretired = c->capretired ? c->capretired * 2 : 16;
@@ -1898,6 +1900,8 @@ bool image_cache_is_vector(ImageCache *c, int handle)
     return e && atomic_load(&e->pixels) && e->fmt == FMT_SVG;
 }
 
+uint64_t image_cache_shape_generation(void) { return atomic_load(&g_shape_gen); }
+
 uint64_t image_cache_generation(ImageCache *c, int handle)
 {
     if (!c || handle < 0) return 0;
@@ -2121,6 +2125,7 @@ static int put_pixels(ImageCache *c, const char *key, int w, int h, ImagePixels 
     atomic_store(&e->nat_h, h);
     px->gen = atomic_fetch_add(&g_pixels_gen, 1) + 1;
     ImagePixels *old = atomic_exchange(&e->pixels, px);
+    if (!old || old->width != px->width || old->height != px->height) atomic_fetch_add(&g_shape_gen, 1);
     atomic_store(&e->state, ST_READY);
     if (old) {
         if (c->nretired == c->capretired) {

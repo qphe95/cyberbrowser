@@ -48515,8 +48515,17 @@ static bool po_inside_root(const LayoutContext *ctx, int bi)
 
 static int g_po_log = -1;
 #define PO_WHY(w_, n_, id_) do { if (g_po_log < 0) g_po_log = cyber_getenv("CYBER_PAINT_ONLY_LOG") ? 1 : 0; if (g_po_log) { const char *cl_ = (id_) ? dom_get_attr_str((id_), "class") : NULL; fprintf(stderr, "[paint-only] no: %s (%zu changes; <%s.%.60s>)\n", (w_), (size_t)(n_), (id_) ? dom_tag_name(id_) : "-", cl_ ? cl_ : ""); } } while (0)
+static int g_po_moved[64], g_po_nmoved = -1;
+static const LayoutContext *g_po_moved_ctx;
+int css_layout_paint_only_moved(const LayoutContext *ctx, const int **boxes)
+{
+    *boxes = g_po_moved;
+    return ctx && ctx == g_po_moved_ctx ? g_po_nmoved : -1;
+}
 bool css_layout_paint_only(LayoutContext *ctx, HtmlDocument *doc, double vw, double vh)
 {
+    g_po_nmoved = -1;
+    g_po_moved_ctx = ctx;
     static int env = -1;
     if (env < 0) { const char *e = cyber_getenv("CYBER_PAINT_ONLY"); env = !(e && e[0] == '0'); }
     if (!env || !ctx || ctx->doc != doc || !ctx->tree.count || !ctx->ids || ctx->viewport_width != vw || ctx->viewport_height != vh) return false;
@@ -48529,7 +48538,7 @@ bool css_layout_paint_only(LayoutContext *ctx, HtmlDocument *doc, double vw, dou
     uint64_t from = resume_env && ctx->po_base == ctx->tree_seq && ctx->po_seq > ctx->tree_seq ? ctx->po_seq : ctx->tree_seq;
     if (!html_mirror_changes(doc, from, &ch, &nch) || nch > 96) { PO_WHY("changes", nch, 0); return false; }
     if (nch == 0) {
-        if (from != ctx->tree_seq) return true;   /* (all of them written already) */
+        if (from != ctx->tree_seq) { g_po_nmoved = 0; return true; }   /* (all of them written already) */
         PO_WHY("changes", nch, 0);
         return false;
     }
@@ -48584,6 +48593,7 @@ bool css_layout_paint_only(LayoutContext *ctx, HtmlDocument *doc, double vw, dou
             if (chg[1]) { PO_WHY("color of a slot", nch, c->id); ok = false; }
             chg[0] = chg[2] = false;
         }
+        { const char *pl_ = cyber_getenv("CYBER_PAINT_ONLY_LOG"); if (pl_ && pl_[0] == '2') { const char *cl_ = dom_get_attr_str(c->id, "class"); fprintf(stderr, "[paint-only]   <%s.%.40s> op%d col%d tf%d moved%d ok%d\n", dom_tag_name(c->id), cl_ ? cl_ : "", chg[0], chg[1], chg[2], (int)moved_, (int)ok); } }
         /* (each changed one's value now: the inline one, or the rules', or its initial or inherited value) */
         PoCasc pc;
         memset(&pc, 0, sizeof pc);
@@ -48682,6 +48692,13 @@ bool css_layout_paint_only(LayoutContext *ctx, HtmlDocument *doc, double vw, dou
         ctx->layout_gen++;
         ctx->po_base = ctx->tree_seq;
         ctx->po_seq = from + nch;
+        g_po_nmoved = 0;
+        for (int i = 0; i < nw && g_po_nmoved >= 0; i++) {
+            if (w[i].prop != ANIM_TRANSFORM || w[i].tf_cb || w[i].from_parent || g_po_nmoved == 64) { g_po_nmoved = -1; break; }
+            int q = 0;
+            while (q < g_po_nmoved && g_po_moved[q] != w[i].box) q++;
+            if (q == g_po_nmoved) g_po_moved[g_po_nmoved++] = w[i].box;
+        }
         static int lg = -1;
         if (lg < 0) lg = cyber_getenv("CYBER_PAINT_ONLY_LOG") ? 1 : 0;
         if (lg) fprintf(stderr, "[paint-only] %zu changes, %d values written, no layout\n", nch, nw);

@@ -225,6 +225,12 @@ void display_list_highlights_set(const char *const *names, const int *prios, int
 
 /* Build a display list from a resolved LayoutContext. */
 bool css_layout_build_display_list(LayoutContext *ctx, DisplayList *dl);
+/* The page's layout: its builds recorded, for display_list_patch. */
+void display_list_patch_target(const LayoutContext *ctx);
+/* ctx's last list, dl, made right for a paint-only frame whose changes moved boxes bx[0..nb) by their
+ * transforms alone (css_layout_paint_only_moved; nb 0: none, a video's frame say); false, dl as it
+ * was, when it must be built again. */
+bool display_list_patch(LayoutContext *ctx, DisplayList *dl, const int *bx, int nb);
 
 /* The display list of the frame in an <iframe> (its node store id), kept (a copy) for
  * the parent's list to splice in; NULL drops it.  display_list_frames_clear drops all. */

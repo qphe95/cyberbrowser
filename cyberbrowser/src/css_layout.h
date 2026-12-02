@@ -1440,6 +1440,9 @@ int css_layout_slots(const LayoutContext *ctx, const LayoutSlot **out);
  * no layout; false (nothing done) when it isn't one. css_layout_paint_only_note after each full layout. */
 bool css_layout_paint_only(LayoutContext *ctx, HtmlDocument *doc, double vw, double vh);
 void css_layout_paint_only_note(LayoutContext *ctx);
+/* (the last css_layout_paint_only that was one, of ctx: the boxes whose transforms it wrote, *boxes, their
+ * count; -1 when it wrote other things too, or ones that begin or end a transform) */
+int css_layout_paint_only_moved(const LayoutContext *ctx, const int **boxes);
 int css_layout_slot_mark(const LayoutContext *ctx, int idx);
 int css_layout_slot_of_box(const LayoutContext *ctx, int idx);
 /* As css_layout_comp_sample, slot k's; false where it has no value in effect. */
