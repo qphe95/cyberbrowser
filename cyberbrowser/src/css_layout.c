@@ -48161,7 +48161,24 @@ static bool po_keyword(const char *v)
     while (v && (*v == ' ' || *v == '\t')) v++;
     return v && (!strncasecmp(v, "inherit", 7) || !strncasecmp(v, "initial", 7) || !strncasecmp(v, "unset", 5) || !strncasecmp(v, "revert", 6));
 }
-typedef struct { int box; int prop; AnimVal v; bool from_parent; char tf[256]; } PoWrite;
+typedef struct { int box; int prop; AnimVal v; bool from_parent; signed char tf_cb; char tf[256]; } PoWrite;   /* (tf_cb: 1 a transform begins, -1 it ends: abs_cb's bit) */
+/* (nothing absolutely or fixed positioned in bi's subtree: a transform beginning or ending there moves no
+ * containing block; false past 4096 boxes) */
+static bool po_no_positioned_below(const LayoutContext *ctx, int bi)
+{
+    int seen = 0;
+    for (int c = ctx->tree.nodes[bi].first_child_idx; c >= 0;) {
+        if (++seen > 4096) return false;
+        const LayoutStyle *s = ctx->boxes[c].s;
+        if (!s) return false;
+        if (s->display != CSS_DISPLAY_NONE && (s->position == CSS_POSITION_ABSOLUTE || s->position == CSS_POSITION_FIXED)) return false;
+        if (s->display != CSS_DISPLAY_NONE && ctx->tree.nodes[c].first_child_idx >= 0) { c = ctx->tree.nodes[c].first_child_idx; continue; }
+        while (c >= 0 && c != bi && ctx->tree.nodes[c].next_sibling_idx < 0) c = ctx->tree.nodes[c].parent_idx;
+        if (c < 0 || c == bi) break;
+        c = ctx->tree.nodes[c].next_sibling_idx;
+    }
+    return true;
+}
 static void layout_anim_color_down(LayoutContext *ctx, int idx, const LayoutStyle *from);
 static void layout_anim_opacity_down(LayoutContext *ctx, int idx, const LayoutStyle *from);
 
@@ -48369,7 +48386,14 @@ bool css_layout_paint_only(LayoutContext *ctx, HtmlDocument *doc, double vw, dou
                 if (k == 2) {
                     bool none0 = !was[ANIM_TRANSFORM].tf && was[ANIM_TRANSFORM].x == 0.0f && was[ANIM_TRANSFORM].y == 0.0f && !box->s->has_translate;
                     bool none1 = !o->v.tf && o->v.x == 0.0f && o->v.y == 0.0f && !strcasecmp(v, "none");
-                    if (none0 != none1) { PO_WHY("transform stacking", nch, c->id); ok = false; break; }
+                    /* (begun or ended: the display list finds the stacking context from abs_cb's transform bit, set
+                     * here; what is positioned inside would change containing block, a layout's.  CYBER_PAINT_ONLY_TF_CB=0: refused) */
+                    static int tfcb_env_ = -1;
+                    if (tfcb_env_ < 0) { const char *e_ = cyber_getenv("CYBER_PAINT_ONLY_TF_CB"); tfcb_env_ = !(e_ && e_[0] == '0'); }
+                    bool other_cb_ = (box->s->abs_cb & (unsigned short)~1u) != 0;   /* (a containing block and context already, by another property) */
+                    if (none0 != none1 && (!tfcb_env_ || box->s->display == CSS_DISPLAY_INLINE ||
+                                           (!other_cb_ && !po_no_positioned_below(ctx, bi)))) { PO_WHY("transform stacking", nch, c->id); ok = false; break; }
+                    if (none0 != none1) o->tf_cb = none1 ? -1 : 1;
                 }
             }
             nw++;
@@ -48389,6 +48413,8 @@ bool css_layout_paint_only(LayoutContext *ctx, HtmlDocument *doc, double vw, dou
                 if (ps) { st->color_r = ps->color_r; st->color_g = ps->color_g; st->color_b = ps->color_b; st->color_a = ps->color_a; }
             } else {
                 layout_anim_write(st, w[i].prop, &w[i].v);
+                if (w[i].tf_cb > 0) st->abs_cb |= 1;
+                else if (w[i].tf_cb < 0) { st->abs_cb &= (unsigned short)~1u; st->tf_text = NULL; if (!(st->abs_cb & 2)) st->has_translate = 0; }
             }
             if (w[i].prop == ANIM_COLOR) layout_anim_color_down(ctx, w[i].box, st);
             if (w[i].prop == ANIM_OPACITY) layout_anim_opacity_down(ctx, w[i].box, st);
