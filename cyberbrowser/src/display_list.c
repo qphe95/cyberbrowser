@@ -3953,9 +3953,23 @@ typedef struct SvgTextKey {
     uint64_t root_style;
     uint64_t slots;             /* (css_layout_slots_hash: its slots marked in the text) */
 } SvgTextKey;
-typedef struct SvgTextEntry { SvgTextKey k; char *s; size_t n; } SvgTextEntry;
+typedef struct SvgTextEntry { SvgTextKey k; char *s; size_t n; uint32_t used; } SvgTextEntry;
 enum { SVG_TEXT_N = 4096 };   /* (a page of a few hundred icons evicted one another from 512) */
 static __thread SvgTextEntry *t_svg_text;
+static __thread uint32_t t_svg_text_clock;
+/* (node's entry: two ways, so two elements in one set no longer take turns evicting each other, each one
+ * serialized and drawn again every frame (github.com's play icon and hero background); else the one to
+ * replace, the less recently used) */
+static SvgTextEntry *svg_text_slot(uint32_t node)
+{
+    uint32_t set = ((node * 2654435761u >> 7) % SVG_TEXT_N) & ~1u;
+    SvgTextEntry *a = &t_svg_text[set], *b = &t_svg_text[set + 1];
+    if (a->s && a->k.node == node) return a;
+    if (b->s && b->k.node == node) return b;
+    if (!a->s) return a;
+    if (!b->s) return b;
+    return a->used <= b->used ? a : b;
+}
 
 /* (whether text refers to another document by url(): what it gives comes when that loads, which no key
  * here sees) */
@@ -4082,7 +4096,7 @@ static void svg_serialize_kept(LayoutContext *ctx, const LayoutBox *box, int dom
         for (const char *p = root_style ? root_style : ""; *p; p++) k.root_style = (k.root_style ^ (unsigned char)*p) * 1099511628211ull;
         if (!t_svg_text) t_svg_text = (SvgTextEntry *)calloc(SVG_TEXT_N, sizeof(SvgTextEntry));
         if (t_svg_text) {
-            SvgTextEntry *e = &t_svg_text[(k.node * 2654435761u >> 7) % SVG_TEXT_N];
+            SvgTextEntry *e = svg_text_slot(k.node);
             static int lg = -1;
             static unsigned nh, nm[16];
             if (lg < 0) lg = getenv("CYBER_SVG_TEXT_LOG") ? 1 : 0;
@@ -4091,13 +4105,13 @@ static void svg_serialize_kept(LayoutContext *ctx, const LayoutBox *box, int dom
                           e->k.attrs != k.attrs ? 5 : e->k.style_gen != k.style_gen ? 7 : e->k.img_gen != k.img_gen ? 8 : e->k.cq_gen != k.cq_gen ? 9 :
                           e->k.font_gen != k.font_gen ? 10 : e->k.slots != k.slots ? 11 : memcmp(&e->k, &k, sizeof k) ? 6 : 0;
                 if (why) nm[why]++; else nh++;
-                if (why == 4 || why == 5) {
+                if (why == 4 || why == 5 || (why == 1 && lg)) {
                     const char *cl_ = NULL;
                     for (HtmlAttribute *a = rn->attributes; a; a = a->next) if (a->name && !strcmp(a->name, "class")) cl_ = a->value;
                     HtmlNode *pn_ = (HtmlNode *)po_array_payload(&ctx->doc->array, po_array_parent(&ctx->doc->array, dom_idx));
                     const char *pc_ = NULL;
                     for (HtmlAttribute *a = pn_ ? pn_->attributes : NULL; a; a = a->next) if (a->name && !strcmp(a->name, "class")) pc_ = a->value;
-                    fprintf(stderr, "[svg-text] miss %s node %u %dx%d class %.40s parent %.60s\n", why == 4 ? "props" : "attrs", k.node, w, h,
+                    fprintf(stderr, "[svg-text] miss %s node %u %dx%d class %.40s parent %.60s\n", why == 4 ? "props" : why == 1 ? "new" : "attrs", k.node, w, h,
                             cl_ ? cl_ : "", pc_ ? pc_ : "");
                 }
                 unsigned tot_ = nh;
@@ -4106,6 +4120,7 @@ static void svg_serialize_kept(LayoutContext *ctx, const LayoutBox *box, int dom
                     fprintf(stderr, "[svg-text] kept %u; new %u, epoch %u, style %u, props %u, attrs %u, style_gen %u, img_gen %u, cq_gen %u, font_gen %u, slots %u, other %u\n", nh, nm[1], nm[2], nm[3], nm[4], nm[5], nm[7], nm[8], nm[9], nm[10], nm[11], nm[6]);
             }
             if (e->s && !memcmp(&e->k, &k, sizeof k)) {
+                e->used = ++t_svg_text_clock;
                 b->s = (char *)malloc(e->n + 1);
                 if (b->s) { memcpy(b->s, e->s, e->n + 1); b->n = e->n; b->cap = e->n + 1; }
                 return;
@@ -4116,7 +4131,7 @@ static void svg_serialize_kept(LayoutContext *ctx, const LayoutBox *box, int dom
     svg_serialize(&ctx->doc->array, dom_idx, b, true, w, h, root_style);
     t_svg_ctx = NULL;
     if (can && t_svg_text && b->s) {
-        SvgTextEntry *e = &t_svg_text[(k.node * 2654435761u >> 7) % SVG_TEXT_N];
+        SvgTextEntry *e = svg_text_slot(k.node);
         char *c = (char *)malloc(b->n + 1);
         if (c) {
             memcpy(c, b->s, b->n + 1);
@@ -4124,6 +4139,7 @@ static void svg_serialize_kept(LayoutContext *ctx, const LayoutBox *box, int dom
             e->s = c;
             e->n = b->n;
             e->k = k;
+            e->used = ++t_svg_text_clock;
         }
     }
 }
@@ -4158,6 +4174,20 @@ static void emit_inline_svg(LayoutContext *ctx, DisplayList *dl, const LayoutBox
         else if (!vis_all && !one && om) Mx = My = om;
     }
     int M = Mx > My ? Mx : My;
+    /* (one whose viewBox could not be grown by the margin: drawn without it, its text serialized again each
+     * frame uncached; remembered by element and size, it goes there first.  CYBER_SVG_NOGROW_MEMO=0: not) */
+    enum { NG_N = 256 };
+    static __thread struct { uint32_t node; int w, h; uint64_t va; } ng_[NG_N];
+    static int ng_env = -1;
+    if (ng_env < 0) { const char *e_ = getenv("CYBER_SVG_NOGROW_MEMO"); ng_env = !(e_ && e_[0] == '0'); }
+    HtmlNode *ngn_ = (HtmlNode *)po_array_payload(&ctx->doc->array, dom_idx);
+    uint32_t ngid_ = ngn_ ? ngn_->store_id : 0;
+    unsigned ngs_ = (ngid_ * 2654435761u >> 8) % NG_N;
+    uint64_t ngva_ = 1469598103934665603ull;   /* (its viewBox and preserveAspectRatio, which decide it) */
+    for (HtmlAttribute *a = ngn_ ? ngn_->attributes : NULL; a; a = a->next)
+        if (a->name && (!strcasecmp(a->name, "viewBox") || !strcasecmp(a->name, "preserveAspectRatio")))
+            for (const char *v = a->value ? a->value : "";; v++) { ngva_ = (ngva_ ^ (unsigned char)*v) * 1099511628211ull; if (!*v) break; }
+    if (M > 0 && ng_env && ngid_ && ng_[ngs_].node == ngid_ && ng_[ngs_].w == cw && ng_[ngs_].h == ch && ng_[ngs_].va == ngva_) M = Mx = My = 0;
     SvgBuf b = { 0 };
     svg_serialize_kept(ctx, box, dom_idx, &b, cw + 2 * Mx, ch + 2 * My, style, color);
     if (!b.s) return;
@@ -4214,9 +4244,14 @@ static void emit_inline_svg(LayoutContext *ctx, DisplayList *dl, const LayoutBox
             free(b.s);
             b = (SvgBuf){ 0 };
             M = Mx = My = 0;
-            t_svg_ctx = ctx;
-            svg_serialize(&ctx->doc->array, dom_idx, &b, true, cw, ch, style);
-            t_svg_ctx = NULL;
+            if (ng_env && ngid_) {
+                ng_[ngs_].node = ngid_; ng_[ngs_].w = cw; ng_[ngs_].h = ch; ng_[ngs_].va = ngva_;
+                svg_serialize_kept(ctx, box, dom_idx, &b, cw, ch, style, color);
+            } else {
+                t_svg_ctx = ctx;
+                svg_serialize(&ctx->doc->array, dom_idx, &b, true, cw, ch, style);
+                t_svg_ctx = NULL;
+            }
             if (!b.s) return;
         }
     }
@@ -4230,12 +4265,17 @@ static void emit_inline_svg(LayoutContext *ctx, DisplayList *dl, const LayoutBox
     if (elk_ < 0) { const char *e_ = getenv("CYBER_SVG_EL_KEY"); elk_ = !(e_ && e_[0] == '0'); }
     HtmlNode *rn_ = elk_ ? (HtmlNode *)po_array_payload(&ctx->doc->array, dom_idx) : NULL;
     bool fresh_ = false;
-    enum { SE_N = 256 };
-    static __thread struct { uint32_t node; const void *doc; uint64_t h; uint32_t color; } se_last[SE_N];
+    /* (two ways of 4096: at 256 direct a page's few hundred SVGs took turns, each drawn again every frame) */
+    enum { SE_N = 4096 };
+    static __thread struct { uint32_t node; const void *doc; uint64_t h; uint32_t color, used; } se_last[SE_N];
+    static __thread uint32_t se_clock;
     int ss_ = -1;
     if (rn_ && rn_->store_id) {
         snprintf(key, sizeof(key), "cyber-svg-el:%u:%p%s", rn_->store_id, (const void *)ctx->doc, box->s->img_orient_none ? ":n" : "");
-        ss_ = (int)((rn_->store_id * 2654435761u >> 8) % SE_N);
+        int s0_ = (int)(((rn_->store_id * 2654435761u >> 8) % SE_N) & ~1u);
+        ss_ = se_last[s0_].node == rn_->store_id ? s0_ : se_last[s0_ + 1].node == rn_->store_id ? s0_ + 1 :
+              !se_last[s0_].node ? s0_ : !se_last[s0_ + 1].node ? s0_ + 1 : se_last[s0_].used <= se_last[s0_ + 1].used ? s0_ : s0_ + 1;
+        se_last[ss_].used = ++se_clock;
         fresh_ = !(se_last[ss_].node == rn_->store_id && se_last[ss_].doc == (const void *)ctx->doc && se_last[ss_].h == sh_ &&
                    se_last[ss_].color == color && image_cache_status(g_image_cache, key) == 1);
         if (fresh_) se_last[ss_].node = 0;   /* (what it has now: set once it is recorded) */
