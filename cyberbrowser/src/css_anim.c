@@ -1238,9 +1238,11 @@ void anim_box(NodeId el, int ps, const char *spec, const AnimVal base[ANIM_NPROP
               AnimKeyframesFn kf, AnimFrameFn frame, void *ud, AnimVal cur[ANIM_NPROP], bool set[ANIM_NPROP])
 {
     const char *at[ANIM_NFIELD], *end[ANIM_NFIELD];
-    spec_split(spec, at, end);
     SpecList L[ANIM_NFIELD];
-    for (int f = 0; f < ANIM_NFIELD; f++) list_split(at[f], end[f], &L[f]);
+    if (detect && !g_anim_no_transitions) {   /* (only what looks for new ones reads the lists) */
+        spec_split(spec, at, end);
+        for (int f = 0; f < ANIM_NFIELD; f++) list_split(at[f], end[f], &L[f]);
+    }
     char buf[128];
 
     if (detect && !g_anim_no_transitions) {

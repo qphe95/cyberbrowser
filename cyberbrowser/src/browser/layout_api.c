@@ -1692,7 +1692,17 @@ static __attribute__((noinline)) bool lq_ensure(JSContextHandle ctx)
          * reads laid the page out again at each step of its hero's animation) */
         else if (!g_lq_shared && !lq_fresh && !relayout && css_layout_paint_only(&g_lq_layout, doc, vw, vh)) g_lq_valid = true;
         else {
+            /* (CYBER_LQ_PHASES=n: forced layouts' phase medians, printed each n of them) */
+            static int lqph_ = -1, lqph_n_;
+            if (lqph_ < 0) { const char *e_ = cyber_getenv("CYBER_LQ_PHASES"); lqph_ = e_ ? atoi(e_) : 0; }
+            extern void css_layout_bench_record(bool on);
+            extern void css_layout_bench_report(const char *label);
+            if (lqph_ > 0) css_layout_bench_record(true);
             g_lq_valid = css_layout_run(&g_lq_layout, doc, NULL, vw, vh);
+            if (lqph_ > 0) {
+                css_layout_bench_record(false);
+                if (++lqph_n_ >= lqph_) { css_layout_bench_report("lq"); lqph_n_ = 0; }
+            }
             if (g_lq_valid) css_layout_paint_only_note(&g_lq_layout);
             if (g_lq_shared) page_shared_note(2, doc, vw, vh);
         }
@@ -1744,9 +1754,16 @@ static __attribute__((noinline)) bool lq_ensure(JSContextHandle ctx)
     uint64_t took = gc_os_now_ns() / 1000 - t0;
     g_lq_layout_us += took;
     g_lq_layout_cpu_us += platform_thread_cpu_us() - c0;
-    if (g_lq_log)
-        fprintf(stderr, "[LQ] forced layout %llu took %llu ms%s\n", (unsigned long long)g_lq_layouts,
-                (unsigned long long)(took / 1000), g_lq_layout.style_all ? " (all restyled)" : "");
+    if (g_lq_log) {
+        extern void css_layout_flow_stats(uint64_t *sub, uint64_t *box);
+        static uint64_t ws_, wb_;
+        uint64_t sub_ = 0, box_ = 0;
+        css_layout_flow_stats(&sub_, &box_);
+        fprintf(stderr, "[LQ] forced layout %llu took %.2f ms%s (%d boxes; %llu subtrees of %llu boxes reused)\n", (unsigned long long)g_lq_layouts,
+                (double)took / 1000.0, g_lq_layout.style_all ? " (all restyled)" : "", g_lq_layout.tree.count,
+                (unsigned long long)(sub_ - ws_), (unsigned long long)(box_ - wb_));
+        ws_ = sub_; wb_ = box_;
+    }
     g_lq_running = false;
     {
         extern void computed_style_after_restyle(JSContextHandle ctx);
