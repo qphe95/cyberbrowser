@@ -227,6 +227,8 @@ if (process.env.FOCUS) {
         const a = all[i + 1], b = all[i + 2];
         add(up1, a ? a.fn + '  ' + a.loc : '?');
         add(up2, (a ? a.fn : '?') + '  <-  ' + (b ? b.fn : '?'));
+        // FOCUS_N=<n>: n levels up instead of two
+        if (+process.env.FOCUS_N > 2) add(up2, '(' + process.env.FOCUS_N + ') ' + all.slice(i + 1, i + 1 + +process.env.FOCUS_N).map(f => f.fn).join(' <- '));
     }
     show(`${focus}, called from`, up1, 30);
     show(`${focus}, called from (two levels)`, up2, 30);

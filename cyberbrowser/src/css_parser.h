@@ -91,6 +91,11 @@ typedef struct CssStylesheet {
     int kf_n, kf_cap;
     struct CssKeyframe *frames;
     int frame_n, frame_cap;
+    /* (the text it was parsed from, a document's sheet's: its hash and
+     * length, 0 not known; a text with @layer parses once per copy, and the
+     * style set takes the copies for one, css_style.c) */
+    uint64_t text_hash;
+    size_t text_len;
 } CssStylesheet;
 
 typedef struct CssKeyframe {

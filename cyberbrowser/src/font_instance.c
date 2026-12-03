@@ -13,6 +13,7 @@
 #include "font_loader.h"
 
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -871,4 +872,348 @@ bool font_instance(const uint8_t *sfnt, size_t len, const FontAxisValue *values,
     free(in.g); free(in.adv); free(in.lsb); free(in.hvar.region_scalar);
     free(gbuf.p); free(lbuf.p); free(hbuf.p); free(head2); free(hhea2); free(post2);
     return ok;
+}
+
+/* ---- Lazy instances ---- */
+
+#include <pthread.h>
+#include <stdatomic.h>
+
+struct FontLazyInst {
+    uint8_t *sfnt;                /* (a copy of the variable font: its glyf, loca, gvar, HVAR read) */
+    size_t len;
+    VarAxis axes[32];
+    Inst in;
+    size_t glyf_off;              /* the instance's glyf table, in its file */
+    uint32_t *at;                 /* each glyph's offset in it (ng + 1) */
+    _Atomic uint8_t *filled;
+    pthread_mutex_t mu;
+};
+
+/* A font without HVAR: glyph gid's varied advance from its phantom points
+ * alone, as inst_glyph would come to it (apply_gvar's sums, in its order),
+ * without varying its outline. */
+static int phantom_advance(const Inst *in, int gid, int adv, int lsb)
+{
+    uint32_t a, b;
+    int n = 0;
+    float x0 = 0.0f;
+    if (glyph_range(in, gid, &a, &b) && b - a >= 10) {
+        const uint8_t *p = in->glyf + a;
+        size_t len = b - a;
+        int nc = (int16_t)get_u16(p);
+        x0 = (float)((int16_t)get_u16(p + 2) - lsb);
+        if (nc >= 0) {
+            if (10 + (size_t)nc * 2 + 2 > len) return adv;
+            n = nc ? get_u16(p + 10 + (nc - 1) * 2) + 1 : 0;
+        } else {
+            Rd r = rd_make(p, len);
+            r.pos = 10;
+            bool more = true;
+            while (more && !r.err && n < 4096) {
+                uint16_t fl = rd_u16(&r);
+                rd_u16(&r);
+                r.pos += (fl & 1) ? 4 : 2;
+                r.pos += (size_t)((fl & 0x0008) ? 2 : (fl & 0x0040) ? 4 : (fl & 0x0080) ? 8 : 0);
+                if (r.pos > len) r.err = true;
+                n++;
+                more = (fl & 0x0020) != 0;
+            }
+            if (r.err) return adv;
+        }
+    }
+    float p0 = x0, p1 = x0 + (float)adv;
+    const TableRef *gvar = &in->gvar;
+    if (!gvar->p || gvar->len < 20) return (int)floorf(p1 - p0 + 0.5f);
+    const uint8_t *h = gvar->p;
+    int axis_count = get_u16(h + 4), shared_count = get_u16(h + 6);
+    uint32_t shared_off = get_u32(h + 8);
+    int glyph_count = get_u16(h + 12), flags = get_u16(h + 14);
+    uint32_t data_off = get_u32(h + 16);
+    if (axis_count != in->naxes || gid >= glyph_count) return (int)floorf(p1 - p0 + 0.5f);
+    size_t offs_len = (size_t)(glyph_count + 1) * ((flags & 1) ? 4 : 2);
+    if (20 + offs_len > gvar->len) return (int)floorf(p1 - p0 + 0.5f);
+    uint32_t ga, gb;
+    if (flags & 1) { ga = get_u32(h + 20 + gid * 4); gb = get_u32(h + 24 + gid * 4); }
+    else { ga = (uint32_t)get_u16(h + 20 + gid * 2) * 2; gb = (uint32_t)get_u16(h + 22 + gid * 2) * 2; }
+    if (gb <= ga || (size_t)data_off + gb > gvar->len ||
+        (size_t)shared_off + (size_t)shared_count * in->naxes * 2 > gvar->len)
+        return (int)floorf(p1 - p0 + 0.5f);
+    const uint8_t *gv = h + data_off + ga;
+    uint32_t gvlen = gb - ga;
+    int naxes = in->naxes;
+    int total = n + 4;
+    uint16_t *pts = (uint16_t *)malloc((size_t)total * sizeof(uint16_t));
+    uint16_t *shared_pts = (uint16_t *)malloc((size_t)total * sizeof(uint16_t));
+    float *tmp = (float *)malloc((size_t)total * 2 * sizeof(float));
+    float a0 = 0.0f, a1 = 0.0f;
+    if (!pts || !shared_pts || !tmp) goto done;
+    Rd hr = rd_make(gv, gvlen);
+    uint16_t tcount = rd_u16(&hr);
+    uint16_t sdata = rd_u16(&hr);
+    Rd dr = rd_make(gv, gvlen);
+    dr.pos = sdata;
+    bool shared_all = false;
+    int nshared = 0;
+    if (tcount & 0x8000) nshared = read_points(&dr, shared_pts, total, &shared_all);
+    if (nshared < 0) goto done;
+    for (int t = 0; t < (tcount & 0x0FFF) && !hr.err; t++) {
+        uint16_t size = rd_u16(&hr);
+        uint16_t tidx = rd_u16(&hr);
+        const uint8_t *peak = NULL, *st = NULL, *en = NULL;
+        if (tidx & 0x8000) { peak = gv + hr.pos; hr.pos += (size_t)naxes * 2; }
+        else if ((tidx & 0x0FFF) < shared_count) peak = h + shared_off + (size_t)(tidx & 0x0FFF) * naxes * 2;
+        if (tidx & 0x4000) {
+            st = gv + hr.pos; hr.pos += (size_t)naxes * 2;
+            en = gv + hr.pos; hr.pos += (size_t)naxes * 2;
+        }
+        if (hr.pos > gvlen) break;
+        size_t next = dr.pos + size;
+        float sc = peak ? tuple_scalar(in->axes, naxes, peak, st, en) : 0.0f;
+        if (sc != 0.0f && next <= gvlen) {
+            bool all = shared_all;
+            int np = nshared;
+            const uint16_t *ids = shared_pts;
+            if (tidx & 0x2000) { np = read_points(&dr, pts, total, &all); ids = pts; }
+            int cnt = all ? total : np;
+            if (np >= 0 && read_deltas(&dr, cnt, tmp) && read_deltas(&dr, cnt, tmp + cnt)) {
+                float d0 = 0.0f, d1 = 0.0f;
+                for (int k = 0; k < cnt; k++) {
+                    int pi = all ? k : ids[k];
+                    if (pi == n) d0 = tmp[k];
+                    else if (pi == n + 1) d1 = tmp[k];
+                }
+                a0 += sc * d0;
+                a1 += sc * d1;
+            }
+        }
+        dr.pos = next;
+    }
+done:
+    free(pts); free(shared_pts); free(tmp);
+    p0 += a0;
+    p1 += a1;
+    return (int)floorf(p1 - p0 + 0.5f);
+}
+
+/* The bytes write_glyph will give glyph gid, from its outline's shape alone. */
+static uint32_t lazy_glyph_size(const Inst *in, int gid)
+{
+    uint32_t a, b;
+    if (!glyph_range(in, gid, &a, &b) || b - a < 10) return 0;
+    const uint8_t *p = in->glyf + a;
+    size_t len = b - a;
+    int nc = (int16_t)get_u16(p);
+    uint32_t n;
+    if (nc >= 0) {
+        if (10 + (size_t)nc * 2 + 2 > len) return 0;
+        int npts = nc ? get_u16(p + 10 + (nc - 1) * 2) + 1 : 0;
+        n = 10 + (uint32_t)nc * 2 + 2 + (uint32_t)npts * 5;
+    } else {
+        Rd r = rd_make(p, len);
+        r.pos = 10;
+        n = 10;
+        bool more = true;
+        int k = 0;
+        while (more && !r.err && k++ < 4096) {
+            uint16_t f = rd_u16(&r);
+            rd_u16(&r);
+            r.pos += (f & 1) ? 4 : 2;
+            int xl = (f & 0x0008) ? 2 : (f & 0x0040) ? 4 : (f & 0x0080) ? 8 : 0;
+            r.pos += (size_t)xl;
+            if (r.pos > len) r.err = true;
+            n += 8 + (uint32_t)xl;
+            more = (f & 0x0020) != 0;
+        }
+        if (r.err || n == 10) return 0;
+    }
+    return (n + 3) & ~3u;
+}
+
+void font_lazy_free(void *lazy)
+{
+    FontLazyInst *L = (FontLazyInst *)lazy;
+    if (!L) return;
+    for (int gid = 0; L->in.g && gid < L->in.num_glyphs; gid++) vglyph_free(&L->in.g[gid]);
+    free(L->in.g); free(L->in.adv); free(L->in.lsb); free(L->in.hvar.region_scalar);
+    free(L->at); free((void *)L->filled); free(L->sfnt);
+    pthread_mutex_destroy(&L->mu);
+    free(L);
+}
+
+void font_lazy_fill(void *lazy, unsigned char *data, int gid)
+{
+    FontLazyInst *L = (FontLazyInst *)lazy;
+    if (!L || gid < 0 || gid >= L->in.num_glyphs) return;
+    if (atomic_load_explicit(&L->filled[gid], memory_order_acquire)) return;
+    pthread_mutex_lock(&L->mu);
+    if (!atomic_load_explicit(&L->filled[gid], memory_order_relaxed)) {
+        uint32_t room = L->at[gid + 1] - L->at[gid];
+        if (room) {
+            inst_glyph(&L->in, gid, 0);
+            Buf b = { 0 };
+            write_glyph(&b, &L->in.g[gid]);
+            uint8_t *dst = data + L->glyf_off + L->at[gid];
+            /* (sized as write_glyph writes it; else an empty glyph, not a wrong one) */
+            if (!b.err && b.len == room) memcpy(dst, b.p, room);
+            else memset(dst, 0, room);
+            free(b.p);
+        }
+        atomic_store_explicit(&L->filled[gid], 1, memory_order_release);
+    }
+    pthread_mutex_unlock(&L->mu);
+}
+
+bool font_instance_lazy(const uint8_t *sfnt, size_t len, const FontAxisValue *values, int nvalues,
+                        uint8_t **out, size_t *out_len, FontLazyInst **lazy)
+{
+    *lazy = NULL;
+    if (!sfnt || len < 12 || !out || !out_len || get_u32(sfnt) == TAG('t', 't', 'c', 'f')) return false;
+    FontLazyInst *L = (FontLazyInst *)calloc(1, sizeof(*L));
+    if (!L) return false;
+    pthread_mutex_init(&L->mu, NULL);
+    L->sfnt = (uint8_t *)malloc(len);
+    if (!L->sfnt) { font_lazy_free(L); return false; }
+    memcpy(L->sfnt, sfnt, len);
+    L->len = len;
+    sfnt = L->sfnt;
+    int naxes = var_axes(sfnt, len, values, nvalues, L->axes, 32);
+    TableRef glyf = sfnt_table(sfnt, len, TAG('g', 'l', 'y', 'f'));
+    TableRef loca = sfnt_table(sfnt, len, TAG('l', 'o', 'c', 'a'));
+    TableRef head = sfnt_table(sfnt, len, TAG('h', 'e', 'a', 'd'));
+    TableRef hhea = sfnt_table(sfnt, len, TAG('h', 'h', 'e', 'a'));
+    TableRef hmtx = sfnt_table(sfnt, len, TAG('h', 'm', 't', 'x'));
+    TableRef maxp = sfnt_table(sfnt, len, TAG('m', 'a', 'x', 'p'));
+    if (naxes <= 0 || !glyf.p || !loca.p || head.len < 54 || hhea.len < 36 || !hmtx.p || maxp.len < 6) {
+        font_lazy_free(L);
+        return false;
+    }
+    Inst *in = &L->in;
+    in->glyf = glyf.p; in->glyf_len = glyf.len;
+    in->loca = loca.p; in->loca_len = loca.len;
+    in->hmtx = hmtx.p; in->hmtx_len = hmtx.len;
+    in->loca_long = (int16_t)get_u16(head.p + 50) != 0;
+    in->num_glyphs = get_u16(maxp.p + 4);
+    in->num_hm = get_u16(hhea.p + 34);
+    in->gvar = sfnt_table(sfnt, len, TAG('g', 'v', 'a', 'r'));
+    in->has_hvar = hvar_open(&in->hvar, sfnt, len, L->axes, naxes);
+    in->axes = L->axes;
+    in->naxes = naxes;
+    int ng = in->num_glyphs;
+    if (ng <= 0) { font_lazy_free(L); return false; }
+    in->g = (VGlyph *)calloc((size_t)ng + 1, sizeof(VGlyph));
+    in->adv = (int *)calloc((size_t)ng + 1, sizeof(int));
+    in->lsb = (int *)calloc((size_t)ng + 1, sizeof(int));
+    L->at = (uint32_t *)calloc((size_t)ng + 1, sizeof(uint32_t));
+    L->filled = (_Atomic uint8_t *)calloc((size_t)ng + 1, 1);
+    if (!in->g || !in->adv || !in->lsb || !L->at || !L->filled) { font_lazy_free(L); return false; }
+
+    /* glyf's layout and the metrics: the advance HVAR's, the side bearing the default's
+     * (inst_glyph's when it is made, unread: the outline's box places a glyph) */
+    Buf lbuf = { 0 }, hbuf = { 0 };
+    uint32_t total = 0;
+    int maxadv = 0;
+    for (int gid = 0; gid < ng; gid++) {
+        L->at[gid] = total;
+        buf_u32(&lbuf, total);
+        total += lazy_glyph_size(in, gid);
+        int adv, lsb;
+        hmetric(in, gid, &adv, &lsb);
+        int av = in->has_hvar ? varied_advance(in, gid, adv, NULL) : phantom_advance(in, gid, adv, lsb);
+        if (av < 0) av = 0;
+        if (av > maxadv) maxadv = av;
+        buf_u16(&hbuf, (uint16_t)av);
+        buf_u16(&hbuf, (uint16_t)(int16_t)lsb);
+    }
+    L->at[ng] = total;
+    buf_u32(&lbuf, total);
+    uint8_t *gzero = (uint8_t *)calloc((size_t)total + 4, 1);
+    uint8_t *head2 = (uint8_t *)malloc(head.len), *hhea2 = (uint8_t *)malloc(hhea.len), *post2 = NULL;
+    bool ok = gzero && head2 && hhea2 && !lbuf.err && !hbuf.err;
+    if (ok) {
+        memcpy(head2, head.p, head.len);
+        memcpy(hhea2, hhea.p, hhea.len);
+        put_u16(hhea2 + 10, (uint16_t)maxadv);
+        put_u16(hhea2 + 34, (uint16_t)ng);
+    }
+    if (ok) {
+        /* (the tables font_instance drops) */
+        static const uint32_t drop[] = {
+            TAG('f', 'v', 'a', 'r'), TAG('g', 'v', 'a', 'r'), TAG('a', 'v', 'a', 'r'), TAG('H', 'V', 'A', 'R'),
+            TAG('V', 'V', 'A', 'R'), TAG('M', 'V', 'A', 'R'), TAG('c', 'v', 'a', 'r'), TAG('S', 'T', 'A', 'T'),
+            TAG('h', 'd', 'm', 'x'), TAG('L', 'T', 'S', 'H'), TAG('V', 'D', 'M', 'X'),
+        };
+        int n = get_u16(sfnt + 4);
+        /* (MVAR's underline offset and size, into post, as font_instance) */
+        {
+            Hvar mv;
+            TableRef post = sfnt_table(sfnt, len, TAG('p', 'o', 's', 't'));
+            if (post.len >= 12 && mvar_open(&mv, sfnt, len, L->axes, naxes)) {
+                const uint8_t *m = mv.t.p;
+                int rs = get_u16(m + 6), rc = get_u16(m + 8);
+                float dpos = 0.0f, dsz = 0.0f;
+                for (int r = 0; r < rc && 12 + (size_t)(r + 1) * rs <= mv.t.len && rs >= 8; r++) {
+                    const uint8_t *rec = m + 12 + (size_t)r * rs;
+                    uint32_t tg = get_u32(rec);
+                    if (tg == TAG('u', 'n', 'd', 'o')) dpos = ivs_delta(&mv, get_u16(rec + 4), get_u16(rec + 6));
+                    else if (tg == TAG('u', 'n', 'd', 's')) dsz = ivs_delta(&mv, get_u16(rec + 4), get_u16(rec + 6));
+                }
+                if (dpos != 0.0f || dsz != 0.0f) {
+                    post2 = (uint8_t *)malloc(post.len);
+                    if (post2) {
+                        memcpy(post2, post.p, post.len);
+                        put_u16(post2 + 8, (uint16_t)(int16_t)lroundf((float)(int16_t)get_u16(post.p + 8) + dpos));
+                        put_u16(post2 + 10, (uint16_t)(int16_t)lroundf((float)(int16_t)get_u16(post.p + 10) + dsz));
+                    }
+                }
+                free(mv.region_scalar);
+            }
+        }
+        FontSfntTable *tables = (FontSfntTable *)calloc((size_t)n + 1, sizeof(*tables));
+        int k = 0;
+        for (int i = 0; tables && i < n && 12 + (size_t)(i + 1) * 16 <= len; i++) {
+            const uint8_t *r = sfnt + 12 + i * 16;
+            uint32_t tag = get_u32(r), off = get_u32(r + 8), tl = get_u32(r + 12);
+            bool skip = off > len || tl > len - off;
+            for (size_t d = 0; d < sizeof(drop) / sizeof(drop[0]); d++) if (tag == drop[d]) skip = true;
+            if (skip) continue;
+            tables[k].tag = tag;
+            if (tag == TAG('g', 'l', 'y', 'f')) { tables[k].data = gzero; tables[k].len = total; }
+            else if (tag == TAG('l', 'o', 'c', 'a')) { tables[k].data = lbuf.p; tables[k].len = lbuf.len; }
+            else if (tag == TAG('h', 'm', 't', 'x')) { tables[k].data = hbuf.p; tables[k].len = hbuf.len; }
+            else if (tag == TAG('h', 'e', 'a', 'd')) { tables[k].data = head2; tables[k].len = head.len; }
+            else if (tag == TAG('h', 'h', 'e', 'a')) { tables[k].data = hhea2; tables[k].len = hhea.len; }
+            else if (tag == TAG('p', 'o', 's', 't') && post2) { tables[k].data = post2; tables[k].len = tl; }
+            else { tables[k].data = sfnt + off; tables[k].len = tl; }
+            k++;
+        }
+        ok = tables && font_sfnt_build(get_u32(sfnt), tables, k, 1, out, out_len);
+        free(tables);
+    }
+    free(gzero); free(lbuf.p); free(hbuf.p); free(head2); free(hhea2); free(post2);
+    if (ok) {
+        TableRef g2 = sfnt_table(*out, *out_len, TAG('g', 'l', 'y', 'f'));
+        ok = g2.p && g2.len >= total;
+        if (ok) L->glyf_off = (size_t)(g2.p - *out);
+        else { free(*out); *out = NULL; }
+    }
+    if (!ok) { font_lazy_free(L); return false; }
+    *lazy = L;
+    return true;
+}
+
+/* (a test: a lazy instance's file, all filled, against font_instance's) */
+const char *font_lazy_check(const uint8_t *a, size_t al, const uint8_t *b, size_t bl)
+{
+    static const uint32_t tags[] = { TAG('g', 'l', 'y', 'f'), TAG('l', 'o', 'c', 'a'), TAG('h', 'm', 't', 'x'), TAG('h', 'h', 'e', 'a'), TAG('p', 'o', 's', 't') };
+    for (int t = 0; t < 5; t++) {
+        TableRef x = sfnt_table(a, al, tags[t]), y = sfnt_table(b, bl, tags[t]);
+        if (x.len != y.len) return t == 0 ? "glyf size differs" : t == 1 ? "loca size differs" : "metrics size differ";
+        for (uint32_t i = 0; i < x.len; i++) {
+            if (x.p[i] == y.p[i]) continue;
+            if (t == 2 && (i & 3) >= 2) continue;     /* (side bearings: the default's) */
+            return t == 0 ? "glyf differs" : t == 1 ? "loca differs" : t == 2 ? "advances differ" : t == 3 ? "hhea differs" : "post differs";
+        }
+    }
+    return "same";
 }

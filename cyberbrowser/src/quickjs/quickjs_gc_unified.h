@@ -724,6 +724,8 @@ void gc_get_stats(GCStats *stats);
 
 /* True when a background (concurrent) collector is running. */
 bool gc_is_background(void);
+/* The first document's load event: major cycles at their usual pace again (gc_concurrent.c). */
+void gc_load_done(void);
 /* True when no cycle is in progress. */
 bool gc_is_idle(void);
 /* Start a cycle if none is running (non-blocking).  Without a background

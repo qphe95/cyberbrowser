@@ -32,6 +32,10 @@ void code_cache_set_store(const CodeCacheStore *store);
 /* The cached compile of a classic script, or JS_UNDEFINED (then the script
  * is noted for code_cache_flush).  The caller runs it with JS_EvalFunction. */
 GCValue code_cache_lookup(JSContextHandle ctx, const char *src, size_t len);
+/* The same for a module script fetched from url (its name in the module
+ * map, part of the key: the bytecode carries it): a JS_TAG_MODULE value,
+ * compiled only, or JS_UNDEFINED (noted then). */
+GCValue code_cache_lookup_module(JSContextHandle ctx, const char *src, size_t len, const char *url);
 
 /* The engine's own scripts (compiled in, run in every new runtime): the
  * bytecode an earlier process saved, for this build and this source, or

@@ -29,6 +29,8 @@ bool media_video_frame_for_node(uint32_t node, const uint8_t **rgba, int *w, int
 bool media_video_thread_has(uint32_t node);   /* (its frames the video thread's: in the cache already) */
 
 #include <stdlib.h>
+#define CB_STRTOD_MACRO
+#include "cb_strtod.h"
 #include <string.h>
 #include <ctype.h>
 #include <stdio.h>
@@ -4085,7 +4087,13 @@ static bool svg_text_cacheable_in(LayoutContext *ctx, PreOrderCompactionArray *a
                 for (const char *v = a->name ? a->name : "";; v++) { h = (h ^ (unsigned char)*v) * 1099511628211ull; if (!*v) break; }
                 for (const char *v = a->value ? a->value : "";; v++) { h = (h ^ (unsigned char)*v) * 1099511628211ull; if (!*v) break; }
             }
-            h = (h ^ (uint64_t)c) * 1099511628211ull;
+            /* (its place in the subtree, not in the document: nodes put in
+             *  before the SVG move every index after them, and the SVG's
+             *  text was made again for nothing; github.com's icons, each
+             *  frame of its load.  CYBER_SVG_ABS_INDEX=1: the document's) */
+            static int abs_ = -1;
+            if (abs_ < 0) { const char *e_ = getenv("CYBER_SVG_ABS_INDEX"); abs_ = e_ && e_[0] == '1'; }
+            h = (h ^ (uint64_t)(abs_ ? c : c - idx)) * 1099511628211ull;
             h = (h ^ (uint64_t)(unsigned)sk_) * 1099511628211ull;
             LayoutBox *eb_ = ctx ? css_layout_box_for_node(ctx, c) : NULL;
             if (eb_ && eb_->s && (svg_ext_url(eb_->s->clip_path) || svg_ext_url(eb_->s->mask_image))) { *why = 3; return false; }
@@ -4155,7 +4163,16 @@ static void svg_serialize_kept(LayoutContext *ctx, const LayoutBox *box, int dom
                 if (tot_ % 500 == 0)
                     fprintf(stderr, "[svg-text] kept %u; new %u, epoch %u, style %u, props %u, attrs %u, style_gen %u, img_gen %u, cq_gen %u, font_gen %u, slots %u, other %u\n", nh, nm[1], nm[2], nm[3], nm[4], nm[5], nm[7], nm[8], nm[9], nm[10], nm[11], nm[6]);
             }
-            if (e->s && !memcmp(&e->k, &k, sizeof k)) {
+            /* (or made with the style set this one extends, its new rules matching nothing in it) */
+            bool ext_ = false;
+            if (e->s && e->k.style_gen != k.style_gen) {
+                extern bool css_layout_svg_ext_ok(LayoutContext *ctx, uint64_t old_gen, uint64_t gen, int dom);
+                SvgTextKey k2 = e->k;
+                k2.style_gen = k.style_gen;
+                ext_ = !memcmp(&k2, &k, sizeof k) && css_layout_svg_ext_ok(ctx, e->k.style_gen, k.style_gen, dom_idx);
+                if (ext_) e->k.style_gen = k.style_gen;
+            }
+            if (e->s && (ext_ || !memcmp(&e->k, &k, sizeof k))) {
                 e->used = ++t_svg_text_clock;
                 b->s = (char *)malloc(e->n + 1);
                 if (b->s) { memcpy(b->s, e->s, e->n + 1); b->n = e->n; b->cap = e->n + 1; }

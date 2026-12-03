@@ -20,8 +20,11 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#define CB_STRTOD_MACRO
+#include "cb_strtod.h"
 #include <string.h>
 #include <strings.h>
+#include "ascii_case.h"
 
 /* ============================================================================
  * Small helpers

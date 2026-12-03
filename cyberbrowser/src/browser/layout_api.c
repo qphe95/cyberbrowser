@@ -48,6 +48,7 @@
 #include <string.h>
 
 #include "css_layout.h"
+#include "page_engine.h"
 #include "image_cache.h"
 #include "css_anim.h"
 #include "dom_store.h"
@@ -69,6 +70,12 @@
 static LayoutContext g_lq_own;
 static LayoutContext *g_lq_lc = &g_lq_own;
 static bool g_lq_shared;
+/* CYBER_SHARED_LAYOUT=1: queries lay out the page frame's own LayoutContext (off by default, see lq_ensure) */
+static int lq_shared_env(void) {
+    static int e_ = -1;
+    if (e_ < 0) { const char *e = cyber_getenv("CYBER_SHARED_LAYOUT"); e_ = e && e[0] == '1'; }
+    return e_;
+}
 #define g_lq_layout (*g_lq_lc)
 static HtmlDocument *g_lq_doc;
 static bool g_lq_valid;
@@ -1467,9 +1474,11 @@ static __attribute__((noinline)) bool lq_ensure(JSContextHandle ctx)
     /* (the page's layout for its main document, else one of our own: what we
      * knew of the other is of no use) */
     {
-        static int shared_env = -1;
-        /* (opt in, CYBER_SHARED_LAYOUT=1: measured no faster on Wikipedia's load, 2026-11-27) */
-        if (shared_env < 0) { const char *e = cyber_getenv("CYBER_SHARED_LAYOUT"); shared_env = e && e[0] == '1'; }
+        int shared_env = lq_shared_env();
+        /* (opt in, CYBER_SHARED_LAYOUT=1: measured no faster on Wikipedia's load, 2026-11-27; on github.com 2026-12-03 ~45 ms less layout with CYBER_FRAME_FLOW_REC=1, but css1/c64-uri-000 has no shot) */
+        /* (2026-12-03 late: github.com's first query layout 51 -> 30 ms, rc ~30 ms sooner in interleaved runs; on by default it
+         * crashed 6 scroll/subframe testharness pages (cssom-view scroll-behavior-subframe-*, scrolling-quirks-vs-nonquirks)
+         * and failed 6 reftests (contain-layout-baseline-005, grid replaced-element-015, image-orientation-none-cross-origin...)) */
         extern LayoutContext *page_shared_layout(JSContextHandle ctx);
         LayoutContext *want = shared_env ? page_shared_layout(ctx) : NULL;
         if (!want) want = &g_lq_own;
@@ -2553,6 +2562,25 @@ static GCValue lq_scroll_read(JSContextHandle ctx, GCValue this_val, bool top)
      * whether the page snaps at all) */
     static NodeId looked;
     NodeId own = dom_owner(dom_node_of(this_val));
+    /* (nothing scrolled yet, anywhere, and the page's last frame had this element's box, not a snap
+     * container's: 0, with no layout for it; github.com's first read, a scroll position as it
+     * hydrates, was a 45 ms first query layout.  A snap container's read still captures what it
+     * is snapped to, for its re-snap.  CYBER_SCROLL_READ_LAYOUT=1: as before) */
+    static int rl_env = -1;
+    if (rl_env < 0) { const char *e = cyber_getenv("CYBER_SCROLL_READ_LAYOUT"); rl_env = e && e[0] == '1'; }
+    if (!rl_env && !lq_shared_env() && !g_dom_scrolls.n && !capturing) {
+        NodeId nid = dom_node_of(this_val);
+        PageFrame *pf = page_frame();
+        if (nid && pf && pf->valid) {
+            const LayoutContext *fl = &pf->layout;
+            for (int i = 0; i < fl->tree.count; i++) {
+                const HtmlNode *hn = css_layout_box_node(fl, i);
+                if (!hn || hn->store_id != nid) continue;
+                if (fl->boxes[i].s && !(fl->boxes[i].s->render_features & CSS_FEAT_SNAP)) return JS_NewInt32(ctx, 0);
+                break;
+            }
+        }
+    }
     if (own != looked && !capturing) { looked = own; lq_ensure(ctx); }
     if ((g_css_render_features & CSS_FEAT_SNAP) && !capturing) {
         /* (whether it snaps: as the last layout of queries had it, when that has its box; a page snapping
@@ -3222,6 +3250,26 @@ static GCValue js_shown(JSContextHandle ctx, GCValue this_val, int argc, GCValue
     return JS_TRUE;
 }
 
+/* __cyberLayoutClean(): whether the query layout is current, known without
+ * one: valid for this realm and viewport, no relayout asked, and the cheap
+ * key (lq_ensure's) as it was.  The paint-timing looks (platform_api.js)
+ * wait for it while the page loads, taking the layouts the page forces
+ * rather than forcing their own (~100 ms of github.com's start). */
+static GCValue js_layout_clean(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv)
+{
+    (void)this_val; (void)argc; (void)argv;
+    if (!g_lq_valid || g_lq_running || g_lq_layout.js_ctx != ctx || !g_lq_cheap_ok) return JS_FALSE;
+    if (window_number(ctx, "innerWidth", 1024.0) != g_lq_vw || window_number(ctx, "innerHeight", 768.0) != g_lq_vh) return JS_FALSE;
+    extern uint64_t css_layout_maps_gen(void);
+    if (g_dom_relayout_requests != g_lq_relayouts || lq_anim_moved() || image_cache_size_generation() != g_lq_img_gen ||
+        css_layout_maps_gen() != g_lq_maps_gen) return JS_FALSE;
+    unsigned long long now = (unsigned long long)page_clock_now_ms();
+    if (now - g_lq_full_at >= LQ_FULL_CHECK_MS) return JS_FALSE;
+    uint64_t cheap[LQ_CHEAP_N];
+    lq_cheap_key(cheap);
+    return JS_NewBool(ctx, memcmp(cheap, g_lq_cheap, sizeof(cheap)) == 0);
+}
+
 /* __cyberAnyScrolled(): whether anything has a scroll offset (none: every
  * scroll position is 0, known without a layout; navigation's scroll save). */
 static GCValue js_any_scrolled(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv)
@@ -3434,6 +3482,8 @@ void layout_api_install(JSContextHandle ctx, GCValue element_proto)
                               JS_NewCFunction(ctx, js_scroll_marker_targets, "__cyberScrollMarkerTargets", 1), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, JS_GetGlobalObject(ctx), "__cyberShown",
                               JS_NewCFunction(ctx, js_shown, "__cyberShown", 1), JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, JS_GetGlobalObject(ctx), "__cyberLayoutClean",
+                              JS_NewCFunction(ctx, js_layout_clean, "__cyberLayoutClean", 0), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, JS_GetGlobalObject(ctx), "__cyberAnyScrolled",
                               JS_NewCFunction(ctx, js_any_scrolled, "__cyberAnyScrolled", 0), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, JS_GetGlobalObject(ctx), "__cyberShiftSnap",
@@ -3496,6 +3546,14 @@ void layout_api_shared_relaid(void)
     g_lq_cheap_ok = false;
     g_lq_ndirty = 0;
     g_lq_nanchor = 0;
+}
+
+/* A forced layout of the page's own layout (shared) under way: a frame then waits (the network
+ * wait inside it, an @import its layout fetches, painted a frame of that same layout, which then
+ * dropped the query's document mid-run: css1/c64-uri-000 crashed).  tab_main.c's load_progress. */
+bool layout_api_shared_busy(void)
+{
+    return g_lq_shared && g_lq_running;
 }
 
 /* The page's layout is freed (another document): nothing of it kept. */

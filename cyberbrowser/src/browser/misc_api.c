@@ -2446,6 +2446,7 @@ GCValue js_font_face_set_get_ready(JSContextHandle ctx, GCValue this_val) {
         GCValue fr = JS_Eval(ctx, flush, sizeof flush - 1, "<fonts.ready flush>", JS_EVAL_TYPE_GLOBAL);
         if (JS_IsException(fr)) JS_GetException(ctx);
     }
+    if (getenv("CYBER_FONT_LOG")) fprintf(stderr, "[fonts] ready asked at %lu: %d queued\n", (unsigned long)GetTickCount(), font_registry_queued_count());
     if (font_registry_queued_count() <= 0) return js_create_empty_resolved_promise(ctx);
     GCValue global = JS_GetGlobalObject(ctx);
     JS_SetPropertyStr(ctx, global, "__cyberFontsQueued", JS_NewCFunction(ctx, js_fonts_queued, "__cyberFontsQueued", 0));

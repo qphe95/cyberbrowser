@@ -984,11 +984,17 @@ static void *worker_main(void *arg)
     AVPacket *pkt = av_packet_alloc();
     AVFrame *tmp = av_frame_alloc(), *prev = av_frame_alloc();
     bool drained = false;       /* sent the end of data: no more packets until a flush */
-    if (!pkt || !tmp || !prev) {
+    /* (the decoder opened here, not on the JS thread: avcodec_open2 starts
+     * its frame threads, ~6 ms; github.com's hero video's, during its load) */
+    bool dec_ok = decoder_open(mb);
+    if (!pkt || !tmp || !prev || !dec_ok) {
         pthread_mutex_lock(&mb->mu);
-        mb->want_failed = true;
-        pthread_cond_broadcast(&mb->ready);
-        while (!mb->stop) pthread_cond_wait(&mb->wake, &mb->mu);
+        while (!mb->stop) {
+            /* (every request fails: request_frame clears want_failed for a new one) */
+            mb->want_failed = true;
+            pthread_cond_broadcast(&mb->ready);
+            pthread_cond_wait(&mb->wake, &mb->mu);
+        }
         pthread_mutex_unlock(&mb->mu);
         av_packet_free(&pkt);
         av_frame_free(&tmp);
@@ -1067,16 +1073,25 @@ static void *worker_main(void *arg)
         }
         if (r == AVERROR(EAGAIN) && !drained && mb->next_feed >= 0 && mb->next_feed < mb->n) {
             const Sample *sm = &mb->s[mb->next_feed++];
-            pkt->data = sm->data;
-            pkt->size = sm->size;
-            pkt->pts = (int64_t)llround(sm->pts * US);
-            pkt->dts = (int64_t)llround(sm->dts * US);
-            pkt->flags = sm->key ? AV_PKT_FLAG_KEY : 0;
-            avcodec_send_packet(mb->dec, pkt);  /* copies the data (unrefcounted packet) */
+            /* A copy of its data, made under the lock (a remove frees samples), sent
+             * without it: with frame threads, sending waits for a free decoder thread,
+             * and the JS thread's requests (media_buffer_prefetch) waited behind it. */
+            if (av_new_packet(pkt, sm->size) == 0) {
+                memcpy(pkt->data, sm->data, (size_t)sm->size);
+                pkt->pts = (int64_t)llround(sm->pts * US);
+                pkt->dts = (int64_t)llround(sm->dts * US);
+                pkt->flags = sm->key ? AV_PKT_FLAG_KEY : 0;
+                pthread_mutex_unlock(&mb->mu);
+                avcodec_send_packet(mb->dec, pkt);
+                av_packet_unref(pkt);
+                pthread_mutex_lock(&mb->mu);
+            }
             continue;
         }
         if (r == AVERROR(EAGAIN) && !drained && mb->next_feed >= mb->n) {
+            pthread_mutex_unlock(&mb->mu);
             avcodec_send_packet(mb->dec, NULL);   /* no more data: drain */
+            pthread_mutex_lock(&mb->mu);
             drained = true;
             continue;
         }
@@ -1131,7 +1146,7 @@ static int64_t request_frame(MediaBuffer *mb, double t)
 static bool worker_start(MediaBuffer *mb)
 {
     if (mb->worker_on) return true;
-    if (!decoder_open(mb)) return false;
+    if (!mb->par) return false;   /* (the decoder opens on the worker) */
     if (pthread_create(&mb->worker, NULL, worker_main, mb) != 0) return false;
     mb->worker_on = true;
     return true;

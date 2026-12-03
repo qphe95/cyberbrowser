@@ -158,7 +158,28 @@ static int web_instance_locked(WebFace *w, int weight)
         if (!sc) break;
         p = sc + 1;
     }
-    if (na && font_instance(w->var_sfnt, w->var_len, av, na, &out, &olen))
+    LARGE_INTEGER fi_q0, fi_q1, fi_f; QueryPerformanceCounter(&fi_q0);
+    /* (outlines varied as glyphs are drawn, not all of them now: github.com's
+     *  Mona Sans is ~30 instances, one per weight and optical size, each
+     *  all its glyphs. CYBER_FONT_LAZY=0: all at once, as before) */
+    static int lazy_on = -1;
+    if (lazy_on < 0) { const char *e = getenv("CYBER_FONT_LAZY"); lazy_on = !(e && e[0] == '0'); }
+    FontLazyInst *lz = NULL;
+    if (na && lazy_on && font_instance_lazy(w->var_sfnt, w->var_len, av, na, &out, &olen, &lz)) {
+        s = text_shaper_create_from_memory(out, olen, 0, FONT_PIXELS);
+        if (getenv("CYBER_FONT_LAZY_CHECK")) {
+            /* (every glyph filled, against font_instance's file: the same glyf and loca) */
+            uint8_t *e = NULL;
+            size_t el = 0;
+            if (s && font_instance(w->var_sfnt, w->var_len, av, na, &e, &el)) {
+                for (int g = 0; g < 65536; g++) font_lazy_fill(lz, out, g);
+                fprintf(stderr, "[fonts] lazy check %s fv '%s': %s\n", w->family, fv, font_lazy_check(out, olen, e, el));
+                free(e);
+            }
+        }
+        if (s) text_shaper_set_glyph_source(s, font_lazy_fill, lz, font_lazy_free);
+        else font_lazy_free(lz);
+    } else if (na && font_instance(w->var_sfnt, w->var_len, av, na, &out, &olen))
         s = text_shaper_create_from_memory(out, olen, 0, FONT_PIXELS);
     if (!s) {
         uint8_t *copy = (uint8_t *)malloc(w->var_len);
@@ -177,7 +198,9 @@ static int web_instance_locked(WebFace *w, int weight)
         w->ninst++;
     }
     if (getenv("CYBER_FONT_LOG"))
-        fprintf(stderr, "[fonts] instance %s wght %d -> slot %d\n", w->family, weight, slot);
+        { QueryPerformanceCounter(&fi_q1); QueryPerformanceFrequency(&fi_f);
+          fprintf(stderr, "[fonts] instance %s wght %d fv '%s' -> slot %d %.2f ms thread %lu\n", w->family, weight, fv, slot,
+                  (double)(fi_q1.QuadPart - fi_q0.QuadPart) * 1000.0 / (double)fi_f.QuadPart, (unsigned long)GetCurrentThreadId()); }
     return slot >= 0 ? slot : w->slot;
 }
 
@@ -706,7 +729,10 @@ static int match_web_locked(const char *family, int weight, bool italic)
         w->used_gen = g_face_generation;
         return w->var_sfnt ? web_instance_locked(w, weight) : w->slot;
     }
-    if (w->state == WEB_IDLE) w->state = WEB_QUEUED;
+    if (w->state == WEB_IDLE) {
+        w->state = WEB_QUEUED;
+        if (getenv("CYBER_FONT_LOG")) fprintf(stderr, "[fonts] queued %s %d-%d at %lu\n", w->family, w->wmin, w->wmax, (unsigned long)GetTickCount());
+    }
     return -2;
 }
 
@@ -828,10 +854,13 @@ bool font_registry_family_has_axis(const char *family_list, uint32_t tag)
     pthread_mutex_unlock(&g_mu);
     return r;
 }
+/* (web faces with a font-feature-settings descriptor: none, and every
+ * element's style asks without the lock the style threads queued on) */
+static _Atomic int g_web_dffs_n;
 /* (the font-feature-settings descriptor of the first family's web face that has one, into buf; false none) */
 bool font_registry_family_ffs(const char *family_list, char *buf, size_t cap)
 {
-    if (!family_list || !cap) return false;
+    if (!family_list || !cap || !atomic_load_explicit(&g_web_dffs_n, memory_order_acquire)) return false;
     const char *p = family_list;
     while (*p == ' ' || *p == '"' || *p == '\'' || *p == '\x02') p++;
     const char *e = p;
@@ -1340,6 +1369,7 @@ static void add_face_rule(const char *body, const char *end, const char *base)
         g_capweb = nc;
     }
     w.url = src;
+    if (w.dffs[0]) atomic_fetch_add_explicit(&g_web_dffs_n, 1, memory_order_release);
     g_web[g_nweb++] = w;
     if (getenv("CYBER_FONT_LOG"))
         fprintf(stderr, "[fonts] @font-face %s %d-%d%s %d ranges: %.100s\n", w.family, w.wmin, w.wmax,
@@ -1516,11 +1546,16 @@ bool font_palette_values_get(const char *families, const char *name, int *kind, 
     pthread_mutex_unlock(&g_ffv_mu);
     return got;
 }
+/* (both scans run over every sheet's text at each layout that collects the
+ * sheets, a couple of MB on github.com: from one '@' to the next by memchr,
+ * not a byte at a time, ~13 -> ~1 ms) */
 static void ppv_scan(const char *css, size_t len)
 {
     const char *end = css + len;
     for (const char *p = css; p < end; p++) {
-        if (*p != '@' || (size_t)(end - p) < 20 || strncasecmp(p, "@font-palette-values", 20)) continue;
+        p = (const char *)memchr(p, '@', (size_t)(end - p));
+        if (!p) break;
+        if ((size_t)(end - p) < 20 || (p[1] | 0x20) != 'f' || strncasecmp(p, "@font-palette-values", 20)) continue;
         const char *q = p + 20;
         while (q < end && isspace((unsigned char)*q)) q++;
         const char *ne = q;
@@ -1655,7 +1690,9 @@ static void ffv_scan(const char *css, size_t len)
 {
     const char *end = css + len;
     for (const char *p = css; p < end; p++) {
-        if (*p != '@' || (size_t)(end - p) < 19 || strncasecmp(p, "@font-feature-values", 20)) continue;
+        p = (const char *)memchr(p, '@', (size_t)(end - p));
+        if (!p) break;
+        if ((size_t)(end - p) < 19 || (p[1] | 0x20) != 'f' || strncasecmp(p, "@font-feature-values", 20)) continue;
         const char *q = p + 20, *ob = q;
         while (ob < end && *ob != '{') ob++;
         if (ob >= end) return;
@@ -1991,7 +2028,7 @@ int font_registry_load_pending(void)
         w->state = w->slot >= 0 ? WEB_READY : WEB_FAILED;
         if (w->state == WEB_READY) ready++;
         if (getenv("CYBER_FONT_LOG"))
-            fprintf(stderr, "[fonts] %s %s %d-%d%s%s from %.100s\n", w->state == WEB_READY ? "loaded" : "FAILED",
+            fprintf(stderr, "[fonts] at %lu %s %s %d-%d%s%s from %.100s\n", (unsigned long)GetTickCount(), w->state == WEB_READY ? "loaded" : "FAILED",
                     w->family, w->wmin, w->wmax, w->italic ? " italic" : "", w->var_sfnt ? " (variable)" : "",
                     w->url);
     }

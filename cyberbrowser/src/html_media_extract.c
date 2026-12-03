@@ -1495,7 +1495,11 @@ static void run_script(HtmlPageStream *ps, GCValue script, bool nonblocking_exte
     g_csp_redir = JS_ToBool(ctx, redir) > 0;
     g_csp_ctx = ctx;
     g_csp_el = script;
+    extern double page_load_trace_clock(void);
+    double lw0_ = page_load_trace_clock();
     char *src = load_parser_script(dom_node_of(script), &len);
+    if (lw0_ > 0.0 && page_load_trace_clock() - lw0_ >= 1.0)
+        fprintf(stderr, "[load-trace] %.1f script text waited for: %.1f ms\n", lw0_, page_load_trace_clock() - lw0_);
     g_csp_redir = false;
     { extern void dom_csp_parsed_styles(JSContextHandle ctx); dom_csp_parsed_styles(ctx); }
     if (!src) return;
@@ -1545,7 +1549,6 @@ static void run_script(HtmlPageStream *ps, GCValue script, bool nonblocking_exte
         JS_SetPropertyUint32(ctx, ent, 1, JS_NewInt32(ctx, off));
         JS_SetPropertyStr(ctx, map, key, ent);
     }
-    extern double page_load_trace_clock(void);
     double lt0_ = page_load_trace_clock();
     if (nonblocking_external) ps->nonblocking_external++;
     if (js_quickjs_exec_script(ctx, src, len, ps->run, 0, ps->blocking_depth <= 1, module ? module_url : NULL)) ps->ok++;

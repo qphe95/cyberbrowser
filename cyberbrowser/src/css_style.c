@@ -2,6 +2,7 @@
  * Compiled style matching.  See css_style.h and PARALLEL_STYLE_LAYOUT.md.
  */
 #include "css_style.h"
+#include "job_system.h"
 #include "css_selector_internal.h"
 #include "dom_query.h"
 #include "preorder_compaction_array.h"
@@ -12,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include "ascii_case.h"
 
 /* ============================================================================
  * Atom table: open addressing, lock-free insert (CAS on an empty slot),
@@ -750,32 +752,84 @@ static int layer_visit(const int *parent, int n, int at, int *rank, int r)
     return r;
 }
 
-static int layer_rule_cmp(const void *a, const void *b)
-{
-    const CRule *x = *(const CRule *const *)a, *y = *(const CRule *const *)b;
-    if (x->sheet != y->sheet) return x->sheet < y->sheet ? -1 : 1;
-    return x->index < y->index ? -1 : x->index > y->index;
-}
+/* (a distinct layer name, with its first rule in cascade order) */
+typedef struct LayerName { const char *nm; size_t len; int sheet, index, bias; } LayerName;
 
-static void style_layer_order(CRule *rules, int nrules)
+static bool layer_key_before(int s1, int i1, int s2, int i2) { return s1 != s2 ? s1 < s2 : i1 < i2; }
+
+/* Each layered rule's bias from its layer's place in the layer order: the
+ * layers as their names first appear in cascade order (each prefix "a" of
+ * "a.b" a layer too), sublayers before their parent.  The distinct names
+ * are ordered, not every layered rule (~25,000 on github.com, sorted at
+ * every compile of its style set). */
+/* (a layer name of a sheet left out as a copy of a later one, where it was: css_styleset's lseeds) */
+typedef struct LayerSeed { const char *nm; int sheet, index; } LayerSeed;
+
+static void style_layer_order(CRule *rules, int nrules, const LayerSeed *seeds, int nseeds)
 {
-    int nl = 0;
+    int nd = 0, cap = 0, last = -1;
+    LayerName *d = NULL;
+    int *ri = NULL;
+    /* (the names of copies left out first: their places in the order are those copies') */
+    for (int i = 0; i < nseeds; i++) {
+        const char *nm = seeds[i].nm;
+        size_t l = strlen(nm);
+        int f = -1;
+        for (int k = 0; k < nd; k++) if (d[k].len == l && !memcmp(d[k].nm, nm, l)) { f = k; break; }
+        if (f < 0) {
+            if (nd == cap) {
+                cap = cap ? cap * 2 : 16;
+                LayerName *nd_ = (LayerName *)realloc(d, (size_t)cap * sizeof *d);
+                if (!nd_) { free(d); return; }
+                d = nd_;
+            }
+            d[nd] = (LayerName){ nm, l, seeds[i].sheet, seeds[i].index, 0 };
+            f = nd++;
+        } else if (layer_key_before(seeds[i].sheet, seeds[i].index, d[f].sheet, d[f].index)) {
+            d[f].sheet = seeds[i].sheet;
+            d[f].index = seeds[i].index;
+        }
+    }
     for (int g = 0; g < nrules; g++) {
         rules[g].layer_bias = 0;
-        if (rules[g].rule && rules[g].rule->layer_name) nl++;
+        const char *nm = rules[g].rule ? rules[g].rule->layer_name : NULL;
+        if (!nm) continue;
+        if (!ri) { ri = (int *)malloc((size_t)nrules * sizeof(int)); if (!ri) return; }
+        int f = -1;
+        if (last >= 0 && (d[last].nm == nm || (strncmp(d[last].nm, nm, d[last].len) == 0 && nm[d[last].len] == 0))) f = last;
+        else {
+            size_t l = strlen(nm);
+            for (int k = 0; k < nd; k++) if (d[k].len == l && !memcmp(d[k].nm, nm, l)) { f = k; break; }
+            if (f < 0) {
+                if (nd == cap) {
+                    cap = cap ? cap * 2 : 16;
+                    LayerName *nd_ = (LayerName *)realloc(d, (size_t)cap * sizeof *d);
+                    if (!nd_) { free(d); free(ri); return; }
+                    d = nd_;
+                }
+                d[nd] = (LayerName){ nm, l, rules[g].sheet, rules[g].index, 0 };
+                f = nd++;
+            }
+        }
+        last = f;
+        ri[g] = f;
+        if (layer_key_before(rules[g].sheet, rules[g].index, d[f].sheet, d[f].index)) { d[f].sheet = rules[g].sheet; d[f].index = rules[g].index; }
     }
-    if (!nl) return;
-    const CRule **v = malloc((size_t)nl * sizeof *v);
-    nl = 0;
-    for (int g = 0; g < nrules; g++)
-        if (rules[g].rule && rules[g].rule->layer_name) v[nl++] = &rules[g];
-    qsort(v, (size_t)nl, sizeof *v, layer_rule_cmp);
+    if (!nd) { free(d); free(ri); return; }
+    /* (the names in order of their first rule: few, an insertion sort) */
+    int *ord = (int *)malloc((size_t)nd * sizeof(int));
+    if (!ord) { free(d); free(ri); return; }
+    for (int i = 0; i < nd; i++) {
+        int j = i;
+        while (j > 0 && layer_key_before(d[i].sheet, d[i].index, d[ord[j - 1]].sheet, d[ord[j - 1]].index)) { ord[j] = ord[j - 1]; j--; }
+        ord[j] = i;
+    }
     enum { MAX_LAYERS = 60 };
     const char *path[MAX_LAYERS];
     size_t plen[MAX_LAYERS];
     int parent[MAX_LAYERS], rank[MAX_LAYERS], n = 0;
-    for (int i = 0; i < nl; i++) {
-        const char *nm = v[i]->rule->layer_name;
+    for (int i = 0; i < nd; i++) {
+        const char *nm = d[ord[i]].nm;
         int at = -1;
         for (const char *e = nm;; e++) {
             if (*e && *e != '.') continue;
@@ -791,13 +845,14 @@ static void style_layer_order(CRule *rules, int nrules)
         }
     }
     layer_visit(parent, n, -1, rank, 0);
-    for (int i = 0; i < nl; i++) {
-        const char *nm = v[i]->rule->layer_name;
-        size_t l = strlen(nm);
+    for (int i = 0; i < nd; i++)
         for (int k = 0; k < n; k++)
-            if (plen[k] == l && !memcmp(path[k], nm, l)) { ((CRule *)v[i])->layer_bias = n + 1 - rank[k]; break; }
-    }
-    free(v);
+            if (plen[k] == d[i].len && !memcmp(path[k], d[i].nm, d[i].len)) { d[i].bias = n + 1 - rank[k]; break; }
+    for (int g = 0; g < nrules; g++)
+        if (rules[g].rule && rules[g].rule->layer_name) rules[g].layer_bias = d[ri[g]].bias;
+    free(ord);
+    free(d);
+    free(ri);
 }
 
 typedef struct CAfter {
@@ -840,10 +895,15 @@ struct CssStyleSet {
     int nsheets;
     double vw, vh;
     struct KeyItem *bkeys, *bakeys; size_t nbkeys, nbakeys;
+    /* (the same sorted: an extension merges its new keys into these) */
+    struct KeyItem *skeys, *sakeys;
     uint32_t *buni, *bauni; size_t nbuni, nbauni;
     /* The sheets' @keyframes rules, in cascade order (in the sheets, like
      * the rules). */
     CssKfRef *kf; int nkf;
+    /* (the layer names of sheets left out as copies of later ones, by the
+     * places they had: the layer order is by first appearance) */
+    struct LayerSeed *lseeds; int nlseeds;
 };
 
 typedef struct Builder {
@@ -1568,9 +1628,27 @@ static inline uint32_t key_hash(uint64_t k)
     return (uint32_t)k;
 }
 
-static void bucket_build(BucketMap *m, KeyItem *ki, size_t n, uint32_t *uni, uint32_t nuni)
+/* (ki sorted: base, the first nbase of them, already in order (an
+ * extension's: its base's sorted keys) and the rest sorted alone, then the
+ * two merged; ki holds the sorted keys after) */
+static void bucket_sort(KeyItem *ki, size_t n, const KeyItem *base, size_t nbase)
 {
-    qsort(ki, n, sizeof(KeyItem), keyitem_cmp);
+    if (!base || nbase > n) { qsort(ki, n, sizeof(KeyItem), keyitem_cmp); return; }
+    size_t nn = n - nbase;
+    KeyItem *add = (KeyItem *)malloc((nn + 1) * sizeof(KeyItem));
+    if (!add) { qsort(ki, n, sizeof(KeyItem), keyitem_cmp); return; }
+    memcpy(add, ki + nbase, nn * sizeof(KeyItem));
+    qsort(add, nn, sizeof(KeyItem), keyitem_cmp);
+    size_t i = 0, j = 0, o = 0;
+    while (i < nbase && j < nn) ki[o++] = keyitem_cmp(&base[i], &add[j]) <= 0 ? base[i++] : add[j++];
+    while (i < nbase) ki[o++] = base[i++];
+    while (j < nn) ki[o++] = add[j++];
+    free(add);
+}
+
+static void bucket_build(BucketMap *m, KeyItem *ki, size_t n, uint32_t *uni, uint32_t nuni, const KeyItem *base, size_t nbase)
+{
+    bucket_sort(ki, n, base, nbase);
     size_t distinct = 0;
     for (size_t i = 0; i < n; i++) if (i == 0 || ki[i].key != ki[i - 1].key) distinct++;
     uint32_t cap = 16;
@@ -1666,10 +1744,46 @@ static void rule_branch(Builder *b, const char *branch, void *ud)
 /* s's first occurrence of kw, ignoring ASCII case (NULL: none). */
 static char *ci_strstr(char *s, const char *kw)
 {
-    size_t l = strlen(kw);
-    for (; *s; s++)
-        if (!strncasecmp(s, kw, l)) return s;
+    /* (ASCII folding by hand: msvcrt's strncasecmp goes through the locale,
+     *  and this runs per keyword per selector while sheets compile) */
+    unsigned char k0 = (unsigned char)kw[0];
+    if (k0 >= 'A' && k0 <= 'Z') k0 += 32;
+    for (; *s; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (c >= 'A' && c <= 'Z') c += 32;
+        if (c != k0) continue;
+        size_t i = 1;
+        for (; kw[i]; i++) {
+            unsigned char a = (unsigned char)s[i], b = (unsigned char)kw[i];
+            if (a >= 'A' && a <= 'Z') a += 32;
+            if (b >= 'A' && b <= 'Z') b += 32;
+            if (a != b) break;
+        }
+        if (!kw[i]) return s;
+    }
     return NULL;
+}
+
+/* Whether sel names any pseudo-element the ::after branches below handle:
+ * one pass over its colons, in place of a search per keyword. */
+static bool sel_has_pseudo_kw(const char *sel)
+{
+    static const char *const kws[] = { "after", "before", "first-letter", "first-line", "marker", "scroll-",
+                                       "slider-", "backdrop", "interest-button", "checkmark", "-webkit-cyber-menu-icon" };
+    for (const char *p = strchr(sel, ':'); p; p = strchr(p + 1, ':')) {
+        const char *q = p + 1;
+        for (size_t i = 0; i < sizeof kws / sizeof kws[0]; i++) {
+            const char *k = kws[i];
+            size_t j = 0;
+            for (; k[j]; j++) {
+                unsigned char c = (unsigned char)q[j];
+                if (c >= 'A' && c <= 'Z') c += 32;
+                if (c != (unsigned char)k[j]) break;
+            }
+            if (!k[j]) return true;
+        }
+    }
+    return false;
 }
 
 static int32_t after_base_list(Builder *b, const char *branch, size_t blen, int kind)
@@ -1735,6 +1849,235 @@ static void *dup_array(const void *src, size_t bytes)
     return p;
 }
 
+typedef VEC(KeyItem) KeyVec;
+typedef VEC(uint32_t) U32Vec;
+typedef VEC(CAfter) AfterVec;
+/* (where a rule's compiled branches go: the bucket inputs, its ::after
+ *  branches; after_owned, chains whose owner is an after's index) */
+typedef struct RuleOut {
+    KeyVec *keys; U32Vec *uni; KeyVec *akeys; U32Vec *auni; AfterVec *afters;
+    I32Vec *rchains; I32Vec *after_owned;
+} RuleOut;
+
+/* Rule r of sheet s (the set's rule g) into builder b. */
+static void compile_rule(Builder *b, CssStyleSet *S, CssStylesheet *sheet, int s, int r, int g,
+                         double vw, double vh, RuleOut *o)
+{
+    CssRule *rule = &sheet->rules[r];
+    CRule *cr = &S->rules[g];
+    cr->rule = rule;
+    cr->sheet = s;
+    cr->index = r;
+    cr->ua = sheet->user_agent;
+    cr->shadow = rule->shadow != 0;
+    /* (a shadow root's adopted sheet, scoped by its host's class: it reaches into the tree) */
+    if (rule->selector_text && strstr(rule->selector_text, "cyber-scope-")) rule->scoped = 1;
+    cr->aspect = -1;
+    cr->scope = -1;
+    cr->visited_only = rule->selector_text && strstr(rule->selector_text, "visited") && sel_visited_only(rule->selector_text);
+    if (!rule->selector_text || !rule->selector_text[0]) return;
+    const char *sel = rule->selector_text;
+
+    /* Aspect base: everything before the first ":before"/":after". */
+    const char *pseudo = strstr(sel, ":before");
+    if (!pseudo) pseudo = strstr(sel, ":after");
+    if (pseudo) {
+        size_t base_len = (size_t)(pseudo - sel);
+        while (base_len > 0 && isspace((unsigned char)sel[base_len - 1])) base_len--;
+        size_t start = 0;
+        while (start < base_len && isspace((unsigned char)sel[start])) start++;
+        if (base_len > start) {
+            char *base = malloc(base_len - start + 1);
+            memcpy(base, sel + start, base_len - start);
+            base[base_len - start] = '\0';
+            cr->aspect = compile_list(b, base);
+            free(base);
+        }
+    }
+
+    if (!css_rule_media_matches(rule, vw, vh)) return;
+    if (rule->scope_root) cr->scope = compile_list(b, rule->scope_root);
+
+    /* Normal branches into the rule buckets. */
+    o->rchains->n = 0;
+    RuleCtx rc = { g, o->rchains };
+    for_each_branch(b, sel, rule_branch, &rc);
+    for (size_t k = 0; k < o->rchains->n; k++) {
+        const CChain *ch = &b->chains.v[o->rchains->v[k]];
+        if (ch->never) continue;
+        /* Key from the builder arrays (S not populated yet). */
+        CssStyleSet tmp = { .comps = b->comps.v, .atoms = b->atoms.v, .atests = b->atests.v, .atom_html = S->atom_html };
+        uint64_t key;
+        if (chain_key(&tmp, ch, &key)) { KeyItem ki = { key, (uint32_t)o->rchains->v[k] }; VEC_PUSH(*o->keys, ki); }
+        else VEC_PUSH(*o->uni, (uint32_t)o->rchains->v[k]);
+    }
+
+    /* ::after branches (naive comma split, as the legacy code did). */
+    if (sel_has_pseudo_kw(sel)) {
+        const char *bp = sel;
+        while (*bp) {
+            const char *comma = bp;
+            for (int dp = 0; *comma && (dp > 0 || *comma != ','); comma++)
+                dp += *comma == '(' ? 1 : *comma == ')' && dp > 0 ? -1 : 0;
+            if (!*comma) comma = NULL;
+            size_t blen = comma ? (size_t)(comma - bp) : strlen(bp);
+            while (blen > 0 && isspace((unsigned char)*bp)) { bp++; blen--; }
+            while (blen > 0 && isspace((unsigned char)bp[blen - 1])) blen--;
+            if (blen > 0) {
+                /* (logical buttons as physical: horizontal flow, all layout has) */
+                static const unsigned char k_after_kind[] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 6, 26, 27, 28, 29, 13, 14, 15,
+                                                              16, 17, 18, 19, 20, 30, 31, 32, 33, 21, 22, 23, 24, 25, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45 };
+                int32_t is_before = 0, li = -1;
+                for (int kk = 0; li < 0 && kk < (int)sizeof k_after_kind; kk++) {
+                    /* (only those whose kind of name is in it) */
+                    if (kk >= 5 && kk < 18 && !ci_strstr((char *)sel, ":scroll-")) continue;
+                    if ((kk == 5 || kk == 6 || kk == 13) && ci_strstr((char *)sel, "::column::")) continue;   /* (a column's, not the element's) */
+                    if (kk >= 18 && kk < 21 && !ci_strstr((char *)sel, ":slider-")) continue;
+                    if (kk >= 21 && kk < 39 && !ci_strstr((char *)sel, ":scroll-button")) continue;
+                    if (kk >= 39 && kk < 41 && !ci_strstr((char *)sel, "::column::scroll-marker")) continue;
+                    bool pm_ = ci_strstr((char *)sel, "::after::marker") || ci_strstr((char *)sel, "::before::marker");
+                    if (kk >= 41 && kk < 43 && !pm_) continue;
+                    if (kk == 43 && !ci_strstr((char *)sel, "::backdrop")) continue;
+                    if (kk == 44 && !ci_strstr((char *)sel, "::interest-button")) continue;
+                    if (kk == 45 && !ci_strstr((char *)sel, "::checkmark")) continue;
+                    if (kk == 46 && !ci_strstr((char *)sel, "::-webkit-cyber-menu-icon")) continue;
+                    if (kk == 4 && pm_) continue;   /* (the pseudo-element's marker, not the element's) */
+                    li = after_base_list(b, bp, blen, kk);
+                    is_before = k_after_kind[kk];
+                }
+                if (li >= 0) {
+                    CAfter af = { g, 0, is_before };
+                    if (blen < 512) {
+                        char specbuf[512];
+                        memcpy(specbuf, bp, blen);
+                        specbuf[blen] = '\0';
+                        int pc = css_sel_parse_chain(specbuf, b->parts, CSS_MAX_SIMPLE_PARTS);
+                        af.spec = css_sel_chain_specificity(b->parts, pc);
+                    }
+                    int32_t aid = (int32_t)o->afters->n;
+                    VEC_PUSH(*o->afters, af);
+                    CList l = b->lists.v[li];
+                    for (uint32_t k = 0; k < l.n; k++) {
+                        int32_t ci = (int32_t)b->atoms.v[l.first + k];
+                        CChain *ch = &b->chains.v[ci];
+                        ch->owner = aid;
+                        if (o->after_owned) VEC_PUSH(*o->after_owned, ci);
+                        if (ch->never) continue;
+                        CssStyleSet tmp = { .comps = b->comps.v, .atoms = b->atoms.v, .atests = b->atests.v, .atom_html = S->atom_html };
+                        uint64_t key;
+                        if (chain_key(&tmp, ch, &key)) { KeyItem ki = { key, (uint32_t)ci }; VEC_PUSH(*o->akeys, ki); }
+                        else VEC_PUSH(*o->auni, (uint32_t)ci);
+                    }
+                }
+            }
+            if (!comma) break;
+            bp = comma + 1;
+        }
+    }
+}
+
+/* Compiling a big sheet set in parallel (github.com: 26 sheets, 29,890
+ * rules, ~48 ms of its first layout on one thread): contiguous runs of
+ * rules, each into a builder of its own on the job threads, then appended
+ * in order, every index shifted by what came before, so the set is the one
+ * the serial compile makes.  CYBER_COMPILE_PAR=0: serial. */
+typedef struct CompileChunk {
+    CssStyleSet *S;
+    CssStylesheet *const *sheets;
+    const int *rs, *rr;          /* (each rule's sheet and index; its g is g0 + i) */
+    int g0, i0, i1;
+    double vw, vh;
+    Builder b;
+    KeyVec keys, akeys; U32Vec uni, auni; AfterVec afters; I32Vec rchains, after_owned;
+} CompileChunk;
+
+static void compile_chunk_job(Job *j)
+{
+    CompileChunk *c = &((CompileChunk *)j->ctx)[j->a];
+    c->b.parts = malloc(sizeof(CssSelectorPart) * CSS_MAX_SIMPLE_PARTS);
+    RuleOut o = { &c->keys, &c->uni, &c->akeys, &c->auni, &c->afters, &c->rchains, &c->after_owned };
+    for (int i = c->i0; i < c->i1; i++)
+        compile_rule(&c->b, c->S, c->sheets[c->rs[i]], c->rs[i], c->rr[i], c->g0 + i, c->vw, c->vh, &o);
+    free(c->b.parts);
+    c->b.parts = NULL;
+}
+static void compile_root_job(Job *j)
+{
+    for (uint32_t i = 0; i < j->b; i++) job_spawn(job_new(compile_chunk_job, j, j->ctx, i, 0));
+}
+
+static bool compile_parallel(Builder *b, CssStyleSet *S, CssStylesheet *const *sheets, int count,
+                             const unsigned char *have, int g0, int nrules, double vw, double vh, RuleOut *out)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("CYBER_COMPILE_PAR"); on = !(e && e[0] == '0'); }
+    int n = nrules - g0;
+    int nt = job_thread_count();
+    /* (print mode is the calling thread's: media queries asked of it there) */
+    if (!on || n < 4000 || nt < 2 || g_css_print.on) return false;
+    int P = nt < 8 ? nt : 8;
+    int *rs = malloc((size_t)n * sizeof(int)), *rr = malloc((size_t)n * sizeof(int));
+    CompileChunk *cs = calloc((size_t)P, sizeof(CompileChunk));
+    if (!rs || !rr || !cs) { free(rs); free(rr); free(cs); return false; }
+    int k = 0;
+    for (int s = 0; s < count && k < n; s++) {
+        if (have[s] || !sheets[s]) continue;
+        for (int r = 0; r < sheets[s]->rule_count && k < n; r++, k++) { rs[k] = s; rr[k] = r; }
+    }
+    for (int p = 0; p < P; p++) {
+        cs[p].S = S; cs[p].sheets = sheets; cs[p].rs = rs; cs[p].rr = rr; cs[p].g0 = g0;
+        cs[p].i0 = (int)((long long)n * p / P);
+        cs[p].i1 = (int)((long long)n * (p + 1) / P);
+        cs[p].vw = vw; cs[p].vh = vh;
+    }
+    job_graph_run(job_new(compile_root_job, NULL, cs, 0, (uint32_t)P));
+    /* (appended in order: each index past what the chunks before it made) */
+    for (int p = 0; p < P; p++) {
+        CompileChunk *c = &cs[p];
+        uint32_t comps_off = (uint32_t)b->comps.n, chains_off = (uint32_t)b->chains.n, lists_off = (uint32_t)b->lists.n;
+        uint32_t atoms_off = (uint32_t)b->atoms.n, atests_off = (uint32_t)b->atests.n, afters_off = (uint32_t)out->afters->n;
+        for (size_t i = 0; i < c->b.lists.n; i++) {
+            CList l = c->b.lists.v[i];
+            for (uint32_t q = 0; q < l.n; q++) c->b.atoms.v[l.first + q] += chains_off;
+            l.first += atoms_off;
+            VEC_PUSH(b->lists, l);
+        }
+        for (size_t i = 0; i < c->b.atoms.n; i++) VEC_PUSH(b->atoms, c->b.atoms.v[i]);
+        for (size_t i = 0; i < c->b.atests.n; i++) VEC_PUSH(b->atests, c->b.atests.v[i]);
+        for (size_t i = 0; i < c->b.comps.n; i++) {
+            CComp cc = c->b.comps.v[i];
+            cc.cls_off += atoms_off; cc.attr_off += atoms_off; cc.ncls_off += atoms_off; cc.nattr_off += atoms_off;
+            cc.atest_off += atests_off; cc.natest_off += atests_off;
+            if (cc.not_list >= 0) cc.not_list += (int32_t)lists_off;
+            if (cc.nth_of >= 0) cc.nth_of += (int32_t)lists_off;
+            if (cc.where >= 0) cc.where += (int32_t)lists_off;
+            if (cc.has >= 0) cc.has += (int32_t)lists_off;
+            VEC_PUSH(b->comps, cc);
+        }
+        for (size_t i = 0; i < c->after_owned.n; i++) c->b.chains.v[c->after_owned.v[i]].owner += (int32_t)afters_off;
+        for (size_t i = 0; i < c->b.chains.n; i++) {
+            CChain ch = c->b.chains.v[i];
+            ch.first += comps_off;
+            VEC_PUSH(b->chains, ch);
+        }
+        for (size_t i = 0; i < c->keys.n; i++) { KeyItem ki = c->keys.v[i]; ki.item += chains_off; VEC_PUSH(*out->keys, ki); }
+        for (size_t i = 0; i < c->akeys.n; i++) { KeyItem ki = c->akeys.v[i]; ki.item += chains_off; VEC_PUSH(*out->akeys, ki); }
+        for (size_t i = 0; i < c->uni.n; i++) VEC_PUSH(*out->uni, c->uni.v[i] + chains_off);
+        for (size_t i = 0; i < c->auni.n; i++) VEC_PUSH(*out->auni, c->auni.v[i] + chains_off);
+        for (size_t i = 0; i < c->afters.n; i++) VEC_PUSH(*out->afters, c->afters.v[i]);
+        for (int i = c->i0; i < c->i1; i++) {
+            CRule *cr = &S->rules[g0 + i];
+            if (cr->aspect >= 0) cr->aspect += (int32_t)lists_off;
+            if (cr->scope >= 0) cr->scope += (int32_t)lists_off;
+        }
+        free(c->b.comps.v); free(c->b.chains.v); free(c->b.lists.v); free(c->b.atoms.v); free(c->b.atests.v);
+        free(c->keys.v); free(c->akeys.v); free(c->uni.v); free(c->auni.v); free(c->afters.v);
+        free(c->rchains.v); free(c->after_owned.v);
+    }
+    free(cs); free(rs); free(rr);
+    return true;
+}
+
 /* Compile sheets[0..count): from scratch, or starting from `from`, built
  * from from->nsheets of them (its sheet k at sheets[remap[k]], or at k
  * without a remap), compiling only the others and appending their rules.
@@ -1754,6 +2097,40 @@ static CssStyleSet *styleset_compile(const CssStyleSet *from, CssStylesheet *con
         int pos = remap ? remap[k] : k;
         if (pos >= 0 && pos < count) have[pos] = 1;
     }
+    /* A sheet the list has again further on (github.com links one of 824 KB
+     * four times): its rules each lose to the same rule in the last copy,
+     * later in the cascade with the same specificity, so the earlier copies
+     * add nothing but where their layer names first appear, which is kept
+     * (lseeds).  Compiled once, matched once.  (have[s] 2: left out.)
+     * CYBER_DUP_SHEETS=1: every copy compiled, as before. */
+    static int dup_env = -1;
+    if (dup_env < 0) { const char *e = getenv("CYBER_DUP_SHEETS"); dup_env = e && e[0] == '1'; }
+    VEC(LayerSeed) seeds = {0};
+    for (int k = 0; from && k < from->nlseeds; k++) {
+        LayerSeed ls = from->lseeds[k];
+        int pos = remap ? (ls.sheet >= 0 && ls.sheet < from->nsheets ? remap[ls.sheet] : -1) : ls.sheet;
+        if (pos < 0 || pos >= count) continue;
+        ls.sheet = pos;
+        VEC_PUSH(seeds, ls);
+    }
+    for (int s = 0; !dup_env && s < count; s++) {
+        if (have[s] || !sheets[s]) continue;
+        const CssStylesheet *a = sheets[s];
+        bool later = false;
+        for (int s2 = s + 1; s2 < count && !later; s2++) {
+            const CssStylesheet *b2 = sheets[s2];
+            /* (the same sheet, or the same text parsed again: one with @layer in it) */
+            later = b2 == a || (b2 && a->text_hash && b2->text_hash == a->text_hash && b2->text_len == a->text_len &&
+                                b2->rule_count == a->rule_count && b2->user_agent == a->user_agent);
+        }
+        /* (anonymous layers are each copy's own: for !important the earlier one's win, not the same rule's later twin) */
+        for (int r = 0; later && r < a->rule_count; r++)
+            if (a->rules[r].layer_name && strchr(a->rules[r].layer_name, '\x01')) later = false;
+        if (!later) continue;
+        have[s] = 2;
+        for (int r = 0; r < sheets[s]->rule_count; r++)
+            if (sheets[s]->rules[r].layer_name) VEC_PUSH(seeds, ((LayerSeed){ sheets[s]->rules[r].layer_name, s, r }));
+    }
 
     size_t est = 64;
     int nrules = from ? from->nrules : 0;
@@ -1768,12 +2145,13 @@ static CssStyleSet *styleset_compile(const CssStyleSet *from, CssStylesheet *con
     S->atom_html = atom_cstr("html");
 
     S->rules = calloc((size_t)nrules + 1, sizeof(CRule));
-    VEC(KeyItem) keys = {0};
-    VEC(uint32_t) uni = {0};
-    VEC(KeyItem) akeys = {0};
-    VEC(uint32_t) auni = {0};
-    VEC(CAfter) afters = {0};
+    KeyVec keys = {0};
+    U32Vec uni = {0};
+    KeyVec akeys = {0};
+    U32Vec auni = {0};
+    AfterVec afters = {0};
     I32Vec rchains = {0};
+    RuleOut out = { &keys, &uni, &akeys, &auni, &afters, &rchains, NULL };
     if (from) {
         memcpy(S->rules, from->rules, (size_t)from->nrules * sizeof(CRule));
         if (remap)
@@ -1793,127 +2171,19 @@ static CssStyleSet *styleset_compile(const CssStyleSet *from, CssStylesheet *con
     }
 
     int g = from ? from->nrules : 0;
-    for (int s = 0; s < count; s++) {
+    if (compile_parallel(&b, S, sheets, count, have, g, nrules, vw, vh, &out)) g = nrules;
+    for (int s = 0; s < count && g < nrules; s++) {
         CssStylesheet *sheet = sheets[s];
         if (have[s] || !sheet) continue;
         for (int r = 0; r < sheet->rule_count; r++, g++) {
-            CssRule *rule = &sheet->rules[r];
-            CRule *cr = &S->rules[g];
-            cr->rule = rule;
-            cr->sheet = s;
-            cr->index = r;
-            cr->ua = sheet->user_agent;
-            cr->shadow = rule->shadow != 0;
-            /* (a shadow root's adopted sheet, scoped by its host's class: it reaches into the tree) */
-            if (rule->selector_text && strstr(rule->selector_text, "cyber-scope-")) rule->scoped = 1;
-            cr->aspect = -1;
-            cr->scope = -1;
-            cr->visited_only = rule->selector_text && strstr(rule->selector_text, "visited") && sel_visited_only(rule->selector_text);
-            if (!rule->selector_text || !rule->selector_text[0]) continue;
-            const char *sel = rule->selector_text;
-
-            /* Aspect base: everything before the first ":before"/":after". */
-            const char *pseudo = strstr(sel, ":before");
-            if (!pseudo) pseudo = strstr(sel, ":after");
-            if (pseudo) {
-                size_t base_len = (size_t)(pseudo - sel);
-                while (base_len > 0 && isspace((unsigned char)sel[base_len - 1])) base_len--;
-                size_t start = 0;
-                while (start < base_len && isspace((unsigned char)sel[start])) start++;
-                if (base_len > start) {
-                    char *base = malloc(base_len - start + 1);
-                    memcpy(base, sel + start, base_len - start);
-                    base[base_len - start] = '\0';
-                    cr->aspect = compile_list(&b, base);
-                    free(base);
-                }
-            }
-
-            if (!css_rule_media_matches(rule, vw, vh)) continue;
-            if (rule->scope_root) cr->scope = compile_list(&b, rule->scope_root);
-
-            /* Normal branches into the rule buckets. */
-            rchains.n = 0;
-            RuleCtx rc = { g, &rchains };
-            for_each_branch(&b, sel, rule_branch, &rc);
-            for (size_t k = 0; k < rchains.n; k++) {
-                const CChain *ch = &b.chains.v[rchains.v[k]];
-                if (ch->never) continue;
-                /* Key from the builder arrays (S not populated yet). */
-                CssStyleSet tmp = { .comps = b.comps.v, .atoms = b.atoms.v, .atests = b.atests.v, .atom_html = S->atom_html };
-                uint64_t key;
-                if (chain_key(&tmp, ch, &key)) { KeyItem ki = { key, (uint32_t)rchains.v[k] }; VEC_PUSH(keys, ki); }
-                else VEC_PUSH(uni, (uint32_t)rchains.v[k]);
-            }
-
-            /* ::after branches (naive comma split, as the legacy code did). */
-            if (ci_strstr((char *)sel, ":after") || ci_strstr((char *)sel, ":before") || ci_strstr((char *)sel, ":first-letter") ||
-                ci_strstr((char *)sel, ":first-line") || ci_strstr((char *)sel, ":marker") || ci_strstr((char *)sel, ":scroll-") ||
-                ci_strstr((char *)sel, ":slider-") || ci_strstr((char *)sel, ":backdrop") || ci_strstr((char *)sel, ":interest-button") || ci_strstr((char *)sel, ":checkmark") || ci_strstr((char *)sel, ":-webkit-cyber-menu-icon")) {
-                const char *bp = sel;
-                while (*bp) {
-                    const char *comma = bp;
-                    for (int dp = 0; *comma && (dp > 0 || *comma != ','); comma++)
-                        dp += *comma == '(' ? 1 : *comma == ')' && dp > 0 ? -1 : 0;
-                    if (!*comma) comma = NULL;
-                    size_t blen = comma ? (size_t)(comma - bp) : strlen(bp);
-                    while (blen > 0 && isspace((unsigned char)*bp)) { bp++; blen--; }
-                    while (blen > 0 && isspace((unsigned char)bp[blen - 1])) blen--;
-                    if (blen > 0) {
-                        /* (logical buttons as physical: horizontal flow, all layout has) */
-                        static const unsigned char k_after_kind[] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 6, 26, 27, 28, 29, 13, 14, 15,
-                                                                      16, 17, 18, 19, 20, 30, 31, 32, 33, 21, 22, 23, 24, 25, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45 };
-                        int32_t is_before = 0, li = -1;
-                        for (int kk = 0; li < 0 && kk < (int)sizeof k_after_kind; kk++) {
-                            /* (only those whose kind of name is in it) */
-                            if (kk >= 5 && kk < 18 && !ci_strstr((char *)sel, ":scroll-")) continue;
-                            if ((kk == 5 || kk == 6 || kk == 13) && ci_strstr((char *)sel, "::column::")) continue;   /* (a column's, not the element's) */
-                            if (kk >= 18 && kk < 21 && !ci_strstr((char *)sel, ":slider-")) continue;
-                            if (kk >= 21 && kk < 39 && !ci_strstr((char *)sel, ":scroll-button")) continue;
-                            if (kk >= 39 && kk < 41 && !ci_strstr((char *)sel, "::column::scroll-marker")) continue;
-                            bool pm_ = ci_strstr((char *)sel, "::after::marker") || ci_strstr((char *)sel, "::before::marker");
-                            if (kk >= 41 && kk < 43 && !pm_) continue;
-                            if (kk == 43 && !ci_strstr((char *)sel, "::backdrop")) continue;
-                            if (kk == 44 && !ci_strstr((char *)sel, "::interest-button")) continue;
-                            if (kk == 45 && !ci_strstr((char *)sel, "::checkmark")) continue;
-                            if (kk == 46 && !ci_strstr((char *)sel, "::-webkit-cyber-menu-icon")) continue;
-                            if (kk == 4 && pm_) continue;   /* (the pseudo-element's marker, not the element's) */
-                            li = after_base_list(&b, bp, blen, kk);
-                            is_before = k_after_kind[kk];
-                        }
-                        if (li >= 0) {
-                            CAfter af = { g, 0, is_before };
-                            if (blen < 512) {
-                                char specbuf[512];
-                                memcpy(specbuf, bp, blen);
-                                specbuf[blen] = '\0';
-                                int pc = css_sel_parse_chain(specbuf, b.parts, CSS_MAX_SIMPLE_PARTS);
-                                af.spec = css_sel_chain_specificity(b.parts, pc);
-                            }
-                            int32_t aid = (int32_t)afters.n;
-                            VEC_PUSH(afters, af);
-                            CList l = b.lists.v[li];
-                            for (uint32_t k = 0; k < l.n; k++) {
-                                int32_t ci = (int32_t)b.atoms.v[l.first + k];
-                                CChain *ch = &b.chains.v[ci];
-                                ch->owner = aid;
-                                if (ch->never) continue;
-                                CssStyleSet tmp = { .comps = b.comps.v, .atoms = b.atoms.v, .atests = b.atests.v, .atom_html = S->atom_html };
-                                uint64_t key;
-                                if (chain_key(&tmp, ch, &key)) { KeyItem ki = { key, (uint32_t)ci }; VEC_PUSH(akeys, ki); }
-                                else VEC_PUSH(auni, (uint32_t)ci);
-                            }
-                        }
-                    }
-                    if (!comma) break;
-                    bp = comma + 1;
-                }
-            }
+            compile_rule(&b, S, sheet, s, r, g, vw, vh, &out);
         }
     }
     free(rchains.v);
     S->nrules = g;
-    style_layer_order(S->rules, g);
+    style_layer_order(S->rules, g, seeds.v, (int)seeds.n);
+    S->lseeds = seeds.v;
+    S->nlseeds = (int)seeds.n;
     /* The builder's vectors grew by doubling: keep only what they hold. */
     VEC_FIT(b.comps);
     VEC_FIT(b.chains);
@@ -1932,11 +2202,16 @@ static CssStyleSet *styleset_compile(const CssStyleSet *from, CssStylesheet *con
     {
         I32Vec rv = {0};
         uint8_t *memo = calloc(S->nchains + 1, 1);   /* 0 unknown, 1 no, 2 yes */
-        for (size_t i = 0; i < keys.n; i++) if (chain_positional(S, keys.v[i].item, memo)) VEC_PUSH(rv, (int32_t)keys.v[i].item);
-        for (size_t i = 0; i < uni.n; i++) if (chain_positional(S, uni.v[i], memo)) VEC_PUSH(rv, (int32_t)uni.v[i]);
-        for (size_t i = 0; i < akeys.n; i++) if (chain_positional(S, akeys.v[i].item, memo)) VEC_PUSH(rv, (int32_t)akeys.v[i].item);
-        for (size_t i = 0; i < auni.n; i++) if (chain_positional(S, auni.v[i], memo)) VEC_PUSH(rv, (int32_t)auni.v[i]);
-        for (int g2 = 0; g2 < S->nrules; g2++) {
+        /* (an extension: the base's, its chains and keys the same, then the
+         * new keys' only; the order is only within one style pass's bits) */
+        size_t k0 = from ? from->nbkeys : 0, u0 = from ? from->nbuni : 0, ak0 = from ? from->nbakeys : 0, au0 = from ? from->nbauni : 0;
+        int g20 = from ? from->nrules : 0;
+        for (uint32_t i = 0; from && i < from->nreval; i++) VEC_PUSH(rv, (int32_t)from->reval[i]);
+        for (size_t i = k0; i < keys.n; i++) if (chain_positional(S, keys.v[i].item, memo)) VEC_PUSH(rv, (int32_t)keys.v[i].item);
+        for (size_t i = u0; i < uni.n; i++) if (chain_positional(S, uni.v[i], memo)) VEC_PUSH(rv, (int32_t)uni.v[i]);
+        for (size_t i = ak0; i < akeys.n; i++) if (chain_positional(S, akeys.v[i].item, memo)) VEC_PUSH(rv, (int32_t)akeys.v[i].item);
+        for (size_t i = au0; i < auni.n; i++) if (chain_positional(S, auni.v[i], memo)) VEC_PUSH(rv, (int32_t)auni.v[i]);
+        for (int g2 = g20; g2 < S->nrules; g2++) {
             if (S->rules[g2].aspect < 0) continue;
             const CList *l = &S->lists[S->rules[g2].aspect];
             for (uint32_t k = 0; k < l->n; k++) {
@@ -1970,14 +2245,15 @@ static CssStyleSet *styleset_compile(const CssStyleSet *from, CssStylesheet *con
     S->buni = (uint32_t *)dup_array(uni.v, uni.n * sizeof(uint32_t)); S->nbuni = uni.n;
     S->bakeys = (KeyItem *)dup_array(akeys.v, akeys.n * sizeof(KeyItem)); S->nbakeys = akeys.n;
     S->bauni = (uint32_t *)dup_array(auni.v, auni.n * sizeof(uint32_t)); S->nbauni = auni.n;
-    bucket_build(&S->rule_buckets, keys.v, keys.n, uni.v, (uint32_t)uni.n);
-    bucket_build(&S->after_buckets, akeys.v, akeys.n, auni.v, (uint32_t)auni.n);
-    free(keys.v);
-    free(akeys.v);
+    bucket_build(&S->rule_buckets, keys.v, keys.n, uni.v, (uint32_t)uni.n, from ? from->skeys : NULL, from ? from->nbkeys : 0);
+    bucket_build(&S->after_buckets, akeys.v, akeys.n, auni.v, (uint32_t)auni.n, from ? from->sakeys : NULL, from ? from->nbakeys : 0);
+    S->skeys = keys.v;
+    S->sakeys = akeys.v;
     free(b.parts);
     free(have);
     return S;
 }
+
 
 CssStyleSet *css_styleset_build(CssStylesheet *const *sheets, int count,
                                 double vw, double vh)
@@ -2011,7 +2287,9 @@ void css_styleset_free(CssStyleSet *S)
     free(S->comps); free(S->chains); free(S->lists); free(S->atoms);
     free(S->rules); free(S->afters); free(S->reval);
     free(S->bkeys); free(S->bakeys); free(S->buni); free(S->bauni);
+    free(S->skeys); free(S->sakeys);
     free(S->kf);
+    free(S->lseeds);
     bucket_free(&S->rule_buckets);
     bucket_free(&S->after_buckets);
     free(S);

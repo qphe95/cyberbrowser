@@ -7914,7 +7914,8 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             }
             return area;
         };
-        var lastSnap = -1e9;
+        var lastSnap = -1e9, obsAt = -1e9;
+        var lookWaits = function (since) { return doc.readyState !== 'complete' && since < 1000 && typeof global.__cyberLayoutClean === 'function' && !global.__cyberLayoutClean(); };
         /* (layout_api.c's look; a page's window.__cyberShiftJS = true: each element measured here, as before) */
         var nativeShiftFn = function () { return typeof global.__cyberShiftSnap === 'function' && !global.__cyberShiftJS ? global.__cyberShiftSnap : null; };
         var frame = function () {
@@ -7923,6 +7924,8 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             /* (at most every 250 ms: each look lays out and measures the whole page) */
             var t_ = nativeNow();
             if (t_ - lastSnap < 250) { kick(); return; }
+            /* (while the page loads: a look when the page's own layout is current, at least each second) */
+            if (lookWaits(t_ - Math.max(lastSnap, obsAt))) { kick(); return; }
             lastSnap = t_;
             dirty = false;
             var cur;
@@ -7986,6 +7989,7 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
                 }
             }
             prev = cur;
+            if (global.__cyberPTLog) console.error('@@PT shift ' + (nativeNow() - ls0_).toFixed(1) + ' at ' + ls0_.toFixed(0));
         };
         function kick() {
             if (scheduled || !on) return;
@@ -7998,9 +8002,12 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             var nativeShift = nativeShiftFn();
             if (nativeShift) { try { nativeShift(); } catch (e) { } prev = null; }
             else { try { prev = snap(); } catch (e) { prev = null; } }
+            /* (while the page loads, the next look waits for its layout from here: a while, as after any; the first
+             * comes at once otherwise, which WPT's tests of frame-by-frame entries count on) */
+            obsAt = nativeNow();
             /* (a frame only after a change: what moves boxes) */
             var mark = function () { dirty = true; kick(); };
-            if (typeof global.MutationObserver === 'function')
+            if (typeof global.MutationObserver === 'function' && !global.__cyberNoPTMO)
                 new global.MutationObserver(mark).observe(doc, { childList: true, subtree: true, attributes: true, characterData: true });
             global.addEventListener('resize', mark);
             global.addEventListener('scroll', function () { kick(); }, true);
@@ -8437,7 +8444,7 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
         };
         observeHooks.push(function (types) {
             if (types.indexOf('paint') >= 0) paintOn = true;
-            if (types.indexOf('largest-contentful-paint') >= 0) lcpOn = true;
+            if (types.indexOf('largest-contentful-paint') >= 0 && !lcpOn) { lcpOn = true; lcpObsAt = nativeNow(); }
             if (types.indexOf('element') >= 0) elOn = true;
             if (lcpOn || elOn) watch();
             if (paintOn || lcpOn || elOn) kick();
@@ -8446,19 +8453,22 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             scheduled = false;
             var now = nativeNow();
             try {
-                if (!fcp && now - lastPaintCheck >= 100) { lastPaintCheck = now; checkPaint(now); }
+                if (!fcp && now - lastPaintCheck >= 100) { lastPaintCheck = now; checkPaint(now); if (global.__cyberPTLog) console.error('@@PT paint ' + (nativeNow() - now).toFixed(1)); }
                 /* (at most every 250 ms, LCP for the page's first 20 s) */
                 /* (every 250 ms its first 3 s, then each second: each look lays the page out for its queries, 20-40 ms of
                  * a page animating its start (github.com's), four times a second) */
                 var gap = lcpT0 >= 0 && now - lcpT0 > 3000 ? 1000 : 250;
-                if ((fcp || fp) && now - lastProc >= gap && ((lcpOn && now - (lcpT0 < 0 ? (lcpT0 = now) : lcpT0) < 20000) || elOn || doc.querySelector('[elementtiming]'))) { lastProc = now; process(); }
+                if ((fcp || fp) && now - lastProc >= gap && lcpWaits(now - Math.max(lastProc, lcpObsAt))) again = true;
+                else if ((fcp || fp) && now - lastProc >= gap && ((lcpOn && now - (lcpT0 < 0 ? (lcpT0 = now) : lcpT0) < 20000) || elOn || doc.querySelector('[elementtiming]'))) { lastProc = now; var p0_ = nativeNow(); process(); if (global.__cyberPTLog) console.error('@@PT lcp ' + (nativeNow() - p0_).toFixed(1) + ' at ' + p0_.toFixed(0)); }
                 else if ((lcpOn || elOn) && now - lastProc < gap) again = true;
             } catch (e) { }
             if (again) { again = false; kick(); }
             else if (!fcp && doc.readyState !== 'complete') kick();
             else if (!fcp && framesAfterLoad++ < 600) kick();
         };
-        var framesAfterLoad = 0, lastProc = -1e9, again = false, paintOn = false, lcpT0 = -1;
+        var framesAfterLoad = 0, lastProc = -1e9, again = false, paintOn = false, lcpT0 = -1, lcpObsAt = -1e9;
+        /* (while the page loads: a look when the page's own layout is current, at least each second; each forced a layout of its own) */
+        var lcpWaits = function (since) { return doc.readyState !== 'complete' && since < 1000 && typeof global.__cyberLayoutClean === 'function' && !global.__cyberLayoutClean(); };
         function kick() {
             if (scheduled || !(paintOn || lcpOn || elOn)) return;
             scheduled = true;
@@ -8468,7 +8478,7 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
          * look by themselves, no observer: one costs every mutation of a page) */
         var mo = null;
         function watch() {
-            if (mo || typeof global.MutationObserver !== 'function') return;
+            if (mo || typeof global.MutationObserver !== 'function' || global.__cyberNoPTMO) return;
             mo = new global.MutationObserver(function () { kick(); });
             mo.observe(doc, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['class', 'style', 'src', 'hidden'] });
         }

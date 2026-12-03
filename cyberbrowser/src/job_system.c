@@ -7,6 +7,7 @@
 #endif
 #include "job_system.h"
 #include "gc_platform.h"
+#include "cyber_sampler.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -167,6 +168,7 @@ static void worker_main(void *arg)
 {
     int idx = (int)(intptr_t)arg;
     tl_index = idx;
+    cyber_sampler_register_thread();
     JThread *self = &g_thr[idx];
     int idle = 0;
     while (!atomic_load_explicit(&g_shutdown, memory_order_acquire)) {

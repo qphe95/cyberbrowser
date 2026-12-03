@@ -50,6 +50,21 @@ bool font_axis_range(const uint8_t *sfnt, size_t len, uint32_t tag, float *min, 
 bool font_instance(const uint8_t *sfnt, size_t len, const FontAxisValue *values, int nvalues,
                    uint8_t **out, size_t *out_len);
 
+/* The same instance with its outlines made as they are first read: hmtx
+ * (from HVAR, or gvar's phantom points alone) and every glyph's place in
+ * glyf are written at once, a glyph's points (its gvar deltas) only when
+ * font_lazy_fill asks for it.  Every glyph is the size font_instance would
+ * write it, so the file is the same once all are filled (but the side
+ * bearings: the default's, unread).  *lazy is freed with font_lazy_free
+ * once nothing reads *out. */
+typedef struct FontLazyInst FontLazyInst;
+bool font_instance_lazy(const uint8_t *sfnt, size_t len, const FontAxisValue *values, int nvalues,
+                        uint8_t **out, size_t *out_len, FontLazyInst **lazy);
+/* Glyph gid's outline into data (the *out above), once; any thread. */
+void font_lazy_fill(void *lazy, unsigned char *data, int gid);
+void font_lazy_free(void *lazy);
+const char *font_lazy_check(const uint8_t *a, size_t al, const uint8_t *b, size_t bl);
+
 #ifdef __cplusplus
 }
 #endif

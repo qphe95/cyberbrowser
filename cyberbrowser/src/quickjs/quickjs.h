@@ -1656,6 +1656,9 @@ const char *JS_GetBuildId(void);
 /* load the dependencies of the module 'obj'. Useful when JS_ReadObject()
    returns a module. */
 int JS_ResolveModule(JSContextHandle ctx, GCValue obj);
+/* A module compiled only to be written (JS_WriteObject): out of the
+   context's module map again. */
+void JS_DropModule(JSContextHandle ctx, GCValue obj);
 
 /* only exported for os.Worker() */
 JSAtom JS_GetScriptOrModuleName(JSContextHandle ctx, int n_stack_levels);

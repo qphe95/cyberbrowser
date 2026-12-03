@@ -21,10 +21,13 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#define CB_STRTOD_MACRO
+#include "cb_strtod.h"
 #include <string.h>
 #include <strings.h>
 
 #include "css_props.h"
+#include "ascii_case.h"
 
 enum { K_BASE, K_TRANS, K_ANIM, K_TRACK };
 enum { E_LINEAR, E_CUBIC, E_STEPS };
@@ -1194,13 +1197,11 @@ void anim_node_removed(NodeId root)
     uint32_t top = dom_slot(root);
     double now = anim_now();
     for (int r = 0; r < A.n; r++) {
-        if (!bit(A.alive, r) || !dom_valid(A.el[r])) continue;
+        /* (base and track rows stay: their kind first, before the walk up from each) */
+        if (!bit(A.alive, r) || A.kind[r] == K_BASE || A.kind[r] == K_TRACK || !dom_valid(A.el[r])) continue;
         uint32_t s = dom_slot(A.el[r]);
         while (s && s != top) s = g_dom.parent[s] ? g_dom.parent[s] : g_dom.host[s];
-        if (s) {
-            if (A.kind[r] == K_BASE || A.kind[r] == K_TRACK) continue;
-            row_cancel_noted(r, now);
-        }
+        if (s) row_cancel_noted(r, now);
     }
 }
 

@@ -37,6 +37,7 @@
 #include "dom_store.h"
 #include "dom_snapshot.h"
 #include "dom_js.h"
+#include "code_cache.h"
 
 
 #include "session_state.h"
@@ -441,9 +442,12 @@ static JSModuleDefHandle cyber_module_loader(JSContextHandle ctx, const char *mo
     /* Compile the source as a module (only: the importer links and evaluates
      * the whole graph).  JS_Eval registers it and returns a JS_TAG_MODULE
      * value whose handle we extract and return. */
-    GCValue mv = JS_Eval(ctx, buffer.data, buffer.size, url,
-                         JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY |
-                         (cyber_getenv("CYBER_LAZY") && cyber_getenv("CYBER_LAZY")[0] == '0' ? JS_EVAL_FLAG_NO_LAZY : 0));
+    /* (the bytecode an earlier load saved, of this URL and source: code_cache.h) */
+    GCValue mv = blob_ ? JS_UNDEFINED : code_cache_lookup_module(ctx, buffer.data, buffer.size, url);
+    if (JS_IsUndefined(mv))
+        mv = JS_Eval(ctx, buffer.data, buffer.size, url,
+                     JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY |
+                     (cyber_getenv("CYBER_LAZY") && cyber_getenv("CYBER_LAZY")[0] == '0' ? JS_EVAL_FLAG_NO_LAZY : 0));
     free(buffer.data);
     if (JS_IsException(mv)) {
         GCValue exc = JS_GetException(ctx);
@@ -559,6 +563,8 @@ static void engine_snap_restored(JSRuntimeHandle rt, JSContextHandle ctx) {
     g_global = g_esnap.global;
     g_js_runtime = rt;
     g_js_context = ctx;
+    { extern int (*cyber_sampler_js_frames)(char *buf, int n); extern int js_sample_frames_hook(char *buf, int n);
+      if (getenv("CYBER_SAMPLE_JS")) cyber_sampler_js_frames = js_sample_frames_hook; }
     { extern void dom_wrap_engine_reset(JSContextHandle ctx); dom_wrap_engine_reset(ctx); }
     dom_store_snap_restore();
     g_dom_document = g_esnap.doc;
@@ -636,6 +642,8 @@ static bool init_browser_context(void) {
     extern JSContextHandle g_js_context;
     g_js_runtime = g_rt;
     g_js_context = g_ctx;
+    { extern int (*cyber_sampler_js_frames)(char *buf, int n); extern int js_sample_frames_hook(char *buf, int n);
+      if (getenv("CYBER_SAMPLE_JS")) cyber_sampler_js_frames = js_sample_frames_hook; }
     JS_EnableScriptPrecompile(g_ctx);
 
     init_browser_api_impl(g_ctx, g_global);
@@ -714,7 +722,8 @@ typedef struct PageObserver {
 } PageObserver;
 
 static void (*g_load_progress)(void);
-static double load_trace_now(void);   /* (CYBER_LOAD_TRACE's clock: the tab's [trace] one, in ms) */
+static double load_trace_now(void);
+double page_load_trace_cpu(void);   /* (CYBER_LOAD_TRACE's clock: the tab's [trace] one, in ms) */
 /* CYBER_LOAD_TRACE: its clock now (0 when off), for others' lines */
 double page_load_trace_clock(void) {
     static int on = -1;
@@ -785,8 +794,8 @@ static void page_observe(void *user, const char *data, size_t len) {
     if (o->page) load_point();
     if (o->page) html_page_stream_run_async(o->page);   /* (after the chunk was shown) */
     if (trace_env)
-        fprintf(stderr, "[load-trace] %.1f chunk %zu bytes: parse+scripts %.1f ms, load point %.1f ms\n",
-                t0_, len, t1_ - t0_, load_trace_now() - t1_);
+        fprintf(stderr, "[load-trace] %.1f chunk %zu bytes: parse+scripts %.1f ms, load point %.1f ms, cpu %.1f\n",
+                t0_, len, t1_ - t0_, load_trace_now() - t1_, page_load_trace_cpu());
     http_request_context_set(nav.mode, nav.initiator);
 }
 
@@ -1452,6 +1461,10 @@ void page_frame_build(PageFrame *f, HtmlDocument *doc, ImageCache *images, int w
             } else if (po_) {
                 ok = true;   /* (only repainting changes: their boxes' styles made again in place, css_layout_paint_only) */
             } else {
+                /* (CYBER_FRAME_FLOW_REC=1: a frame's first layout keeps its flow for the next; multicol, line-clamp and subgrid gap reftests then come out wrong) */
+                static int frec_ = -1;
+                if (frec_ < 0) { const char *e_ = cyber_getenv("CYBER_FRAME_FLOW_REC"); frec_ = e_ && e_[0] == '1'; }
+                if (frec_ && f == page_frame()) f->layout.flow_rec_built = true;
                 ok = css_layout_run(&f->layout, doc, NULL, (double)width, (double)height);
             }
             /* (the page's layout, the queries' too: what they knew of it is of the one before) */
@@ -1648,6 +1661,12 @@ bool page_shared_current(int by, const HtmlDocument *doc, double vw, double vh) 
     if (env < 0) { const char *e = cyber_getenv("CYBER_SHARED_ADOPT"); env = !(e && e[0] == '0'); }
     extern uint64_t page_dom_version(void);
     extern uint64_t g_dom_relayout_requests;
+    static int slog_ = -1;
+    if (slog_ < 0) slog_ = cyber_getenv("CYBER_SHARED_LOG") != NULL;
+    if (slog_)
+        fprintf(stderr, "[shared] ask %d: laid by %d, gen %d, version %d, img %d, relayouts %d, doc %d, vp %d, anims %d\n", by, g_shared_laid.by,
+                g_shared_laid.gen == g_frame.layout.layout_gen, g_shared_laid.version == page_dom_version(), g_shared_laid.img_gen == image_cache_size_generation(),
+                g_shared_laid.relayouts == g_dom_relayout_requests, g_shared_laid.doc == doc, g_shared_laid.vw == vw && g_shared_laid.vh == vh, (int)anim_any());
     return env && g_shared_laid.by == by && g_shared_laid.gen == g_frame.layout.layout_gen && g_frame.layout.tree.count > 0 &&
            g_shared_laid.version == page_dom_version() && g_shared_laid.img_gen == image_cache_size_generation() &&
            g_shared_laid.relayouts == g_dom_relayout_requests && g_shared_laid.doc == doc && g_shared_laid.vw == vw && g_shared_laid.vh == vh &&
@@ -2413,6 +2432,8 @@ void page_note_input(void) { g_input_at = gc_os_now_ns() / 1000000ull; }
 
 void page_turn(bool run_timers, bool wait, int width, int height, PageTurn *out) {
     { extern void timer_task_mark(void); timer_task_mark(); }
+    /* (the size its frames lay out at: for the style set compiled while the document comes) */
+    { extern void css_layout_warm_viewport(double vw, double vh); css_layout_warm_viewport((double)width, (double)height); }
     bool had_timers = false;
     bool had_images = false;
     out->new_frame = false;
@@ -2681,4 +2702,19 @@ void page_wait_for_work(unsigned long long quiet_from, unsigned long long quiet_
         page_time_advance(target > now ? target - now : 1);
     } else image_cache_wait_progress(g_loop_images, 100);
     page_clock_wait_end(begun);
+}
+
+/* (CYBER_LOAD_TRACE: the calling thread's CPU time, ms: what a load cost
+ * the main thread whatever the network did) */
+double page_load_trace_cpu(void)
+{
+#ifdef _WIN32
+    FILETIME c_, e_, k_, u_;
+    if (!GetThreadTimes(GetCurrentThread(), &c_, &e_, &k_, &u_)) return 0.0;
+    unsigned long long k = ((unsigned long long)k_.dwHighDateTime << 32) | k_.dwLowDateTime;
+    unsigned long long u = ((unsigned long long)u_.dwHighDateTime << 32) | u_.dwLowDateTime;
+    return (double)(k + u) / 10000.0;
+#else
+    return 0.0;
+#endif
 }

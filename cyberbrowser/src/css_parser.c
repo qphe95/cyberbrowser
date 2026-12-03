@@ -21,8 +21,11 @@
 
 #include <string.h>
 #include <stdlib.h>
+#define CB_STRTOD_MACRO
+#include "cb_strtod.h"
 #include <stdio.h>
 #include <ctype.h>
+#include "ascii_case.h"
 
 #define LOG_TAG "css_parser"
 #define LOG_INFO(...) platform_log(LOG_LEVEL_INFO, LOG_TAG, __VA_ARGS__)

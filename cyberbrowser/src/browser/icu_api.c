@@ -611,13 +611,34 @@ static GCValue js_dt_format(JSContextHandle ctx, GCValue this_val, int argc, GCV
     double ms = 0;
     if (!loc || !pat || !tz || JS_ToFloat64(ctx, &ms, argv[3])) return JS_NULL;
     UChar p16[512], z16[96];
-    int pl = utf8_to_utf16(pat, p16, 512), zl = widen(tz, z16, 96);
     UErrorCode e = 0;
-    UDateFormat *f = dt.dfOpen(-2, -2, loc, z16, zl, p16, pl, &e);
-    if (U_FAILURE(e) || !f) return JS_NULL;
-    /* (a proleptic Gregorian calendar: no Julian dates before 1582) */
-    UCalendar *c = icu.open(z16, zl, loc, 0, &e);
-    if (!U_FAILURE(e) && c) { icu.setGregorianChange(c, -8.64e15, &e); dt.dfSetCalendar(f, c); icu.close(c); }
+    /* (the formatters last used, by locale, pattern and zone: opening one, its
+     * calendar with it, was most of a call; a page formats the same few) */
+    enum { DT_FMT_CACHE = 8 };
+    static struct { char *key; UDateFormat *f; } cache[DT_FMT_CACHE];
+    static int cache_next;
+    size_t kl = strlen(loc) + strlen(pat) + strlen(tz) + 3;
+    char *key = (char *)malloc(kl);
+    if (key) snprintf(key, kl, "%s\x01%s\x01%s", loc, pat, tz);
+    UDateFormat *f = NULL;
+    for (int i = 0; key && i < DT_FMT_CACHE; i++)
+        if (cache[i].key && !strcmp(cache[i].key, key)) { f = cache[i].f; break; }
+    if (f) free(key);
+    else {
+        int pl = utf8_to_utf16(pat, p16, 512), zl = widen(tz, z16, 96);
+        f = dt.dfOpen(-2, -2, loc, z16, zl, p16, pl, &e);
+        if (U_FAILURE(e) || !f) { free(key); return JS_NULL; }
+        /* (a proleptic Gregorian calendar: no Julian dates before 1582) */
+        UCalendar *c = icu.open(z16, zl, loc, 0, &e);
+        if (!U_FAILURE(e) && c) { icu.setGregorianChange(c, -8.64e15, &e); dt.dfSetCalendar(f, c); icu.close(c); }
+        if (key) {
+            if (cache[cache_next].f) dt.dfClose(cache[cache_next].f);
+            free(cache[cache_next].key);
+            cache[cache_next].key = key;
+            cache[cache_next].f = f;
+            cache_next = (cache_next + 1) % DT_FMT_CACHE;
+        }
+    }
     e = 0;
     UFieldPositionIterator *it = dt.fpOpen(&e);
     UChar buf[512];
@@ -637,7 +658,11 @@ static GCValue js_dt_format(JSContextHandle ctx, GCValue this_val, int argc, GCV
         }
     }
     if (it) dt.fpClose(it);
-    dt.dfClose(f);
+    {
+        bool kept_ = false;
+        for (int i = 0; i < DT_FMT_CACHE; i++) if (cache[i].f == f) kept_ = true;
+        if (!kept_) dt.dfClose(f);
+    }
     return arr;
 }
 /* dtInterval(locale, skeleton, timeZone, ms1, ms2) -> [string, category, field, start, limit, ...] */
@@ -929,4 +954,39 @@ void icu_api_install(JSContextHandle ctx, GCValue global)
     JS_SetPropertyStr(ctx, o, "rtFormat", JS_NewCFunction(ctx, js_rt_format, "rtFormat", 5));
     JS_SetPropertyStr(ctx, o, "listFormat", JS_NewCFunction(ctx, js_list_format, "listFormat", 4));
     JS_SetPropertyStr(ctx, global, "__cyberICU", o);
+}
+
+/* (on a thread at a tab's start, while its first page is still on the way:
+ * icu.dll loaded and the default locale's date data read in, which the first
+ * Intl.DateTimeFormat paid on the main thread in the middle of a page's
+ * scripts, ~30 ms on github.com.  Only ICU's own state: its data caches are
+ * thread-safe, and this file's lookups stay the main thread's.) */
+void icu_prewarm(void)
+{
+#ifdef _WIN32
+    if (getenv("CYBER_NO_ICU") || getenv("CYBER_NO_ICU_PREWARM")) return;
+    HMODULE m = LoadLibraryA("icu.dll");
+    if (!m) return;
+    typedef UDateTimePatternGenerator *(*PgOpen)(const char *, UErrorCode *);
+    typedef void (*PgClose)(UDateTimePatternGenerator *);
+    typedef int (*PgHour)(const UDateTimePatternGenerator *, UErrorCode *);
+    typedef UCalendar *(*CalOpen)(const UChar *, int32_t, const char *, int, UErrorCode *);
+    typedef void (*CalClose)(UCalendar *);
+    PgOpen pg_open = (PgOpen)(void *)GetProcAddress(m, "udatpg_open");
+    PgClose pg_close = (PgClose)(void *)GetProcAddress(m, "udatpg_close");
+    PgHour pg_hour = (PgHour)(void *)GetProcAddress(m, "udatpg_getDefaultHourCycle");
+    CalOpen cal_open = (CalOpen)(void *)GetProcAddress(m, "ucal_open");
+    CalClose cal_close = (CalClose)(void *)GetProcAddress(m, "ucal_close");
+    UErrorCode e = 0;
+    if (pg_open && pg_close) {
+        UDateTimePatternGenerator *g = pg_open("en-US", &e);
+        if (g && !U_FAILURE(e) && pg_hour) { UErrorCode e2 = 0; (void)pg_hour(g, &e2); }
+        if (g) pg_close(g);
+    }
+    e = 0;
+    if (cal_open && cal_close) {
+        UCalendar *c = cal_open(NULL, -1, "en-US", 0, &e);
+        if (c) cal_close(c);
+    }
+#endif
 }

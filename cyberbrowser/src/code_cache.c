@@ -8,6 +8,37 @@
 
 int mbedtls_sha256(const unsigned char *input, size_t ilen, unsigned char *output, int is224);
 
+#ifdef _WIN32
+#include <windows.h>
+#include <bcrypt.h>
+/* A source's SHA-256 by CNG, which uses the CPU's SHA instructions: a
+ * script's key hashed its whole source in software, ~4.5 ms a MB (github.com:
+ * ~14 ms of its modules', landing-pages' 2.5 MB more).  The same digest, so
+ * the same keys.  mbedtls when CNG isn't there; CYBER_CC_SOFT_SHA=1 always. */
+static int src_sha256(const unsigned char *in, size_t n, unsigned char out[32]) {
+    static BCRYPT_ALG_HANDLE alg;
+    static volatile LONG state;   /* 0 not tried, 1 opening, 2 open, 3 none */
+    LONG s = state;
+    if (s == 0 && InterlockedCompareExchange(&state, 1, 0) == 0) {
+        const char *e = getenv("CYBER_CC_SOFT_SHA");
+        bool ok = !(e && e[0] == '1') && BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, NULL, 0) == 0;
+        InterlockedExchange(&state, ok ? 2 : 3);
+    }
+    while ((s = state) == 1) Sleep(0);
+    if (s == 2 && n <= 0xFFFFFFFFu) {
+        BCRYPT_HASH_HANDLE h = NULL;
+        bool ok = BCryptCreateHash(alg, &h, NULL, 0, NULL, 0, 0) == 0;
+        ok = ok && BCryptHashData(h, (PUCHAR)in, (ULONG)n, 0) == 0;
+        ok = ok && BCryptFinishHash(h, out, 32, 0) == 0;
+        if (h) BCryptDestroyHash(h);
+        if (ok) return 0;
+    }
+    return mbedtls_sha256(in, n, out, 0);
+}
+#else
+static int src_sha256(const unsigned char *in, size_t n, unsigned char out[32]) { return mbedtls_sha256(in, n, out, 0); }
+#endif
+
 /* Scripts smaller than this parse about as fast as their entry reads. */
 #define CC_MIN_SOURCE 4096
 #define CC_MAX_SOURCE (32u << 20)
@@ -25,6 +56,7 @@ typedef struct Pending {
     uint8_t sha[32];
     char *src;
     size_t len;
+    char *url;          /* (a module's: its name; NULL a classic script) */
 } Pending;
 static Pending g_pending[CC_MAX_PENDING];
 static int g_npending;
@@ -52,7 +84,11 @@ static void key_of(const uint8_t sha[32], char key[33]) {
     key[32] = 0;
 }
 
+static void note_url(const uint8_t sha[32], const char *key, const char *src, size_t len, const char *url);
 static void note(const uint8_t sha[32], const char *key, const char *src, size_t len) {
+    note_url(sha, key, src, len, NULL);
+}
+static void note_url(const uint8_t sha[32], const char *key, const char *src, size_t len, const char *url) {
     if (g_npending >= CC_MAX_PENDING) return;
     for (int i = 0; i < g_npending; i++)
         if (!memcmp(g_pending[i].sha, sha, 32)) return;
@@ -60,18 +96,44 @@ static void note(const uint8_t sha[32], const char *key, const char *src, size_t
     if (!copy) return;
     memcpy(copy, src, len);
     copy[len] = 0;
+    char *ucopy = url ? strdup(url) : NULL;
+    if (url && !ucopy) { free(copy); return; }
     Pending *p = &g_pending[g_npending++];
     memcpy(p->sha, sha, 32);
     memcpy(p->key, key, 33);
     p->src = copy;
     p->len = len;
+    p->url = ucopy;
 }
 
+static GCValue lookup_as(JSContextHandle ctx, const char *src, size_t len, const char *url);
 GCValue code_cache_lookup(JSContextHandle ctx, const char *src, size_t len) {
+    return lookup_as(ctx, src, len, NULL);
+}
+/* (CYBER_CODE_CACHE_MODULES=0: modules compiled each load, as before) */
+GCValue code_cache_lookup_module(JSContextHandle ctx, const char *src, size_t len, const char *url) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("CYBER_CODE_CACHE_MODULES"); on = !(e && e[0] == '0'); }
+    if (!on || !url || strlen(url) > 4000) return JS_UNDEFINED;
+    return lookup_as(ctx, src, len, url);
+}
+static GCValue lookup_as(JSContextHandle ctx, const char *src, size_t len, const char *url) {
     if (!g_store || len < CC_MIN_SOURCE || len > CC_MAX_SOURCE) return JS_UNDEFINED;
     double t0 = now_ms();
     uint8_t sha[32];
-    if (mbedtls_sha256((const unsigned char *)src, len, sha, 0) != 0) return JS_UNDEFINED;
+    if (src_sha256((const unsigned char *)src, len, sha) != 0) return JS_UNDEFINED;
+    if (url) {
+        /* (a module's entry: its URL with its source's hash, the URL being its name in the bytecode) */
+        size_t ul = strlen(url);
+        unsigned char *m = (unsigned char *)malloc(ul + 40);
+        if (!m) return JS_UNDEFINED;
+        memcpy(m, "module|", 7);
+        memcpy(m + 7, sha, 32);
+        memcpy(m + 39, url, ul);
+        int r = mbedtls_sha256(m, ul + 39, sha, 0);
+        free(m);
+        if (r != 0) return JS_UNDEFINED;
+    }
     char key[33];
     key_of(sha, key);
     double t1 = now_ms();
@@ -80,9 +142,11 @@ GCValue code_cache_lookup(JSContextHandle ctx, const char *src, size_t len) {
     size_t dlen = 0;
     if (!g_store->load(key, &data, &dlen)) {
         g_stats.misses++;
-        note(sha, key, src, len);
+        if (getenv("CYBER_CODE_CACHE_LOG")) fprintf(stderr, "[code-cache] miss %s %zu KB %.120s\n", url ? "module" : "script", len >> 10, url ? url : "");
+        note_url(sha, key, src, len, url);
         return JS_UNDEFINED;
     }
+    double t_loaded = now_ms();
     /* Checked before a byte of bytecode is read: this build, this source. */
     const char *build = JS_GetBuildId();
     size_t blen = strlen(build) + 1, head = sizeof(k_magic) + blen + 32 + 4;
@@ -96,12 +160,23 @@ GCValue code_cache_lookup(JSContextHandle ctx, const char *src, size_t len) {
             JS_GetException(ctx);
             fn = JS_UNDEFINED;
         }
+        /* (a module where a script was asked for, or the other way: not this entry) */
+        if (!JS_IsUndefined(fn) && (JS_VALUE_GET_TAG(fn) == JS_TAG_MODULE) != (url != NULL)) {
+            if (JS_VALUE_GET_TAG(fn) == JS_TAG_MODULE) JS_DropModule(ctx, fn);
+            fn = JS_UNDEFINED;
+        }
     }
     free(data);
+    {
+        static int lg = -1;
+        if (lg < 0) lg = getenv("CYBER_CODE_CACHE_LOG") != NULL;
+        if (lg) fprintf(stderr, "[code-cache] %s %zu KB src %zu KB: load %.2f ms, read %.2f ms, hash %.2f ms\n", url ? "module" : "script",
+                        dlen >> 10, len >> 10, t_loaded - t1, now_ms() - t_loaded, t1 - t0);
+    }
     g_stats.read_ms += now_ms() - t1;
     if (JS_IsUndefined(fn)) {
         g_stats.rejected++;
-        note(sha, key, src, len);       /* (written anew: a stale or foreign entry) */
+        note_url(sha, key, src, len, url);      /* (written anew: a stale or foreign entry) */
     } else {
         g_stats.hits++;
     }
@@ -251,15 +326,19 @@ bool code_cache_flush(JSContextHandle ctx, int max) {
     if (g_store && g_pack_dirty && max-- > 0) pack_save();
     while (g_store && g_npending > 0 && max-- > 0) {
         Pending p = g_pending[--g_npending];
-        GCValue fn = JS_Eval(ctx, p.src, p.len, "<cached>",
-                             JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY | JS_EVAL_FLAG_NO_LAZY);
+        /* (a module: compiled under its URL, its name in the bytecode, then
+         *  out of the module map, where the page's own is) */
+        GCValue fn = JS_Eval(ctx, p.src, p.len, p.url ? p.url : "<cached>",
+                             (p.url ? JS_EVAL_TYPE_MODULE : JS_EVAL_TYPE_GLOBAL) | JS_EVAL_FLAG_COMPILE_ONLY | JS_EVAL_FLAG_NO_LAZY);
         free(p.src);
+        free(p.url);
         if (JS_IsException(fn)) {
             JS_GetException(ctx);
             continue;
         }
         size_t bclen = 0;
         uint8_t *bc = JS_WriteObject(ctx, &bclen, fn, JS_WRITE_OBJ_BYTECODE | JS_WRITE_OBJ_SHARE_SOURCE);
+        if (JS_VALUE_GET_TAG(fn) == JS_TAG_MODULE) JS_DropModule(ctx, fn);
         if (!bc) {
             if (JS_HasException(ctx)) JS_GetException(ctx);
             continue;

@@ -38,6 +38,8 @@ NodeId frame_container_of_document(NodeId doc);   /* (frame_api.c) */
 #include <pthread.h>
 #include <string.h>
 #include <stdlib.h>
+#define CB_STRTOD_MACRO
+#include "cb_strtod.h"
 #include <stdio.h>
 #include <stdint.h>
 #include <ctype.h>
@@ -51,6 +53,7 @@ NodeId frame_container_of_document(NodeId doc);   /* (frame_api.c) */
 #include <unistd.h>
 #endif
 
+#include "ascii_case.h"
 /* Debug switches, read once per layout (never inside per-node code). */
 enum {
     LDBG_MEASURE = 1, LDBG_FLOAT = 2, LDBG_INLINE = 4, LDBG_FLEX = 8
@@ -1029,6 +1032,30 @@ static int style_font_slot_(const LayoutStyle *s)
 static volatile int g_unit_font_stale;
 static uint32_t g_unit_font_gen;    /* (bumped when such a face came: in the style cache's key) */
 bool font_registry_any_queued(void);
+/* (the elements that took one, while being styled: those alone restyled once
+ * the face is in (cq_salt_bump), not every element by a new g_unit_font_gen;
+ * one outside an element's styling, or too many: all, as before) */
+static __thread NodeId t_ufs_node;
+static __thread bool t_ufs_hit;     /* (the element being styled took one: its style not shared, as t_cq_gate_hit) */
+static NodeId g_ufs_nodes[64];
+static int g_ufs_n;
+static unsigned g_ufs_salt_gen;     /* (bumped when they were salted: the next layout restyles) */
+static bool g_ufs_over;
+static pthread_mutex_t g_ufs_mu = PTHREAD_MUTEX_INITIALIZER;
+static void unit_font_stale_note(void)
+{
+    g_unit_font_stale = 1;
+    pthread_mutex_lock(&g_ufs_mu);
+    NodeId n = t_ufs_node;
+    t_ufs_hit = true;
+    if (!n) g_ufs_over = true;
+    else if (!g_ufs_over) {
+        int i = 0;
+        while (i < g_ufs_n && g_ufs_nodes[i] != n) i++;
+        if (i == g_ufs_n) { if (g_ufs_n < 64) g_ufs_nodes[g_ufs_n++] = n; else g_ufs_over = true; }
+    }
+    pthread_mutex_unlock(&g_ufs_mu);
+}
 
 static double unit_font_ratio(bool ch)
 {
@@ -1039,7 +1066,7 @@ static double unit_font_ratio(bool ch)
     int fw_ = t_unit_box && !t_unit_box->s->font_weight_set && t_unit_parent ? t_unit_parent->s->font_weight : b->s->font_weight;
     TextShaper *f = font_registry_slot(font_registry_resolve_first(b->s->font_family, fw_, b->s->font_italic != 0,
                                                                    b->s->font_is_oblique != 0, b->s->font_oblique_deg, b->s->font_stretch));
-    if (font_registry_any_queued()) g_unit_font_stale = 1;
+    if (font_registry_any_queued()) unit_font_stale_note();
     /* (ch: the first font of the list that covers the zero, its unicode-range too) */
     if (ch && f && !text_shaper_covers(f, '0') && strchr(b->s->font_family, ',')) {
         const char *p = strchr(b->s->font_family, ',') + 1;
@@ -1057,7 +1084,7 @@ static double unit_font_ratio(bool ch)
             fam[fl] = 0;
             TextShaper *g = font_registry_slot(font_registry_resolve_style(fam, b->s->font_weight, b->s->font_italic != 0,
                                                                            b->s->font_is_oblique != 0, b->s->font_oblique_deg, b->s->font_stretch));
-            if (font_registry_any_queued()) g_unit_font_stale = 1;
+            if (font_registry_any_queued()) unit_font_stale_note();
             if (g && text_shaper_covers(g, '0')) { f = g; break; }
             p = e;
         }
@@ -1087,12 +1114,12 @@ static double unit_ic_cap_ratio(bool cap)
     const LayoutBox *b = t_unit_box;
     if (b && (!b->s->font_family || !b->s->font_family[0]) && t_unit_parent) b = t_unit_parent;
     if (!b || !b->s->font_family || !b->s->font_family[0]) return cap ? 0.7 : 1.0;
-    if (font_registry_any_queued()) g_unit_font_stale = 1;
+    if (font_registry_any_queued()) unit_font_stale_note();
     if (cap) {
         TextShaper *f = font_registry_slot(font_registry_resolve_first(b->s->font_family, b->s->font_weight, b->s->font_italic != 0,
                                                                        b->s->font_is_oblique != 0, b->s->font_oblique_deg, b->s->font_stretch));
         float c = f ? text_shaper_cap_height(f) : 0.0f;
-        if (font_registry_any_queued()) g_unit_font_stale = 1;   /* (queued by that) */
+        if (font_registry_any_queued()) unit_font_stale_note();   /* (queued by that) */
         return c > 0.0f ? (double)c : 0.7;
     }
     const LayoutBox *wb = t_unit_box ? t_unit_box : b;
@@ -1114,7 +1141,7 @@ static double unit_ic_cap_ratio(bool cap)
         fam[fl] = 0;
         TextShaper *f = font_registry_slot(font_registry_resolve_style(fam, b->s->font_weight, b->s->font_italic != 0,
                                                                        b->s->font_is_oblique != 0, b->s->font_oblique_deg, b->s->font_stretch));
-        if (font_registry_any_queued()) g_unit_font_stale = 1;   /* (queued by that) */
+        if (font_registry_any_queued()) unit_font_stale_note();   /* (queued by that) */
         float r = f && text_shaper_covers(f, 0x6C34) ? text_shaper_cp_advance(f, 0x6C34, vert) : -1.0f;   /* (its unicode-range too) */
         if (r >= 0.0f) return r;
         p = e;
@@ -10852,7 +10879,37 @@ typedef struct CqBox { int dom; NodeId node; double w, h, fs; unsigned char type
 static const LayoutContext *g_cq_ctx;   /* (what's being styled) */
 static CqBox *g_cq_box;                 /* (by DOM node: a node's place in the document moves as others come and go) */
 static unsigned g_cq_gen;
-unsigned css_layout_cq_gen(void) { return g_cq_gen; }   /* (display_list.c: what kept SVG text depends on) */
+static unsigned g_cq_salt_gen;          /* (cq_salt_bump: some elements' gates came out otherwise) */
+unsigned css_layout_cq_gen(void) { return g_cq_gen * 2654435761u + g_cq_salt_gen; }   /* (display_list.c: what kept SVG text depends on) */
+/* Elements whose container queries or units came out otherwise in a new
+ * table, the others' as before: a salt in their style keys
+ * (style_cache_prepare), so those alone miss the cache and restyle, their
+ * subtrees after them as for a changed attribute, in place of a new
+ * g_cq_gen restyling every element. */
+#define CQ_SALT_MAX 256
+static struct { NodeId node; uint32_t salt; } g_cq_salt[CQ_SALT_MAX];
+static int g_cq_nsalt;
+static bool g_cq_selective;             /* (the last cq_table_update's change: salted, not a new generation) */
+static uint32_t cq_salt_of(NodeId node)
+{
+    for (int i = 0; i < g_cq_nsalt; i++) if (g_cq_salt[i].node == node) return g_cq_salt[i].salt;
+    return 0;
+}
+/* (salted since a style pass last keyed them: keyed again, a kept pass's
+ *  keys being only those of elements whose attributes or children changed) */
+static NodeId g_cq_salt_new[CQ_SALT_MAX];
+static int g_cq_nnew;
+static bool g_cq_new_over;
+static bool cq_salt_bump(NodeId node)
+{
+    if (g_cq_nnew < CQ_SALT_MAX) g_cq_salt_new[g_cq_nnew++] = node;
+    else g_cq_new_over = true;
+    for (int i = 0; i < g_cq_nsalt; i++) if (g_cq_salt[i].node == node) { g_cq_salt[i].salt++; return true; }
+    if (g_cq_nsalt >= CQ_SALT_MAX) return false;
+    g_cq_salt[g_cq_nsalt].node = node;
+    g_cq_salt[g_cq_nsalt++].salt = 1;
+    return true;
+}
 static int g_cq_n;
 static __thread int t_cq_idx = -1;
 static __thread bool t_cq_self;         /* (the first container looked for may be the element itself) */
@@ -10933,8 +10990,12 @@ static void cq_deps_clear(void)
     pthread_mutex_unlock(&g_cq_dep_mu);
 }
 
+/* (the element being styled read a container query's answer: its style not
+ *  offered to others, whose own answers would go unnoted and so unsalted) */
+static __thread bool t_cq_gate_hit;
 static void cq_dep_add(NodeId node, const char *query, unsigned char kind)
 {
+    if (kind != 2) t_cq_gate_hit = true;
     if (!node || !cq_deps_on()) return;
     uint32_t qh = 2166136261u;
     for (const char *p = query; p && *p; p++) qh = (qh ^ (unsigned char)*p) * 16777619u;
@@ -11004,19 +11065,21 @@ static void cq_dep_eval(const LayoutContext *ctx, const CqDep *d, int dom, doubl
     out[0] = cq_gate_kind(d->query, dom, d->kind == 1) ? 1.0 : 0.0;
 }
 
-/* Whether every dependency comes out the same in the new table t as in the current one. */
-static bool cq_deps_same(LayoutContext *ctx, CqBox *t, int k)
+/* The elements whose dependencies come out otherwise in the new table t than
+ * in the current one, into out (at most cap of them): how many, -1 when not
+ * known or more than cap (out NULL: -1 at the first). */
+static int cq_deps_diff(LayoutContext *ctx, CqBox *t, int k, NodeId *out, int cap)
 {
-    if (!cq_deps_on() || g_cq_deps_over || !ctx->doc) return false;
+    if (!cq_deps_on() || g_cq_deps_over || !ctx->doc) return -1;
     const LayoutContext *held_ctx = g_cq_ctx;
     int held_idx = t_cq_idx;
     g_cq_ctx = ctx;
     t_cq_idx = -1;
     CqBox *old = g_cq_box;
     int oldn = g_cq_n;
-    bool same = true;
+    int nout = 0;
     pthread_mutex_lock(&g_cq_dep_mu);
-    for (int i = 0; i < g_cq_ndeps && same; i++) {
+    for (int i = 0; i < g_cq_ndeps && nout >= 0; i++) {
         const CqDep *d = &g_cq_deps[i];
         int dom = html_mirror_index_of(ctx->doc, d->node);
         if (dom < 0) continue;   /* (not in this document: gone, or another's) */
@@ -11025,14 +11088,58 @@ static bool cq_deps_same(LayoutContext *ctx, CqBox *t, int k)
         cq_dep_eval(ctx, d, dom, a);
         g_cq_box = t; g_cq_n = k;
         cq_dep_eval(ctx, d, dom, b);
-        if (a[0] != b[0] || a[1] != b[1] || a[2] != b[2]) same = false;
+        if (a[0] != b[0] || a[1] != b[1] || a[2] != b[2]) {
+            int j = 0;
+            while (j < nout && out[j] != d->node) j++;
+            if (j == nout) nout = out && nout < cap ? (out[nout] = d->node, nout + 1) : -1;
+            if (cyber_getenv("CYBER_FLOW_WHY")) {
+                const HtmlNode *hn_ = layout_node_dom(ctx, dom);
+                fprintf(stderr, "[layout] container dep differs: <%s.%.60s> kind %d %.80s: %g %g %g -> %g %g %g (%d deps)\n",
+                        hn_ && hn_->tag_name ? hn_->tag_name : "?", hn_ ? layout_node_attribute(hn_, "class") ? layout_node_attribute(hn_, "class") : "" : "",
+                        d->kind, d->query ? d->query : "(unit)", a[0], a[1], a[2], b[0], b[1], b[2], g_cq_ndeps);
+            }
+        }
     }
     pthread_mutex_unlock(&g_cq_dep_mu);
     g_cq_box = old;
     g_cq_n = oldn;
     t_cq_idx = held_idx;
     g_cq_ctx = held_ctx;
-    return same;
+    return nout;
+}
+
+/* Whether every dependency comes out the same in the new table t as in the current one. */
+static bool cq_deps_same(LayoutContext *ctx, CqBox *t, int k)
+{
+    return cq_deps_diff(ctx, t, k, NULL, 0) == 0;
+}
+
+/* (a document's first table too: its styles' gates and units were noted as
+ * they were taken, against no container of its own, so the same test says
+ * which of its elements its sizes change; github.com's first layout styled
+ * all 1964 elements again for one sign-up form's (width >= 28.5rem), ~55 ms.
+ * CYBER_CQ_FIRST=0: a document's first table restyles all, as before;
+ * CYBER_CQ_SALT=0: any element's change restyles all) */
+static bool cq_first_any(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("CYBER_CQ_FIRST"); on = !(e && e[0] == '0'); }
+    return on;
+}
+/* (the units of faces that came: their elements alone restyled; an element
+ * sharing another's style takes no units of its own, so a style that took
+ * one is not shared.  CYBER_UFS_SALT=0: all restyled, as before) */
+static bool ufs_salt_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("CYBER_UFS_SALT"); on = !(e && e[0] == '0'); }
+    return on;
+}
+static bool cq_salt_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("CYBER_CQ_SALT"); on = !(e && e[0] == '0'); }
+    return on;
 }
 
 /* The table from this layout's boxes; true if it isn't what it was. */
@@ -11079,8 +11186,19 @@ static bool cq_table_update(LayoutContext *ctx)
     bool changed = k != g_cq_n || (k && memcmp(t, g_cq_box, (size_t)k * sizeof(CqBox)));
     /* (another table, but no container query or unit the styles took asks
      * anything of it that differs: the styles stand, and their cache) */
-    if (changed && same_doc && cq_deps_same(ctx, t, k)) changed = false;
-    if (changed) { g_cq_gen++; cq_deps_clear(); }
+    g_cq_selective = false;
+    if (changed && (same_doc || cq_first_any())) {
+        NodeId diff[32];
+        int nd = cq_deps_diff(ctx, t, k, cq_salt_on() ? diff : NULL, 32);
+        if (nd == 0) changed = false;
+        else if (nd > 0) {
+            /* (those elements alone: their old dependencies stay, theirs noted again as they restyle) */
+            bool ok = true;
+            for (int i = 0; i < nd && ok; i++) ok = cq_salt_bump(diff[i]);
+            if (ok) { g_cq_selective = true; g_cq_salt_gen++; }
+        }
+    }
+    if (changed && !g_cq_selective) { g_cq_gen++; cq_deps_clear(); g_cq_nsalt = 0; }
     free(g_cq_box);
     g_cq_box = t;
     g_cq_n = k;
@@ -12543,6 +12661,7 @@ static void parse_batch_job(Job *j)
 
 #define STYLESET_CACHE_MAX_FWD 4
 static void styleset_cache_drop(int i);
+static void styleset_hist_note(uint64_t gen, uint64_t base_gen, int base_nrules);
 
 /* Resolve queued texts to sheets (cache, then parallel parse of misses) and
  * build list->sheets in cascade order.  Empty sheets are dropped, as the
@@ -12568,11 +12687,13 @@ static void layout_sheet_list_resolve(LayoutStyleSheetList *list)
     ParseTask *tasks = (ParseTask *)calloc((size_t)list->nitems + 1, sizeof(ParseTask));
     int *task_item = (int *)malloc(((size_t)list->nitems + 1) * sizeof(int));
     uint64_t *hashes = (uint64_t *)calloc((size_t)list->nitems + 1, sizeof(uint64_t));
+    uint64_t *rawh = (uint64_t *)calloc((size_t)list->nitems + 1, sizeof(uint64_t));
     int ntasks = 0;
     for (int i = 0; i < list->nitems; i++) {
         SheetItem *it = &list->items[i];
         if (it->owned) continue;
         hashes[i] = it->has_hash ? it->hash : sheet_hash(it->text, it->len);
+        if (rawh) rawh[i] = hashes[i];
         /* (the same text again with an @layer in it: a sheet of its own, its anonymous layers its own) */
         bool has_layer = false;
         for (size_t q = 0; q + 6 <= it->len && !has_layer; q++) has_layer = it->text[q] == '@' && !strncasecmp(it->text + q, "@layer", 6);
@@ -12655,6 +12776,8 @@ static void layout_sheet_list_resolve(LayoutStyleSheetList *list)
         }
         if (!sh || (sh->rule_count == 0 && sh->kf_n == 0)) continue;
         if (!e) list->all_cached = false;
+        /* (a document's sheet: by its text, for the style set's copies) */
+        if (rawh && !it->host && !it->ua && rawh[i] && !sh->text_hash) { sh->text_len = it->len; sh->text_hash = rawh[i]; }
         list->sheets[list->count] = sh;
         list->entries[list->count] = e;
         list->count++;
@@ -12662,6 +12785,7 @@ static void layout_sheet_list_resolve(LayoutStyleSheetList *list)
     free(tasks);
     free(task_item);
     free(hashes);
+    free(rawh);
 }
 
 /* ---- Compiled style-set cache: (sheets, viewport) -> CssStyleSet ---- */
@@ -12684,15 +12808,19 @@ static uint64_t g_styleset_gen;
 #define STYLESET_CACHE_MAX 4
 static StyleSetEntry g_styleset_cache[STYLESET_CACHE_MAX];
 
+static void mentions_join(void);
 static void styleset_cache_drop(int i)
 {
     StyleSetEntry *c = &g_styleset_cache[i];
     if (!c->set) return;
+    mentions_join();     /* (a scan of its selectors done first) */
     for (int k = 0; k < c->n; k++) c->sheets[k]->refs--;
     css_styleset_free(c->set);
     free(c->sheets);
     memset(c, 0, sizeof(*c));
 }
+
+static bool g_styleset_scratch;   /* (no extension of a cached set: css_layout_warm_sheets) */
 
 /* Returns the compiled set for the list; *owned is true when the caller must
  * free it (lists with uncached sheets are compiled per layout). */
@@ -12750,7 +12878,7 @@ static CssStyleSet *layout_styleset_get(LayoutStyleSheetList *list, double vw, d
      * others are inserted, compiled alone) */
     int base = -1;
     int *remap = NULL, *cand = (int *)malloc(((size_t)list->count + 1) * sizeof(int));
-    for (int i = 0; extend_env && cand && i < STYLESET_CACHE_MAX; i++) {
+    for (int i = 0; extend_env && !g_styleset_scratch && cand && i < STYLESET_CACHE_MAX; i++) {
         StyleSetEntry *c = &g_styleset_cache[i];
         if (!c->set || c->n > list->count || c->vw != vw || c->vh != vh || c->scheme != css_media_color_scheme()) continue;
         if (base >= 0 && c->n <= g_styleset_cache[base].n) continue;
@@ -12814,8 +12942,36 @@ static CssStyleSet *layout_styleset_get(LayoutStyleSheetList *list, double vw, d
     c->gen = ++g_styleset_gen;
     c->base_gen = base_gen;
     c->base_nrules = base_nrules;
+    if (base_gen) styleset_hist_note(c->gen, base_gen, base_nrules);
     *gen = c->gen;
     return c->set;
+}
+
+/* (each extension made: its generation, its base's and the rules it kept
+ * from it, after the base has left the cache; an extension's rules begin
+ * with its base's, so the rules a set added since any set it extends,
+ * however many steps back, are its own from that set's count on) */
+#define STYLESET_EXT_HIST 16
+static struct { uint64_t gen, base_gen; int base_nrules; } g_ss_hist[STYLESET_EXT_HIST];
+static int g_ss_hist_next;
+static void styleset_hist_note(uint64_t gen, uint64_t base_gen, int base_nrules)
+{
+    g_ss_hist[g_ss_hist_next].gen = gen;
+    g_ss_hist[g_ss_hist_next].base_gen = base_gen;
+    g_ss_hist[g_ss_hist_next].base_nrules = base_nrules;
+    g_ss_hist_next = (g_ss_hist_next + 1) % STYLESET_EXT_HIST;
+}
+/* (the rules set gen kept from the set old_gen it extends, some steps back: -1 none known) */
+static int styleset_hist_first(uint64_t gen, uint64_t old_gen)
+{
+    for (int steps = 0; steps < STYLESET_EXT_HIST && gen; steps++) {
+        int k = -1;
+        for (int i = 0; i < STYLESET_EXT_HIST; i++) if (g_ss_hist[i].gen == gen) { k = i; break; }
+        if (k < 0) return -1;
+        if (g_ss_hist[k].base_gen == old_gen) return g_ss_hist[k].base_nrules;
+        gen = g_ss_hist[k].base_gen;
+    }
+    return -1;
 }
 
 /* The generation a style set of generation `gen` extends, and the rules it
@@ -12886,6 +13042,9 @@ static char* layout_resolve_url(const char *base_url, const char *href) {
  * (hit test, re-render) never re-downloads a sheet. */
 typedef struct UrlSheet { char *url; char *text; size_t len; uint64_t hash; uint64_t id; const char *enc;     uint32_t face_gen;  /* font_registry_face_generation it was last scanned in */
     bool has_property;  /* (has @property rules) */
+    bool has_function;  /* (has @function rules) */
+    bool has_cstyle;    /* (has @counter-style rules) */
+    signed char imports; /* (layout_sheet_imports found an @import or @charset in it: 1, none: 0, not yet looked: -1) */
     bool bad;           /* (an error status or not CSS: its link's error event) */
     char *raw;          /* (the text as fetched, when its url()s were made absolute; NULL: the same) */
 } UrlSheet;
@@ -13148,6 +13307,9 @@ static const UrlSheet *url_sheet_get_ex(const char *url, const char *fallback_la
         }
         u->hash = sheet_hash(u->text, u->len);
         u->has_property = strstr(u->text, "@property") != NULL;
+        u->has_function = strstr(u->text, "@function") != NULL;
+        u->has_cstyle = strstr(u->text, "@counter-style") != NULL;
+        u->imports = -1;
         static uint64_t s_fetches;
         u->id = ++s_fetches;
         /* Its @font-face rules, once per fetch (relative to the sheet). */
@@ -13241,6 +13403,18 @@ static void layout_realm_base(LayoutContext *ctx)
 #define SHEET_PREFETCH_MAX 64
 static char *g_sheet_prefetch[SHEET_PREFETCH_MAX];
 static int g_sheet_prefetch_n;
+/* (every one prefetched, in the document's order, and the frame's size: for
+ * css_layout_warm_sheets' style set) */
+static char *g_warm_order[SHEET_PREFETCH_MAX];
+static int g_warm_order_n, g_warm_set_n;
+static double g_warm_vw, g_warm_vh;
+static const char *g_ua_stylesheet_css;
+
+void css_layout_warm_viewport(double vw, double vh)
+{
+    g_warm_vw = vw;
+    g_warm_vh = vh;
+}
 
 void css_layout_prefetch_stylesheet(const char *href)
 {
@@ -13248,6 +13422,8 @@ void css_layout_prefetch_stylesheet(const char *href)
     layout_origin_base(base, sizeof(base));
     char *url = layout_resolve_url(base, href);
     if (!url) return;
+    /* (each link, a sheet linked again too: the list the document's layout will collect) */
+    if (url_is_network_url(url) && g_warm_order_n < SHEET_PREFETCH_MAX) g_warm_order[g_warm_order_n++] = strdup(url);
     bool known = false;
     for (int i = 0; i < g_url_sheet_n && !known; i++) known = strcmp(g_url_sheets[i].url, url) == 0;
     for (int i = 0; i < g_sheet_prefetch_n && !known; i++) known = strcmp(g_sheet_prefetch[i], url) == 0;
@@ -13300,6 +13476,65 @@ static void layout_sheet_add_url(LayoutStyleSheetList *list, const UrlSheet *u)
     }
 }
 
+/* While the document's own parts are awaited (the tab's network wait, its
+ * thread idle): the prefetched sheets that arrived taken into the cache, as
+ * css_layout_install_prefetched_sheets does, and parsed too, so the first
+ * layout finds them so (github.com: ~45 ms of its first frame, done in the
+ * gaps of the page streaming in).  CYBER_WARM_SHEETS=0: not. */
+void css_layout_warm_sheets(void)
+{
+    static int env = -1;
+    if (env < 0) { const char *e = getenv("CYBER_WARM_SHEETS"); env = !(e && e[0] == '0'); }
+    if (!env || (!g_sheet_prefetch_n && g_warm_set_n >= g_warm_order_n)) return;
+    if (g_css_log) fprintf(stderr, "[css] %.1f warm: %d sheets coming, %d in order, viewport %.0f\n", layout_now_ms(), g_sheet_prefetch_n, g_warm_order_n, g_warm_vw);
+    LayoutStyleSheetList list = {0};
+    int w = 0;
+    for (int i = 0; i < g_sheet_prefetch_n; i++) {
+        char *url = g_sheet_prefetch[i];
+        if (dom_fetch_ready(url)) {
+            const UrlSheet *u = url_sheet_get(url);
+            if (u && !u->bad && u->len && g_url_sheet_n < URL_SHEET_MAX) layout_sheet_add_url(&list, u);
+            free(url);
+        } else {
+            g_sheet_prefetch[w++] = url;
+        }
+    }
+    g_sheet_prefetch_n = w;
+    if (list.nitems) layout_sheet_list_resolve(&list);
+    layout_sheet_list_free(&list);
+    /* (all the head's sheets in: their style set compiled now, in the
+     * document's own waits, the UA sheet's first as the first layout's list
+     * has it; that layout then finds it, or extends it by what it adds, its
+     * <style>s; github.com's first frame compiled ~18 ms of it.
+     * CYBER_WARM_STYLESET=0: not) */
+    static int set_env = -1;
+    if (set_env < 0) { const char *e = getenv("CYBER_WARM_STYLESET"); set_env = !(e && e[0] == '0'); }
+    if (set_env && !g_sheet_prefetch_n && g_warm_order_n > g_warm_set_n && g_warm_vw > 0.0 && g_warm_vh > 0.0) {
+        g_warm_set_n = g_warm_order_n;
+        LayoutStyleSheetList wl = {0};
+        layout_sheet_list_add_text(&wl, g_ua_stylesheet_css, strlen(g_ua_stylesheet_css), NULL);
+        wl.items[wl.nitems - 1].ua = true;
+        bool all = true;
+        for (int i = 0; i < g_warm_order_n && all; i++) {
+            const UrlSheet *u = g_warm_order[i] ? url_sheet_get(g_warm_order[i]) : NULL;
+            if (!u || u->bad) { all = false; break; }
+            if (u->len && g_url_sheet_n < URL_SHEET_MAX) layout_sheet_add_url(&wl, u);
+        }
+        if (all) {
+            double t0 = g_css_log ? layout_now_ms() : 0.0;
+            layout_sheet_list_resolve(&wl);
+            bool owned = false;
+            uint64_t gen = 0;
+            g_styleset_scratch = true;   /* (each from scratch: a copy compiled as the last of a shorter list stays in an extension) */
+            CssStyleSet *s = wl.all_cached ? layout_styleset_get(&wl, g_warm_vw, g_warm_vh, &owned, &gen) : NULL;
+            g_styleset_scratch = false;
+            if (s && owned) css_styleset_free(s);
+            if (g_css_log) fprintf(stderr, "[css] style set warmed: %d sheets, %.1f ms%s\n", wl.count, layout_now_ms() - t0, s && !owned ? "" : " (not kept)");
+        }
+        layout_sheet_list_free(&wl);
+    }
+}
+
 /* The @import rules a sheet starts with (after any @charset): each sheet
  * whose media list matches, fetched relative to base (enc: the importing
  * sheet's encoding, for an imported sheet that names none), queued with its
@@ -13331,6 +13566,22 @@ static int hex_val(char c)
     return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
 }
 
+/* (set when a scan comes to an @import or @charset: a sheet with neither not scanned again) */
+static __thread bool t_import_seen;
+static void layout_sheet_imports(LayoutStyleSheetList *list, const char *text, size_t len, const char *base,
+                                 const char *enc, int depth);
+/* A fetched sheet's imports: its first scan says whether it has any, those
+ * without not scanned again each layout (github.com: ~40 ms a layout, the
+ * scan parsing whole leading blocks to learn they are rules). */
+static void url_sheet_imports(LayoutStyleSheetList *list, UrlSheet *u, const char *url, int depth)
+{
+    if (!u->imports) return;
+    bool held = t_import_seen;
+    t_import_seen = false;
+    layout_sheet_imports(list, u->text, u->len, url, u->enc, depth);
+    if (u->imports < 0) u->imports = t_import_seen;
+    t_import_seen = held || t_import_seen;
+}
 static void layout_sheet_imports(LayoutStyleSheetList *list, const char *text, size_t len, const char *base,
                                  const char *enc, int depth)
 {
@@ -13362,6 +13613,7 @@ static void layout_sheet_imports(LayoutStyleSheetList *list, const char *text, s
             p = text + e;
             continue;
         }
+        t_import_seen = true;
         p += charset ? 8 : 7;
         while (p < end && isspace((unsigned char)*p)) p++;
         char href[8192];
@@ -13528,7 +13780,7 @@ static void layout_sheet_imports(LayoutStyleSheetList *list, const char *text, s
         if (umods[0]) layout_url_mods_note(umods, url, base);
         const UrlSheet *u = url_sheet_get_ex(url, enc);
         if (u) {
-            layout_sheet_imports(list, u->text, u->len, url, u->enc, depth + 1);
+            url_sheet_imports(list, (UrlSheet *)u, url, depth + 1);
             layout_sheet_add_import(list, u);
         }
         free(url);
@@ -13571,9 +13823,9 @@ static void layout_fetch_stylesheet(LayoutStyleSheetList *list, const char *base
     if (!url) return;
     const UrlSheet *u = url_sheet_get_ex(url, charset);
     if (u && u->has_property) css_reg_scan_css(u->text, u->len);
-    if (u && strstr(u->text, "@function")) css_fn_scan_css(u->text, u->len);
-    if (u && strstr(u->text, "@counter-style")) cstyle_scan_css(u->text, u->len);
-    if (u) layout_sheet_imports(list, u->text, u->len, url, u->enc, 0);
+    if (u && u->has_function) css_fn_scan_css(u->text, u->len);
+    if (u && u->has_cstyle) cstyle_scan_css(u->text, u->len);
+    if (u) url_sheet_imports(list, (UrlSheet *)u, url, 0);
     if (u && g_url_sheet_n < URL_SHEET_MAX) {
         /* The cache cannot evict while it has room: borrow its text and
          * hash instead of copying and rehashing megabytes per layout. */
@@ -15906,6 +16158,13 @@ typedef struct StyleCtxFeatures {
     /* Structure seen: position, being first, the previous sibling, being
      * last, position from the end, having no children. */
     bool s_pos, s_first, s_prev, s_last, s_fromend, s_empty;
+    /* Which of them (CTX_S_* bits) count for every element: those a compound
+     * without a key, or a combinator, asked for.  The others count only for
+     * an element with a key in pos_keys, the keys of the compounds that ask
+     * (github.com: some .x:last-child in context, and every <body> child
+     * whose siblings changed restyled its whole subtree). */
+    unsigned char s_open;
+    StyleKeySet pos_keys;
     StyleKeySet keys;           /* has_key: 't' tag, '#' id, '.' class, '[' attribute name */
     /* Invalidation sets by key (open addressing, `inval_key` 0 = empty). */
     uint64_t *inval_key;
@@ -16265,8 +16524,55 @@ static void mentions_free(StyleMentions *m)
     memset(m, 0, sizeof(*m));
 }
 
+/* A new set's mentions, scanned on a thread of their own while its elements
+ * are styled (github.com's first layout: ~20 ms of its selectors), put in
+ * their slot by mentions_join; till then mentions_of finds none for that
+ * generation, so callers take everything as mattering.
+ * CYBER_MENTIONS_ASYNC=0: scanned in place, as before. */
+static pthread_mutex_t g_mb_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_t g_mb_thread;
+static volatile bool g_mb_pending;
+static StyleMentions g_mb_out;
+static const CssStyleSet *g_mb_set;
+static uint64_t g_mb_gen;
+static void mentions_scan_all(StyleMentions *m, const CssStyleSet *set)
+{
+    for (int r = 0, nr = css_styleset_rule_count(set); r < nr; r++) {
+        const CssRule *rule = css_styleset_rule(set, r);
+        if (!rule || !rule->selector_text) continue;
+        mentions_scan(m, rule->selector_text, rule_sets_layout(rule));
+        has_scan_selector(&m->has, rule->selector_text);
+    }
+}
+static void *mentions_thread(void *arg)
+{
+    (void)arg;
+    mentions_scan_all(&g_mb_out, g_mb_set);
+    return NULL;
+}
+static void mentions_join(void)
+{
+    if (!g_mb_pending) return;
+    pthread_mutex_lock(&g_mb_mu);
+    if (g_mb_pending) {
+        pthread_join(g_mb_thread, NULL);
+        StyleMentions *m = &g_mentions[g_mentions_next];
+        g_mentions_next = (g_mentions_next + 1) % STYLE_MENTIONS_SLOTS;
+        mentions_free(m);
+        *m = g_mb_out;
+        memset(&g_mb_out, 0, sizeof g_mb_out);
+        m->gen = g_mb_gen;
+        g_mb_pending = false;
+        if (g_css_log > 0)
+            fprintf(stderr, "[css] mentions: %u keys%s%s%s\n", m->keys.n, m->unknown ? ", unknown" : "",
+                    m->has.any ? ", :has()" : "", m->empty ? ", :empty" : "");
+    }
+    pthread_mutex_unlock(&g_mb_mu);
+}
+
 static void mentions_build(const CssStyleSet *set, uint64_t gen)
 {
+    mentions_join();
     for (int i = 0; i < STYLE_MENTIONS_SLOTS; i++)
         if (g_mentions[i].gen == gen) return;
     /* A set extending one we have the mentions of: add its new rules to
@@ -16288,23 +16594,35 @@ static void mentions_build(const CssStyleSet *set, uint64_t gen)
             return;
         }
     }
+    static int async_env = -1;
+    if (async_env < 0) { const char *e = cyber_getenv("CYBER_MENTIONS_ASYNC"); async_env = !(e && e[0] == '0'); }
+    if (async_env) {
+        memset(&g_mb_out, 0, sizeof g_mb_out);
+        g_mb_set = set;
+        g_mb_gen = gen;
+        if (pthread_create(&g_mb_thread, NULL, mentions_thread, NULL) == 0) { g_mb_pending = true; return; }
+    }
     StyleMentions *m = &g_mentions[g_mentions_next];
     g_mentions_next = (g_mentions_next + 1) % STYLE_MENTIONS_SLOTS;
     mentions_free(m);
-    for (int r = 0, nr = css_styleset_rule_count(set); r < nr; r++) {
-        const CssRule *rule = css_styleset_rule(set, r);
-        if (!rule || !rule->selector_text) continue;
-        mentions_scan(m, rule->selector_text, rule_sets_layout(rule));
-        has_scan_selector(&m->has, rule->selector_text);
-    }
+    mentions_scan_all(m, set);
     m->gen = gen;
     if (g_css_log > 0)
         fprintf(stderr, "[css] mentions: %u keys%s%s%s\n", m->keys.n, m->unknown ? ", unknown" : "",
                 m->has.any ? ", :has()" : "", m->empty ? ", :empty" : "");
 }
 
+/* (no join: NULL while a scan is under way) */
+static const StyleMentions *mentions_peek(const LayoutContext *ctx)
+{
+    if (!ctx || !ctx->style_gen) return NULL;
+    for (int i = 0; i < STYLE_MENTIONS_SLOTS; i++)
+        if (g_mentions[i].gen == ctx->style_gen) return g_mentions[i].unknown ? NULL : &g_mentions[i];
+    return NULL;
+}
 static const StyleMentions *mentions_of(const LayoutContext *ctx)
 {
+    mentions_join();
     if (!ctx || !ctx->style_gen) return NULL;
     for (int i = 0; i < STYLE_MENTIONS_SLOTS; i++)
         if (g_mentions[i].gen == ctx->style_gen) return g_mentions[i].unknown ? NULL : &g_mentions[i];
@@ -16613,6 +16931,7 @@ bool css_layout_uses_last_of(const LayoutContext *ctx)
 static void ctx_features_free(StyleCtxFeatures *f)
 {
     free(f->keys.slot);
+    free(f->pos_keys.slot);
     for (uint32_t i = 0; i < f->inval_n; i++) { free(f->inval[i].targets); free(f->inval[i].stargets); }
     free(f->inval);
     free(f->inval_key);
@@ -16815,6 +17134,45 @@ static bool ctx_simple_list(const char *s, const char *e)
     return true;
 }
 
+enum { CTX_S_POS = 1, CTX_S_FIRST = 2, CTX_S_PREV = 4, CTX_S_LAST = 8, CTX_S_FROMEND = 16, CTX_S_EMPTY = 32 };
+
+/* A context compound [s, e) asks for structure `bits`: only of elements with
+ * its key (ctx_compound_target's), or of all when it has none.
+ * CYBER_CTX_POS_GATE=0: of all. */
+static void ctx_pos_note(StyleCtxFeatures *f, const char *s, const char *e, unsigned char bits)
+{
+    static int on = -1;
+    if (on < 0) { const char *v = cyber_getenv("CYBER_CTX_POS_GATE"); on = !(v && v[0] == '0'); }
+    uint64_t k = on && !f->nested ? ctx_compound_target(s, e) : 0;
+    bool fail = false;
+    if (k) keyset_add(&f->pos_keys, k, &fail);
+    if (!k || fail) f->s_open |= bits;
+}
+
+/* Whether the element has a key of a compound that asks for structure. */
+static bool ctx_pos_gate(const StyleCtxFeatures *f, const HtmlNode *hn)
+{
+    if (!f->pos_keys.n) return false;
+    if (hn->tag_name && keyset_has(&f->pos_keys, has_key('t', hn->tag_name, strlen(hn->tag_name)))) return true;
+    for (HtmlAttribute *a = hn->attributes; a; a = a->next) {
+        if (!a->name) continue;
+        if (keyset_has(&f->pos_keys, has_key('[', a->name, strlen(a->name)))) return true;
+        const char *v = a->value ? a->value : "";
+        if (strcmp(a->name, "id") == 0) {
+            if (v[0] && keyset_has(&f->pos_keys, has_key('#', v, strlen(v)))) return true;
+        } else if (strcmp(a->name, "class") == 0) {
+            for (const char *c = v; *c;) {
+                while (*c == ' ' || *c == '\t' || *c == '\n' || *c == '\r' || *c == '\f') c++;
+                const char *t = c;
+                while (*t && *t != ' ' && *t != '\t' && *t != '\n' && *t != '\r' && *t != '\f') t++;
+                if (t > c && keyset_has(&f->pos_keys, has_key('.', c, (size_t)(t - c)))) return true;
+                c = t;
+            }
+        }
+    }
+    return false;
+}
+
 static void ctx_scan_compound(StyleCtxFeatures *f, const char *s, const char *e, bool ctx)
 {
     const char *q = s;
@@ -16928,15 +17286,15 @@ static void ctx_scan_compound(StyleCtxFeatures *f, const char *s, const char *e,
                 }
             }
             if (!ctx) continue;
-            if (PN("first-child")) f->s_first = true;
-            else if (PN("nth-child")) f->s_pos = true;
-            else if (PN("last-child")) f->s_last = true;
-            else if (PN("only-child")) f->s_first = f->s_last = true;
-            else if (PN("nth-last-child")) f->s_fromend = true;
-            else if (PN("first-of-type") || PN("nth-of-type")) f->s_pos = f->all_tags = true;
-            else if (PN("last-of-type") || PN("nth-last-of-type")) f->s_fromend = f->all_tags = true;
-            else if (PN("only-of-type")) f->s_pos = f->s_fromend = f->all_tags = true;
-            else if (PN("empty")) f->s_empty = true;
+            if (PN("first-child")) { f->s_first = true; ctx_pos_note(f, s, e, CTX_S_FIRST); }
+            else if (PN("nth-child")) { f->s_pos = true; ctx_pos_note(f, s, e, CTX_S_POS); }
+            else if (PN("last-child")) { f->s_last = true; ctx_pos_note(f, s, e, CTX_S_LAST); }
+            else if (PN("only-child")) { f->s_first = f->s_last = true; ctx_pos_note(f, s, e, CTX_S_FIRST | CTX_S_LAST); }
+            else if (PN("nth-last-child")) { f->s_fromend = true; ctx_pos_note(f, s, e, CTX_S_FROMEND); }
+            else if (PN("first-of-type") || PN("nth-of-type")) { f->s_pos = f->all_tags = true; ctx_pos_note(f, s, e, CTX_S_POS); }
+            else if (PN("last-of-type") || PN("nth-last-of-type")) { f->s_fromend = f->all_tags = true; ctx_pos_note(f, s, e, CTX_S_FROMEND); }
+            else if (PN("only-of-type")) { f->s_pos = f->s_fromend = f->all_tags = true; ctx_pos_note(f, s, e, CTX_S_POS | CTX_S_FROMEND); }
+            else if (PN("empty")) { f->s_empty = true; ctx_pos_note(f, s, e, CTX_S_EMPTY); }
             else if (PN("checked")) ctx_add(f, '[', "checked", 7);
             else if (PN("disabled") || PN("enabled")) ctx_add(f, '[', "disabled", 8);
             else if (PN("required") || PN("optional")) { ctx_add(f, '[', "required", 8); ctx_add(f, '[', "type", 4); }
@@ -17007,8 +17365,8 @@ static void ctx_scan_complex_as(StyleCtxFeatures *f, const char *s, const char *
             const char *end = q;
             bool sib = false;
             while (q < e && (*q == ' ' || *q == '>' || *q == '+' || *q == '~' || *q == '\n' || *q == '\t')) {
-                if (*q == '+') { f->sibling = true; f->s_prev = true; sib = true; }
-                if (*q == '~') { f->sibling = true; f->s_pos = true; sib = true; }
+                if (*q == '+') { f->sibling = true; f->s_prev = true; f->s_open |= CTX_S_PREV; sib = true; }
+                if (*q == '~') { f->sibling = true; f->s_pos = true; f->s_open |= CTX_S_POS; sib = true; }
                 q++;
             }
             if (end > start) {
@@ -17045,12 +17403,16 @@ static void ctx_scan_complex_as(StyleCtxFeatures *f, const char *s, const char *
  * key of the nearest compound before it into sub (those elements'
  * subtrees restyled) if only descendant or child combinators follow it.
  * False if a selector may match anything, or uses :has(). */
+static uint64_t ctx_host_target(const char *s, const char *e);
 static bool new_rule_targets(const CssStyleSet *set, int first, StyleKeySet *t, StyleKeySet *sub)
 {
     bool fail = false;
     for (int r = first, nr = css_styleset_rule_count(set); r < nr && !fail; r++) {
         const CssRule *rule = css_styleset_rule(set, r);
         if (!rule || !rule->selector_text) return false;
+        /* (no selector: the set compiles it to match nothing (css_style.c); a layer
+         * statement or a @position-try still says something of the others) */
+        if (!rule->selector_text[0] && !rule->layer_name && !rule->try_name) continue;
         const char *s = rule->selector_text, *e = s + strlen(s);
         if (strstr(s, ":has(")) return false;
         const char *cs = s, *q = s;
@@ -17091,6 +17453,7 @@ static bool new_rule_targets(const CssStyleSet *set, int first, StyleKeySet *t, 
                     c0[nc] = start; c1[nc] = b; sib_after[nc] = false; nc++;
                 }
                 uint64_t k = nc ? ctx_compound_target(c0[nc - 1], c1[nc - 1]) : 0;
+                if (!k && nc) k = ctx_host_target(c0[nc - 1], c1[nc - 1]);
                 if (k) {
                     keyset_add(t, k, &fail);
                 } else {
@@ -17102,7 +17465,11 @@ static bool new_rule_targets(const CssStyleSet *set, int first, StyleKeySet *t, 
                         if (kk) { keyset_add(sub, kk, &fail); found = true; }
                     }
                     if (!found) {
-                        if (g_css_log > 1) fprintf(stderr, "[css] extended set: a rule may match anything: %.*s\n", (int)(b - a > 120 ? 120 : b - a), a);
+                        if (g_css_log > 1) fprintf(stderr, "[css] extended set: a rule may match anything: %.*s (layer %s, try %s, %d declarations)\n", (int)(b - a > 120 ? 120 : b - a), a,
+                                                   rule->layer_name ? rule->layer_name : "-", rule->try_name ? rule->try_name : "-", rule->declaration_count);
+                        if (g_css_log > 1 && rule->declaration_count) fprintf(stderr, "[css]   first: %s: %.80s, media %s, container %s\n", rule->declarations[0].property,
+                                                                             rule->declarations[0].value ? rule->declarations[0].value : "", rule->media_query ? rule->media_query : "-",
+                                                                             rule->container_query ? rule->container_query : "-");
                         return false;
                     }
                 }
@@ -17114,6 +17481,148 @@ static bool new_rule_targets(const CssStyleSet *set, int first, StyleKeySet *t, 
         }
     }
     return !fail;
+}
+
+static void ctx_scan_list(StyleCtxFeatures *f, const char *s, const char *e, bool ctx);
+
+/* s's features added to d's: what scanning s's rules after d's would have
+ * made of them (an invalidation entry's targets a superset where the scan
+ * would have stopped adding them once it was whole: its users read targets
+ * only when it is not, stargets only when it is not sibling). */
+static void ctx_features_merge(StyleCtxFeatures *d, const StyleCtxFeatures *s)
+{
+    d->all |= s->all; d->dir_any |= s->dir_any; d->states |= s->states; d->states_ctx |= s->states_ctx;
+    d->all_tags |= s->all_tags; d->sibling |= s->sibling; d->nth_of |= s->nth_of;
+    d->s_pos |= s->s_pos; d->s_first |= s->s_first; d->s_prev |= s->s_prev; d->s_last |= s->s_last;
+    d->s_fromend |= s->s_fromend; d->s_empty |= s->s_empty; d->s_open |= s->s_open;
+    bool fail = false;
+    for (uint32_t i = 0; i < s->pos_keys.cap; i++) if (s->pos_keys.slot[i]) keyset_add(&d->pos_keys, s->pos_keys.slot[i], &fail);
+    for (uint32_t i = 0; i < s->keys.cap; i++) if (s->keys.slot[i]) keyset_add(&d->keys, s->keys.slot[i], &fail);
+    if (fail) { d->all = true; return; }
+    for (uint32_t h = 0; h < s->inval_cap; h++) {
+        if (!s->inval_key[h]) continue;
+        const StyleInval *sv = &s->inval[s->inval_idx[h]];
+        StyleInval *dv = ctx_inval_get(d, s->inval_key[h]);
+        if (!dv) { d->all = true; return; }
+        dv->whole |= sv->whole;
+        dv->sibling |= sv->sibling;
+        for (int i = 0; i < sv->n && !dv->whole; i++) {
+            bool have = false;
+            for (int k = 0; k < dv->n && !have; k++) have = dv->targets[k] == sv->targets[i];
+            if (have) continue;
+            if (dv->n == dv->cap) {
+                int nc = dv->cap ? dv->cap * 2 : 4;
+                uint64_t *nt = (uint64_t *)realloc(dv->targets, (size_t)nc * sizeof(uint64_t));
+                if (!nt) { dv->whole = true; break; }
+                dv->targets = nt;
+                dv->cap = nc;
+            }
+            dv->targets[dv->n++] = sv->targets[i];
+        }
+        for (int i = 0; i < sv->sn && !dv->sibling; i++) {
+            bool have = false;
+            for (int k = 0; k < dv->sn && !have; k++) have = dv->stargets[k] == sv->stargets[i];
+            if (have) continue;
+            if (dv->sn == dv->scap) {
+                int nc = dv->scap ? dv->scap * 2 : 4;
+                uint64_t *nt = (uint64_t *)realloc(dv->stargets, (size_t)nc * sizeof(uint64_t));
+                if (!nt) { dv->sibling = true; break; }
+                dv->stargets = nt;
+                dv->scap = nc;
+            }
+            dv->stargets[dv->sn++] = sv->stargets[i];
+        }
+    }
+}
+
+/* A style set's rules first..nr scanned for context features (into cf) and
+ * :has() subjects (into hs): the first in chunks on the job threads, each
+ * into its own features, merged in order; the second here meanwhile.
+ * github.com's 30k rules: ~20 ms on one thread.  CYBER_CTX_SCAN_PAR=0: one
+ * thread. */
+#define CTX_SCAN_CHUNKS 8
+typedef struct CtxScanPar {
+    const CssStyleSet *set;
+    int first, nr, nch;
+    StyleCtxFeatures part[CTX_SCAN_CHUNKS];
+    HasSubjects *hs;
+    bool has_seen, dir_any;
+} CtxScanPar;
+static void ctx_scan_chunk_job(Job *j)
+{
+    CtxScanPar *S = (CtxScanPar *)j->ctx;
+    int k = (int)j->a, n = S->nr - S->first;
+    int r0 = S->first + (int)((long long)n * k / S->nch), r1 = S->first + (int)((long long)n * (k + 1) / S->nch);
+    for (int r = r0; r < r1; r++) {
+        const CssRule *rule = css_styleset_rule(S->set, r);
+        if (!rule || !rule->selector_text) continue;
+        ctx_scan_list(&S->part[k], rule->selector_text, rule->selector_text + strlen(rule->selector_text), false);
+    }
+}
+static void ctx_scan_root_job(Job *j)
+{
+    CtxScanPar *S = (CtxScanPar *)j->ctx;
+    for (int k = 0; k < S->nch; k++) job_spawn(job_new(ctx_scan_chunk_job, j, S, (uint32_t)k, 0));
+    for (int r = S->first; r < S->nr; r++) {
+        const CssRule *rule = css_styleset_rule(S->set, r);
+        if (!rule || !rule->selector_text) continue;
+        if (strstr(rule->selector_text, ":has(")) S->has_seen = true;
+        has_scan_selector(S->hs, rule->selector_text);
+        if (strstr(rule->selector_text, ":dir(")) S->dir_any = true;
+    }
+}
+/* (false: scanned nothing, the caller scans as before) */
+static bool ctx_scan_rules_par(StyleCtxFeatures *cf, HasSubjects *hs, const CssStyleSet *set, int first, int nr, bool *has_seen)
+{
+    static int env = -1;
+    if (env < 0) { const char *e = cyber_getenv("CYBER_CTX_SCAN_PAR"); env = !(e && e[0] == '0'); }
+    if (!env || nr - first < 2000 || job_thread_count() < 2 || g_css_log > 2) return false;
+    CtxScanPar *S = (CtxScanPar *)calloc(1, sizeof(CtxScanPar));
+    if (!S) return false;
+    S->set = set;
+    S->first = first;
+    S->nr = nr;
+    S->nch = job_thread_count() < CTX_SCAN_CHUNKS ? job_thread_count() : CTX_SCAN_CHUNKS;
+    S->hs = hs;
+    job_graph_run(job_new(ctx_scan_root_job, NULL, S, 0, 0));
+    for (int k = 0; k < S->nch; k++) { ctx_features_merge(cf, &S->part[k]); ctx_features_free(&S->part[k]); }
+    if (S->dir_any) cf->dir_any = true;
+    *has_seen = S->has_seen;
+    free(S);
+    if (cyber_getenv("CYBER_CTX_SCAN_CHECK") && first == 0) {
+        StyleCtxFeatures w;
+        memset(&w, 0, sizeof w);
+        for (int r = 0; r < nr; r++) {
+            const CssRule *rule = css_styleset_rule(set, r);
+            if (!rule || !rule->selector_text) continue;
+            ctx_scan_list(&w, rule->selector_text, rule->selector_text + strlen(rule->selector_text), false);
+            if (strstr(rule->selector_text, ":dir(")) w.dir_any = true;
+        }
+        int bad = 0;
+        bad += w.all != cf->all || w.dir_any != cf->dir_any || w.states != cf->states || w.states_ctx != cf->states_ctx;
+        bad += w.all_tags != cf->all_tags || w.sibling != cf->sibling || w.nth_of != cf->nth_of || w.s_open != cf->s_open;
+        bad += w.s_pos != cf->s_pos || w.s_first != cf->s_first || w.s_prev != cf->s_prev || w.s_last != cf->s_last || w.s_fromend != cf->s_fromend || w.s_empty != cf->s_empty;
+        bad += w.keys.n != cf->keys.n || w.pos_keys.n != cf->pos_keys.n || w.inval_n != cf->inval_n;
+        for (uint32_t h = 0; h < w.keys.cap; h++) if (w.keys.slot[h] && !keyset_has(&cf->keys, w.keys.slot[h])) bad++;
+        for (uint32_t h = 0; h < w.pos_keys.cap; h++) if (w.pos_keys.slot[h] && !keyset_has(&cf->pos_keys, w.pos_keys.slot[h])) bad++;
+        for (uint32_t h = 0; h < w.inval_cap; h++) {
+            if (!w.inval_key[h]) continue;
+            const StyleInval *a = &w.inval[w.inval_idx[h]], *b = ctx_inval_find(cf, w.inval_key[h]);
+            if (!b || a->whole != b->whole || a->sibling != b->sibling) { bad++; continue; }
+            if (!a->whole) {
+                if (a->n != b->n) bad++;
+                for (int i = 0; i < a->n; i++) { bool have = false; for (int k = 0; k < b->n; k++) have |= b->targets[k] == a->targets[i]; if (!have) bad++; }
+            }
+            if (!a->sibling) {
+                if (a->sn != b->sn) bad++;
+                for (int i = 0; i < a->sn; i++) { bool have = false; for (int k = 0; k < b->sn; k++) have |= b->stargets[k] == a->stargets[i]; if (!have) bad++; }
+            }
+        }
+        fprintf(stderr, "[ctx-scan-check] %d rules: %s (%d differences; keys %u/%u, inval %u/%u)\n", nr, bad ? "DIFFERS" : "same", bad,
+                w.keys.n, cf->keys.n, w.inval_n, cf->inval_n);
+        ctx_features_free(&w);
+    }
+    return true;
 }
 
 static void ctx_scan_list(StyleCtxFeatures *f, const char *s, const char *e, bool ctx)
@@ -17179,13 +17688,15 @@ static uint64_t style_ctx_items(const StyleCtxFeatures *f, const HtmlNode *hn, c
          * compound looks at, as below: a child added to an element no rule
          * counts the children of left its whole subtree to restyle, every
          * time a page streams in) */
+        unsigned m = f->s_open;
+        if (m != 63 && ctx_pos_gate(f, hn)) m = 63;
         uint64_t va[6] = {
-            f->s_pos ? s[1] : 0,
-            f->s_first ? (s[1] == 0) : 0,
-            f->s_prev ? s[3] : 0,
-            f->s_last ? (s[4] == 0) : 0,
-            f->s_fromend ? s[2] - s[1] : 0,
-            f->s_empty ? (s[5] == 0) : 0,
+            f->s_pos && (m & CTX_S_POS) ? s[1] : 0,
+            f->s_first && (m & CTX_S_FIRST) ? (s[1] == 0) : 0,
+            f->s_prev && (m & CTX_S_PREV) ? s[3] : 0,
+            f->s_last && (m & CTX_S_LAST) ? (s[4] == 0) : 0,
+            f->s_fromend && (m & CTX_S_FROMEND) ? s[2] - s[1] : 0,
+            f->s_empty && (m & CTX_S_EMPTY) ? (s[5] == 0) : 0,
         };
         return style_mix(h, va, sizeof(va));
     }
@@ -17237,21 +17748,44 @@ static uint64_t style_ctx_items(const StyleCtxFeatures *f, const HtmlNode *hn, c
     int u = 0;
     for (int i = 0; i < m; i++) if (!u || ctx_item_cmp(&it[u - 1], &it[i]) != 0) it[u++] = it[i];
     if (!b->fail) b->n = first + u;
+    unsigned sm = f->s_open;
+    if (sm != 63 && ctx_pos_gate(f, hn)) sm = 63;
     uint64_t v[6] = {
-        f->s_pos ? s[1] : 0,
-        f->s_first ? (s[1] == 0) : 0,
-        f->s_prev ? s[3] : 0,
-        f->s_last ? (s[4] == 0) : 0,
-        f->s_fromend ? s[2] - s[1] : 0,
-        f->s_empty ? (s[5] == 0) : 0,
+        f->s_pos && (sm & CTX_S_POS) ? s[1] : 0,
+        f->s_first && (sm & CTX_S_FIRST) ? (s[1] == 0) : 0,
+        f->s_prev && (sm & CTX_S_PREV) ? s[3] : 0,
+        f->s_last && (sm & CTX_S_LAST) ? (s[4] == 0) : 0,
+        f->s_fromend && (sm & CTX_S_FROMEND) ? s[2] - s[1] : 0,
+        f->s_empty && (sm & CTX_S_EMPTY) ? (s[5] == 0) : 0,
     };
     h = style_mix(h, v, sizeof(v));
     return h;
 }
 
+/* (a shadow tree's :host rule, layout_shadow_host_sel's :-webkit-cyber-host(N) in a
+ * compound: the key of host N, which ctx_targets_match finds by its NodeId; 0 none) */
+static uint64_t ctx_host_target(const char *s, const char *e)
+{
+    static const char pre[] = ":-webkit-cyber-host(";
+    size_t pl = sizeof pre - 1;
+    for (const char *p = s; p + pl < e; p++) {
+        if (memcmp(p, pre, pl)) continue;
+        const char *d = p + pl, *q = d;
+        while (q < e && *q >= '0' && *q <= '9') q++;
+        if (q > d && q < e && *q == ')') return has_key('h', d, (size_t)(q - d));
+        return 0;
+    }
+    return 0;
+}
+
 /* Does element `hn` carry one of the features in `t`? */
 static bool ctx_targets_match(const StyleKeySet *t, const HtmlNode *hn)
 {
+    if (hn->store_id) {   /* (a shadow host, by its NodeId: ctx_host_target) */
+        char id_[16];
+        int l_ = snprintf(id_, sizeof id_, "%u", (unsigned)hn->store_id);
+        if (l_ > 0 && keyset_has(t, has_key('h', id_, (size_t)l_))) return true;
+    }
     if (hn->tag_name && keyset_has(t, has_key('t', hn->tag_name, strlen(hn->tag_name)))) return true;
     for (HtmlAttribute *a = hn->attributes; a; a = a->next) {
         if (!a->name) continue;
@@ -17344,6 +17878,8 @@ static void style_cache_prepare(StylePass *P, uint64_t global, const HasSubjects
     }
     for (int i = 0; i <= n; i++) P->cx_cnt[i] = -1;
     bool usable = g_sc.global == global && g_sc.n > 0;
+    if (g_css_log > 0) fprintf(stderr, "[css] style cache: %s (global %llx, stored %llx, %d entries, reg %llx)\n", usable ? "usable" : "not usable",
+                               (unsigned long long)global, (unsigned long long)g_sc.global, (int)g_sc.n, (unsigned long long)css_reg_signature());
     /* On a kept tree, the elements whose attributes changed and those the
      * last store did not note (redo); the others' keys and entries are
      * as noted (no element's structure changed). */
@@ -17368,6 +17904,20 @@ static void style_cache_prepare(StylePass *P, uint64_t global, const HasSubjects
             bit_set(redo, li);
             for (int c = ctx->tree.nodes[li].first_child_idx; c >= 0; c = ctx->tree.nodes[c].next_sibling_idx) bit_set(redo, c);
         }
+        /* (elements salted since: theirs too; too many to list, every one) */
+        if (g_cq_new_over) { for (int idx = 0; idx < n; idx++) bit_set(redo, idx); g_cq_nnew = 0; }
+        else {
+            /* (another document's, an iframe's: left for its own pass) */
+            int keep = 0;
+            for (int k = 0; k < g_cq_nnew; k++) {
+                int d = html_mirror_index_of(ctx->doc, g_cq_salt_new[k]);
+                int li = d >= 0 && d < ctx->dom_map_n ? ctx->dom_map[d] : -1;
+                if (li >= 0) { bit_set(redo, li); for (int c = ctx->tree.nodes[li].first_child_idx; c >= 0; c = ctx->tree.nodes[c].next_sibling_idx) bit_set(redo, c); }
+                else g_cq_salt_new[keep++] = g_cq_salt_new[k];
+            }
+            g_cq_nnew = keep;
+        }
+        g_cq_new_over = false;
         for (int idx = 0; idx < n; idx++) if (!bit_get(redo, idx)) key[idx] = ctx->sc_key[idx];
     }
 
@@ -17390,6 +17940,11 @@ static void style_cache_prepare(StylePass *P, uint64_t global, const HasSubjects
             if (st) h = style_mix(h, &st, sizeof st);
             if (!h) h = 1;
             hn->attr_hash = h;
+        }
+        /* (its container queries' answers changed apart from the others': cq_salt_bump) */
+        if (g_cq_nsalt) {
+            uint32_t salt_ = cq_salt_of(hn->store_id);
+            if (salt_) { h = style_mix(h, &salt_, sizeof salt_); if (!h) h = 1; }
         }
         /* (dir=auto, a bdi: the direction its text gives too) */
         { const char *dv_ = layout_node_attribute(hn, "dir");
@@ -17609,7 +18164,7 @@ static void style_cache_prepare(StylePass *P, uint64_t global, const HasSubjects
      * unless one tests [style]; the children-changed are not of them) */
     uint64_t *so_ = NULL;
     {
-        const StyleMentions *mn_ = mentions_of(ctx);
+        const StyleMentions *mn_ = mentions_peek(ctx);
         if (has && has->any && mn_ && !mn_->style_in_has && ctx->tree_kept && ctx->attr_n && ctx->dom_map && (so_ = bits_new(n))) {
             for (int k = 0; k < ctx->attr_n; k++) {
                 int d = html_mirror_index_of(ctx->doc, ctx->attr_ids[k]);
@@ -20037,6 +20592,9 @@ static void style_node(StylePass *P, StyleThread *T, int pos, int idx)
         const CssAppliedDecl *applied = NULL;
         t_cq_idx = idx;
         t_cq_unit_hit = false;
+        t_cq_gate_hit = false;
+        t_ufs_hit = false;
+        t_ufs_node = node->store_id;
         {
             /* (cq units: of the nearest container with the size) */
             if (g_cq_n) cq_unit_bases(ctx, dom, &t_cq_w, &t_cq_h);
@@ -20294,6 +20852,7 @@ static void style_node(StylePass *P, StyleThread *T, int pos, int idx)
                 atomic_fetch_add(&P->recomputed, 1);
                 atomic_fetch_add(&P->matched_same, 1);
                 css_style_bloom_push(T->scratch, P->sd, dom);
+                t_ufs_node = 0;
                 return;
             }
         }
@@ -20706,6 +21265,7 @@ static void style_node(StylePass *P, StyleThread *T, int pos, int idx)
         box->s->flow_root = 1;
     }
 
+    if (t_cq_gate_hit || t_ufs_hit) share_ok = false;
     if (share_ok) {
         StyleShareEntry *e = &T->share[T->share_next];
         T->share_next = (T->share_next + 1) % STYLE_SHARE_SLOTS;
@@ -20725,6 +21285,7 @@ static void style_node(StylePass *P, StyleThread *T, int pos, int idx)
         if (g_cq_n) cq_unit_bases(ctx, dom, &e->cqw, &e->cqh);
         if (share_has_after) memcpy(e->after, share_after, sizeof(e->after));
     }
+    t_ufs_node = 0;
     if (node && node->type == HTML_NODE_ELEMENT)
         style_note_result(P, idx, box, ctx->custom_props[idx], ce, can_reuse || mpc_would, node);
     else if (P->inc)
@@ -21410,11 +21971,15 @@ static void style_share_box(StylePass *P, StyleThread *T, int idx)
  * work than the grain become jobs of their own (their parent is already
  * styled).  With the restyle cache, work is the elements to restyle, and a
  * child subtree without any (under a parent styled as before) is copied. */
+static int g_sjl;
+static void sjl_note(StylePass *P, int idx, double ms);
 static void style_subtree(StylePass *P, StyleThread *T, Job *self, int pos)
 {
     const int *pre = P->ctx->tree.preorder;
     int idx = pre[pos];
+    double n0_ = g_sjl > 0 ? layout_now_ms() : 0;
     style_node(P, T, pos, idx);
+    if (g_sjl > 0) sjl_note(P, idx, layout_now_ms() - n0_);
     style_share_box(P, T, idx);
     int end = P->pre_end[pos];
     if (P->skip_hidden && layout_box(P->ctx, idx)->s->display == CSS_DISPLAY_NONE) {
@@ -21422,13 +21987,18 @@ static void style_subtree(StylePass *P, StyleThread *T, Job *self, int pos)
         return;
     }
     bool by_dirty = P->dirty_n && !P->out_changed[idx] && !g_root_units_moved;   /* (the root's units moved: every element's rem may have) */
+    /* (a subtree with much to restyle split finer: a carousel's 300 new
+     * slides, each under the grain, were one job's) */
+    int cut = P->grain;
+    if (P->grain < INT32_MAX / 4 && (by_dirty ? P->dirty_n[idx] : end - pos) > 2 * P->grain)
+        cut = P->grain / 8 > 8 ? P->grain / 8 : 8;
     for (int c = pos + 1; c < end; c = P->pre_end[c]) {
         int work = P->pre_end[c] - c;
         if (by_dirty) {
             work = P->dirty_n[pre[c]];
             if (work == 0) { style_copy_subtree(P, T, c); continue; }
         }
-        if (work > P->grain) {
+        if (work > cut) {
             job_spawn(job_new(style_job, self, P, (uint32_t)c, 0));
         } else {
             style_subtree(P, T, self, c);
@@ -21436,10 +22006,30 @@ static void style_subtree(StylePass *P, StyleThread *T, Job *self, int pos)
     }
 }
 
+static int g_sjl = -1;
+static _Atomic int64_t g_sjl_busy, g_sjl_max, g_sjl_n;
+static void sjl_note(StylePass *P, int idx, double ms)
+{
+    if (ms < 0.5) return;
+    LayoutContext *ctx = P->ctx;
+    const HtmlNode *h = (const HtmlNode *)po_array_payload(&ctx->doc->array, ctx->tree.nodes[idx].dom_node_idx);
+    const char *cls = h ? layout_node_attribute((HtmlNode *)h, "class") : NULL;
+    fprintf(stderr, "[css] slow element %.2f ms <%s class=\"%.80s\">\n", ms, h && h->tag_name ? h->tag_name : "?", cls ? cls : "");
+}
+static _Atomic int g_sjl_pos;
 static void style_job(Job *j)
 {
     StylePass *P = (StylePass *)j->ctx;
+    double t0_ = g_sjl > 0 ? layout_now_ms() : 0;
     style_subtree(P, style_thread(P), j, (int)j->a);
+    if (g_sjl > 0) {
+        int64_t us = (int64_t)((layout_now_ms() - t0_) * 1000);
+        atomic_fetch_add(&g_sjl_busy, us);
+        atomic_fetch_add(&g_sjl_n, 1);
+        int64_t m = atomic_load(&g_sjl_max);
+        while (us > m && !atomic_compare_exchange_weak(&g_sjl_max, &m, us)) { }
+        if (us >= m) atomic_store(&g_sjl_pos, (int)j->a);
+    }
     t_unit_box = NULL; t_unit_parent = NULL;   /* (its boxes may go before this thread styles again) */
 }
 
@@ -23431,7 +24021,7 @@ static void layout_pseudo_attach(LayoutContext *ctx, bool em_defer)
                         TextShaper *fl = display_list_get_font(style_font_slot(ls));
                         if (!fl) fl = fp;
                         /* (metrics of a stand-in while the face loads: styled again once it's in) */
-                        if (font_registry_any_queued()) g_unit_font_stale = 1;
+                        if (font_registry_any_queued()) unit_font_stale_note();
                         float a = 0.8f, d = 0.2f, g = 0.0f, la = 0.8f, ld = 0.2f, lg = 0.0f;
                         if (fp) text_shaper_vmetrics(fp, &a, &d, &g);
                         if (fl) text_shaper_vmetrics(fl, &la, &ld, &lg);
@@ -26157,6 +26747,13 @@ static void layout_styles_share(LayoutContext *ctx)
     }
 }
 
+static bool style_reg_key_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = cyber_getenv("CYBER_REG_KEY"); on = !(e && e[0] == '0'); }
+    return on;
+}
+
 static void layout_apply_stylesheet(LayoutContext *ctx, CssStylesheet *sheet)
 {
     STAGE_BEGIN();
@@ -26184,8 +26781,12 @@ static void layout_apply_stylesheet(LayoutContext *ctx, CssStylesheet *sheet)
     memset(&P, 0, sizeof(P));
     P.ctx = ctx;
     P.em_defer = cyber_getenv("CYBER_DISABLE_EM_DEFER") == NULL;
+    /* (the elements a style job takes before its children become jobs: at
+     * 128, github.com's first restyle waited ~20 ms on one job of 191
+     * elements, some of whose elements take a millisecond each; at 32 the
+     * pass took 19-21 ms instead of 30) */
     const char *genv = getenv("CSS_GRAIN");
-    P.grain = (genv && atoi(genv) > 0) ? atoi(genv) : 128;
+    P.grain = (genv && atoi(genv) > 0) ? atoi(genv) : 32;
     if (ctx->serial) P.grain = INT32_MAX;
     bool set_owned = false;
     uint64_t set_gen = 0;
@@ -26259,6 +26860,11 @@ static void layout_apply_stylesheet(LayoutContext *ctx, CssStylesheet *sheet)
             /* (what container queries read) */
             sc_global = style_mix(sc_global, &g_cq_gen, sizeof(g_cq_gen));
             sc_global = style_mix(sc_global, &g_unit_font_gen, sizeof(g_unit_font_gen));
+            /* (the @property registrations: every element's custom properties; in the
+             * key, a pass after one stores what it styled, where it had stored
+             * nothing and the next restyled all again: github.com's first layout,
+             * its container-size pass. CYBER_REG_KEY=0: no store, as before) */
+            if (style_reg_key_on()) { uint64_t reg_ = css_reg_signature(); sc_global = style_mix(sc_global, &reg_, sizeof reg_); }
             if (sc_global == 0) sc_global = 1;
             /* (the same without the set: an extension of the last stored set
              * keeps the cache, with what its new rules may match restyled) */
@@ -26270,6 +26876,7 @@ static void layout_apply_stylesheet(LayoutContext *ctx, CssStylesheet *sheet)
                 rest = style_mix(rest, &P.em_defer, sizeof(P.em_defer));
                 rest = style_mix(rest, &g_cq_gen, sizeof(g_cq_gen));
                 rest = style_mix(rest, &g_unit_font_gen, sizeof(g_unit_font_gen));
+                if (style_reg_key_on()) { uint64_t reg_ = css_reg_signature(); rest = style_mix(rest, &reg_, sizeof reg_); }
                 P.set_gen = set_gen;
                 P.set_rest = rest;
                 StyleKeySet *ext_tp = &g_ext_t, *ext_subp = &g_ext_sub;
@@ -26281,6 +26888,13 @@ static void layout_apply_stylesheet(LayoutContext *ctx, CssStylesheet *sheet)
                 int first = 0;
                 /* (the set an extension stored under the key before it: that key) */
                 if (ext_env && g_sc.global && g_sc_set_gen == set_gen && g_sc_rest == rest) sc_global = g_sc.global;
+                if (g_css_log > 0 && g_sc.global != sc_global) {
+                    bool bo_ = styleset_base_of(set_gen, &bg, &first);
+                    fprintf(stderr, "[css] style cache extension: set %llu (stored %llu, base %s %llu), rest %s, vw %g vh %g\n",
+                            (unsigned long long)set_gen, (unsigned long long)g_sc_set_gen, bo_ ? "of" : "none", (unsigned long long)bg,
+                            g_sc_rest == rest ? "same" : "differs", ctx->viewport_width, ctx->viewport_height);
+                    bg = 0; first = 0;
+                }
                 if (ext_env && g_sc.global && g_sc.global != sc_global && g_sc_set_gen && set_gen != g_sc_set_gen &&
                     g_sc_rest == rest && styleset_base_of(set_gen, &bg, &first) && bg == g_sc_set_gen) {
                     keyset_clear(&ext_t);
@@ -26310,6 +26924,10 @@ static void layout_apply_stylesheet(LayoutContext *ctx, CssStylesheet *sheet)
                     first = 0;
                     has_changed = true;
                 }
+                bool has_seen_ = false;
+                if (ctx_scan_rules_par(&cf, &g_has, P.set, first, css_styleset_rule_count(P.set), &has_seen_)) {
+                    if (has_seen_) has_changed = true;
+                } else
                 for (int r = first, nr = css_styleset_rule_count(P.set); r < nr; r++) {
                     const CssRule *rule = css_styleset_rule(P.set, r);
                     if (!rule || !rule->selector_text) continue;
@@ -26335,7 +26953,7 @@ static void layout_apply_stylesheet(LayoutContext *ctx, CssStylesheet *sheet)
             /* (a registration changes every element's custom properties) */
             static uint64_t reg_seen = 1469598103934665603ull;     /* (an empty registry) */
             uint64_t reg_now = css_reg_signature();
-            P.inc = !g_layout_zoom_any && reg_now == reg_seen;
+            P.inc = !g_layout_zoom_any && (reg_now == reg_seen || style_reg_key_on());
             reg_seen = reg_now;
             P.verify = verify_env;
             /* A kept tree whose notes are current (no other store moved the
@@ -26406,6 +27024,18 @@ static void layout_apply_stylesheet(LayoutContext *ctx, CssStylesheet *sheet)
         if (!P.skipped) P.skip_hidden = false;
     }
     if (P.inc && !P.verify) style_count_dirty(&P);
+    /* A serial layout (a forced one: most restyle a few elements) with many
+     * to restyle styles them in parallel all the same: github.com's class
+     * flips on the root restyled ~2,000 elements on one thread, 40-50 ms
+     * each.  CYBER_SERIAL_STYLE_PAR=<n>: from n elements (0: never). */
+    if (ctx->serial && P.grain == INT32_MAX && P.pre_end) {
+        static int min_ = -1;
+        if (min_ < 0) { const char *e_ = cyber_getenv("CYBER_SERIAL_STYLE_PAR"); min_ = e_ ? atoi(e_) : 256; }
+        long work = 0;
+        for (int pos = 0; pos < n; pos = P.pre_end[pos])
+            work += P.dirty_n ? P.dirty_n[ctx->tree.preorder[pos]] : P.pre_end[pos] - pos;
+        if (min_ > 0 && work >= min_) P.grain = (genv && atoi(genv) > 0) ? atoi(genv) : 32;
+    }
     {
         static int share_text = -1, check_text = -1;
         if (share_text < 0) share_text = cyber_getenv("CYBER_TEXT_STYLE_SHARE") ? atoi(cyber_getenv("CYBER_TEXT_STYLE_SHARE")) != 0 : 1;
@@ -26436,7 +27066,18 @@ static void layout_apply_stylesheet(LayoutContext *ctx, CssStylesheet *sheet)
             if (P.flip) style_maps_flip();
         }
     }
+    if (g_sjl < 0) g_sjl = cyber_getenv("CYBER_STYLE_JOBLOG") ? 1 : 0;
+    atomic_store(&g_sjl_busy, 0); atomic_store(&g_sjl_max, 0); atomic_store(&g_sjl_n, 0); atomic_store(&g_sjl_pos, -1);
+    double sjl_t0 = layout_now_ms();
     job_graph_run(job_new(style_root_job, NULL, &P, 0, 0));
+    if (g_sjl > 0 && layout_now_ms() - sjl_t0 > 5) {
+        int mp = atomic_load(&g_sjl_pos);
+        int midx = mp >= 0 ? ctx->tree.preorder[mp] : -1;
+        const HtmlNode *mh = midx >= 0 ? (const HtmlNode *)po_array_payload(&ctx->doc->array, ctx->tree.nodes[midx].dom_node_idx) : NULL;
+        fprintf(stderr, "[css] style jobs: wall %.1f ms, %lld jobs busy %.1f ms, longest %.1f ms at pos %d (%d below, <%s>)\n",
+                layout_now_ms() - sjl_t0, (long long)atomic_load(&g_sjl_n), atomic_load(&g_sjl_busy) / 1000.0, atomic_load(&g_sjl_max) / 1000.0,
+                mp, mp >= 0 ? P.pre_end[mp] - mp : 0, mh && mh->tag_name ? mh->tag_name : "?");
+    }
     ctx->style_skipped = (int)atomic_load(&P.skipped_n);
     if (!ctx->style_ok) ctx->style_ok = (unsigned char *)malloc((size_t)n + 1);
     if (ctx->style_ok) memset(ctx->style_ok, 1, (size_t)n + 1);
@@ -26447,6 +27088,7 @@ static void layout_apply_stylesheet(LayoutContext *ctx, CssStylesheet *sheet)
         if (P.text_styles[i]) style_share_unref(atomic_load(&P.text_styles[i]));   /* (an arena one: not shared, nothing) */
     free((void *)P.text_styles);
     STAGE("style (parallel)");
+    mentions_join();    /* (the set's mentions, scanned meanwhile: in their slot before the set may go) */
 
     /* Merge: generated ::after strings in document order, arenas, stats. */
     int gen_total = 0;
@@ -26676,7 +27318,7 @@ static void layout_apply_stylesheet(LayoutContext *ctx, CssStylesheet *sheet)
     free(P.threads);
     free(P.pre_end);
     free(P.cls);
-    if (set_owned) css_styleset_free((CssStyleSet *)P.set);
+    if (set_owned) { mentions_join(); css_styleset_free((CssStyleSet *)P.set); }
     layout_sheet_list_free(&list);
     STAGE("free");
 }
@@ -27823,7 +28465,7 @@ static void layout_font_size_adjust(LayoutStyle *s, int font_slot)
     TextShaper *f = font_registry_slot(font_slot);
     if (!f) return;
     /* (a stand-in's aspect while the face loads: styled again once it's in) */
-    if (font_registry_any_queued()) g_unit_font_stale = 1;
+    if (font_registry_any_queued()) unit_font_stale_note();
     float r = s->fsa_metric == 0 ? text_shaper_x_height(f) : s->fsa_metric == 1 ? text_shaper_cap_height(f)
             : s->fsa_metric == 2 ? text_shaper_zero_advance(f) : 1.0f;
     if (r > 0.01f) s->font_size = s->fs_unadj * s->fsa / r;
@@ -27912,6 +28554,9 @@ static void layout_resolve_fonts(LayoutContext *ctx)
     {
         static uint32_t seen_gen;   /* (the units' face generation last laid out with) */
         if (seen_gen != g_unit_font_gen) { seen_gen = g_unit_font_gen; css_layout_retained_invalidate(); }
+        /* (or some elements' salted for them: restyled, the rest from the cache) */
+        static unsigned seen_ufs;
+        if (seen_ufs != g_ufs_salt_gen) { seen_ufs = g_ufs_salt_gen; css_layout_retained_invalidate(); }
     }
     layout_resolve_fonts_pass(ctx);
     if (font_registry_load_pending() > 0) {
@@ -27920,11 +28565,17 @@ static void layout_resolve_fonts(LayoutContext *ctx)
         css_layout_retained_invalidate();   /* (text measures differently) */
         if (g_unit_font_stale) {
             extern void dom_request_layout(void);
-            g_unit_font_gen++;
+            bool salted = !g_ufs_over && g_ufs_n > 0 && cq_salt_on() && ufs_salt_on();
+            for (int i = 0; salted && i < g_ufs_n; i++) salted = cq_salt_bump(g_ufs_nodes[i]);
+            if (salted) { g_cq_salt_gen++; g_ufs_salt_gen++; }
+            else g_unit_font_gen++;
+            if (cyber_getenv("CYBER_FLOW_WHY")) fprintf(stderr, "[flow] units of faces that came: %s\n", salted ? "their elements restyled" : "all restyled");
             dom_request_layout();
         }
     }
     g_unit_font_stale = 0;
+    g_ufs_n = 0;
+    g_ufs_over = false;
 }
 
 static bool layout_text_is_whitespace(const char *s)
@@ -44435,7 +45086,7 @@ static bool grid_setup0(LayoutContext *ctx, int idx, double cw, double ch, GridS
     G->ctx = ctx;
     G->idx = idx;
     double fs = ct->s->font_size > 0.0 ? ct->s->font_size : 16.0;
-    GridDefs *D = (GridDefs *)calloc(1, sizeof(GridDefs));
+    GridDefs *D = (GridDefs *)malloc(sizeof(GridDefs));   /* (~120 KB: the parsers set what is read, not zeroed) */
     if (!D) return false;
     G->D = D;
     double rep_mw = 0.0;
@@ -45757,7 +46408,7 @@ static void grid_area_as_cb(const LayoutBox *grid, int idx, const LayoutStyle *s
     for (int i = g_gl_nrec - 1; i >= 0 && !r; i--) if (g_gl_rec[i].idx == idx) r = &g_gl_rec[i];
     if (!r) return;
     double fs = grid->s->font_size > 0.0 ? grid->s->font_size : 16.0;
-    GridDefs *D = (GridDefs *)calloc(1, sizeof(GridDefs));
+    GridDefs *D = (GridDefs *)malloc(sizeof(GridDefs));   /* (~120 KB: the parsers set what is read, not zeroed) */
     if (!D) return;
     /* (a vertical flow: columns run down the screen, rows across it) */
     bool across = grid->s->writing_mode != 0;
@@ -55164,6 +55815,9 @@ static void layout_ruby_pass(LayoutContext *ctx)
     free(cols);
 }
 
+/* (the last attempt with subtrees left out failed by its :has() rules: css_layout_run's retry) */
+static bool g_prune_failed_has;
+
 bool css_layout_document(LayoutContext *ctx, CssStylesheet *sheet)
 {
     if (!ctx || ctx->tree.count == 0) return false;
@@ -55190,7 +55844,7 @@ bool css_layout_document(LayoutContext *ctx, CssStylesheet *sheet)
         if (g_css_log > 0)
             fprintf(stderr, "[css] %d subtrees left out%s\n", ctx->pruned_n,
                     failed_has ? ", :has() rules changed: again" : failed ? ", one shown: again" : "");
-        if (failed) { ctx->prune_failed = true; return false; }
+        if (failed) { ctx->prune_failed = true; g_prune_failed_has = failed_has; return false; }
     }
     _st_t = layout_now_ms();
 
@@ -55618,6 +56272,35 @@ const char *css_layout_custom_prop(const LayoutContext *ctx, int idx, const char
 /* The rules of set whose selectors name a pseudo-element (want, or uni),
  * found once per set and name rather than by a search of every selector
  * for every element asked about, at every paint (an input's placeholder). */
+/* (the rules of set with declarations whose selector has "::" in it: a
+ * pseudo-element's name always does, so each name's search looks only at
+ * these, ~3 ms a name a set on github.com's 30,000 rules otherwise) */
+static const int *hl_rules_pseudo(const CssStyleSet *set, uint64_t gen, int nr, int *count)
+{
+    enum { HLP_SLOTS = 4 };
+    static struct { const CssStyleSet *set; uint64_t gen; int nr; int *idx; int n; } slot[HLP_SLOTS];
+    static int next;
+    for (int k = 0; k < HLP_SLOTS; k++)
+        if (slot[k].set == set && slot[k].gen == gen && slot[k].nr == nr) { *count = slot[k].n; return slot[k].idx; }
+    int *idx = (int *)malloc(sizeof(int) * (size_t)(nr + 1)), n = 0;
+    if (!idx) { *count = -1; return NULL; }
+    for (int g = 0; g < nr; g++) {
+        const CssRule *rule = css_styleset_rule(set, g);
+        const char *sel = rule ? rule->selector_text : NULL;
+        if (sel && rule->declaration_count && strstr(sel, "::")) idx[n++] = g;
+    }
+    int k = next;
+    next = (next + 1) % HLP_SLOTS;
+    free(slot[k].idx);
+    slot[k].set = set;
+    slot[k].gen = gen;
+    slot[k].nr = nr;
+    slot[k].idx = idx;
+    slot[k].n = n;
+    *count = n;
+    return idx;
+}
+
 static const int *hl_rules_naming(const CssStyleSet *set, uint64_t gen, const char *want, const char *uni, int *count)
 {
     enum { HLR_SLOTS = 8 };
@@ -55626,12 +56309,15 @@ static const int *hl_rules_naming(const CssStyleSet *set, uint64_t gen, const ch
     int nr = css_styleset_rule_count(set);
     for (int k = 0; k < HLR_SLOTS; k++)
         if (slot[k].set == set && slot[k].gen == gen && slot[k].nr == nr && !strcmp(slot[k].want, want)) { *count = slot[k].n; return slot[k].idx; }
-    int *idx = (int *)malloc(sizeof(int) * (size_t)(nr + 1)), n = 0;
+    int npre = 0;
+    const int *pre = hl_rules_pseudo(set, gen, nr, &npre);
+    if (!pre) { *count = -1; return NULL; }
+    int *idx = (int *)malloc(sizeof(int) * (size_t)(npre + 1)), n = 0;
     if (!idx) { *count = -1; return NULL; }
-    for (int g = 0; g < nr; g++) {
-        const CssRule *rule = css_styleset_rule(set, g);
-        const char *sel = rule ? rule->selector_text : NULL;
-        if (!sel || !rule->declaration_count || (!strcasestr_lite(sel, want) && !(uni && strcasestr_lite(sel, uni)))) continue;
+    for (int p = 0; p < npre; p++) {
+        int g = pre[p];
+        const char *sel = css_styleset_rule(set, g)->selector_text;
+        if (!strcasestr_lite(sel, want) && !(uni && strcasestr_lite(sel, uni))) continue;
         idx[n++] = g;
     }
     int k = next;
@@ -56147,6 +56833,9 @@ static bool layout_tree_keep(LayoutContext *ctx, HtmlDocument *doc, bool prune)
     bool keep = keep_env && ctx->doc == doc && ctx->tree.count > 0 && (prune || !ctx->pruned_n) &&
                 html_mirror_changes(doc, ctx->tree_seq, &ch, &nch);
     g_rs_ck_ctx = NULL;
+    if (!keep && cyber_getenv("CYBER_FLOW_WHY"))
+        fprintf(stderr, "[layout] tree not kept: env %d, same doc %d, count %d, prune %d pruned %d, changes %d\n", keep_env, ctx->doc == doc,
+                ctx->tree.count, prune, ctx->pruned_n, ctx->doc == doc ? (int)html_mirror_changes(doc, ctx->tree_seq, &ch, &nch) : -1);
     if (!keep) { css_layout_tree_free(ctx); return false; }
     STAGE_BEGIN();
     rs_ck_build(ctx, ch, nch);
@@ -56428,7 +57117,14 @@ static bool css_layout_run_in(LayoutContext *ctx, HtmlDocument *doc, CssStyleshe
     /* CSS_PRUNE=0: build trees in full. */
     static int prune_env = -1;
     if (prune_env < 0) { const char *e = getenv("CSS_PRUNE"); prune_env = !(e && strcmp(e, "0") == 0); }
-    bool prune = prune_env && !saved_style_all;
+    /* (a document whose :has() rules undid a guess: built in full from then
+     * on, as the next guess fails the same way; github.com's first layouts
+     * each styled twice) */
+    static const HtmlDocument *noprune_doc;
+    /* (nor a document's first layout: its style set is new, so its :has()
+     * rules count as changed and the guess is undone every time) */
+    static const HtmlDocument *laid_doc;
+    bool prune = prune_env && !saved_style_all && doc != noprune_doc && doc == laid_doc;
     int prune_retries = 0;
     int cq_passes = 0, colmark_passes = 0, fl_passes = 0;
 again:
@@ -56567,8 +57263,8 @@ again:
         extern bool g_css_saw_container;
         if (ok && g_css_saw_container && cq_table_update(ctx) && cq_passes < 3) {
             cq_passes++;
-            if (cyber_getenv("CYBER_FLOW_WHY")) fprintf(stderr, "[layout] again, all restyled: container sizes\n");
-            saved_style_all = true;     /* (everything styled again, by these sizes) */
+            if (cyber_getenv("CYBER_FLOW_WHY")) fprintf(stderr, "[layout] again, %s: container sizes\n", g_cq_selective ? "their elements restyled" : "all restyled");
+            if (!g_cq_selective) saved_style_all = true;     /* (everything styled again, by these sizes) */
             lph_tree_prev = layout_now_ms() - _run_t0;
             css_layout_tree_free(ctx);
             goto again;
@@ -56582,6 +57278,7 @@ again:
          * at once when the attempt stored nothing (cache_readonly), in full. */
         css_layout_tree_free(ctx);
         if (saved_readonly || ++prune_retries > 2) prune = false;
+        if (g_prune_failed_has) { prune = false; noprune_doc = doc; }
         /* (the retry's tree build is timed from here) */
         lph_tree_prev = layout_now_ms() - _run_t0;
         goto again;
@@ -56604,6 +57301,7 @@ again:
     }
     if (g_lph_on) lph_flush(layout_now_ms() - _run_t0);
     g_layout_runs++;
+    if (ok) laid_doc = doc;
     if (ok && g_css_render_features) render_list_update(ctx);
     return ok;
 }
@@ -58334,4 +59032,51 @@ double css_length_value(const char *value, double base, double viewport, double 
 bool css_layout_parse_color_text(const char *text, double *rgba)
 {
     return css_parse_color(text, &rgba[0], &rgba[1], &rgba[2], &rgba[3]);
+}
+
+/* Whether the text an inline SVG at dom was made into with the style set
+ * of generation old_gen holds for the set of generation gen: gen extends
+ * old_gen (in one or more steps) with rules that can match neither in the SVG's subtree nor in it
+ * through its ancestors (new_rule_targets' keys, by which the style cache
+ * keeps an extended set's styles).  A set compiled anew, or a new rule
+ * that may match anything: false.  (github.com's ~46 inline SVGs were all
+ * made again at each of the sheets its components add.) */
+bool css_layout_svg_ext_ok(LayoutContext *ctx, uint64_t old_gen, uint64_t gen, int dom)
+{
+    if (old_gen == gen) return true;
+    if (!ctx || !ctx->doc || dom < 0) return false;
+    static int env = -1;
+    if (env < 0) { const char *e = cyber_getenv("CYBER_SVG_EXT_KEEP"); env = !(e && e[0] == '0'); }
+    if (!env) return false;
+    static uint64_t m_old, m_gen;
+    static int m_ok = -1;
+    static StyleKeySet t, sub;
+    if (m_ok < 0 || m_old != old_gen || m_gen != gen) {
+        keyset_clear(&t);
+        keyset_clear(&sub);
+        m_old = old_gen;
+        m_gen = gen;
+        const CssStyleSet *s = styleset_cached(gen, ctx->viewport_width, ctx->viewport_height);
+        int first = s ? styleset_hist_first(gen, old_gen) : -1;
+        m_ok = first >= 0 && new_rule_targets(s, first, &t, &sub);
+    }
+    if (!m_ok) return false;
+    PreOrderCompactionArray *arr = &ctx->doc->array;
+    for (int a = po_array_parent(arr, dom); a >= 0 && sub.n; a = po_array_parent(arr, a)) {
+        const HtmlNode *hn = (const HtmlNode *)po_array_payload(arr, a);
+        if (hn && hn->type == HTML_NODE_ELEMENT && ctx_targets_match(&sub, hn)) return false;
+    }
+    int stack[512], sn = 0;
+    stack[sn++] = dom;
+    while (sn) {
+        int c = stack[--sn];
+        const HtmlNode *hn = (const HtmlNode *)po_array_payload(arr, c);
+        if (hn && hn->type == HTML_NODE_ELEMENT &&
+            ((t.n && ctx_targets_match(&t, hn)) || (sub.n && ctx_targets_match(&sub, hn)))) return false;
+        for (int ch = po_array_first_child(arr, c); ch >= 0; ch = po_array_next_sibling(arr, ch)) {
+            if (sn >= 512) return false;
+            stack[sn++] = ch;
+        }
+    }
+    return true;
 }

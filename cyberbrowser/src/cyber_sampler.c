@@ -38,12 +38,25 @@ static size_t g_skipped;
 static char *g_path;
 static unsigned g_max_ms;
 static unsigned g_start_ms;   /* (CYBER_SAMPLE_START_MS: no samples before this long after the start) */
+/* CYBER_SAMPLE_JS=1: each sample's JS frames too (js_quickjs.c sets the
+ * hook), written to <path>.js, one line per sample. */
+int (*cyber_sampler_js_frames)(char *buf, int n);
+#define SAMPLE_JS_LEN 384
+static char *g_js;
+static bool g_js_on;
 /* The JIT's code region (quickjs_jit.c), 0 until it has one. */
 void jit_region_bounds(uintptr_t *base, size_t *size);
 extern volatile LONG g_jit_os_busy;
 #define SAMPLE_JIT_FLAG ((uint64_t)1 << 62)
 #define SAMPLE_EXT_FLAG ((uint64_t)1 << 61)
 static volatile LONG g_written;   /* the file is written once */
+/* CYBER_SAMPLE_WORKERS=1: the threads that register (the job pool's
+ * workers) are sampled at each tick as well, into the same samples. */
+#define SAMPLE_MAX_EXTRA 64
+static HANDLE g_extra[SAMPLE_MAX_EXTRA];
+static ULONG64 g_extra_cycles[SAMPLE_MAX_EXTRA];
+static volatile LONG g_nextra;
+static bool g_workers_on;
 
 /* The names of the frames outside the image, through DbgHelp (loaded
  * here, at exit, so the build needs no import library and sampling does no
@@ -129,6 +142,16 @@ static void write_samples(void) {
     }
     write_ext_symbols(f);
     fclose(f);
+    if (g_js_on && g_js) {
+        char p2[MAX_PATH + 8];
+        snprintf(p2, sizeof p2, "%s.js", g_path);
+        FILE *j = fopen(p2, "w");
+        if (j) {
+            fprintf(j, "# base %llx\n", (unsigned long long)g_base);
+            for (size_t i = 0; i < g_n; i++) fprintf(j, "%s\n", g_js + i * SAMPLE_JS_LEN);
+            fclose(j);
+        }
+    }
     fprintf(stderr, "[sampler] %zu samples written to %s\n", g_n, g_path);
 }
 
@@ -168,16 +191,59 @@ static bool reserve_sample(void) {
     size_t nc = g_cap ? g_cap * 2 : 65536;
     uint64_t *ns = (uint64_t *)realloc(g_samples, nc * (SAMPLE_DEPTH + 1) * sizeof(uint64_t));
     if (!ns) return false;
+    if (g_js_on) {
+        char *nj = (char *)realloc(g_js, nc * SAMPLE_JS_LEN);
+        if (!nj) return false;
+        g_js = nj;
+    }
     g_samples = ns;
     g_cap = nc;
     return true;
 }
 
-static void record(const CONTEXT *c0) {
+static void record_in(const CONTEXT *c0, bool main_) {
     if (g_n == g_cap) return;
     uint64_t *rec = g_samples + g_n * (SAMPLE_DEPTH + 1);
     rec[0] = (uint64_t)walk(c0, rec + 1, SAMPLE_DEPTH);
+    if (g_js_on && g_js) {
+        char *jb = g_js + g_n * SAMPLE_JS_LEN;
+        jb[0] = '\0';
+        if (main_ && cyber_sampler_js_frames) cyber_sampler_js_frames(jb, SAMPLE_JS_LEN);
+    }
     g_n++;
+}
+static void record(const CONTEXT *c0) { record_in(c0, true); }
+
+/* (each registered worker that ran since the last tick: a sample of it) */
+static void sample_extra(void) {
+    LONG n = g_nextra;
+    for (LONG i = 0; i < n; i++) {
+        if (!reserve_sample()) return;
+        HANDLE h = g_extra[i];
+        if (!h || SuspendThread(h) == (DWORD)-1) continue;
+        if (g_jit_os_busy) { ResumeThread(h); continue; }
+        ULONG64 cycles = 0;
+        bool ran = true;
+        if (QueryThreadCycleTime(h, &cycles)) {
+            ran = cycles - g_extra_cycles[i] > (ULONG64)g_interval_us * 30;
+            g_extra_cycles[i] = cycles;
+        }
+        CONTEXT c;
+        memset(&c, 0, sizeof(c));
+        c.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+        if (ran && GetThreadContext(h, &c)) record_in(&c, false);
+        ResumeThread(h);
+    }
+}
+
+void cyber_sampler_register_thread(void) {
+    if (!g_workers_on || !g_thread) return;
+    LONG i = InterlockedIncrement(&g_nextra) - 1;
+    if (i >= SAMPLE_MAX_EXTRA) { InterlockedDecrement(&g_nextra); return; }
+    HANDLE h = NULL;
+    if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &h,
+                         THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, 0)) h = NULL;
+    g_extra[i] = h;
 }
 
 static DWORD WINAPI sampler_main(LPVOID arg) {
@@ -226,6 +292,7 @@ static DWORD WINAPI sampler_main(LPVOID arg) {
         if (ran && GetThreadContext(g_target, &c)) record(&c);
         else if (!ran) g_skipped++;
         ResumeThread(g_target);
+        if (g_workers_on) sample_extra();
     }
     timeEndPeriod(1);
     return 0;
@@ -243,6 +310,8 @@ void cyber_sampler_start(void) {
     const char *st_ms = getenv("CYBER_SAMPLE_START_MS");
     if (st_ms && atoi(st_ms) > 0) g_start_ms = (unsigned)atoi(st_ms);
     g_path = strdup(p);
+    g_js_on = getenv("CYBER_SAMPLE_JS") != NULL;
+    g_workers_on = getenv("CYBER_SAMPLE_WORKERS") != NULL;
     if (getenv("CYBER_SAMPLE_ALL") && g_path) {
         /* (every process of a run samples: each to its own file, <path>.<pid>) */
         char *q = (char *)malloc(strlen(p) + 16);
@@ -257,6 +326,18 @@ void cyber_sampler_start(void) {
                          THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, 0))
         return;
     g_thread = CreateThread(NULL, 0, sampler_main, NULL, 0, NULL);
+}
+
+/* CYBER_SAMPLE_UNTIL=<prefix>: a console message starting with it ends the
+ * sampling there (console_api.c), so a profile covers the work up to a point
+ * the page marks. */
+void cyber_sampler_mark(const char *msg) {
+    static const char *until;
+    static int init;
+    if (!init) { init = 1; until = getenv("CYBER_SAMPLE_UNTIL"); }
+    if (!until || !until[0] || !g_thread || !msg || strncmp(msg, until, strlen(until))) return;
+    InterlockedExchange(&g_stop, 1);
+    write_samples();
 }
 
 void cyber_sampler_stop(void) {
@@ -341,5 +422,7 @@ void cyber_heapcheck_start(void) {
 #else
 void cyber_sampler_start(void) {}
 void cyber_sampler_stop(void) {}
+void cyber_sampler_mark(const char *msg) { (void)msg; }
+void cyber_sampler_register_thread(void) {}
 void cyber_heapcheck_start(void) {}
 #endif

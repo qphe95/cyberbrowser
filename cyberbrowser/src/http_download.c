@@ -41,6 +41,8 @@
 void tls_next_alpn(const char **list);
 const char *tls_client_alpn(TlsClient *client);
 #include "proc/ws_h2.inc"
+static double net_log_clock(void);
+static int net_log_on(void);
 
 #ifdef _MSC_VER
 #include <windows.h>
@@ -2082,7 +2084,9 @@ retry_connection:
     /* (HTTP/2 offered on a TLS connection to a port other than 443: a test server's; the web's own stays HTTP/1.1) */
     static const char *alpn_h2_[] = { "h2", "http/1.1", NULL };
     if (is_tls && strcmp(port, "443")) tls_next_alpn(alpn_h2_);
+    double ca0_ = net_log_on() ? net_log_clock() : 0.0;
     client = conn_pool_acquire(is_tls, host, port, conn_attempt > 0, &conn_reused, err, errLen);
+    if (ca0_ > 0.0 && !strcmp(path, "/")) fprintf(stderr, "[net-log] %.1f connection for %s%s: %.1f ms%s\n", ca0_, host, path, net_log_clock() - ca0_, conn_reused ? " (pooled)" : " (new)");
     tls_next_alpn(NULL);
     if (!client) return false;
     {
@@ -3516,6 +3520,20 @@ bool http_request_to_memory_observed(const char *url, const char *method,
     return ok;
 }
 
+/* (this thread's response is the observed one, the document streaming in) */
+bool http_body_observing(void) { return g_body_observer != NULL; }
+/* (the observer set aside while this thread does other work in the observed
+ *  request's wait - a frame, whose requests are not the observed body) */
+void http_body_observer_pause(void **saved_fn, void **saved_user) {
+    *saved_fn = (void *)g_body_observer;
+    *saved_user = g_body_observer_user;
+    g_body_observer = NULL;
+}
+void http_body_observer_resume(void *saved_fn, void *saved_user) {
+    g_body_observer = (HttpBodyObserver)saved_fn;
+    g_body_observer_user = saved_user;
+}
+
 void http_body_observe(const char *data, size_t len) {
     if (g_body_observer && len) body_observe(data, len);
 }
@@ -3541,12 +3559,32 @@ void http_net_log_stats(void) {
  * then skip DNS, TCP and TLS (Chrome preconnects for a navigation it is
  * starting while its renderer gets ready).  https only; not in a replay. */
 typedef struct PreconnectArg { char host[256], port[8]; } PreconnectArg;
+/* (CYBER_NET_LOG's clock for connection lines: the tab's load-trace one) */
+static double net_log_clock(void) {
+    FILETIME ft;
+    GetSystemTimePreciseAsFileTime(&ft);
+    ULARGE_INTEGER u = { .LowPart = ft.dwLowDateTime, .HighPart = ft.dwHighDateTime };
+    return (double)(u.QuadPart % 1000000000ull) / 1e4;
+}
+static int net_log_on(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("CYBER_NET_LOG") ? 1 : 0;
+    return on;
+}
 static DWORD WINAPI preconnect_one(void *arg) {
     PreconnectArg *a = (PreconnectArg *)arg;
     bool reused = false;
     char err[256];
+    double pc0_ = net_log_on() ? net_log_clock() : 0.0;
     TlsClient *c = conn_pool_acquire(true, a->host, a->port, true, &reused, err, sizeof(err));
-    if (c) conn_pool_release(c, tls_client_settle(c, 150, 40));
+    if (pc0_ > 0.0) fprintf(stderr, "[net-log] %.1f preconnect %s: %s in %.1f ms\n", pc0_, a->host, c ? "open" : "failed", net_log_clock() - pc0_);
+    /* (straight to a request waiting for it; else parked once the server's
+     *  post-handshake messages are in, unless one came to wait meanwhile) */
+    if (!c) conn_pool_preconnected(true, a->host, a->port, NULL, 0);
+    else if (!conn_pool_preconnected(true, a->host, a->port, c, -1)) {
+        bool keep = tls_client_settle(c, 150, 40);
+        conn_pool_preconnected(true, a->host, a->port, c, keep ? 1 : 0);
+    }
     free(a);
     return 0;
 }
@@ -3556,13 +3594,18 @@ void http_preconnect(const char *url, int n) {
     char host[256], path[64], port[8];
     bool tls = false;
     if (!parse_url_ex(url, host, sizeof(host), path, sizeof(path), port, sizeof(port), &tls, NULL, 0) || !tls) return;
-    for (int i = 0; i < n && i < 6; i++) {
+    if (n > 6) n = 6;
+    conn_pool_connecting(true, host, port, n);
+    for (int i = 0; i < n; i++) {
         PreconnectArg *a = (PreconnectArg *)malloc(sizeof(PreconnectArg));
-        if (!a) return;
-        snprintf(a->host, sizeof(a->host), "%s", host);
-        snprintf(a->port, sizeof(a->port), "%s", port);
-        HANDLE h = CreateThread(NULL, 0, preconnect_one, a, 0, NULL);
-        if (h) CloseHandle(h); else free(a);
+        HANDLE h = NULL;
+        if (a) {
+            snprintf(a->host, sizeof(a->host), "%s", host);
+            snprintf(a->port, sizeof(a->port), "%s", port);
+            h = CreateThread(NULL, 0, preconnect_one, a, 0, NULL);
+        }
+        if (h) CloseHandle(h);
+        else { free(a); conn_pool_preconnected(true, host, port, NULL, 0); }
     }
 }
 

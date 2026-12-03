@@ -771,6 +771,12 @@ static void trigger(uint32_t what) {
     }
 }
 
+/* While the first document loads (until gc_load_done, its load event): major cycles at 4x the allocation, the
+ * load's scripts building what they keep.  github.com's text reveal ~40 ms sooner, its slowest loads no longer
+ * 1.0 s from the first byte (2026-12-03).  QJS_GC_LOAD_HOLD=0: not */
+static int g_load_shift = -1;
+void gc_load_done(void) { g_load_shift = 0; }
+
 void gc_core_note_allocation(size_t bytes, bool young) {
     if (!g_conc.running) return;
     g_conc.total_bytes += bytes;
@@ -779,7 +785,12 @@ void gc_core_note_allocation(size_t bytes, bool young) {
         if (g_conc.young_bytes >= g_core.config.nursery_size) trigger(TRIG_MINOR);
     } else {
         g_conc.old_bytes += bytes;
-        if (g_conc.old_bytes >= g_core.config.major_trigger) trigger(TRIG_MAJOR);
+        if (__builtin_expect(g_load_shift < 0, 0)) {
+            const char *e = getenv("QJS_GC_LOAD_HOLD");
+            g_load_shift = e && e[0] == '0' ? 0 : 2;
+        }
+        size_t major = g_core.config.major_trigger << g_load_shift;
+        if (g_conc.old_bytes >= major) trigger(TRIG_MAJOR);
         /* The collector is not keeping up: collect synchronously at the
          * next poll instead of letting the heap grow without bound. */
         if (g_conc.old_bytes >= 8 * g_core.config.major_trigger && !g_conc.force_full) {

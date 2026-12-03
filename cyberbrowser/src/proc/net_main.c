@@ -66,6 +66,10 @@
 #include "site.h"
 #include "tls_space.h"
 #include "url_whatwg.h"
+#include <time.h>
+/* (tls_client.h's address cache; that header needs mbedtls's) */
+void tls_dns_seed(const char *host, const char *ip);
+unsigned tls_dns_text(const char *domain, char *out, size_t out_len);
 
 _Static_assert(HTTP_MODE_NO_CORS == NET_MODE_NO_CORS && HTTP_MODE_CORS == NET_MODE_CORS &&
                HTTP_MODE_NAVIGATE == NET_MODE_NAVIGATE && HTTP_MODE_FRAME == NET_MODE_FRAME &&
@@ -89,8 +93,47 @@ typedef struct Site {
     char label[PROTO_SITE_MAX];
     HttpCookieJar *jar;
     uint64_t saved_version;
+    unsigned dns_saved;                 /* tls_dns_text's sum when its addresses were saved */
     struct Site *next;
 } Site;
+
+/* The addresses a site's hosts were found at, kept beside its HTTP cache ("t <unix time>" then "host ip" lines):
+ * its next visit's first connection starts without a lookup (tls_client.c).  Kept a week. */
+#define DNS_FILE "cache/http/dns"
+#define DNS_KEEP_S (7 * 24 * 3600)
+static bool store_call(uint16_t type, const char *site, const char *path, const void *data, uint32_t dlen,
+                       uint8_t **out, uint32_t *out_len);
+
+static const char *site_domain(const char *label) {
+    return !strncmp(label, "https+", 6) && label[6] ? label + 6 : NULL;
+}
+
+static void site_dns_load(Site *s) {
+    if (!site_domain(s->label)) return;
+    uint8_t *data = NULL;
+    uint32_t len;
+    if (!store_call(TS_READ, s->label, DNS_FILE, NULL, 0, &data, &len)) return;
+    long long t = 0;
+    char *p = (char *)data;
+    if (sscanf(p, "t %lld", &t) == 1 && t > 0 && (long long)time(NULL) - t < DNS_KEEP_S) {
+        while ((p = strchr(p, '\n')) != NULL) {
+            p++;
+            char host[256], ip[64];
+            if (sscanf(p, "%255s %63s", host, ip) == 2) tls_dns_seed(host, ip);
+        }
+    }
+    free(data);
+}
+
+static void site_dns_save(Site *s) {
+    const char *d = site_domain(s->label);
+    if (!d) return;
+    char text[2048];
+    int n = snprintf(text, sizeof(text), "t %lld\n", (long long)time(NULL));
+    unsigned sum = tls_dns_text(d, text + n, sizeof(text) - (size_t)n);
+    if (sum == s->dns_saved || !text[n]) return;
+    if (store_call(TS_WRITE, s->label, DNS_FILE, text, (uint32_t)strlen(text), NULL, NULL)) s->dns_saved = sum;
+}
 
 /* A reply waiting to be sent. */
 typedef struct Out {
@@ -233,6 +276,7 @@ static HttpCookieJar *site_jar(const char *label) {
         http_cookie_jar_load(s->jar, (const char *)data, len);
     free(data);
     s->saved_version = http_cookie_jar_version(s->jar);
+    site_dns_load(s);
     s->next = g_sites;
     g_sites = s;
     fprintf(stderr, "[net] cookie jar for %s loaded\n", label);
@@ -241,6 +285,7 @@ static HttpCookieJar *site_jar(const char *label) {
 
 static void save_jars(void) {
     for (Site *s = g_sites; s; s = s->next) {
+        site_dns_save(s);
         uint64_t v = http_cookie_jar_version(s->jar);
         if (v == s->saved_version) continue;
         size_t len = 0;

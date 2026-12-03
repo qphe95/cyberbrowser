@@ -1492,6 +1492,23 @@ static void send_title(void) {
  * click; Wikipedia's took 3 s). */
 static bool g_loading;
 static bool drain(void);
+/* (main thread: the document is still streaming in.  No frame then: one
+ * comes when its parts stop coming a while (load_stall_ms), or between its
+ * scripts; on github.com a frame of the first 170 KB took 180 ms while the
+ * rest of the page, 30 ms behind, sat waiting, and the hero's reveal waited
+ * behind it) */
+static bool g_doc_more;
+/* (a frame held back so: given once the response stops coming, before the
+ *  parser goes on to the load event - a small page's only chance of a frame
+ *  before it, which its transitions and the rest start from) */
+static bool g_load_held;
+/* (how long the document's parts must stop coming before a frame: 50 ms,
+ *  CYBER_LOAD_STALL_MS for others) */
+static ULONGLONG load_stall_ms(void) {
+    static long v = -1;
+    if (v < 0) { const char *e = getenv("CYBER_LOAD_STALL_MS"); v = e ? atol(e) : 50; if (v < 0) v = 0; }
+    return (ULONGLONG)v;
+}
 
 /* While the page loads (waiting on the network, never in a script), a frame
  * of what is there so far, as a browser's rendering opportunities give one:
@@ -1528,6 +1545,9 @@ static void load_progress(void) {
         }
     }
     if (!g_loading || busy || !page_first_paint_ready()) return;
+    { extern bool layout_api_shared_busy(void); if (layout_api_shared_busy()) return; }   /* (a forced layout of the page's layout under way) */
+    static int more_wait = -1;         /* (CYBER_LOAD_PAINT_MORE=1: a frame between parts already here, as before) */
+    if (more_wait < 0) more_wait = getenv("CYBER_LOAD_PAINT_MORE") == NULL;
     bool input = false;
     if (page_load_input_ok() && any) {
         busy = true;
@@ -1537,6 +1557,8 @@ static void load_progress(void) {
     }
     ULONGLONG now = load_ms();
     if (g_hidden) return;
+    if (more_wait && g_doc_more && !(input && g_need_paint)) { g_load_held = true; return; }
+    g_load_held = false;
     uint64_t version = page_dom_version();
     bool changed = !any || version != painted;
     /* (what the input moved, at once; what the page parsed, spaced) */
@@ -1550,7 +1572,10 @@ static void load_progress(void) {
     if (!g_in_flight) {
         if (changed) page_request_layout();
         PageTurn t;
+        extern double page_load_trace_clock(void);
+        double lf0 = page_load_trace_clock();   /* (CYBER_LOAD_TRACE: each frame while loading) */
         page_turn(false, false, (int)g_width, (int)g_height, &t);
+        double lf1 = page_load_trace_clock();
         if (t.new_frame) {
             g_content_height = frame_extent(&page_frame()->dl);
             clamp_scroll();
@@ -1559,6 +1584,7 @@ static void load_progress(void) {
         } else if (g_need_paint) {
             paint();
         }
+        if (lf0 > 0.0) fprintf(stderr, "[load-trace] %.1f load frame: turn %.1f ms, paint %.1f ms (new %d)\n", lf0, lf1 - lf0, page_load_trace_clock() - lf1, (int)t.new_frame);
         if (changed) {
             ULONGLONG end = load_ms();
             static double gmin = -1.0, gfac = 1.5;
@@ -1977,7 +2003,15 @@ static void wait_input(DWORD ms) {
     if (g_have_ctl && !chan_arm(&g_ctl)) ready = true;
     HANDLE w[3] = { chan_event(&g_chan), gpu_client_event(), g_have_ctl ? chan_event(&g_ctl) : NULL };
     /* (the log out before sleeping: buffered, it is written a batch at a time, and nothing waits in it while idle) */
-    if (!ready) { fflush(stderr); WaitForMultipleObjects(g_have_ctl ? 3 : 2, w, FALSE, ms); }
+    if (!ready) {
+        fflush(stderr);
+        extern double page_load_trace_clock(void);
+        double iw0_ = page_load_trace_clock();
+        DWORD wr_ = WaitForMultipleObjects(g_have_ctl ? 3 : 2, w, FALSE, ms);
+        double iw1_ = iw0_ > 0.0 ? page_load_trace_clock() : 0.0;
+        if (iw0_ > 0.0 && iw1_ - iw0_ >= 2.0)
+            fprintf(stderr, "[load-trace] %.1f idle %.1f ms (asked %ld, woke by %ld)\n", iw0_, iw1_ - iw0_, ms == INFINITE ? -1L : (long)ms, (long)wr_);
+    }
     chan_disarm(&g_chan);
     gpu_client_disarm();
     if (g_have_ctl) chan_disarm(&g_ctl);
@@ -2187,6 +2221,14 @@ static uint8_t *net_call(uint16_t type, uint32_t id, const void *a, uint32_t ale
     bool main = GetCurrentThreadId() == g_main_thread;
     ULONGLONG wait_start = GetTickCount64();
     unsigned limit = main ? g_net_main_limit : 0;
+    ULONGLONG last_part = 0;            /* (when parts last came: a frame waits for a stall) */
+    bool reply_waited = false;
+    /* (only the document's own parts hold a frame back: a subresource's, a
+     *  style sheet's or a script's, are what a frame waits on) */
+    bool doc_stream = main && http_body_observing();
+    extern double page_load_trace_clock(void);
+    double nw0_ = main ? page_load_trace_clock() : 0.0;
+    uint64_t idle0_ = g_net_idle_ms;
     EnterCriticalSection(&g_net_lock);
     while (sent && !g_net_broken) {
         Part *parts = p.parts;
@@ -2204,23 +2246,64 @@ static uint8_t *net_call(uint16_t type, uint32_t id, const void *a, uint32_t ale
                     http_set_last_headers(q->heads, strlen(q->heads));
                     free(q->heads);
                 }
+                bool more_was = g_doc_more;
+                if (doc_stream) g_doc_more = true;
                 http_body_observe(q->data, q->len);
+                g_doc_more = more_was;
                 free(q);
             }
+            if (doc_stream) last_part = load_ms();
             EnterCriticalSection(&g_net_lock);
             continue;
         }
         if (p.done) break;
         if (limit && GetTickCount64() - wait_start > limit) break;
+        DWORD sleep_ms = main ? 100 : INFINITE;
+        /* (a reply the network process has at hand, a cookie or a cached
+         *  module: waited for a moment first, no frame painted inside the
+         *  script that asked.  CYBER_NET_PAINT_AFTER=<ms>) */
+        if (main && !reply_waited) {
+            reply_waited = true;
+            static long rw = -1;
+            if (rw < 0) { const char *e = getenv("CYBER_NET_PAINT_AFTER"); rw = e ? atol(e) : 0; if (rw < 0) rw = 0; }
+            if (rw > 0) { SleepConditionVariableCS(&g_net_cv, &g_net_lock, (DWORD)rw); continue; }
+        }
         if (main) {
             LeaveCriticalSection(&g_net_lock);
+            /* (a frame of what is there once the network has kept it waiting
+             *  a while: not in the gaps of a page streaming in) */
+            ULONGLONG since = last_part ? load_ms() - last_part : ~0ULL;
+            bool more_was = g_doc_more;
+            g_doc_more = since < load_stall_ms();
+            if (g_doc_more) sleep_ms = (DWORD)(load_stall_ms() - since) + 1;
+            /* (the frame's own requests, an @import its layout fetches, are
+             *  not the document's body: the observer set aside meanwhile) */
+            void *ofn, *ous;
+            http_body_observer_pause(&ofn, &ous);
+            /* (the document's own wait: its sheets that came made ready for its first layout) */
+            if (doc_stream) {
+                extern void css_layout_warm_sheets(void);
+                extern void css_layout_warm_viewport(double vw, double vh);
+                css_layout_warm_viewport((double)g_width, (double)g_height);   /* (its frames' size) */
+                css_layout_warm_sheets();
+            }
             load_progress();
+            http_body_observer_resume(ofn, ous);
+            g_doc_more = more_was;
             EnterCriticalSection(&g_net_lock);
             if (p.done || p.parts) continue;
         }
         ULONGLONG slept = main ? GetTickCount64() : 0;
-        SleepConditionVariableCS(&g_net_cv, &g_net_lock, main ? 100 : INFINITE);
+        SleepConditionVariableCS(&g_net_cv, &g_net_lock, sleep_ms);
         if (main) g_net_idle_ms += GetTickCount64() - slept;
+    }
+    if (nw0_ > 0.0 && g_net_idle_ms - idle0_ >= 3) {
+        char what_[96];
+        size_t wl_ = alen < sizeof what_ - 1 ? alen : sizeof what_ - 1;
+        for (size_t i = 0; i < wl_; i++) { char ch = a ? ((const char *)a)[i] : 0; what_[i] = ch >= 32 && ch < 127 ? ch : '.'; }
+        what_[wl_] = 0;
+        fprintf(stderr, "[load-trace] %.1f net wait type %u: idle %llu ms of %.1f: %s\n", nw0_, (unsigned)type,
+                (unsigned long long)(g_net_idle_ms - idle0_), page_load_trace_clock() - nw0_, what_);
     }
     for (Pending **pp = &g_pending; *pp; pp = &(*pp)->next)
         if (*pp == &p) { *pp = p.next; break; }
@@ -2230,6 +2313,15 @@ static uint8_t *net_call(uint16_t type, uint32_t id, const void *a, uint32_t ale
         free(q);
     }
     LeaveCriticalSection(&g_net_lock);
+    if (main && g_load_held) {
+        bool more_was = g_doc_more;
+        g_doc_more = false;
+        void *ofn, *ous;
+        http_body_observer_pause(&ofn, &ous);
+        load_progress();
+        http_body_observer_resume(ofn, ous);
+        g_doc_more = more_was;
+    }
     *len = p.len;
     return p.msg;
 }
@@ -2337,7 +2429,9 @@ static bool net_request(const char *url, const char *method, const char *body, s
 static char *net_cookie_get(const char *url) {
     NetCookieGet g = { (uint32_t)InterlockedIncrement(&g_net_id) };
     uint32_t len = 0;
+    ULONGLONG ck_t0 = GetTickCount64();
     uint8_t *m = net_call(TN_COOKIE_GET, g.id, &g, sizeof(g), url, (uint32_t)strlen(url), NULL, 0, &len);
+    if (getenv("CYBER_COOKIE_LOG")) fprintf(stderr, "[cookie] get %llu ms +%llu ms %.80s\n", ck_t0 - g_start_tick, GetTickCount64() - ck_t0, url);
     NetResponse r;
     char *s = NULL;
     if (m && len >= sizeof(r)) {
@@ -2639,6 +2733,10 @@ int main(int argc, char **argv) {
         extern void font_registry_init(void);
         HANDLE fh = CreateThread(NULL, 0, font_index_thread, (void *)font_registry_init, 0, NULL);
         if (fh) CloseHandle(fh);
+        /* (and ICU's date data, browser/icu_api.c) */
+        extern void icu_prewarm(void);
+        HANDLE ih = CreateThread(NULL, 0, font_index_thread, (void *)icu_prewarm, 0, NULL);
+        if (ih) CloseHandle(ih);
     }
     send_state(TAB_LOADING);
     /* (CYBER_SAMPLE: this load's main thread; needs CYBER_NO_SANDBOX to write it) */
@@ -2749,6 +2847,7 @@ load:
     page_frame_stats(&frames, &frames_wall, &frames_cpu);
     /* (CYBER_SAMPLE_ALL: on past it, over every page this process loads, to CYBER_SAMPLE_MAX_MS) */
     if (!getenv("CYBER_SAMPLE_ALL")) cyber_sampler_stop();
+    { extern void gc_load_done(void); gc_load_done(); }
     fprintf(stderr, "[tab %u] load event at %llu ms (cpu: main thread %.0f ms, process %.0f ms; "
             "%u frames built, %.0f ms, %.0f ms cpu)\n",
             g_tab, loaded_at - g_start_tick, cpu_t, cpu_p, frames, frames_wall, frames_cpu);

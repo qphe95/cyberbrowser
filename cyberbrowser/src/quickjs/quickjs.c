@@ -2965,6 +2965,10 @@ static bool js_atom_hash_insert(JSRuntimeHandle rt, JSAtom atom_idx)
     }
 }
 
+/* Bumped whenever an atom leaves the table (its index may then name another): JS_NewAtomLen's
+ * per-thread cache of C strings' atoms holds only while it is unchanged. */
+static _Atomic uint32_t g_atom_remove_gen;
+
 static bool js_atom_hash_remove(JSRuntimeHandle rt, JSAtom atom_idx)
 {
     if (atom_idx == JS_ATOM_NULL)
@@ -2976,8 +2980,10 @@ static bool js_atom_hash_remove(JSRuntimeHandle rt, JSAtom atom_idx)
     if (!t)
         return false;
     bool ok = lf_hash_remove(t, SAFE_GET_OR(p, JSStringHandle, hash, 0), (GCHandle)atom_idx);
-    if (ok)
+    if (ok) {
         js_rt_atom_hash_count_dec(rt);
+        atomic_fetch_add_explicit(&g_atom_remove_gen, 1, memory_order_release);
+    }
     return ok;
 }
 
@@ -3640,25 +3646,29 @@ JSAtom JS_NewAtomLen(JSContextHandle ctx, const char *str, size_t len)
         return JS_ATOM_NULL;
     }
     
-    /* Fast path: Check atom cache first */
-    if (len > 0) {
-        uint32_t hash = js_atom_hash(str, len);
-        JSContext *p = (JSContext*)gc_deref(SAFE_HANDLE(ctx));
-        JSAtom cached = js_atom_cache_lookup(&p->atom_cache, str, len, hash);
-        if (cached) {
-            return cached;
-        }
+    /* (a C string's atom as this thread last found it, by the string's address, length and bytes, while no
+     * atom has left the table since: natives' JS_GetPropertyStr("name") each hashed and looked it up,
+     * ~20 ms of github.com's load.  The per-context cache (js_atom_cache.c) is off: it kept pointers) */
+    enum { NAC_N = 512, NAC_MAX = 40 };
+    static __thread struct { const char *p; JSRuntimeHandle rt; uint32_t len, gen; JSAtom atom; char s[NAC_MAX]; } t_nac[NAC_N];
+    uint32_t nac_gen = 0, nac_i = 0;
+    bool nac_ok = len > 0 && len <= NAC_MAX;
+    if (nac_ok) {
+        nac_gen = atomic_load_explicit(&g_atom_remove_gen, memory_order_acquire);
+        nac_i = (uint32_t)(((uintptr_t)str >> 3) ^ ((uintptr_t)str >> 12) ^ (len * 2654435761u)) & (NAC_N - 1);
+        if (t_nac[nac_i].p == str && t_nac[nac_i].len == len && t_nac[nac_i].gen == nac_gen && t_nac[nac_i].rt == rt &&
+            t_nac[nac_i].atom && !memcmp(t_nac[nac_i].s, str, len))
+            return t_nac[nac_i].atom;
     }
-    
+
     if (len == 0 ||
         (!is_digit(*str) &&
          count_ascii((const uint8_t *)str, len) == len)) {
         JSAtom atom = __JS_FindAtom(rt, str, len, JS_ATOM_TYPE_STRING);
         if (atom) {
-            /* Insert into cache for fast future lookups */
-            if (len > 0) {
-                JSContext *p = (JSContext*)gc_deref(SAFE_HANDLE(ctx));
-                js_atom_cache_insert(&p->atom_cache, str, len, js_atom_hash(str, len), atom);
+            if (nac_ok) {
+                t_nac[nac_i].p = str; t_nac[nac_i].rt = rt; t_nac[nac_i].len = (uint32_t)len;
+                t_nac[nac_i].gen = nac_gen; t_nac[nac_i].atom = atom; memcpy(t_nac[nac_i].s, str, len);
             }
             return atom;
         }
@@ -3666,15 +3676,7 @@ JSAtom JS_NewAtomLen(JSContextHandle ctx, const char *str, size_t len)
     val = JS_NewStringLen(ctx, str, len);
     if (JS_IsException(val))
         return JS_ATOM_NULL;
-    JSAtom atom = JS_NewAtomStr(ctx, JS_VALUE_GET_STRING(val));
-    
-    /* Insert new atom into cache */
-    if (atom && len > 0) {
-        JSContext *p = (JSContext*)gc_deref(SAFE_HANDLE(ctx));
-        js_atom_cache_insert(&p->atom_cache, str, len, js_atom_hash(str, len), atom);
-    }
-    
-    return atom;
+    return JS_NewAtomStr(ctx, JS_VALUE_GET_STRING(val));
 }
 
 JSAtom JS_NewAtom(JSContextHandle ctx, const char *str)
@@ -39821,6 +39823,41 @@ int JS_CountScriptFrames(JSContextHandle ctx)
     return n;
 }
 
+/* (cyber_sampler's, CYBER_SAMPLE_JS=1: the thread running JS stopped, its
+ *  innermost max frames as "name file@offset" joined by ';' into buf) */
+int JS_SampleFrames(JSRuntimeHandle rt, char *buf, int n, int max)
+{
+    int len = 0, d = 0;
+    buf[0] = '\0';
+    for (JSStackFrame *sf = js_rt_current_stack_frame(rt); sf && d < max && len < n - 8; sf = JS_SF_PREV(sf), d++) {
+        char nm[64] = "?", fl[160] = "";
+        unsigned off = 0;
+        if (JS_VALUE_GET_TAG(sf->cur_func) == JS_TAG_OBJECT) {
+            JSObjectHandle p = JS_VALUE_GET_OBJ(sf->cur_func);
+            JSObject *po = GC_DEREF_H(p, JSObjectHandle);
+            if (po && js_class_has_bytecode(po->class_id)) {
+                JSFunctionBytecode *b = GC_DEREF_H(po->u.func.function_bytecode_handle, JSFunctionBytecodeHandle);
+                if (b) {
+                    if (b->func_name) JS_AtomGetStrRT(rt, nm, sizeof nm, b->func_name);
+                    if (b->debug.filename) JS_AtomGetStrRT(rt, fl, sizeof fl, b->debug.filename);
+                    off = b->debug.source_offset;
+                }
+            } else if (po && po->class_id == JS_CLASS_C_FUNCTION) {
+                snprintf(nm, sizeof nm, "<c %llx>", (unsigned long long)(uintptr_t)(void *)po->u.cfunc.c_function.generic);
+            } else if (po) {
+                snprintf(nm, sizeof nm, "<native %d>", (int)po->class_id);
+            }
+        }
+        const char *base = strrchr(fl, '/');
+        base = base ? base + 1 : fl;
+        int w = snprintf(buf + len, (size_t)(n - len), "%s%s %.40s@%u", d ? ";" : "", nm[0] ? nm : "(anon)", base, off);
+        if (w < 0) break;
+        len += w;
+        if (len >= n) { len = n - 1; break; }
+    }
+    return len;
+}
+
 JSAtom JS_GetScriptOrModuleName(JSContextHandle ctx, int n_stack_levels)
 {
     JSStackFrame *sf;
@@ -50009,6 +50046,14 @@ GCValue JS_Eval(JSContextHandle ctx, const char *input, size_t input_len,
                        eval_flags);
 }
 
+/* A module compiled only to be written (a bytecode cache): out of the
+ * context's module map again, as if never compiled. */
+void JS_DropModule(JSContextHandle ctx, GCValue obj)
+{
+    if (JS_VALUE_GET_TAG(obj) == JS_TAG_MODULE)
+        gc_handle_list_remove(js_ctx_loaded_modules(ctx), SAFE_HANDLE(JS_VALUE_GET_MODULE_HANDLE(obj)));
+}
+
 int JS_ResolveModule(JSContextHandle ctx, GCValue obj)
 {
     if (JS_VALUE_GET_TAG(obj) == JS_TAG_MODULE) {
@@ -51832,9 +51877,10 @@ static GCValue JS_ReadModule(BCReaderState *s)
         goto fail;
     return obj;
  fail:
-    if (m != GC_HANDLE_NULL) {
-        
-    }
+    /* (a module half read: not left in the module map, where a later load
+     *  of its name would find it before the one compiled instead) */
+    if (m != GC_HANDLE_NULL)
+        gc_handle_list_remove(js_ctx_loaded_modules(ctx), SAFE_HANDLE(m));
     return JS_EXCEPTION;
 }
 

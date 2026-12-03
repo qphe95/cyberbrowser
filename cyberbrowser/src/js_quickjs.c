@@ -240,6 +240,12 @@ static pthread_mutex_t g_url_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 /* Global QuickJS runtime and context - initialized once in android_main */
 JSRuntimeHandle g_js_runtime = GC_HANDLE_NULL;
+/* (CYBER_SAMPLE_JS: the sampler's view of the JS frames) */
+int js_sample_frames_hook(char *buf, int n)
+{
+    extern int JS_SampleFrames(JSRuntimeHandle rt, char *buf, int n, int max);
+    return g_js_runtime ? JS_SampleFrames(g_js_runtime, buf, n, 6) : 0;
+}
 JSContextHandle g_js_context = GC_HANDLE_NULL;
 extern void dom_referrer_apply(JSContextHandle ctx, char *url, size_t cap);
 

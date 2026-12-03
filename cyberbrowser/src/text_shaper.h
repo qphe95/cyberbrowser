@@ -37,6 +37,11 @@ bool text_shaper_feature_covers(const TextShaper *shaper, uint32_t tag, const ch
 /* (it has the glyph and its unicode-range, if any, takes in the code point) */
 bool text_shaper_covers(const TextShaper *shaper, uint32_t codepoint);
 void        text_shaper_destroy(TextShaper *shaper);
+/* Glyph outlines made as they are read (a lazily instanced variable font,
+ * font_instance_lazy): fill(ud, data, gid) before a glyph's bytes are read;
+ * free_ud(ud) when the shaper goes. */
+void text_shaper_set_glyph_source(TextShaper *shaper, void (*fill)(void *, unsigned char *, int), void *ud,
+                                  void (*free_ud)(void *));
 
 /* Glyphs are drawn from strikes (a font at one size, in quarter pixels)
  * into one glyph atlas for all fonts (glyph_atlas.h); a glyph command's

@@ -29,6 +29,7 @@ struct TextShaper {
     int             font_offset;
     int             embolden;      /* synthetic bold: extra pixels per glyph */
     stbtt_fontinfo  font;
+    void          (*lazy_free)(void *);   /* (font.glyph_hook_ud's, a lazy instance's) */
     const uint8_t  *colr, *cpal;   /* (the color font tables, NULL none) */
     uint32_t        colr_len, cpal_len;
     float           size_pixels;
@@ -1484,8 +1485,17 @@ void text_shaper_destroy(TextShaper *s)
     }
     free((void *)s->kern);
     free(s->ur);
+    if (s->lazy_free) s->lazy_free(s->font.glyph_hook_ud);
     ts_release_data(s->ttf_data, s->ttf_mapped);
     free(s);
+}
+
+void text_shaper_set_glyph_source(TextShaper *s, void (*fill)(void *, unsigned char *, int), void *ud,
+                                  void (*free_ud)(void *))
+{
+    s->font.glyph_hook = fill;
+    s->font.glyph_hook_ud = ud;
+    s->lazy_free = free_ud;
 }
 
 TextShaper *text_shaper_create_from_memory_ex(uint8_t *data, size_t size, int font_index, float size_pixels,

@@ -68,6 +68,9 @@ bool http_request_to_memory_observed(const char *url, const char *method,
 /* Hand this thread's observer (http_get_to_memory_observed) a piece of the
  * body that arrived another way: a remote request's (http_set_remote) parts. */
 void http_body_observe(const char *data, size_t len);
+bool http_body_observing(void);
+void http_body_observer_pause(void **saved_fn, void **saved_user);
+void http_body_observer_resume(void *saved_fn, void *saved_user);
 
 bool http_post_to_memory(const char *url, const char *postData, size_t postDataLen,
                          const char **headers, size_t headerCount,

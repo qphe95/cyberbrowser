@@ -448,6 +448,230 @@ int tls_space_of_host(const char *host, const char *port) {
     return tls_loopback_host(h) ? loopback_space(h, port) : -1;
 }
 
+/* (CYBER_NET_TIMING: when this thread's lookup finished, for the connect's log line) */
+static double net_now_ms(void);
+static int net_timing(void);
+static __thread double t_lookup_done;
+#define t_lookup_timed 1
+
+/* ---- the addresses hosts were found at ----------------------------------------------------------------
+ * A TLS connection to a host found before connects to that address at once, a lookup refreshing it beside
+ * (stale while revalidating).  github.com's records live ~60 s and the lookup (A and the AAAA it lacks) took
+ * 120-190 ms of each first visit's first byte.  The address is still checked against the thread's space limit,
+ * the certificate still against the host; a cached address that does not answer within DNS_STALE_CONNECT_MS
+ * is dropped and the host looked up as before.  The network process keeps a site's host on disk
+ * (tls_dns_seed / tls_dns_get, proc/net_main.c). */
+#define DNS_MAX 64
+#define DNS_FRESH_MS 30000.0            /* younger than this: no refresh */
+#define DNS_KEEP_MS 600000.0            /* older than this: looked up first again */
+#define DNS_STALE_CONNECT_MS 1000
+typedef struct {
+    char host[256];
+    char ip[INET6_ADDRSTRLEN + 1];
+    double got;                         /* net_now_ms when found; 0: from disk, refresh before trusting long */
+    bool refreshing;
+    unsigned version;                   /* bumped when a lookup finds it */
+} DnsEntry;
+static DnsEntry g_dns[DNS_MAX];
+static int g_dns_n;
+static pthread_mutex_t g_dns_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static DnsEntry *dns_find_locked(const char *host) {
+    for (int i = 0; i < g_dns_n; i++)
+        if (!strcmp(g_dns[i].host, host)) return &g_dns[i];
+    return NULL;
+}
+
+static DnsEntry *dns_add_locked(const char *host) {
+    DnsEntry *e = dns_find_locked(host);
+    if (e) return e;
+    if (strlen(host) >= sizeof(e->host)) return NULL;
+    if (g_dns_n < DNS_MAX) e = &g_dns[g_dns_n++];
+    else {                              /* full: the oldest found goes */
+        e = &g_dns[0];
+        for (int i = 1; i < DNS_MAX; i++)
+            if (!g_dns[i].refreshing && g_dns[i].got < e->got) e = &g_dns[i];
+        if (e->refreshing) return NULL;
+    }
+    memset(e, 0, sizeof(*e));
+    snprintf(e->host, sizeof(e->host), "%s", host);
+    return e;
+}
+
+static void dns_found(const char *host, const char *ip) {
+    pthread_mutex_lock(&g_dns_mu);
+    DnsEntry *e = dns_add_locked(host);
+    if (e) {
+        if (strcmp(e->ip, ip) || e->got == 0) e->version++;
+        snprintf(e->ip, sizeof(e->ip), "%s", ip);
+        e->got = net_now_ms();
+    }
+    pthread_mutex_unlock(&g_dns_mu);
+}
+
+static void dns_forget(const char *host) {
+    pthread_mutex_lock(&g_dns_mu);
+    DnsEntry *e = dns_find_locked(host);
+    if (e) e->ip[0] = 0;
+    pthread_mutex_unlock(&g_dns_mu);
+}
+
+/* The first address a lookup gives, numeric. */
+static bool dns_lookup_first(const char *host, char *ip, size_t ip_len) {
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo(host, "443", &hints, &res) != 0 || !res) return false;
+    bool ok = getnameinfo(res->ai_addr, (socklen_t)res->ai_addrlen, ip, (socklen_t)ip_len, NULL, 0,
+                          NI_NUMERICHOST) == 0;
+    freeaddrinfo(res);
+    return ok;
+}
+
+static void *dns_refresh_main(void *arg) {
+    char *host = (char *)arg;
+    char ip[INET6_ADDRSTRLEN + 1];
+    bool ok = dns_lookup_first(host, ip, sizeof(ip));
+    if (ok) dns_found(host, ip);
+    pthread_mutex_lock(&g_dns_mu);
+    DnsEntry *e = dns_find_locked(host);
+    if (e) e->refreshing = false;
+    pthread_mutex_unlock(&g_dns_mu);
+    free(host);
+    return NULL;
+}
+
+/* host's cached address in ip (a refresh started when it is old), or false. */
+static bool dns_cached(const char *host, char *ip, size_t ip_len) {
+    bool have = false, refresh = false;
+    double now = net_now_ms();
+    pthread_mutex_lock(&g_dns_mu);
+    DnsEntry *e = dns_find_locked(host);
+    if (e && e->ip[0] && (e->got == 0 || now - e->got < DNS_KEEP_MS)) {
+        snprintf(ip, ip_len, "%s", e->ip);
+        have = true;
+        if ((e->got == 0 || now - e->got > DNS_FRESH_MS) && !e->refreshing) refresh = e->refreshing = true;
+    }
+    pthread_mutex_unlock(&g_dns_mu);
+    if (refresh) {
+        char *h = strdup(host);
+        pthread_t th;
+        if (!h || pthread_create(&th, NULL, dns_refresh_main, h) != 0) {
+            free(h);
+            pthread_mutex_lock(&g_dns_mu);
+            if ((e = dns_find_locked(host))) e->refreshing = false;
+            pthread_mutex_unlock(&g_dns_mu);
+        } else {
+            pthread_detach(th);
+        }
+    }
+    return have;
+}
+
+void tls_dns_seed(const char *host, const char *ip) {
+    if (!host || !ip || !ip[0] || strlen(ip) > INET6_ADDRSTRLEN) return;
+    pthread_mutex_lock(&g_dns_mu);
+    DnsEntry *e = dns_add_locked(host);
+    if (e && !e->ip[0]) {
+        snprintf(e->ip, sizeof(e->ip), "%s", ip);
+        e->got = 0;
+    }
+    pthread_mutex_unlock(&g_dns_mu);
+}
+
+unsigned tls_dns_text(const char *domain, char *out, size_t out_len) {
+    unsigned sum = 0;
+    size_t dl = strlen(domain), n = 0;
+    if (out_len) out[0] = 0;
+    pthread_mutex_lock(&g_dns_mu);
+    for (int i = 0; i < g_dns_n; i++) {
+        DnsEntry *e = &g_dns[i];
+        size_t hl = strlen(e->host);
+        if (!e->ip[0] || e->got <= 0) continue;
+        if (!(hl == dl ? !strcmp(e->host, domain)
+                       : hl > dl && e->host[hl - dl - 1] == '.' && !strcmp(e->host + hl - dl, domain)))
+            continue;
+        int w = snprintf(out + n, out_len - n, "%s %s\n", e->host, e->ip);
+        if (w < 0 || (size_t)w >= out_len - n) break;
+        n += (size_t)w;
+        sum += e->version;
+    }
+    pthread_mutex_unlock(&g_dns_mu);
+    return sum;
+}
+
+/* A numeric address's space, through the classifier; false if it does not parse. */
+static bool numeric_space(const char *ip, const char *port, int *space) {
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_NUMERICHOST;
+    if (getaddrinfo(ip, port, &hints, &res) != 0 || !res) return false;
+    *space = g_space_of(res->ai_addr);
+    freeaddrinfo(res);
+    return true;
+}
+
+/* Whether a lookup has since found host somewhere other than ip. */
+static bool dns_moved(const char *host, const char *ip) {
+    pthread_mutex_lock(&g_dns_mu);
+    DnsEntry *e = dns_find_locked(host);
+    bool moved = e && e->got > 0 && e->ip[0] && strcmp(e->ip, ip);
+    pthread_mutex_unlock(&g_dns_mu);
+    return moved;
+}
+
+/* Connect to host's numeric address ip, giving up after ms, or sooner once a lookup finds host elsewhere. */
+static int connect_within(mbedtls_net_context *net, const char *host, const char *ip, const char *port, int ms) {
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+    hints.ai_flags = AI_NUMERICHOST;
+    if (getaddrinfo(ip, port, &hints, &res) != 0 || !res) return MBEDTLS_ERR_NET_UNKNOWN_HOST;
+    int ret = MBEDTLS_ERR_NET_CONNECT_FAILED;
+#ifdef _WIN32
+    SOCKET s = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+    if (s != INVALID_SOCKET) {
+        u_long nb = 1;
+        ioctlsocket(s, FIONBIO, &nb);
+        int c = connect(s, res->ai_addr, (int)res->ai_addrlen);
+        bool ok = c == 0;
+        if (!ok && WSAGetLastError() == WSAEWOULDBLOCK) {
+            for (int waited = 0; waited < ms && !dns_moved(host, ip); waited += 50) {
+                fd_set w, x;
+                FD_ZERO(&w); FD_ZERO(&x);
+                FD_SET(s, &w); FD_SET(s, &x);
+                struct timeval tv = { 0, 50 * 1000 };
+                int r = select(0, NULL, &w, &x, &tv);
+                if (r < 0 || (r > 0 && FD_ISSET(s, &x))) break;
+                if (r > 0 && FD_ISSET(s, &w)) {
+                    int e = 0, el = sizeof(e);
+                    ok = getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&e, &el) == 0 && e == 0;
+                    break;
+                }
+            }
+        }
+        nb = 0;
+        if (ok && ioctlsocket(s, FIONBIO, &nb) == 0) {
+            net->fd = (int)s;
+            ret = 0;
+        } else {
+            closesocket(s);
+        }
+    }
+#else
+    (void)ms; (void)host;
+    freeaddrinfo(res);
+    return mbedtls_net_connect(net, ip, port, MBEDTLS_NET_PROTO_TCP);
+#endif
+    freeaddrinfo(res);
+    return ret;
+}
+
 /* With a classifier: resolve host and pick the first address the thread may
  * reach, as a numeric host in ip (and its space); false if there is none. */
 static bool pick_address(const char *host, const char *port, char *ip, size_t ip_len, int *space,
@@ -456,7 +680,9 @@ static bool pick_address(const char *host, const char *port, char *ip, size_t ip
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
-    if (getaddrinfo(host, port, &hints, &res) != 0 || !res) {
+    int gai = getaddrinfo(host, port, &hints, &res);
+    if (t_lookup_timed) t_lookup_done = net_now_ms();
+    if (gai != 0 || !res) {
         if (err && errLen) snprintf(err, errLen, "Could not resolve %s", host);
         return false;
     }
@@ -470,6 +696,7 @@ static bool pick_address(const char *host, const char *port, char *ip, size_t ip
         found = true;
     }
     freeaddrinfo(res);
+    if (found) dns_found(host, ip);
     if (!found && refused) space_refused(host, port, err, errLen);
     else if (!found && err && errLen) snprintf(err, errLen, "Could not resolve %s", host);
     return found;
@@ -508,7 +735,20 @@ static int tls_net_connect_to(TlsClient *client, const char *host, const char *p
     char phost[256], pport[16];
     char ip[INET6_ADDRSTRLEN + 1];
     const char *to = host;
+    bool proxied = https_proxy_for(host, phost, sizeof(phost), pport, sizeof(pport));
     if (g_space_of && !tls_loopback_host(host)) {
+        /* (TLS, direct: the address it was found at last, if any, the lookup refreshing it beside) */
+        int sp;
+        if (!client->plain && !proxied && dns_cached(host, ip, sizeof(ip)) && numeric_space(ip, port, &sp) &&
+            space_allowed(sp)) {
+            if (net_timing()) t_lookup_done = net_now_ms();
+            if (connect_within(net, host, ip, port, DNS_STALE_CONNECT_MS) == 0) {
+                client->space = sp;
+                return 0;
+            }
+            LOGW("%s: %s did not answer; looking it up", host, ip);
+            dns_forget(host);
+        }
         /* Resolved here, so what is checked is what is connected to (no
          * second lookup to rebind).  Through a proxy, the proxy resolves:
          * the check is then only as good as this lookup. */
@@ -516,7 +756,7 @@ static int tls_net_connect_to(TlsClient *client, const char *host, const char *p
             return MBEDTLS_ERR_NET_CONNECT_FAILED;
         to = ip;
     }
-    if (!https_proxy_for(host, phost, sizeof(phost), pport, sizeof(pport)))
+    if (!proxied)
         return mbedtls_net_connect(net, to, port, MBEDTLS_NET_PROTO_TCP);
     LOGI("Connecting to %s:%s through proxy %s:%s", host, port, phost, pport);
     int ret = mbedtls_net_connect(net, phost, pport, MBEDTLS_NET_PROTO_TCP);
@@ -687,18 +927,9 @@ bool tls_client_connect(TlsClient *client, const char *host, const char *port,
         LOGW("Could not load CA certs from any path, continuing without verification");
     }
     LOGI("Connecting to %s:%s...", host, port);
-    if (net_timing()) {
-        /* (The lookup is timed on its own; the connect then finds it cached.) */
-        t_start = net_now_ms();
-        struct addrinfo hints, *res = NULL;
-        memset(&hints, 0, sizeof(hints));
-        hints.ai_family = AF_UNSPEC;
-        hints.ai_socktype = SOCK_STREAM;
-        if (getaddrinfo(host, port, &hints, &res) == 0) freeaddrinfo(res);
-        t_dns = net_now_ms();
-    }
+    if (net_timing()) { t_start = net_now_ms(); t_lookup_done = 0; }
     ret = tls_net_connect(client, host, port, err, errLen);
-    if (net_timing()) t_tcp = net_now_ms();
+    if (net_timing()) { t_tcp = net_now_ms(); t_dns = t_lookup_done > 0 ? t_lookup_done : t_start; }
     if (ret != 0) {
         if (!(err && errLen && (strncmp(err, "Proxy refused", 13) == 0 || strncmp(err, "Private Network", 15) == 0)))
             set_err(err, errLen, "TLS connect failed", ret);
@@ -849,8 +1080,10 @@ bool tls_client_connect(TlsClient *client, const char *host, const char *port,
         int got = getpeername(client->net.fd, (struct sockaddr *)&peer, &plen);
 #endif
         const char *fam = got == 0 ? (peer.ss_family == AF_INET6 ? "IPv6" : "IPv4") : "?";
-        fprintf(stderr, "[net] %s: dns %.1f, tcp %.1f, tls %.1f ms (%s, %s, %s)\n", host,
-                t_dns - t_start, t_tcp - t_dns, net_now_ms() - t_tcp, fam,
+        char pip[INET6_ADDRSTRLEN + 1] = "?";
+        if (got == 0) getnameinfo((struct sockaddr *)&peer, (socklen_t)plen, pip, sizeof(pip), NULL, 0, NI_NUMERICHOST);
+        fprintf(stderr, "[net] %s: dns %.1f, tcp %.1f, tls %.1f ms (%s %s, %s, %s)\n", host,
+                t_dns - t_start, t_tcp - t_dns, net_now_ms() - t_tcp, fam, pip,
                 tls_version ? tls_version : "?", cipher_name ? cipher_name : "?");
     }
     ret = (int)mbedtls_ssl_get_verify_result(&client->ssl);
@@ -1024,6 +1257,8 @@ void tls_client_close(TlsClient *client) {
 typedef struct PoolKeyCount {
     char key[280];
     int active;
+    int connecting;     /* preconnects to the key not yet open (conn_pool_connecting) */
+    int waiting;        /* requests waiting for one of them */
 } PoolKeyCount;
 
 static struct {
@@ -1062,7 +1297,7 @@ static PoolKeyCount *pool_key_slot(const char *key, bool create) {
     if (!create) return NULL;
     /* Reuse a slot whose count dropped to zero. */
     for (int i = 0; i < g_pool.nkeys; i++)
-        if (g_pool.keys[i].active == 0) {
+        if (g_pool.keys[i].active == 0 && g_pool.keys[i].connecting == 0 && g_pool.keys[i].waiting == 0) {
             snprintf(g_pool.keys[i].key, sizeof(g_pool.keys[i].key), "%s", key);
             return &g_pool.keys[i];
         }
@@ -1070,6 +1305,7 @@ static PoolKeyCount *pool_key_slot(const char *key, bool create) {
     PoolKeyCount *k = &g_pool.keys[g_pool.nkeys++];
     snprintf(k->key, sizeof(k->key), "%s", key);
     k->active = 0;
+    k->connecting = k->waiting = 0;
     return k;
 }
 
@@ -1139,7 +1375,7 @@ static TlsClient *pool_acquire(bool tls, const char *host, const char *port, boo
         if (now - g_pool.idle[i]->last_used > POOL_IDLE_TIMEOUT) dead[ndead++] = pool_take_idle(i);
         else i++;
     }
-    int waited_ms = 0;
+    int waited_ms = 0, waited_pc_ms = 0;
     bool counted_wait = false;
     for (;;) {
         if (!fresh && !disabled) {
@@ -1147,6 +1383,9 @@ static TlsClient *pool_acquire(bool tls, const char *host, const char *port, boo
             for (int i = g_pool.nidle - 1; i >= 0; i--) {
                 if (strcmp(g_pool.idle[i]->pool_key, key) != 0) continue;
                 TlsClient *c = pool_take_idle(i);
+                /* (one a preconnect handed over has the server's session
+                 *  tickets maybe on the way: the read loop takes those) */
+                if (c->handoff) { c->handoff = false; got = c; break; }
                 if (pool_client_alive(c)) { got = c; break; }
                 g_pool.stats.stale++;
                 if (ndead < POOL_MAX_IDLE) dead[ndead++] = c;
@@ -1160,6 +1399,25 @@ static TlsClient *pool_acquire(bool tls, const char *host, const char *port, boo
             g_pool.stats.active++;
             counted = true;
             break;
+        }
+        /* A preconnect to the origin on its way: wait for it (at most a few
+         * seconds), not a handshake of our own beside it. */
+        if (!fresh && !disabled && slot && slot->connecting > 0 && waited_pc_ms < 5000) {
+            slot->waiting++;
+            unsigned long long t0 = platform_get_time_ms();
+#ifdef _WIN32
+            SleepConditionVariableSRW(&g_pool.released, &g_pool.mu, 1000, 0);
+#else
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_sec += 1;
+            pthread_cond_timedwait(&g_pool.released, &g_pool.mu, &ts);
+#endif
+            unsigned long long t1 = platform_get_time_ms();
+            waited_pc_ms += t1 > t0 ? (int)(t1 - t0) : 1;
+            slot = pool_key_slot(key, true);
+            if (slot && slot->waiting > 0) slot->waiting--;
+            continue;
         }
         if (!slot || slot->active < cap || waited_ms >= POOL_WAIT_LIMIT_MS) {
             if (slot) slot->active++;
@@ -1235,6 +1493,42 @@ void conn_pool_release(TlsClient *c, bool keep_alive) {
     pthread_mutex_unlock(&g_pool.mu);
     pool_destroy_client(evict);
     pool_destroy_client(c);
+}
+
+void conn_pool_connecting(bool tls, const char *host, const char *port, int n) {
+    char key[280];
+    snprintf(key, sizeof(key), "%c|%s|%s", tls ? 's' : 'p', host, port);
+    pthread_mutex_lock(&g_pool.mu);
+    PoolKeyCount *slot = pool_key_slot(key, true);
+    if (slot) slot->connecting += n;
+    pthread_mutex_unlock(&g_pool.mu);
+}
+
+bool conn_pool_preconnected(bool tls, const char *host, const char *port, TlsClient *c, int park) {
+    char key[280];
+    snprintf(key, sizeof(key), "%c|%s|%s", tls ? 's' : 'p', host, port);
+    pthread_mutex_lock(&g_pool.mu);
+    PoolKeyCount *slot = pool_key_slot(key, false);
+    bool give = c && slot && slot->waiting > 0 && c->connected && !pool_disabled();
+    if (!give && c && park < 0) { pthread_mutex_unlock(&g_pool.mu); return false; }
+    if (slot && slot->connecting > 0) slot->connecting--;
+    TlsClient *evict = NULL, *drop = NULL;
+    if (c) {
+        /* (parked as a release would; for a waiter, marked as its) */
+        if (slot && slot->active > 0) slot->active--;
+        g_pool.stats.active--;
+        if (give || (park > 0 && c->connected && !pool_disabled())) {
+            if (g_pool.nidle >= POOL_MAX_IDLE) evict = pool_take_idle(0);
+            c->last_used = time(NULL);
+            c->handoff = give;
+            g_pool.idle[g_pool.nidle++] = c;
+        } else drop = c;
+    }
+    pthread_cond_broadcast(&g_pool.released);
+    pthread_mutex_unlock(&g_pool.mu);
+    pool_destroy_client(evict);
+    pool_destroy_client(drop);
+    return give;
 }
 
 void conn_pool_get_stats(ConnPoolStats *out) {

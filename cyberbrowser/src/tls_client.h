@@ -43,7 +43,14 @@ typedef struct TlsClient {
     int loop_id;        /* > 0: through the relay */
     unsigned recv_timeout_ms, send_timeout_ms;
     int space;          /* the peer's address space (tls_set_space_policy), -1 unknown */
+    bool handoff;       /* just opened by a preconnect for a request waiting: taken without the liveness check */
 } TlsClient;
+
+/* The address a host was last found at (tls_client.c's cache): seed one kept from before, read back one found
+ * as "host ip" lines for domain and its subdomains (returning a sum that changes when a lookup finds one), so
+ * a TLS connection to it starts without waiting for a lookup. */
+void tls_dns_seed(const char *host, const char *ip);
+unsigned tls_dns_text(const char *domain, char *out, size_t out_len);
 
 /* The read and write timeouts of the connection. */
 void tls_client_set_timeouts(TlsClient *client, unsigned recv_ms, unsigned send_ms);
@@ -78,6 +85,15 @@ TlsClient *conn_pool_acquire(bool tls, const char *host, const char *port, bool 
 void conn_pool_release(TlsClient *client, bool keep_alive);
 /* (a connection just opened: the server's post-handshake messages taken, tls_client.c) */
 bool tls_client_settle(TlsClient *client, unsigned first_ms, unsigned more_ms);
+/* Preconnects: conn_pool_connecting(.., n) before n are started.  Meanwhile
+ * a request to the origin that finds no idle connection waits for one of
+ * them rather than opening its own (Chrome's socket pool gives a request the
+ * connect job in flight).  conn_pool_preconnected: c goes to a request
+ * waiting, if any (true); else park = -1 leaves it with the caller, still
+ * counted as connecting (false), park = 1 parks it and 0 closes it (and it
+ * no longer counts).  c NULL: the preconnect failed. */
+void conn_pool_connecting(bool tls, const char *host, const char *port, int n);
+bool conn_pool_preconnected(bool tls, const char *host, const char *port, TlsClient *c, int park);
 
 typedef struct ConnPoolStats {
     long connects;        /* new connections opened (successful) */

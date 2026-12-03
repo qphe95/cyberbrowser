@@ -190,6 +190,14 @@ GCValue js_console_error(JSContextHandle ctx, GCValue this_val, int argc, GCValu
     char msg[4096];
     console_format_args(ctx, argc, argv, msg, sizeof(msg));
     platform_log(LOG_LEVEL_ERROR, "console", "%s", msg);
+    { extern void cyber_sampler_mark(const char *msg); cyber_sampler_mark(msg); }
+    /* (CYBER_LOAD_TRACE: page marks ("@@...") on the trace's clock too) */
+    {
+        extern double page_load_trace_clock(void);
+        double lt_ = msg[0] == '@' && msg[1] == '@' ? page_load_trace_clock() : 0.0;
+        extern double page_load_trace_cpu(void);
+        if (lt_ > 0.0) fprintf(stderr, "[load-trace] %.1f console %.100s (cpu %.1f)\n", lt_, msg, page_load_trace_cpu());
+    }
     return JS_UNDEFINED;
 }
 
