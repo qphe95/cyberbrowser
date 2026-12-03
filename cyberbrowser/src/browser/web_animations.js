@@ -3252,6 +3252,36 @@
             nowShift = keepShift;
         }
     });
+    /* (the same at each of dts, its animations found once: a slot's curve is tens of samples) */
+    expose('__cyberWebAnimSampleMany', function (el, dts) {
+        var keepEl = tfEl, keepShift = nowShift;
+        try {
+            var list = [];
+            animations.forEach(function (a) { if (a._effect && a._effect._target === el && !a._effect._pseudo && a._replace !== 'removed') list.push(a); });
+            list.sort(function (x, y) { return x._seq - y._seq; });
+            var out = [];
+            for (var i = 0; i < dts.length; i++) {
+                tfEl = el;
+                nowShift = +dts[i] || 0;
+                var values = new Map(), text = '';
+                for (var q = 0; q < list.length; q++) {
+                    var a = list[q];
+                    if (!a._effect._values) a._effect._values = { base: {}, read: {} };
+                    var c = computedTiming(a._effect);
+                    if (c.progress === null) continue;
+                    sampleEffect(a._effect, c.progress, values, el);
+                }
+                values.forEach(function (v, p) { text += p + ': ' + v + '; '; });
+                out.push(text);
+            }
+            return out;
+        } catch (e) {
+            return null;
+        } finally {
+            tfEl = keepEl;
+            nowShift = keepShift;
+        }
+    });
     function applyTarget(el) {
         applying++;
         try { applyTargetNow(el); } finally { applying--; }

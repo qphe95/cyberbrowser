@@ -1488,12 +1488,34 @@ int anim_tick(double now, AnimEvent *out, int cap, bool *live)
      * to the document for each was most of a tick) */
     NodeId last_el = 0;
     bool last_in = false;
+    /* (and each row's answer kept while the tree has not changed: a page with hundreds of animated elements
+     * walked to the document for each, every tick.  CYBER_ANIM_CONN_CACHE=0: walked) */
+    static int cc_env = -1;
+    if (cc_env < 0) { const char *e_ = getenv("CYBER_ANIM_CONN_CACHE"); cc_env = !(e_ && e_[0] == '0'); }
+    static NodeId *cc_el;
+    static int cc_cap;
+    static uint64_t cc_ver = ~0ull;
+    bool cc_ = cc_env;
+    if (cc_ && cc_cap < A.n) {
+        int nc_ = A.cap > A.n ? A.cap : A.n;
+        NodeId *ne_ = (NodeId *)realloc(cc_el, sizeof(NodeId) * (size_t)nc_);
+        if (ne_) { memset(ne_ + cc_cap, 0, sizeof(NodeId) * (size_t)(nc_ - cc_cap)); cc_el = ne_; cc_cap = nc_; }
+        else cc_ = false;
+    }
+    if (cc_ && cc_ver != g_dom.structure_version) {
+        memset(cc_el, 0, sizeof(NodeId) * (size_t)cc_cap);
+        cc_ver = g_dom.structure_version;
+    }
     for (int r = 0; r < A.n; r++) {
         if (!bit(A.alive, r)) continue;
         NodeId el = A.el[r];
         bool in_;
         if (el && el == last_el) in_ = last_in;
-        else { in_ = dom_valid(el) && dom_is_connected(el); last_el = el; last_in = in_; }
+        else if (cc_ && el && r < cc_cap && cc_el[r] == el && dom_valid(el)) { in_ = true; last_el = el; last_in = in_; }
+        else {
+            in_ = dom_valid(el) && dom_is_connected(el); last_el = el; last_in = in_;
+            if (cc_ && r < cc_cap) cc_el[r] = in_ ? el : 0;
+        }
         if (!in_) {
             /* (the element left: what ran is cancelled, and says so) */
             if (dom_valid(el)) {

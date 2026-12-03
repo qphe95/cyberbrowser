@@ -733,6 +733,7 @@ void dom_face_define(const char *name) {
     css_atom_reserve(1);
     CssAtom a = css_atom_intern(lc, n);
     if (!dom_face_tag(a)) g_face_tags[g_face_n++] = a;
+    { extern uint64_t g_dom_validity_gen; g_dom_validity_gen++; }
     dom_request_layout();
 }
 void dom_face_scan(JSContextHandle ctx, NodeId root) {

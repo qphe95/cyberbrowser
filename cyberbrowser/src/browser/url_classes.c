@@ -646,11 +646,31 @@ static const WUrl *base_url(JSContextHandle ctx, NodeId el) {
     }
     const char *base = NULL;
     if (d) {
-        /* (the first HTML base element with an href) */
-        DomNodeList l = dom_query_by_tag(d, "base", 4);
-        for (uint32_t i = 0; i < l.n && !base; i++)
-            if (dom_ns(l.ids[i]) == DOM_NS_HTML) base = dom_attr(l.ids[i], "href");
-        dom_node_list_free(&l);
+        /* (the first HTML base element with an href; the document's base elements found again only once its
+         * tree has changed: each layout asks, and the whole document was searched each time.
+         * CYBER_BASE_LIST_CACHE=0: searched each time) */
+        static int bl_env = -1;
+        if (bl_env < 0) { const char *e_ = getenv("CYBER_BASE_LIST_CACHE"); bl_env = !(e_ && e_[0] == '0'); }
+        static NodeId bl_doc;
+        static uint64_t bl_ver = ~0ull;
+        static NodeId bl_ids[8];
+        static uint32_t bl_n;
+        static bool bl_more;
+        if (!bl_env || bl_doc != d || bl_ver != g_dom.structure_version || bl_more) {
+            DomNodeList l = dom_query_by_tag(d, "base", 4);
+            bl_n = 0;
+            bl_more = false;
+            for (uint32_t i = 0; i < l.n; i++) {
+                if (dom_ns(l.ids[i]) != DOM_NS_HTML) continue;
+                if (bl_n < 8) bl_ids[bl_n++] = l.ids[i];
+                else bl_more = true;
+            }
+            dom_node_list_free(&l);
+            bl_doc = d;
+            bl_ver = g_dom.structure_version;
+        }
+        for (uint32_t i = 0; i < bl_n && !base; i++)
+            if (dom_valid(bl_ids[i])) base = dom_attr(bl_ids[i], "href");
         /* (none: a cloned document's base URL is its source's, kept as __cyber_base) */
         GCValue dj = base ? JS_UNDEFINED : dom_js(ctx, d);
         GCValue kept = JS_IsObject(dj) ? JS_GetPropertyStr(ctx, dj, "__cyber_base") : JS_UNDEFINED;

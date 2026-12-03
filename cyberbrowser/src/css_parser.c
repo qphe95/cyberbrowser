@@ -3854,7 +3854,37 @@ static bool css_chain_matches(const CssSelectorPart *parts, int count,
     return true;
 }
 
+/* (selector text parsed before, per thread: a highlight's cascade at each paint (an input's ::placeholder)
+ * asks the same few for every ancestor, and a parse fills parts of several KB; CYBER_SEL_ONE_CACHE=0 off) */
+enum { SEL1_SLOTS = 64 };
+static __thread struct { uint64_t h; char *text; CssSelectorPart *parts; int count; } t_sel1[SEL1_SLOTS];
+static __thread unsigned t_sel1_next;
 bool css_selector_matches_one(const char *selector, HtmlDocument *doc, HtmlNode *node) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("CYBER_SEL_ONE_CACHE"); on = !(e && e[0] == '0'); }
+    if (on && selector) {
+        uint64_t h = 1469598103934665603ull;
+        size_t n = 0;
+        for (const char *p = selector; *p; p++, n++) h = (h ^ (unsigned char)*p) * 1099511628211ull;
+        h ^= n;
+        for (unsigned k = 0; k < SEL1_SLOTS; k++)
+            if (t_sel1[k].text && t_sel1[k].h == h && !strcmp(t_sel1[k].text, selector))
+                return css_chain_matches(t_sel1[k].parts, t_sel1[k].count, doc, node);
+        CssSelectorPart parts[CSS_MAX_SIMPLE_PARTS];
+        int count = css_parse_selector_chain(selector, parts, CSS_MAX_SIMPLE_PARTS);
+        if (n < 1024 && count >= 0 && count <= CSS_MAX_SIMPLE_PARTS) {
+            unsigned k = t_sel1_next++ % SEL1_SLOTS;
+            CssSelectorPart *cp = (CssSelectorPart *)malloc(sizeof(CssSelectorPart) * (size_t)(count ? count : 1));
+            char *tx = strdup(selector);
+            if (cp && tx) {
+                memcpy(cp, parts, sizeof(CssSelectorPart) * (size_t)count);
+                free(t_sel1[k].text);
+                free(t_sel1[k].parts);
+                t_sel1[k].h = h; t_sel1[k].text = tx; t_sel1[k].parts = cp; t_sel1[k].count = count;
+            } else { free(cp); free(tx); }
+        }
+        return css_chain_matches(parts, count, doc, node);
+    }
     CssSelectorPart parts[CSS_MAX_SIMPLE_PARTS];
     int count = css_parse_selector_chain(selector, parts, CSS_MAX_SIMPLE_PARTS);
     return css_chain_matches(parts, count, doc, node);

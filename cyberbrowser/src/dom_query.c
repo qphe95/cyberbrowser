@@ -904,6 +904,31 @@ static bool control_disabled(uint32_t s) {
 
 bool dom_control_disabled(NodeId id) { return dom_valid(id) && control_disabled(dom_slot(id)); }
 
+/* Can (un)linking subtree c (0: none) under p, or a text change under p, change some control's validity
+ * (dom_validity_refresh)?  Only a subtree holding a form, fieldset, legend, datalist, control or a shadow
+ * root, or a place inside an option, optgroup, select, textarea or datalist, whose text is a value. */
+bool dom_validity_struct_matters(uint32_t p, uint32_t c)
+{
+    atoms_init();
+    static CssAtom t_form, t_datalist;
+    if (!t_form) { css_atom_reserve(2); t_form = css_atom_intern("form", 4); t_datalist = css_atom_intern("datalist", 8); }
+    if (c && c < g_dom.count) {
+        int seen = 0;
+        for (uint32_t x = c; x; x = dom_next_in_subtree(x, c)) {
+            if (++seen > 200000 || g_dom.shadow[x] || g_dom.content[x]) return true;
+            if (g_dom.kind[x] != DOM_K_ELEMENT || g_dom.ns[x] != DOM_NS_HTML) continue;
+            CssAtom t = g_dom.tag[x];
+            if (t == t_form || t == g_t_legend || t == t_datalist || form_control(x)) return true;
+        }
+    }
+    for (uint32_t a = p; a && a < g_dom.count; a = g_dom.parent[a] ? g_dom.parent[a] : g_dom.host[a]) {
+        if (g_dom.kind[a] != DOM_K_ELEMENT || g_dom.ns[a] != DOM_NS_HTML) continue;
+        CssAtom t = g_dom.tag[a];
+        if (t == g_t_form[2] || t == g_t_form[3] || t == g_t_form[4] || t == g_t_form[5] || t == t_datalist) return true;
+    }
+    return false;
+}
+
 /* Each form control's, form's and fieldset's validity, as :valid and :invalid
  * match it in style (they can't ask script while styling); what changed is
  * restyled. Only when some style asks (g_css_saw_validity). */
@@ -914,14 +939,17 @@ void dom_validity_refresh(void)
 {
     if (!g_css_saw_validity || !g_dom_query_validity) return;
     /* (each control's validity asks script: only again once what it depends on may have changed, an
-     * attribute but style or class, the tree, a value, a state or a custom validity set from script;
-     * CYBER_VALIDITY_EVERY=1: each time) */
+     * attribute but style or class, a value, a state, a custom validity set from script, or the tree
+     * where it holds forms or controls or is an option's or textarea's text (dom_validity_struct_matters);
+     * CYBER_VALIDITY_EVERY=1: each time; CYBER_VALIDITY_ANY_MUTATION=1: after any change to the tree, as before) */
     {
         extern uint64_t g_dom_validity_gen;
-        static int every_ = -1;
+        static int every_ = -1, any_ = -1;
         static uint64_t last_ = ~0ull;
         if (every_ < 0) { const char *e_ = getenv("CYBER_VALIDITY_EVERY"); every_ = e_ && e_[0] == '1'; }
-        uint64_t k_ = g_dom_validity_gen * 0x9e3779b97f4a7c15ull ^ g_dom.structure_version * 0xc2b2ae3d27d4eb4full ^ g_dom.connected_version ^ (uint64_t)g_dom.count << 40;
+        if (any_ < 0) { const char *e_ = getenv("CYBER_VALIDITY_ANY_MUTATION"); any_ = e_ && e_[0] == '1'; }
+        uint64_t k_ = g_dom_validity_gen * 0x9e3779b97f4a7c15ull ^ (uint64_t)g_dom.count << 40;
+        if (any_) k_ ^= g_dom.structure_version * 0xc2b2ae3d27d4eb4full ^ g_dom.connected_version;
         if (!every_ && k_ == last_) return;
         last_ = k_;
     }

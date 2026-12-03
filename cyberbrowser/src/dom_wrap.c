@@ -569,6 +569,7 @@ void dom_attach_shadow(NodeId host, NodeId shadow) {
     if (g_dom.flags[sh] & (DOMF_CE_CANDIDATE | DOMF_CE_DESC)) mark_ce_desc(sh);
     dom_note_connected_change(h);
     g_dom.structure_version++;
+    { extern uint64_t g_dom_validity_gen; g_dom_validity_gen++; }
 }
 
 void dom_set_template_content(NodeId tmpl, NodeId frag) {

@@ -396,6 +396,7 @@ void dom_store_reset(void) {
     g_dom.ntrees = 1;
     g_dom.tree_free = 0;
     g_dom.structure_version++;
+    { extern uint64_t g_dom_validity_gen; g_dom_validity_gen++; }
     /* (the scroll offsets were the freed nodes': a node made in the same slot,
      * or the document an engine snapshot puts back, starts unscrolled) */
     g_dom_scrolls.n = 0;
@@ -714,6 +715,7 @@ static void attrs_make_owned(DomAttrList *l, int need) {
 
 /* (what validity depends on changed: any attribute but the two scripts write at every frame, dom_validity_refresh) */
 uint64_t g_dom_validity_gen;
+extern bool dom_validity_struct_matters(uint32_t p, uint32_t c);   /* (dom_query.c) */
 static void validity_note(const char *nm) { if (!nm || (strcmp(nm, "style") && strcmp(nm, "class"))) g_dom_validity_gen++; }
 
 void dom_set_attr(NodeId id, CssAtom name, const char *value, size_t n) {
@@ -968,6 +970,7 @@ void dom_set_text(NodeId id, const char *s, size_t n) {
     g_dom.text[slot] = dom_str_dup(s, n);
     dom_note_mutation(slot, DOMF_DIRTY_TEXT);
     g_dom.text_version++;
+    if (dom_validity_struct_matters(g_dom.parent[slot], 0)) g_dom_validity_gen++;
 }
 
 /* ============================================================================
@@ -994,6 +997,7 @@ void dom_link_before(NodeId parent, NodeId child, NodeId ref) {
         g_dom.prev[r] = c;
     }
     g_dom.structure_version++;
+    if (dom_validity_struct_matters(p, c)) g_dom_validity_gen++;
     dom_note_connected_change(p);
     if (g_dom_ranges_live) {
         /* (live ranges after it move on: DOM 4.2.3 "insert" step 7) */
@@ -1037,6 +1041,7 @@ void dom_unlink(NodeId child) {
     else g_dom.last[p] = g_dom.prev[c];
     g_dom.parent[c] = g_dom.next[c] = g_dom.prev[c] = 0;
     g_dom.structure_version++;
+    if (dom_validity_struct_matters(p, c)) g_dom_validity_gen++;
     /* (live ranges in it move out to where it was: DOM 4.2.3 "remove") */
     if (g_dom_ranges_live) dom_range_removed(dom_id_of(p), index, child);
 }
@@ -1070,6 +1075,7 @@ static void free_subtree_slot(uint32_t root) {
     free(list);
     free(stack);
     g_dom.structure_version++;
+    g_dom_validity_gen++;
 }
 
 void dom_free_subtree(NodeId root) {
@@ -1364,6 +1370,7 @@ void dom_store_snap_restore(void) {
     }
     /* (versions only go up: what keys on them sees a change) */
     g_dom.structure_version++;
+    g_dom_validity_gen++;
     g_dom.dirty_version++;
     g_dom.attr_version++;
     g_dom.text_version++;

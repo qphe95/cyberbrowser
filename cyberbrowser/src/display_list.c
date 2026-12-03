@@ -3990,7 +3990,12 @@ typedef struct SvgTextKey {
     uint64_t root_style;
     uint64_t slots;             /* (css_layout_slots_hash: its slots marked in the text) */
 } SvgTextKey;
-typedef struct SvgTextEntry { SvgTextKey k; char *s; size_t n; uint32_t used; } SvgTextEntry;
+/* (and what emit_inline_svg made of the text: its hash after the viewBox was zoomed and grown, for a size,
+ * margin and zoom; pp_valid 0 once the text is made again) */
+typedef struct SvgTextEntry {
+    SvgTextKey k; char *s; size_t n; uint32_t used;
+    int pp_cw, pp_ch, pp_mx, pp_my; double pp_z; uint64_t pp_sh; unsigned char pp_valid;
+} SvgTextEntry;
 enum { SVG_TEXT_N = 4096 };   /* (a page of a few hundred icons evicted one another from 512) */
 static __thread SvgTextEntry *t_svg_text;
 static __thread uint32_t t_svg_text_clock;
@@ -4115,8 +4120,9 @@ static bool svg_text_cacheable_in(LayoutContext *ctx, PreOrderCompactionArray *a
     return true;
 }
 
-static void svg_serialize_kept(LayoutContext *ctx, const LayoutBox *box, int dom_idx, SvgBuf *b, int w, int h,
-                               const char *root_style, uint32_t color)
+/* (its entry, the text in b; peek: the entry if it holds the text as it is now, nothing made) */
+static SvgTextEntry *svg_serialize_kept(LayoutContext *ctx, const LayoutBox *box, int dom_idx, SvgBuf *b, int w, int h,
+                               const char *root_style, uint32_t color, bool peek)
 {
     static int on = -1;
     if (on < 0) { const char *e = getenv("CYBER_SVG_TEXT_CACHE"); on = !(e && e[0] == '0'); }
@@ -4174,12 +4180,14 @@ static void svg_serialize_kept(LayoutContext *ctx, const LayoutBox *box, int dom
             }
             if (e->s && (ext_ || !memcmp(&e->k, &k, sizeof k))) {
                 e->used = ++t_svg_text_clock;
+                if (peek) return e;
                 b->s = (char *)malloc(e->n + 1);
                 if (b->s) { memcpy(b->s, e->s, e->n + 1); b->n = e->n; b->cap = e->n + 1; }
-                return;
+                return e;
             }
         }
     }
+    if (peek) return NULL;
     t_svg_ctx = ctx;
     svg_serialize(&ctx->doc->array, dom_idx, b, true, w, h, root_style);
     t_svg_ctx = NULL;
@@ -4193,8 +4201,11 @@ static void svg_serialize_kept(LayoutContext *ctx, const LayoutBox *box, int dom
             e->n = b->n;
             e->k = k;
             e->used = ++t_svg_text_clock;
+            e->pp_valid = 0;
+            return e;
         }
     }
+    return NULL;
 }
 
 static void emit_inline_svg(LayoutContext *ctx, DisplayList *dl, const LayoutBox *box, int dom_idx, float op)
@@ -4242,7 +4253,23 @@ static void emit_inline_svg(LayoutContext *ctx, DisplayList *dl, const LayoutBox
             for (const char *v = a->value ? a->value : "";; v++) { ngva_ = (ngva_ ^ (unsigned char)*v) * 1099511628211ull; if (!*v) break; }
     if (M > 0 && ng_env && ngid_ && ng_[ngs_].node == ngid_ && ng_[ngs_].w == cw && ng_[ngs_].h == ch && ng_[ngs_].va == ngva_) M = Mx = My = 0;
     SvgBuf b = { 0 };
-    svg_serialize_kept(ctx, box, dom_idx, &b, cw + 2 * Mx, ch + 2 * My, style, color);
+    uint64_t sh_ = 0;
+    /* (its text as last time, made into the same: the hash it had, no text made, copied or hashed; the
+     * text only if it is to be drawn again.  CYBER_SVG_PP_MEMO=0: made each time) */
+    static int pp_env = -1;
+    if (pp_env < 0) { const char *e_ = getenv("CYBER_SVG_PP_MEMO"); pp_env = !(e_ && e_[0] == '0'); }
+    const double ppz_ = box->s->zoom > 0.0f ? box->s->zoom : 1.0;
+    const int ppmx_ = Mx, ppmy_ = My;
+    if (pp_env) {
+        SvgTextEntry *pe_ = svg_serialize_kept(ctx, box, dom_idx, NULL, cw + 2 * Mx, ch + 2 * My, style, color, true);
+        if (pe_ && pe_->pp_valid && pe_->pp_cw == cw && pe_->pp_ch == ch && pe_->pp_mx == Mx && pe_->pp_my == My && pe_->pp_z == ppz_) {
+            sh_ = pe_->pp_sh;
+            goto svg_have_hash;
+        }
+    }
+svg_text_again:;
+    bool fell_ = false;
+    SvgTextEntry *ke_ = svg_serialize_kept(ctx, box, dom_idx, &b, cw + 2 * Mx, ch + 2 * My, style, color, false);
     if (!b.s) return;
     {
         /* (zoomed: user units as CSS pixels zoomed, a viewBox of the box over the zoom) */
@@ -4297,9 +4324,10 @@ static void emit_inline_svg(LayoutContext *ctx, DisplayList *dl, const LayoutBox
             free(b.s);
             b = (SvgBuf){ 0 };
             M = Mx = My = 0;
+            fell_ = true;
             if (ng_env && ngid_) {
                 ng_[ngs_].node = ngid_; ng_[ngs_].w = cw; ng_[ngs_].h = ch; ng_[ngs_].va = ngva_;
-                svg_serialize_kept(ctx, box, dom_idx, &b, cw, ch, style, color);
+                svg_serialize_kept(ctx, box, dom_idx, &b, cw, ch, style, color, false);
             } else {
                 t_svg_ctx = ctx;
                 svg_serialize(&ctx->doc->array, dom_idx, &b, true, cw, ch, style);
@@ -4308,8 +4336,14 @@ static void emit_inline_svg(LayoutContext *ctx, DisplayList *dl, const LayoutBox
             if (!b.s) return;
         }
     }
+    sh_ = svg_hash(b.s, b.n);
+    if (pp_env && ke_ && !fell_ && ke_->k.node == (ngn_ ? ngn_->store_id : 0)) {
+        ke_->pp_valid = 1;
+        ke_->pp_cw = cw; ke_->pp_ch = ch; ke_->pp_mx = ppmx_; ke_->pp_my = ppmy_; ke_->pp_z = ppz_;
+        ke_->pp_sh = sh_;
+    }
+svg_have_hash:;
     char key[96];
-    uint64_t sh_ = svg_hash(b.s, b.n);
     /* (by its element, as a video's frames are, its image replaced as its drawing changes: keyed by what it
      * drew, an SVG an animation redraws every frame was a new image every frame, each kept (the GPU process's
      * texture too), until the tab's 1 GB there was used and every new one dropped: the SVG gone.
@@ -4336,6 +4370,7 @@ static void emit_inline_svg(LayoutContext *ctx, DisplayList *dl, const LayoutBox
         snprintf(key, sizeof(key), "cyber-svg:%016llx:%08x%s", (unsigned long long)sh_, color, box->s->img_orient_none ? ":n" : "");
         fresh_ = image_cache_status(g_image_cache, key) != 1;
     }
+    if (fresh_ && !b.s) goto svg_text_again;   /* (to be drawn: its text after all) */
     if (fresh_) {
         int pw = 0, ph = 0;
         t_flt_ctx = ctx;
@@ -6407,6 +6442,9 @@ static void paint_column_rules(const LayoutContext *ctx, int idx, DisplayList *d
  * each side of it), its content moved into the fragments past them when i is
  * in it. */
 static bool dl_box_under(const LayoutContext *ctx, int i, int t);
+static void dlp_touched(int from);
+static __thread const int *t_tfa;   /* (build_display_list_impl: each box's nearest transformed box, itself or an ancestor; -1 none) */
+static __thread int t_tfa_n;
 static void dl_bdb_clone(const LayoutContext *ctx, DisplayList *dl, int from, int i, float op)
 {
     int a = -1;
@@ -6417,6 +6455,7 @@ static void dl_bdb_clone(const LayoutContext *ctx, DisplayList *dl, int from, in
     if (a < 0 || dl->count <= from) return;
     int mch = -1, mo = mc_owner(ctx, a, &mch);
     if (mo < 0) return;
+    dlp_touched(from);
     const LayoutBox *mb = &ctx->boxes[mo], *chb = &ctx->boxes[mch], *A = &ctx->boxes[a];
     float top = (float)(mb->y + mb->padding_top + mb->s->border_top) + mb->fs_cofs, H = mb->mc_h;
     if (chb->mc_seg_h > 0.0f) { top = chb->mc_src; H = chb->mc_seg_h; }
@@ -6559,6 +6598,7 @@ static void dl_columns_range(const LayoutContext *ctx, DisplayList *dl, int from
     if (ctx->boxes[m].s->is_fieldset && ctx->boxes[m].fs_legend == child + 1) return;   /* (a fieldset's rendered legend: outside its columns) */
     int n0 = dl->count - from;
     if (n0 <= 0) return;
+    dlp_touched(from);
     /* (masks, shadows and transforms move with the column they are in; a mask
      * that opens or closes outside the range: left whole) */
     bool has_x = false;
@@ -6875,6 +6915,7 @@ static void dl_mc_chain(const LayoutContext *ctx, DisplayList *dl, int from, int
         }
         const LayoutBox *rb = &ctx->boxes[ctx->tree.root_idx];
         if (fx && rb->mc_n > 0 && rb->mc_used > 1) {
+            dlp_touched(from);
             int n0 = dl->count - from, bal = 0;
             float step = rb->mc_h + (rb->mc_rgap > 0.0f ? rb->mc_rgap : 0.0f);
             DisplayListCmd *src = (DisplayListCmd *)malloc((size_t)n0 * sizeof(DisplayListCmd));
@@ -6915,6 +6956,7 @@ static void dl_mc_chain(const LayoutContext *ctx, DisplayList *dl, int from, int
         float sx = 0.0f, sy = 0.0f;
         for (int p = box, d = 0; p >= 0 && p != mo && d < 1024; p = ctx->tree.nodes[p].parent_idx, d++) { sx += ctx->boxes[p].rel_dx; sy += ctx->boxes[p].rel_dy; }
         bool sh = (sx != 0.0f || sy != 0.0f) && dl->count > from;
+        if (sh) dlp_touched(from);
         if (sh) dl_shift_range(dl, from, -sx, -sy);
         dl_columns_range(ctx, dl, from, mo, mch, xf);
         if (sh) dl_shift_range(dl, from, sx, sy);
@@ -9698,6 +9740,20 @@ static DlpEnt *dlp_push(void)
     }
     return &t_dlp.e[t_dlp.n++];
 }
+/* (commands from `from` on rewritten in place, copied or moved, as columns and clones do: the entries
+ * recorded there no longer say where theirs are; none of them may move) */
+static void dlp_touched(int from)
+{
+    if (!t_dlp_rec) return;
+    for (int k = t_dlp.n - 1; k >= 0 && (t_dlp.e[k].start >= from || t_dlp.e[k].xfc >= from); k--) t_dlp.e[k].ok = 0;
+}
+/* (CYBER_DL_PATCH_COLS=0: no patching on a page with columns anywhere, as before) */
+static bool dlp_cols_env(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("CYBER_DL_PATCH_COLS"); on = !(e && e[0] == '0'); }
+    return on != 0;
+}
 void display_list_patch_target(const LayoutContext *ctx) { t_dlp_target = ctx; }
 static bool dlp_env(void)
 {
@@ -11890,7 +11946,36 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
         if (any3d) dlp_no("3D");
         if (dc_any || dc_root) dlp_no("canvas children");
         if (tl_root) dlp_no("top layer");
-        if (any_mc) dlp_no("columns");
+        if (any_mc && !dlp_cols_env()) dlp_no("columns");
+    }
+    /* (each box's nearest transformed box, itself or an ancestor, -1 none: a box under none maps as it is,
+     * no walk to the root for each of them.  CYBER_DL_TFA=0: walked) */
+    {
+        static int tfa_env = -1;
+        if (tfa_env < 0) { const char *e_ = getenv("CYBER_DL_TFA"); tfa_env = !(e_ && e_[0] == '0'); }
+        static __thread int *tfa_v;
+        static __thread int tfa_cap;
+        int nb_ = ctx->tree.count;
+        bool tfa_ok = false;
+        if (tfa_env && any_tf && !any3d && ctx->tree.preorder && nb_ > 0) {
+            if (tfa_cap < nb_) {
+                int *nv_ = (int *)realloc(tfa_v, sizeof(int) * (size_t)nb_);
+                if (nv_) { tfa_v = nv_; tfa_cap = nb_; }
+            }
+            if (tfa_cap >= nb_) {
+                for (int k = 0; k < nb_; k++) tfa_v[k] = -2;   /* (-2: not reached in order, walked) */
+                for (int k = 0; k < nb_; k++) {
+                    int x = ctx->tree.preorder[k];
+                    if (x < 0 || x >= nb_) continue;
+                    const LayoutStyle *ks = ctx->boxes[x].s;
+                    int p_ = ctx->tree.nodes[x].parent_idx;
+                    tfa_v[x] = ks && (ks->tf_text || ks->tf_rotate || ks->tf_scale || ks->op_kind) ? x : p_ < 0 ? -1 : p_ < nb_ ? tfa_v[p_] : -2;
+                }
+                tfa_ok = true;
+            }
+        }
+        t_tfa = tfa_ok ? tfa_v : NULL;
+        t_tfa_n = tfa_ok ? nb_ : 0;
     }
     if (any3d) any_tf = true;
     if (dc_any) any_tf = true;
@@ -11997,7 +12082,7 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
         if (any_tf) {
             double m[6] = { 1, 0, 0, 1, 0, 0 };
             if (any3d) css_layout_box_map3d(ctx, i, m, &pending_hidden);
-            else if (!css_layout_box_map(ctx, i, tl_root && tl_root[i] >= 0 ? ctx->tree.nodes[tl_root[i]].parent_idx : -1, m)) { m[0] = m[3] = 1.0; m[1] = m[2] = m[4] = m[5] = 0.0; }
+            else if ((t_tfa && i < t_tfa_n && t_tfa[i] == -1) || !css_layout_box_map(ctx, i, tl_root && tl_root[i] >= 0 ? ctx->tree.nodes[tl_root[i]].parent_idx : -1, m)) { m[0] = m[3] = 1.0; m[1] = m[2] = m[4] = m[5] = 0.0; }
             if (dc_root && dc_root[i] >= 0 && dc_drawn[dc_root[i]]) {
                 /* (its drawn place: scale, then the translation, after its own transforms) */
                 const float *t_ = dc_t[dc_root[i]];
@@ -12049,6 +12134,9 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
                 bool ok_ = !pending_hidden && ncb == 0 && n_ct == 0 && !mc_hold && !(t_vfix && t_vfix[i]) &&
                            !(t_flt_clip && t_flt_clip[i][2] > t_flt_clip[i][0]) &&
                            (!clip || (clip[i][0] < -1e8f && clip[i][1] < -1e8f && clip[i][2] > 1e8f && clip[i][3] > 1e8f));
+                /* (in columns, or columns itself: its commands go through them, copied and moved) */
+                for (int p_ = i, d_ = 0; ok_ && any_mc && p_ >= 0 && d_ < 1024; p_ = ctx->tree.nodes[p_].parent_idx, d_++)
+                    if (ctx->boxes[p_].mc_n > 0) ok_ = false;
                 for (int q_ = 0; q_ < nmask && ok_; q_++) {
                     int mi_ = mask_idx[q_];
                     ok_ = mi_ >= 0 && mi_ < dl->mask_count && dl->masks[mi_].kind == 9 && dl->masks[mi_].w >= 100000.0f && dl->masks[mi_].h >= 100000.0f;

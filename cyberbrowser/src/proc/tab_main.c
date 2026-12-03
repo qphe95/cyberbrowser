@@ -934,13 +934,18 @@ static void inline_slots_expire(void) {
  * drawn from the table: not a slot again, the page laid out anew. */
 /* Whether p, the last frame's curve of slot k, is still a's: the same animation, and two of its samples yet
  * to come (one cycle on, for a loop) what sampling them now gives.  CYBER_SLOT_REUSE=0: every frame sampled. */
+static int g_keep_why;   /* (CYBER_SLOT_LOG=2: why the last curve was not kept) */
 static bool slot_curve_keep(LayoutContext *lc, int k, const LayoutSlot *a, const SlotCurve *p, bool have, double t0) {
     static int on = -1;
     if (on < 0) { const char *e_ = getenv("CYBER_SLOT_REUSE"); on = !(e_ && e_[0] == '0'); }
+    g_keep_why = 1;
     if (!on || !have || !p->valid || p->el != a->el || p->ps != a->ps || p->loop != a->loop || p->script != a->script ||
-        p->a_span != a->span || p->ns < 8 || !(p->span > 0.0))
+        (a->loop && p->a_span != a->span) || p->ns < 8 || !(p->span > 0.0))
         return false;
-    if (!a->loop && p->a_end != a->t0 + a->span) return false;
+    g_keep_why = 2;
+    /* (one that ends: the same end, its span from a later start (each layout says it from then) the same curve) */
+    if (!a->loop && fabs(p->a_end - (a->t0 + a->span)) > 0.5) return false;
+    g_keep_why = 3;
     double el = t0 - p->t_first;
     if (!(el >= 0.0)) return false;
     uint32_t ns = p->ns, js[2];
@@ -955,21 +960,35 @@ static bool slot_curve_keep(LayoutContext *lc, int k, const LayoutSlot *a, const
         double jf = ceil(el / step);
         if (jf > ns - 1) return false;
         js[0] = (uint32_t)jf;
-        js[1] = js[0] < ns - 1 ? ns - 1 : js[0];
+        /* (the second one before the end: at its end the animation is over, no value, and the curve was made
+         * again every frame, all its samples) */
+        js[1] = js[0] < ns - 2 ? ns - 2 : js[0];
         for (int i = 0; i < 2; i++) dts[i] = p->t_first + js[i] * step - t0;
     }
     for (int i = 0; i < 2; i++) {
         float v[7];
         bool got;
         if (p->script) {
-            extern bool page_web_anim_sample(uint32_t el, double dt, char *buf, size_t cap);
+            extern bool page_web_anim_sample(uint32_t el, double t, char *buf, size_t cap);
             char tx[512];
-            got = page_web_anim_sample(a->el, dts[i], tx, sizeof tx) && css_layout_slot_sample_text(lc, k, tx, v);
+            got = page_web_anim_sample(a->el, t0 + dts[i], tx, sizeof tx) && css_layout_slot_sample_text(lc, k, tx, v);
         } else got = css_layout_slot_sample(lc, k, t0 + dts[i], v);
-        if (!got) return false;
+        if (!got) {
+            g_keep_why = 10 + i;
+            static int lg2_ = -1;
+            if (lg2_ < 0) { const char *e_ = getenv("CYBER_SLOT_LOG"); lg2_ = e_ && e_[0] == '2'; }
+            if (lg2_) fprintf(stderr, "[slots]   keep %d: sample %d none (j %u of %u, el %.1f, at +%.1f)\n", k + 1, i, js[i], ns, el, dts[i]);
+            return false;
+        }
+        g_keep_why = 4 + i;
         const float *w = p->s[js[i]];
         for (int q = 0; q < 7; q++)
-            if (fabsf(v[q] - w[q]) > (q < 4 ? 1e-4f : q < 6 ? 0.02f : 1e-3f)) return false;
+            if (fabsf(v[q] - w[q]) > (q < 4 ? 1e-4f : q < 6 ? 0.02f : 1e-3f)) {
+                static int lg_ = -1;
+                if (lg_ < 0) { const char *e_ = getenv("CYBER_SLOT_LOG"); lg_ = e_ && e_[0] == '2'; }
+                if (lg_) fprintf(stderr, "[slots]   keep %d: sample %d value %d %g, kept %g (j %u of %u, el %.1f)\n", k + 1, i, q, v[q], w[q], js[i], ns, el);
+                return false;
+            }
     }
     return true;
 }
@@ -1035,11 +1054,23 @@ static void slots_prepare(const DisplayList *dl, unsigned char layers, uint32_t 
             continue;
         }
         if (a->script) nscript++;
+        if (dbg && getenv("CYBER_SLOT_LOG")[0] == '2' && ok && !a->inl) fprintf(stderr, "[slots]   resampled %d%s: why %d\n", k + 1, a->script ? " (script)" : "", g_keep_why);
         /* (a script's sampled through the script, each a call into it: fewer, the curve between them straight) */
         uint32_t ns = ok ? (a->inl ? 2u : (uint32_t)(c->span / (a->script ? 50.0 : 16.0))) : 2;
         if (!a->inl) ns = ns < 8 ? 8 : ns > (a->script ? 48u : TG_ANIM_SAMPLES) ? (a->script ? 48u : TG_ANIM_SAMPLES) : ns;
         c->ns = ns;
         int first = -1;
+        /* (a script's samples asked for together: its animations found once) */
+        enum { SM_N = 64, SM_CAP = 512 };
+        static char sm_txt[SM_N * SM_CAP];
+        bool sm_ok[SM_N];
+        bool sm_have = false;
+        if (ok && a->script && !a->inl && ns <= SM_N) {
+            extern bool page_web_anim_sample_many(uint32_t el, const double *at, int n, char *buf, size_t cap, bool *ok);
+            double ats[SM_N];
+            for (uint32_t j = 0; j < ns; j++) ats[j] = t0 + (c->loop ? c->span * j / ns : c->span * j / (ns - 1));
+            sm_have = page_web_anim_sample_many(a->el, ats, (int)ns, sm_txt, SM_CAP, sm_ok);
+        }
         for (uint32_t j = 0; ok && j < ns; j++) {
             double dt = c->loop ? c->span * j / ns : c->span * j / (ns - 1), t = t0 + dt;
             nsamp++;
@@ -1050,9 +1081,10 @@ static void slots_prepare(const DisplayList *dl, unsigned char layers, uint32_t 
                 got = css_layout_slot_sample_text(lc, k, st_ ? st_ : "", c->s[j]);
             } else if (a->script) {
                 /* (a script's: its values then, from the script) */
-                extern bool page_web_anim_sample(uint32_t el, double dt, char *buf, size_t cap);
+                extern bool page_web_anim_sample(uint32_t el, double t, char *buf, size_t cap);
                 char tx[512];
-                got = page_web_anim_sample(a->el, dt, tx, sizeof tx) && css_layout_slot_sample_text(lc, k, tx, c->s[j]);
+                if (sm_have) got = sm_ok[j] && css_layout_slot_sample_text(lc, k, sm_txt + (size_t)j * SM_CAP, c->s[j]);
+                else got = page_web_anim_sample(a->el, t, tx, sizeof tx) && css_layout_slot_sample_text(lc, k, tx, c->s[j]);
             } else {
                 got = css_layout_slot_sample(lc, k, t, c->s[j]);
             }
@@ -1144,6 +1176,35 @@ static bool rect_meets(const float *a, const float *b) {
     return a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1];
 }
 
+/* (each animation layer's last samples: its animation, place and the times sampled (page clock t0a, performance
+ * counter q0); kept the next frame when two samples now, one cycle on where they fall, are what it has: the
+ * same curve, its first sample where it was.  CYBER_ANIM_LAYER_KEEP=0: sampled every frame) */
+static struct { uint32_t el; int ps; double cycle, t0a, q0; uint32_t n; int32_t x0, y0; uint32_t w, h; float reach[4]; bool valid; } g_alk[TG_ANIM_MAX + 1];
+static bool anim_layer_keep(LayoutContext *lc, int k, const LayoutCompAnim *a, uint32_t n, int32_t x0, int32_t y0, uint32_t w, uint32_t h, double t0) {
+    static int on = -1;
+    if (on < 0) { const char *e_ = getenv("CYBER_ANIM_LAYER_KEEP"); on = !(e_ && e_[0] == '0'); }
+    const typeof(g_alk[0]) *m = &g_alk[k];
+    if (!on || !m->valid || m->el != a->el || m->ps != a->ps || m->cycle != a->cycle || m->n != n || m->x0 != x0 || m->y0 != y0 ||
+        m->w != w || m->h != h || !(a->cycle > 0.0) || n < 8)
+        return false;
+    double el = t0 - m->t0a;
+    if (!(el >= 0.0)) return false;
+    double step = a->cycle / n, ph = fmod(el, a->cycle);
+    uint32_t js[2];
+    js[0] = ((uint32_t)floor(ph / step) + 1) % n;
+    js[1] = (js[0] + n / 2) % n;
+    for (int i = 0; i < 2; i++) {
+        double dt = js[i] * step - ph;
+        if (dt < 0.0) dt += a->cycle;
+        float v[7];
+        if (!css_layout_comp_sample(lc, k - 1, t0 + dt, v)) return false;
+        const float *w_ = g_al[k].s[js[i]];
+        for (int q = 0; q < 7; q++)
+            if (fabsf(v[q] - w_[q]) > (q < 4 ? 1e-4f : q < 6 ? 0.02f : 1e-3f)) return false;
+    }
+    return true;
+}
+
 static void prepare_anim_layers(const DisplayList *dl, unsigned char *layers) {
     for (int k = 0; k <= TG_ANIM_MAX; k++) g_al[k].ok = false;
     LayoutContext *lc = page_comp_layout();
@@ -1214,6 +1275,7 @@ static void prepare_anim_layers(const DisplayList *dl, unsigned char *layers) {
             double at = (double)y0 - d0 + ds;
             int32_t ty = (int32_t)floor(at);
             float frac = (float)(at - ty);
+            g_alk[k].valid = false;   /* (its samples a sticky group's now) */
             for (int j = 0; j < g->n; j++) {
                 float row[7] = { g->s[j], g->d[j] - ds + frac, 0, 0, 0, 0, 1 };
                 memcpy(g_al[k].s[j], row, sizeof(row));
@@ -1315,10 +1377,23 @@ static void prepare_anim_layers(const DisplayList *dl, unsigned char *layers) {
         n = n < 16 ? 16 : n > TG_ANIM_SAMPLES ? TG_ANIM_SAMPLES : n;
         double t0 = anim_now(), q0 = qpc_ms();
         float reach[4] = { 1e30f, 1e30f, -1e30f, -1e30f };
-        for (uint32_t j = 0; ok && j < n; j++) {
-            ok = css_layout_comp_sample(lc, k - 1, t0 + a->cycle * j / n, g_al[k].s[j]);
-            if (!ok) trace("anim sample failed", j);
-            if (ok) box_under(reach, g_al[k].s[j], (float)x0, (float)y0, (float)w, (float)h);
+        if (ok && anim_layer_keep(lc, k, a, n, x0, y0, w, h, t0)) {
+            memcpy(reach, g_alk[k].reach, sizeof(reach));
+            q0 = g_alk[k].q0;
+        } else {
+            g_alk[k].valid = false;
+            for (uint32_t j = 0; ok && j < n; j++) {
+                ok = css_layout_comp_sample(lc, k - 1, t0 + a->cycle * j / n, g_al[k].s[j]);
+                if (!ok) trace("anim sample failed", j);
+                if (ok) box_under(reach, g_al[k].s[j], (float)x0, (float)y0, (float)w, (float)h);
+            }
+            if (ok) {
+                g_alk[k].el = a->el; g_alk[k].ps = a->ps; g_alk[k].cycle = a->cycle; g_alk[k].n = n;
+                g_alk[k].x0 = x0; g_alk[k].y0 = y0; g_alk[k].w = w; g_alk[k].h = h;
+                g_alk[k].t0a = t0; g_alk[k].q0 = q0;
+                memcpy(g_alk[k].reach, reach, sizeof(reach));
+                g_alk[k].valid = true;
+            }
         }
         /* (what the page paints after it where it goes, and what is over
          * that in turn: over it, in the layer above; none of it in a mask of

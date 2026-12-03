@@ -1612,10 +1612,17 @@ static HtmlDocument *g_doc;         /* the native document of the JS DOM */
 static PageFrame g_frame;           /* g_doc laid out */
 void page_set_comp_anims(bool on) { g_page_comp_anims = on; }
 /* (g_frame_dl_gen: the layout its list was built from; a query's since, of the same context, put its boxes elsewhere) */
-/* A script animation's values on el dt ms after now (web_animations.js __cyberWebAnimSampleAt), as
- * declarations into buf; false none. */
-bool page_web_anim_sample(uint32_t el, double dt, char *buf, size_t cap) {
+/* A script animation's values on el at t, the page's animation clock (anim_now), as declarations into buf
+ * (web_animations.js __cyberWebAnimSampleAt, which reads the timeline at performance time; t less the
+ * time origin is that clock's moment, the same for every call); false none.  CYBER_SLOT_SAMPLE_ABS=0: at
+ * the frame's time plus t's distance from now (the curve shifted by however far the two clocks sit apart). */
+bool page_web_anim_sample(uint32_t el, double at, char *buf, size_t cap) {
     if (!g_ctx || !cap) return false;
+    static int abs_ = -1;
+    if (abs_ < 0) { const char *e_ = cyber_getenv("CYBER_SLOT_SAMPLE_ABS"); abs_ = !(e_ && e_[0] == '0'); }
+    extern double timer_frame_now(void);
+    extern double g_performance_time_origin;
+    double dt = abs_ ? (at - g_performance_time_origin) - timer_frame_now() : at - anim_now();
     GCValue fn = JS_GetPropertyStr(g_ctx, JS_GetGlobalObject(g_ctx), "__cyberWebAnimSampleAt");
     if (!JS_IsFunction(g_ctx, fn)) return false;
     extern GCValue dom_js(JSContextHandle ctx, NodeId id);
@@ -1627,6 +1634,40 @@ bool page_web_anim_sample(uint32_t el, double dt, char *buf, size_t cap) {
     if (!t) return false;
     snprintf(buf, cap, "%s", t);
     JS_FreeCString(g_ctx, t);
+    return true;
+}
+
+/* The same at n times (at[k], the page's animation clock), each's declarations into buf + k * cap; ok[k]
+ * whether it has them; false: none made (each asked alone then).  CYBER_SLOT_SAMPLE_MANY=0: false. */
+bool page_web_anim_sample_many(uint32_t el, const double *at, int n, char *buf, size_t cap, bool *ok) {
+    static int env = -1;
+    if (env < 0) { const char *e_ = cyber_getenv("CYBER_SLOT_SAMPLE_MANY"); env = !(e_ && e_[0] == '0'); }
+    if (!env || !g_ctx || !cap || n <= 0) return false;
+    static int abs_ = -1;
+    if (abs_ < 0) { const char *e_ = cyber_getenv("CYBER_SLOT_SAMPLE_ABS"); abs_ = !(e_ && e_[0] == '0'); }
+    GCValue fn = JS_GetPropertyStr(g_ctx, JS_GetGlobalObject(g_ctx), "__cyberWebAnimSampleMany");
+    if (!JS_IsFunction(g_ctx, fn)) return false;
+    extern double timer_frame_now(void);
+    extern double g_performance_time_origin;
+    extern GCValue dom_js(JSContextHandle ctx, NodeId id);
+    double fnow = timer_frame_now(), anow = anim_now();
+    GCValue arr = JS_NewArray(g_ctx);
+    for (int k = 0; k < n; k++)
+        JS_SetPropertyUint32(g_ctx, arr, (uint32_t)k, JS_NewFloat64(g_ctx, abs_ ? (at[k] - g_performance_time_origin) - fnow : at[k] - anow));
+    GCValue args[2] = { dom_js(g_ctx, (NodeId)el), arr };
+    GCValue r = JS_Call(g_ctx, fn, JS_UNDEFINED, 2, args);
+    if (JS_IsException(r)) { JS_GetException(g_ctx); return false; }
+    if (!JS_IsArray(g_ctx, r)) return false;
+    for (int k = 0; k < n; k++) {
+        GCValue s = JS_GetPropertyUint32(g_ctx, r, (uint32_t)k);
+        ok[k] = false;
+        if (!JS_IsString(s)) continue;
+        const char *t = JS_ToCString(g_ctx, s);
+        if (!t) continue;
+        snprintf(buf + (size_t)k * cap, cap, "%s", t);
+        JS_FreeCString(g_ctx, t);
+        ok[k] = true;
+    }
     return true;
 }
 
