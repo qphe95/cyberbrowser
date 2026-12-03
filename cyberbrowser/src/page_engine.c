@@ -1114,7 +1114,12 @@ uint64_t gc_os_now_ns(void);
 /* DOMContentLoaded, then load once the document's images are in (HTML: an
  * img being fetched delays the load event), the event loop running in
  * between; at most 10 s. */
+/* (the document parsed and its deferred scripts run: DOMContentLoaded's turn come; false from page_load's start) */
+static bool g_parsed;
+bool page_parsed(void) { return g_parsed; }
+
 static void dispatch_page_lifecycle_events(JSContextHandle ctx) {
+    g_parsed = true;
     const char *dcl_js =
         "if (window.__cyberDetailsParsed) __cyberDetailsParsed(document);"
         "(window.__cyberDocSet ? __cyberDocSet(document, 'readyState', 'interactive') : (document.readyState = 'interactive'));"
@@ -1720,6 +1725,7 @@ void page_prepare(const char *url) {
 bool page_load(void) {
     const char *start_url = g_cyber_start_url;
     const bool page_is_youtube = g_page_is_youtube;
+    g_parsed = false;
     /* Parse the page into the document as it arrives and run each script
      * where the parser reaches it (HTML's model).  CYBER_STREAM_PARSE=0: parse
      * the whole page, then run every script (the old path). */

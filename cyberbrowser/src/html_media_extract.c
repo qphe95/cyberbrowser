@@ -1017,6 +1017,9 @@ static void prefetch_stylesheet_links(const char *html)
 
 extern bool g_page_has_csp;
 static bool g_scan_csp;       /* (the page has a Content-Security-Policy: what it may fetch is its policy's to say) */
+/* (set by the tab: the page has a <canvas>, so its WebGL helper is worth starting now, while the page's scripts
+ * still run, as a browser's GPU process is up before a page asks for a context) */
+void (*g_preload_canvas_hook)(void);
 static void prefetch_script_src(const char *v, size_t vl)
 {
     if (!v || vl == 0 || vl >= SCRIPT_URL_MAX_LEN) return;
@@ -1119,6 +1122,8 @@ static void preload_scan_run(HtmlPreloadScan *s)
         } else if (tag_is(t, end + 1, "noscript") || tag_is(t, end + 1, "template")) {
             /* (Not loaded with scripting on; template contents are inert.) */
             s->close = t[0] == 'n' || t[0] == 'N' ? "</noscript" : "</template";
+        } else if (tag_is(t, end + 1, "canvas")) {
+            if (g_preload_canvas_hook) g_preload_canvas_hook();
         } else if (tag_is(t, end + 1, "meta")) {
             size_t hl = 0;
             const char *he = tag_attr_value(t + 4, end, "http-equiv", &hl);

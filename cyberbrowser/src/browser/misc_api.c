@@ -2736,6 +2736,14 @@ static void mo_registry_remove(JSContextHandle ctx, GCValue observer) {
 }
 
 static bool mo_node_contains(JSContextHandle ctx, GCValue ancestor, GCValue descendant) {
+    /* (two nodes: up the store's parents, as parentNode reads them, not a getter call a step: github.com's
+     * hydration removed hundreds of nodes under subtree observers, each walking every registration's) */
+    NodeId a = dom_node_of(ancestor), d = dom_node_of(descendant);
+    if (a && d) {
+        for (NodeId c = d; c; c = dom_parent(c))
+            if (c == a) return true;
+        return false;
+    }
     GCValue cur = descendant;
     while (!JS_IsUndefined(cur) && !JS_IsNull(cur) && JS_IsObject(cur)) {
         if (JS_StrictEq(ctx, cur, ancestor)) return true;

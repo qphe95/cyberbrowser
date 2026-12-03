@@ -1681,6 +1681,11 @@ static bool g_move_pending;
 static int32_t g_move_x, g_move_y;
 static void flush_move(void) {
     if (!g_move_pending) return;
+    /* (not while the document is still parsing: the page sees the last one once it has, as browsers send hover
+     * at a frame, not between parser chunks.  Each hit test laid out a half-parsed document anew, and the hover
+     * recheck that the first move starts kept doing so: on github.com 570 ms of forced layouts before
+     * DOMContentLoaded, delaying its hero.  A press goes at once, moving the pointer there itself) */
+    if (g_loading && !page_parsed()) return;
     g_move_pending = false;
     mouse_input(0, g_move_x, g_move_y, 0);
 }
@@ -1855,11 +1860,27 @@ static void ctl_message(const ChanMsg *m) {
 
 /* ---- the site's web-GPU process (browser/webgpu_bridge.h) ----------------------- */
 
+/* (asked for already, its answer not yet waited for: webgpu_prewarm) */
+static bool g_webgpu_asked;
+
+/* The page has a canvas (the preload scanner saw one): the web-GPU process asked for now, not waited for, so that
+ * it has started and made its WebGL device (~200 ms) by the time a script asks for a context.  github.com's hero
+ * asked for one 2 s into its load and waited 200-270 ms, before its heading could animate in.
+ * CYBER_WEBGPU_PREWARM=0: asked for at the first context. */
+static void webgpu_prewarm(void) {
+    static int off_ = -1;
+    if (off_ < 0) { const char *e = getenv("CYBER_WEBGPU_PREWARM"); off_ = e && e[0] == '0'; }
+    if (off_ || g_webgpu_asked || g_webgpu_answer != 0 || !g_have_ctl) return;
+    g_webgpu_asked = chan_send(&g_chan, TU_WANT_WEBGPU, NULL, 0, 1000);
+}
+
 /* Asked of the coordinator (through the UI) once; its answer waited for. */
 static bool webgpu_connect(void) {
     /* (asked again after the one it had ended: its channel let go, a new answer waited for) */
-    if (g_webgpu_answer < 0) { chan_close(&g_webgpu); g_webgpu_answer = 0; }
-    if (!g_have_ctl || !chan_send(&g_chan, TU_WANT_WEBGPU, NULL, 0, 1000)) return false;
+    if (g_webgpu_answer < 0) { chan_close(&g_webgpu); g_webgpu_answer = 0; g_webgpu_asked = false; }
+    if (g_webgpu_answer > 0) return true;           /* (granted already: asked for early) */
+    if (!g_have_ctl || (!g_webgpu_asked && !chan_send(&g_chan, TU_WANT_WEBGPU, NULL, 0, 1000))) return false;
+    g_webgpu_asked = false;
     static ChanMsg m;
     unsigned long long until = GetTickCount64() + 15000;
     while (g_webgpu_answer == 0 && GetTickCount64() < until) {
@@ -2635,6 +2656,7 @@ int main(int argc, char **argv) {
     { extern bool g_io_per_frame; g_io_per_frame = !(getenv("CYBER_IO_PER_FRAME") && getenv("CYBER_IO_PER_FRAME")[0] == '0'); }   /* (intersection observers once a frame, misc_api.c) */
     { extern bool (*g_video_sink)(ImageCache *, const char *, int, int, const uint8_t *); g_video_sink = gpu_client_video_frame; }
     { extern bool (*g_webgpu_canvas_sink)(ImageCache *, int, int, int, const uint8_t *); g_webgpu_canvas_sink = canvas_sink; }
+    { extern void (*g_preload_canvas_hook)(void); g_preload_canvas_hook = webgpu_prewarm; }
     { extern bool (*g_video_sink_yuv)(ImageCache *, const char *, const struct MediaYuv *); g_video_sink_yuv = gpu_client_video_frame_yuv; }   /* (playing videos' frames from a thread, media_source_api.c) */
     /* (a browser's tab, not a test run's: CYBER_NO_ANIM_THROTTLE=1 keeps every animation frame) */
     page_set_anim_throttle(!page_clock_virtual() && !getenv("CYBER_REFTEST_HOOKS") && !getenv("CYBER_NO_ANIM_THROTTLE"));

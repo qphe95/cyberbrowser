@@ -113,6 +113,8 @@ bool page_needs_layout(void);
 /* The page can be painted the first time: its stylesheets are here and
  * the <body> has something to show. */
 bool page_first_paint_ready(void);
+/* The document is parsed and its deferred scripts have run (DOMContentLoaded's turn). */
+bool page_parsed(void);
 /* A rendering opportunity while the page loads (between parser scripts). */
 void page_rendering_opportunity(void);
 /* The window's size for scripts (innerWidth, ...) and layout queries: the

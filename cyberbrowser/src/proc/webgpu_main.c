@@ -280,6 +280,9 @@ int main(int argc, char **argv) {
     const char *idle_env = getenv("CYBER_WEBGPU_IDLE_MS");
     unsigned long long idle_ms = idle_env ? strtoull(idle_env, NULL, 10) : IDLE_MS;
     unsigned long long idle_since = GetTickCount64();
+    /* (WebGL's ANGLE and its device now, ~200 ms, not at the first context: the tab asks for this process when its
+     * page has a canvas, before its scripts want one; CYBER_WEBGPU_LAZY_GL=1: at the first context) */
+    if (!(getenv("CYBER_WEBGPU_LAZY_GL") && getenv("CYBER_WEBGPU_LAZY_GL")[0] == '1')) gl_usable();
     static ChanMsg m;
     for (;;) {
         int r;
