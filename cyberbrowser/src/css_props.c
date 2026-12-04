@@ -11127,8 +11127,12 @@ void css_reg_scan_css(const char *css, size_t len) {
     const char *end = css + len, *p = css;
     while (p < end) {
         const char *at = NULL;
-        for (const char *q = p; q + 9 <= end; q++)
-            if (*q == '@' && !strncasecmp(q + 1, "property", 8)) { at = q; break; }
+        /* (every forced layout scans each sheet with an @property again: memchr to each '@') */
+        for (const char *q = p; q + 9 <= end; q++) {
+            q = memchr(q, '@', (size_t)(end - q));
+            if (!q || q + 9 > end) break;
+            if (!strncasecmp(q + 1, "property", 8)) { at = q; break; }
+        }
         if (!at) return;
         const char *q = at + 9;
         while (q < end && isspace((unsigned char)*q)) q++;

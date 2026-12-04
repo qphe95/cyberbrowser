@@ -1549,6 +1549,14 @@ static void run_script(HtmlPageStream *ps, GCValue script, bool nonblocking_exte
         JS_SetPropertyUint32(ctx, ent, 1, JS_NewInt32(ctx, off));
         JS_SetPropertyStr(ctx, map, key, ent);
     }
+    /* (a script that names WebGL: the web-GPU process asked for now, as for a <canvas> the preload scanner sees,
+     * so that it has made its WebGL device by the time the context is asked for.  YouTube's watch page: its
+     * player script names it, and a context asked for 2.5 s later waited ~180 ms for the device) */
+    static bool gl_named_;
+    if (!gl_named_ && g_preload_canvas_hook && len >= 5) {
+        for (const char *p = src, *e = src + len - 4; (p = memchr(p, 'w', (size_t)(e - p))) != NULL; p++)
+            if (p[1] == 'e' && p[2] == 'b' && p[3] == 'g' && p[4] == 'l') { gl_named_ = true; g_preload_canvas_hook(); break; }
+    }
     double lt0_ = page_load_trace_clock();
     if (nonblocking_external) ps->nonblocking_external++;
     if (js_quickjs_exec_script(ctx, src, len, ps->run, 0, ps->blocking_depth <= 1, module ? module_url : NULL)) ps->ok++;
@@ -2269,7 +2277,15 @@ bool html_page_stream_finish(HtmlPageStream *ps, JsExecResult *out_result) {
     }
     run_ready_async(ps, true);
     double lt1_ = page_load_trace_clock();
-    js_quickjs_pump_timers_and_jobs();
+    /* (in real time: DOMContentLoaded next, its microtasks only, as
+     * Blink's FinishedParsing does in the parser's own task; due timers after it.
+     * YouTube's results page ran ~140 ms of its scheduler's timers here first.
+     * CYBER_DCL_PUMP=1: them first, as before) */
+    extern bool page_dcl_now(void);
+    /* (a frame's too: its document's end ran every realm's due timers inside the parent's appendChild,
+     * ~70 ms each of YouTube's two frames, nested in the watch page's script) */
+    if (page_dcl_now()) timer_microtask_checkpoint(ctx);
+    else js_quickjs_pump_timers_and_jobs();
     if (lt0_ > 0.0) fprintf(stderr, "[load-trace] %.1f after the deferred scripts%s: async ones %.1f ms, timers and jobs %.1f ms\n", lt0_, ps->frame ? " (a frame's)" : " (the page's)", lt1_ - lt0_, page_load_trace_clock() - lt1_);
     if (ps->frame)
         platform_log(LOG_LEVEL_INFO, "frame", "Ran %d frame scripts (%d without an exception) for %s",

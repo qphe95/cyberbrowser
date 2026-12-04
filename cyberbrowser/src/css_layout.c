@@ -5371,6 +5371,58 @@ static void layout_apply_declaration_in(LayoutBox *box, const CssDeclaration *de
         return;
     }
     box->s->render_features |= decl->feature;
+    if (decl->feature & (CSS_FEAT_SNAP | CSS_FEAT_CONTENT_VIS | CSS_FEAT_INITIAL_TARGET | CSS_FEAT_TARGET_GROUP)) {
+        /* (the value the tick reads: the last declaration's, a keyword or unknown) */
+        unsigned char rv = box->s->render_vals;
+        const char *v = value;
+        while (*v == ' ') v++;
+        bool odd = strstr(v, "var(") || strstr(v, "env(") || !strncasecmp(v, "inherit", 7) || !strncasecmp(v, "initial", 7) ||
+                   !strncasecmp(v, "unset", 5) || !strncasecmp(v, "revert", 6);
+        if (decl->feature & CSS_FEAT_SNAP) {
+            rv &= (unsigned char)~(CSS_RV_SNAP_X | CSS_RV_SNAP_Y | CSS_RV_SNAP_MANDATORY);
+            if (!odd && strncasecmp(v, "none", 4)) {
+                char w[48];
+                size_t l = strlen(v);
+                if (l >= sizeof w) odd = true;
+                else {
+                    for (size_t i = 0; i <= l; i++) w[i] = (char)tolower((unsigned char)v[i]);
+                    /* (its words, split by hand: layout runs on several threads) */
+                    bool any = false;
+                    for (char *t = w; *t; ) {
+                        while (*t == ' ' || *t == 9) t++;
+                        if (!*t) break;
+                        char *e = t;
+                        while (*e && *e != ' ' && *e != 9) e++;
+                        char sv = *e; *e = 0;
+                        if (!strcmp(t, "x") || !strcmp(t, "inline")) { rv |= CSS_RV_SNAP_X; any = true; }
+                        else if (!strcmp(t, "y") || !strcmp(t, "block")) { rv |= CSS_RV_SNAP_Y; any = true; }
+                        else if (!strcmp(t, "both")) { rv |= CSS_RV_SNAP_X | CSS_RV_SNAP_Y; any = true; }
+                        else if (!strcmp(t, "mandatory")) rv |= CSS_RV_SNAP_MANDATORY;
+                        else if (strcmp(t, "proximity")) odd = true;
+                        *e = sv;
+                        t = e;
+                    }
+                    if (!any) odd = true;
+                }
+            }
+        } else if (decl->feature & CSS_FEAT_TARGET_GROUP) {
+            /* (its own unknown bit: the others' values stay read) */
+            rv &= (unsigned char)~(CSS_RV_TG_AUTO | CSS_RV_TG_UNKNOWN);
+            if (!odd && !strncasecmp(v, "auto", 4)) rv |= CSS_RV_TG_AUTO;
+            else if (odd || strncasecmp(v, "none", 4)) rv |= CSS_RV_TG_UNKNOWN;
+            odd = false;
+        } else if (decl->feature & CSS_FEAT_CONTENT_VIS) {
+            rv &= (unsigned char)~CSS_RV_CV_AUTO;
+            if (!odd && !strncasecmp(v, "auto", 4)) rv |= CSS_RV_CV_AUTO;
+            else if (!odd && strncasecmp(v, "visible", 7) && strncasecmp(v, "hidden", 6)) odd = true;
+        } else {
+            rv &= (unsigned char)~CSS_RV_INITIAL_NEAREST;
+            if (!odd && !strncasecmp(v, "nearest", 7)) rv |= CSS_RV_INITIAL_NEAREST;
+            else if (!odd && strncasecmp(v, "none", 4)) odd = true;
+        }
+        if (odd) rv |= CSS_RV_UNKNOWN;
+        box->s->render_vals = rv;
+    }
     /* (hidden contents say nothing about a box's size either) */
     if (prop[0] == 'c' && !strcasecmp(prop, "content-visibility")) {
         bool was_hidden_ = box->s->cv_hidden;
@@ -5562,6 +5614,7 @@ static void layout_apply_declaration_in(LayoutBox *box, const CssDeclaration *de
         bool named = *v && strncasecmp(v, "none", 4) && strncasecmp(v, "initial", 7) && strncasecmp(v, "unset", 5);
         if (named && !box->s->wc_sc) box->s->wc_sc = 4;
         else if (!named && box->s->wc_sc == 4) box->s->wc_sc = 0;
+        box->s->vt_named = named;
         return;
     }
     /* (these make a box the containing block of what is positioned inside it) */
@@ -9236,28 +9289,44 @@ static uint32_t cp_hash(const char *s)
     return h;
 }
 
-/* Position of `name` in m's own entries, or -1. */
-static int cp_find(const CssCustomProps *m, const char *name)
+/* (names the same: the same interned string often; else compared here, no call out) */
+static inline bool cp_name_eq(const char *a, const char *b)
+{
+    if (a == b) return true;
+    while (*a && *a == *b) { a++; b++; }
+    return *a == *b;
+}
+
+/* Position of `name` (hash h: cp_hash's) in m's own entries, or -1. */
+static int cp_find_h(const CssCustomProps *m, const char *name, uint32_t hash)
 {
     if (!m->index) {
         for (int i = 0; i < m->count; i++)
-            if (strcmp(m->props[i].name, name) == 0) return i;
+            if (cp_name_eq(m->props[i].name, name)) return i;
         return -1;
     }
-    uint32_t mask = m->index_cap - 1, h = cp_hash(name) & mask;
+    uint32_t mask = m->index_cap - 1, h = hash & mask;
     for (;;) {
         uint32_t v = m->index[h];
         if (!v) return -1;
-        if (strcmp(m->props[v - 1].name, name) == 0) return (int)v - 1;
+        if (cp_name_eq(m->props[v - 1].name, name)) return (int)v - 1;
         h = (h + 1) & mask;
     }
 }
+static int cp_find(const CssCustomProps *m, const char *name)
+{
+    return cp_find_h(m, name, m->index ? cp_hash(name) : 0);
+}
 
-/* The entry naming `name` in m or the layers under it (the uppermost), or NULL. */
+/* The entry naming `name` in m or the layers under it (the uppermost), or NULL.  (the name hashed once for
+ * all the layers: a lookup walks up to CP_DEPTH_MAX of them, YouTube's restyles ~20% of their time in it) */
 static const CssCustomProp *cp_lookup(const CssCustomProps *m, const char *name)
 {
+    uint32_t h = 0;
+    bool hashed = false;
     for (; m; m = m->base) {
-        int i = cp_find(m, name);
+        if (m->index && !hashed) { h = cp_hash(name); hashed = true; }
+        int i = cp_find_h(m, name, h);
         if (i >= 0) return &m->props[i];
     }
     return NULL;
@@ -12705,6 +12774,25 @@ static void styleset_hist_note(uint64_t gen, uint64_t base_gen, int base_nrules)
 /* Resolve queued texts to sheets (cache, then parallel parse of misses) and
  * build list->sheets in cascade order.  Empty sheets are dropped, as the
  * legacy collector dropped sheets that parsed to nothing. */
+/* Whether a sheet's text has an @layer, remembered by its hash: every
+ * forced layout asks again of every sheet (YouTube's main one is 3.2 MB). */
+static bool sheet_has_layer(uint64_t h, const char *text, size_t len)
+{
+    static _Thread_local struct { uint64_t h; size_t len; bool yes; } memo[64];
+    unsigned slot = (unsigned)(h ^ (h >> 29) ^ len) & 63u;
+    if (memo[slot].h == h && memo[slot].len == len && len) return memo[slot].yes;
+    bool yes = false;
+    for (const char *p = text, *e = text + len; !yes && p + 6 <= e; p++) {
+        p = memchr(p, '@', (size_t)(e - p));
+        if (!p || p + 6 > e) break;
+        yes = !strncasecmp(p, "@layer", 6);
+    }
+    memo[slot].h = h;
+    memo[slot].len = len;
+    memo[slot].yes = yes;
+    return yes;
+}
+
 static void layout_sheet_list_resolve(LayoutStyleSheetList *list)
 {
     g_layout_clock++;
@@ -12734,8 +12822,7 @@ static void layout_sheet_list_resolve(LayoutStyleSheetList *list)
         hashes[i] = it->has_hash ? it->hash : sheet_hash(it->text, it->len);
         if (rawh) rawh[i] = hashes[i];
         /* (the same text again with an @layer in it: a sheet of its own, its anonymous layers its own) */
-        bool has_layer = false;
-        for (size_t q = 0; q + 6 <= it->len && !has_layer; q++) has_layer = it->text[q] == '@' && !strncasecmp(it->text + q, "@layer", 6);
+        bool has_layer = sheet_has_layer(hashes[i], it->text, it->len);
         if (has_layer) {
             int seen = 0;
             for (int j = 0; j < i; j++) {
@@ -14864,6 +14951,9 @@ typedef struct StylePass {
     const CssStyleDoc *sd;
     bool em_defer;
     int grain;
+    /* (a serial pass's grain once an element below turns out to restyle a large subtree: its inherited values
+     * changed, every descendant recomputed, which the dirty counts did not see; 0 never) */
+    int late_grain, late_min;
     int *pre_end;               /* per preorder position: one past its subtree */
     int *cls;                   /* per layout index: style equivalence class */
     bool share;                 /* style-sharing cache enabled */
@@ -16868,8 +16958,10 @@ static bool str_has_ci(const char *t, const char *s)
 static bool style_tests_flip(const StyleMentions *m, const char *a, const char *b)
 {
     static int env = -1;
-    /* (opt in: no faster on github.com's reveal in 12 interleaved pairs, 2026-12-01) */
-    if (env < 0) { const char *e = cyber_getenv("CYBER_STYLE_SUBS"); env = e && e[0] == '1'; }
+    /* (on by default since YouTube's watch page, 2026-12-04: its ambient canvas's opacity writes,
+     * ~400 before the load event, each laid the page out again as the UA sheet's
+     * [style*="appearance:base"] might have flipped; no faster on github.com's reveal) */
+    if (env < 0) { const char *e = cyber_getenv("CYBER_STYLE_SUBS"); env = !(e && e[0] == '0'); }
     if (!env || m->style_subs_n <= 0) return true;
     for (int i = 0; i < m->style_subs_n; i++)
         if (str_has_ci(a, m->style_subs[i]) || str_has_ci(b, m->style_subs[i])) return true;
@@ -20986,13 +21078,19 @@ static void style_node(StylePass *P, StyleThread *T, int pos, int idx)
         }
         /* Inline styles override stylesheet rules. */
         for (int b = 0; b < ninl; b++) {
+            /* (whether any of the block's values is revert-rule: else no pair to look for, a style attribute of
+             * many declarations (YouTube's cards) compared each with each, per phase, ~20% of a restyle) */
+            bool any_rr = false;
+            for (int i = 0; i < inl[b].count && !any_rr; i++)
+                any_rr = inl[b].decls[i].value && (inl[b].decls[i].value[0] | 0x20) == 'r' &&
+                         !strcasecmp(inl[b].decls[i].value, "revert-rule");
             for (int i = 0; i < inl[b].count; i++) {
                 const char *prop = inl[b].decls[i].property;
                 if (prop && prop[0] == '-' && prop[1] == '-') continue;
                 if ((inl[b].decls[i].important != 0) != (imp == 1)) continue;
                 if (!prop || (phase == 0 && !style_is_font_size_prop(prop))) continue;
                 /* (revert-rule: the style attribute's say on the property gone, the rules' stands) */
-                {
+                if (any_rr) {
                     bool gone = inl[b].decls[i].value && !strcasecmp(inl[b].decls[i].value, "revert-rule");
                     for (int j = i + 1; j < inl[b].count && !gone; j++)
                         gone = inl[b].decls[j].property && prop && !strcasecmp(inl[b].decls[j].property, prop) &&
@@ -21974,6 +22072,11 @@ static void style_skip_descendants(StylePass *P, int pos, bool clean)
          * display or LAYOUT_STYLE_SKIPPED (s->skipped) first (a full box would be a
          * kilobyte per hidden node per layout). */
         LayoutBox *box = layout_box(ctx, idx);
+        /* (a style of its own not kept from a pass before: a box new to the tree has a slot fresh from the pool,
+         * its bytes whatever they were, string pointers among them, and the pass's end shares it as it is; then
+         * a reader that doesn't check display first (Arabic joining, an SVG's serializer) followed them.  Cleared:
+         * the placeholder no font, no strings; a shared one is a copy of a style that was, made own on the write) */
+        if (!keep && box->s && !style_share_is(box->s)) memset(box->s, 0, sizeof *box->s);
         LAYOUT_STYLE_PUT(ctx, box, display, CSS_DISPLAY_NONE);
         LAYOUT_STYLE_PUT(ctx, box, skipped, 1);
         LAYOUT_STYLE_PUT(ctx, box, render_features, 0);
@@ -22036,9 +22139,13 @@ static void style_subtree(StylePass *P, StyleThread *T, Job *self, int pos)
     bool by_dirty = P->dirty_n && !P->out_changed[idx] && !g_root_units_moved;   /* (the root's units moved: every element's rem may have) */
     /* (a subtree with much to restyle split finer: a carousel's 300 new
      * slides, each under the grain, were one job's) */
-    int cut = P->grain;
-    if (P->grain < INT32_MAX / 4 && (by_dirty ? P->dirty_n[idx] : end - pos) > 2 * P->grain)
-        cut = P->grain / 8 > 8 ? P->grain / 8 : 8;
+    int grain = P->grain;
+    /* (a serial pass: a changed element's large subtree, all of it recomputed (YouTube's home page: an ancestor's
+     * flip restyled ~1,700 elements on one thread, ~290 ms), styled in parallel all the same) */
+    if (grain == INT32_MAX && P->late_grain && !by_dirty && end - pos > P->late_min) grain = P->late_grain;
+    int cut = grain;
+    if (grain < INT32_MAX / 4 && (by_dirty ? P->dirty_n[idx] : end - pos) > 2 * grain)
+        cut = grain / 8 > 8 ? grain / 8 : 8;
     for (int c = pos + 1; c < end; c = P->pre_end[c]) {
         int work = P->pre_end[c] - c;
         if (by_dirty) {
@@ -23156,6 +23263,7 @@ static int layout_scroll_pseudo_add(LayoutContext *ctx, LayoutPseudoPair *pairs,
         memset(&ctx->boxes[x], 0, sizeof(LayoutBox));
         ctx->boxes[x].font_slot = -1;   /* (none yet: its style's) */
         ctx->boxes[x].s = ctx->slot[x];
+        if (ctx->style_ok) ctx->style_ok[x] = 0;   /* (a new box: no style of a pass before to keep) */
         ctx->custom_props[x] = ctx->custom_props[owner];
     }
     ctx->tree.count = pt + 1;
@@ -23949,6 +24057,7 @@ static void layout_pseudo_attach(LayoutContext *ctx, bool em_defer)
                     memset(&ctx->boxes[x], 0, sizeof(LayoutBox));
                     ctx->boxes[x].font_slot = -1;   /* (none yet: its style's) */
                     ctx->boxes[x].s = ctx->slot[x];
+                    if (ctx->style_ok) ctx->style_ok[x] = 0;   /* (a new box: no style of a pass before to keep) */
                     ctx->custom_props[x] = ctx->custom_props[par];
                 }
                 ctx->tree.count = pt + 1;
@@ -24042,6 +24151,7 @@ static void layout_pseudo_attach(LayoutContext *ctx, bool em_defer)
                     memset(&ctx->boxes[x], 0, sizeof(LayoutBox));
                     ctx->boxes[x].font_slot = -1;   /* (none yet: its style's) */
                     ctx->boxes[x].s = ctx->slot[x];
+                    if (ctx->style_ok) ctx->style_ok[x] = 0;   /* (a new box: no style of a pass before to keep) */
                     ctx->custom_props[x] = ctx->custom_props[par];
                 }
                 ctx->tree.count = pt + 1;
@@ -24232,6 +24342,7 @@ static void layout_pseudo_attach(LayoutContext *ctx, bool em_defer)
                 memset(&ctx->boxes[x], 0, sizeof(LayoutBox));
                 ctx->boxes[x].font_slot = -1;   /* (none yet: its style's) */
                 ctx->boxes[x].s = ctx->slot[x];
+                if (ctx->style_ok) ctx->style_ok[x] = 0;   /* (a new box: no style of a pass before to keep) */
                 ctx->custom_props[x] = ctx->custom_props[owner];
             }
             ctx->tree.count = pt + 1;   /* (layout_box_init reads the node) */
@@ -24351,6 +24462,7 @@ static void layout_pseudo_attach(LayoutContext *ctx, bool em_defer)
             memset(&ctx->boxes[x], 0, sizeof(LayoutBox));
             ctx->boxes[x].font_slot = -1;   /* (none yet: its style's) */
             ctx->boxes[x].s = ctx->slot[x];
+            if (ctx->style_ok) ctx->style_ok[x] = 0;   /* (a new box: no style of a pass before to keep) */
             ctx->custom_props[x] = ctx->custom_props[owner];
         }
         ctx->tree.count = pt + 1;
@@ -24426,6 +24538,7 @@ static void layout_pseudo_attach(LayoutContext *ctx, bool em_defer)
             memset(&ctx->boxes[x], 0, sizeof(LayoutBox));
             ctx->boxes[x].font_slot = -1;   /* (none yet: its style's) */
             ctx->boxes[x].s = ctx->slot[x];
+            if (ctx->style_ok) ctx->style_ok[x] = 0;   /* (a new box: no style of a pass before to keep) */
             ctx->custom_props[x] = ctx->custom_props[owner];
         }
         ctx->tree.count = pt + 1;
@@ -25950,6 +26063,7 @@ static void layout_arabic_joining(LayoutContext *ctx)
     for (int k = 0; k < n && !any; k++) {
         int i = ctx->tree.preorder[k];
         if (hot_ && !(ctx->hot[i] & HOT_TEXT)) continue;
+        if (ctx->boxes[i].flags & LAYOUT_STYLE_SKIPPED) continue;   /* (not styled: its slot may still hold a freed style) */
         HtmlNode *hn = layout_node_dom(ctx, ctx->tree.nodes[i].dom_node_idx);
         if (!hn || hn->type != HTML_NODE_TEXT) continue;
         const char *t = css_layout_node_text(ctx, hn);
@@ -25978,7 +26092,12 @@ static void layout_arabic_joining(LayoutContext *ctx)
     bool run_int = false;
     for (int k = 0; k <= n; k++) {
         int i = k < n ? ctx->tree.preorder[k] : -1;
-        HtmlNode *hn = i >= 0 ? layout_node_dom(ctx, ctx->tree.nodes[i].dom_node_idx) : NULL;
+        /* (a box under a display:none one, not styled this pass: its slot may still point at a style block freed
+         * since (a kept tree's), so neither text nor read; hidden, as display:none is, the run goes on past it; and
+         * one with the placeholder style (s->skipped: display:none and nothing else, its font no font) the same) */
+        bool skip_ = i >= 0 && ((ctx->boxes[i].flags & LAYOUT_STYLE_SKIPPED) || ctx->boxes[i].s->skipped ||
+                                ctx->boxes[i].s->display == CSS_DISPLAY_NONE);
+        HtmlNode *hn = i >= 0 && !skip_ ? layout_node_dom(ctx, ctx->tree.nodes[i].dom_node_idx) : NULL;
         bool text = hn && hn->type == HTML_NODE_TEXT;
         if (m == 0) run_int = false;
         if (text && m > 0 && !run_int) {
@@ -25987,7 +26106,7 @@ static void layout_arabic_joining(LayoutContext *ctx)
         }
         bool goes_on = text || (hn && hn->type == HTML_NODE_ELEMENT && ctx->boxes[i].s->display == CSS_DISPLAY_INLINE &&
                                 !(hn->tag_name && !strcasecmp(hn->tag_name, "br")) && !ifc_is_atom(&ctx->boxes[i], hn));
-        if (i >= 0 && ctx->boxes[i].s->display == CSS_DISPLAY_NONE) goes_on = true;
+        if (i >= 0 && (skip_ || ctx->boxes[i].s->display == CSS_DISPLAY_NONE)) goes_on = true;
         /* (an inline box entered or left between this text and the last with
          * margin, border or padding on its inline sides: shaping broken there, CSS Text 3 7.3) */
         if (text && m > 0 && prev_text >= 0) {
@@ -26163,7 +26282,7 @@ static void layout_auto_hyphens(LayoutContext *ctx)
     bool hot_ = hot_sync(ctx);
     for (int k = 0; k < n && !any_auto; k++) {
         int i_ = ctx->tree.preorder[k];
-        any_auto = (!hot_ || (ctx->hot[i_] & HOT_HYPH)) && ctx->boxes[i_].s->hyphens == 2;
+        any_auto = (!hot_ || (ctx->hot[i_] & HOT_HYPH)) && !(ctx->boxes[i_].flags & LAYOUT_STYLE_SKIPPED) && ctx->boxes[i_].s->hyphens == 2;
     }
     if (!any_auto) return;
     /* (a run of text boxes in one line of content: their text as one, each byte's box) */
@@ -26175,12 +26294,14 @@ static void layout_auto_hyphens(LayoutContext *ctx)
     bool changed = false;
     for (int k = 0; k <= n; k++) {
         int i = k < n ? ctx->tree.preorder[k] : -1;
-        HtmlNode *hn = i >= 0 ? layout_node_dom(ctx, ctx->tree.nodes[i].dom_node_idx) : NULL;
+        /* (one not styled this pass, under a display:none one: its slot may hold a freed style; not shown, so passed over) */
+        bool skip_ = i >= 0 && ((ctx->boxes[i].flags & LAYOUT_STYLE_SKIPPED) || ctx->boxes[i].s->skipped);
+        HtmlNode *hn = i >= 0 && !skip_ ? layout_node_dom(ctx, ctx->tree.nodes[i].dom_node_idx) : NULL;
         bool text = hn && hn->type == HTML_NODE_TEXT;
         bool goes_on = text || (hn && hn->type == HTML_NODE_ELEMENT && ctx->boxes[i].s->display == CSS_DISPLAY_INLINE &&
                                 !(hn->tag_name && !strcasecmp(hn->tag_name, "br")) && !ifc_is_atom(&ctx->boxes[i], hn));
         /* (one out of flow or not shown: the text goes on past it) */
-        if (i >= 0 && (ctx->boxes[i].s->display == CSS_DISPLAY_NONE || ctx->boxes[i].s->position == CSS_POSITION_ABSOLUTE ||
+        if (i >= 0 && (skip_ || ctx->boxes[i].s->display == CSS_DISPLAY_NONE || ctx->boxes[i].s->position == CSS_POSITION_ABSOLUTE ||
                        ctx->boxes[i].s->position == CSS_POSITION_FIXED || ctx->boxes[i].s->float_side)) goes_on = true;
         if (!goes_on && m > 0) {
             memset(mark, 0, m);
@@ -26389,6 +26510,7 @@ static int anon_wrap(LayoutContext *ctx, AnonFix *F, int p, int first, int last,
     memset(&ctx->boxes[w], 0, sizeof(LayoutBox));
     ctx->boxes[w].font_slot = -1;   /* (none yet: its style's) */
     ctx->boxes[w].s = ctx->slot[w];
+    if (ctx->style_ok) ctx->style_ok[w] = 0;   /* (a new box: no style of a pass before to keep) */
     ctx->custom_props[w] = ctx->custom_props[p];
     layout_box_init(ctx, w);
     LayoutStyle *st = ctx->boxes[w].s;
@@ -27082,6 +27204,7 @@ static void layout_apply_stylesheet(LayoutContext *ctx, CssStylesheet *sheet)
         for (int pos = 0; pos < n; pos = P.pre_end[pos])
             work += P.dirty_n ? P.dirty_n[ctx->tree.preorder[pos]] : P.pre_end[pos] - pos;
         if (min_ > 0 && work >= min_) P.grain = (genv && atoi(genv) > 0) ? atoi(genv) : 32;
+        else if (min_ > 0) { P.late_grain = (genv && atoi(genv) > 0) ? atoi(genv) : 32; P.late_min = 2 * P.late_grain; }
     }
     {
         static int share_text = -1, check_text = -1;
@@ -27128,6 +27251,10 @@ static void layout_apply_stylesheet(LayoutContext *ctx, CssStylesheet *sheet)
     ctx->style_skipped = (int)atomic_load(&P.skipped_n);
     if (!ctx->style_ok) ctx->style_ok = (unsigned char *)malloc((size_t)n + 1);
     if (ctx->style_ok) memset(ctx->style_ok, 1, (size_t)n + 1);
+    /* (not a box under display:none, left unstyled: its slot holds only the placeholder's fields, and a text box
+     * there kept as it is by the next pass, its parent's slot kept, would be laid out from the rest, stale bytes) */
+    if (ctx->style_ok && P.skipped)
+        for (int i = 0; i <= n; i++) if (P.skipped[i]) ctx->style_ok[i] = 0;
     if (P.text_style_check && atomic_load(&P.text_style_mismatches))
         fprintf(stderr, "[text-style-check] %u text boxes differ from their shared style\n",
                 (unsigned)atomic_load(&P.text_style_mismatches));
@@ -57153,7 +57280,7 @@ static void layout_keep_verify(LayoutContext *ctx, HtmlDocument *doc, CssStylesh
 /* ---- which elements use what the rendering tick looks after ---- */
 
 uint64_t g_layout_runs;
-static struct { uint32_t *el, *owner; unsigned char *bits; uint32_t n, cap; } g_render_list;
+static struct { uint32_t *el, *owner; unsigned char *bits, *vals; uint32_t n, cap; } g_render_list;
 
 void css_layout_render_list(const uint32_t **els, const unsigned char **bits, uint32_t *n)
 {
@@ -57161,6 +57288,9 @@ void css_layout_render_list(const uint32_t **els, const unsigned char **bits, ui
     *bits = g_render_list.bits;
     *n = g_render_list.n;
 }
+
+/* (each entry's LayoutStyle.render_vals) */
+const unsigned char *css_layout_render_vals(void) { return g_render_list.vals; }
 
 /* This layout's document's entries, anew. */
 static void render_list_update(const LayoutContext *ctx)
@@ -57173,6 +57303,7 @@ static void render_list_update(const LayoutContext *ctx)
         if (g_render_list.owner[i] == owner || !dom_valid(g_render_list.el[i])) continue;
         g_render_list.el[k] = g_render_list.el[i];
         g_render_list.owner[k] = g_render_list.owner[i];
+        g_render_list.vals[k] = g_render_list.vals[i];
         g_render_list.bits[k++] = g_render_list.bits[i];
     }
     g_render_list.n = k;
@@ -57186,7 +57317,9 @@ static void render_list_update(const LayoutContext *ctx)
             g_render_list.el = realloc(g_render_list.el, g_render_list.cap * sizeof(uint32_t));
             g_render_list.owner = realloc(g_render_list.owner, g_render_list.cap * sizeof(uint32_t));
             g_render_list.bits = realloc(g_render_list.bits, g_render_list.cap);
+            g_render_list.vals = realloc(g_render_list.vals, g_render_list.cap);
         }
+        g_render_list.vals[g_render_list.n] = s->render_vals;
         g_render_list.el[g_render_list.n] = hn->store_id;
         g_render_list.owner[g_render_list.n] = owner;
         g_render_list.bits[g_render_list.n++] = s->render_features;

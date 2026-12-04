@@ -11,7 +11,7 @@
 if (typeof global.CookieStore === 'function' || typeof global.__cyberCookieList !== 'function') return;
 var KIND = global.__cyberRealmKind | 0;          /* (0 window, 1 dedicated, 2 shared, 3 service worker) */
 if (KIND === 1 || KIND === 2) return;
-var LIST = global.__cyberCookieList, WRITE = global.__cyberCookieWrite;
+var LIST = global.__cyberCookieList, WRITE = global.__cyberCookieWrite, GEN = global.__cyberCookieGen;
 var ET = global.EventTarget, EV = global.Event;
 var P = Promise;
 function TE(m) { return new TypeError(m); }
@@ -71,10 +71,14 @@ function checkOrigin() {
 }
 
 /* ---- the jar ---- */
+/* (the list as last read, kept while the jar says the same: callers only read it) */
+var lastList = null, lastParsed = null;
 function readAll(url) {
     var s = String(LIST(url || hereURL()) || '');
     if (!s) return [];
-    return s.split('\u001e').map(function (r) {
+    if (s === lastList) return lastParsed;
+    lastList = s;
+    return lastParsed = s.split('\u001e').map(function (r) {
         var f = r.split('\u001f');
         return { name: f[0], value: f[1], domain: f[2], path: f[3], expires: +f[4] || 0, secure: f[5] === '1', hostOnly: f[6] === '1', sameSite: +f[7] || 0 };
     });
@@ -82,11 +86,24 @@ function readAll(url) {
 function item(c) { return { name: c.name, value: c.value }; }
 
 /* ---- change events (a window's) ---- */
-var store = null, snap = null, pendingCheck = false;
+/* (the jar read for a diff only once the store has a change listener: before, no one sees the events, and each
+ * read is a round trip to the network process, after every fetch (YouTube's home page: ~180 ms while loading)) */
+var store = null, snap = null, pendingCheck = false, listening = false;
+function listen() { if (!listening && !KIND) { listening = true; snap = readAll(); } }
 function key(c) { return c.name + '\u001f' + c.domain + '\u001f' + c.path + '\u001f' + (c.hostOnly ? 1 : 0); }
 function same(a, b) { return a.value === b.value && a.expires === b.expires && a.secure === b.secure && a.sameSite === b.sameSite; }
+/* (the jar read again for the diff only when this process changed it (its writes, responses that set cookies)
+ * or 5 s went by (another tab's, an expiry): each read a round trip to the network process, 45 ms right
+ * before YouTube's watch page's load event, with the jar the same) */
+var checkGen = -1, checkAt = 0;
 function check() {
-    if (KIND || !store) return;
+    if (KIND || !store || !listening) return;
+    if (GEN) {
+        var g = GEN(), t = Date.now();
+        if (g === checkGen && t - checkAt < 5000) return;
+        checkGen = g;
+        checkAt = t;
+    }
     var now = readAll(), prev = snap || [];
     snap = now;
     var old = Object.create(null), cur = Object.create(null);
@@ -102,11 +119,13 @@ function check() {
         if (global.__cyberDispatchTrusted) global.__cyberDispatchTrusted(target, e); else target.dispatchEvent(e);
     }, 0);
 }
-/* (soon: after the call that may have changed it) */
+/* (soon: after the call that may have changed it, a burst of them read once: each read is a round trip to the
+ * network process, and YouTube's home page writes document.cookie and asks the store again and again while
+ * loading, ~190 ms of reads) */
 function checkSoon() {
-    if (KIND || !store || pendingCheck) return;
+    if (KIND || !store || !listening || pendingCheck) return;
     pendingCheck = true;
-    P.resolve().then(function () { pendingCheck = false; check(); });
+    global.setTimeout(function () { pendingCheck = false; check(); }, 50);
 }
 
 /* ---- CookieStore ---- */
@@ -277,11 +296,18 @@ function theStore() {
         Object.setPrototypeOf(t, CSP);
         REAL.add(t);
         store = t;
-        if (!KIND) snap = readAll();
     }
     return store;
 }
 Object.defineProperty(global, '__cyberCookieStore', { configurable: true, get: theStore });
+if (!KIND) {
+    var etAdd = ET.prototype.addEventListener;
+    var csAdd = { addEventListener: function (type) {
+        if (isStore(this) && String(type) === 'change') listen();
+        return etAdd.apply(this, arguments);
+    } }.addEventListener;
+    Object.defineProperty(CSP, 'addEventListener', { writable: true, configurable: true, enumerable: false, value: csAdd });
+}
 /* (window.cookieStore: [SameObject], [SecureContext]) */
 if (!KIND) {
     var csGet = { cookieStore: function () { return theStore(); } }.cookieStore;

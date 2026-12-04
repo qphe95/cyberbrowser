@@ -705,9 +705,39 @@ void http_cookie_set_for_request(const char *url, const char *set_cookie_header)
     cookie_set_internal(url, set_cookie_header, false);
 }
 
+/* (document.cookie through the network process, kept: what this process did
+ * since that could change it (a document.cookie set, a response, which may
+ * set cookies) starts it afresh, and so does a second gone by (another tab's
+ * changes, an expiry, a response read elsewhere); a page reading it many
+ * times a task (YouTube's watch page, ~40 ms of round trips while loading)
+ * asks once.  Was 100 ms: YouTube's home page still spent ~95 ms on round
+ * trips; a fetch's response that sets cookies says so (http_doc_cookies_changed)) */
+static atomic_ulong g_doc_cookie_gen;
+static _Thread_local struct { char url[2048]; char *val; unsigned long gen; uint64_t at_ms; bool ok; } t_doc_cookies[2];
+/* (one for document.cookie, one for the Cookie Store's detailed list ("cyber-detail:"): a page reading both
+ * in turn (YouTube's watch page) went to the network process for each) */
+static uint64_t doc_cookie_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
+void http_doc_cookies_changed(void) { atomic_fetch_add(&g_doc_cookie_gen, 1); }
+/* (what this process knows changed the jar: its writes, responses that set cookies) */
+unsigned long http_doc_cookie_gen(void) { return atomic_load(&g_doc_cookie_gen); }
+
+/* (raw response headers that set a cookie) */
+bool http_headers_set_cookie(const char *h, size_t n) {
+    for (size_t i = 0; h && i + 11 <= n; i++)
+        if ((i == 0 || h[i - 1] == '\n') && (h[i] == 's' || h[i] == 'S') && !strncasecmp(h + i, "set-cookie", 10) &&
+            (h[i + 10] == ':' || h[i + 10] == '2')) return true;
+    return false;
+}
+
 void http_cookie_set_for_document(const char *url, const char *cookie_line) {
     if (!url || !cookie_line) return;
-    if (g_remote) { g_remote->cookie_set_for_document(url, cookie_line); return; }
+    atomic_fetch_add(&g_doc_cookie_gen, 1);
+    if (g_remote) { g_remote->cookie_set_for_document(url, cookie_line); atomic_fetch_add(&g_doc_cookie_gen, 1); return; }
     cookie_set_internal(url, cookie_line, true);
 }
 
@@ -812,11 +842,25 @@ const char* http_cookie_get_for_request(const char *url) {
 const char* http_cookie_get_for_document(const char *url) {
     if (!url) return NULL;
     if (g_remote) {
+        unsigned long gen = atomic_load(&g_doc_cookie_gen);
+        uint64_t now = doc_cookie_now_ms();
+#define t_doc_cookie t_doc_cookies[strncmp(url, "cyber-detail:", 13) == 0]
+        if (t_doc_cookie.ok && t_doc_cookie.gen == gen && now - t_doc_cookie.at_ms < 1000 && !strcmp(t_doc_cookie.url, url)) {
+            snprintf(g_cookie_buffer, sizeof(g_cookie_buffer), "%s", t_doc_cookie.val ? t_doc_cookie.val : "");
+            return g_cookie_buffer[0] ? g_cookie_buffer : NULL;
+        }
         char *s = g_remote->cookie_get_for_document(url);
+        free(t_doc_cookie.val);
+        t_doc_cookie.val = s ? strdup(s) : NULL;
+        t_doc_cookie.ok = strlen(url) < sizeof t_doc_cookie.url;
+        if (t_doc_cookie.ok) memcpy(t_doc_cookie.url, url, strlen(url) + 1);
+        t_doc_cookie.gen = gen;
+        t_doc_cookie.at_ms = now;
         if (!s) return NULL;
         snprintf(g_cookie_buffer, sizeof(g_cookie_buffer), "%s", s);
         free(s);
         return g_cookie_buffer[0] ? g_cookie_buffer : NULL;
+#undef t_doc_cookie
     }
     return cookie_build_string(url, false);
 }
@@ -3110,8 +3154,12 @@ static bool http_request_with_method0(const char *url, const char *method,
         (void)state;
         /* (The remote sets where it ended: http_set_last_url.) */
         snprintf(t_last_url, sizeof(t_last_url), "%s", url);
-        return g_remote->request(url, method ? method : "GET", postData, postDataLen,
-                                 custom_headers, custom_header_count, outBuffer, outStatus, err, errLen);
+        /* (a response may set cookies: document.cookie asked afresh after it, and while it comes) */
+        atomic_fetch_add(&g_doc_cookie_gen, 1);
+        bool rok = g_remote->request(url, method ? method : "GET", postData, postDataLen,
+                                     custom_headers, custom_header_count, outBuffer, outStatus, err, errLen);
+        atomic_fetch_add(&g_doc_cookie_gen, 1);
+        return rok;
     }
     if (url) snprintf(t_last_url, sizeof(t_last_url), "%s", url);   /* (also when url_map serves it) */
     if (outBuffer && !bodyStream && url && (!method || strcmp(method, "GET") == 0)) {

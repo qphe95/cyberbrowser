@@ -244,7 +244,10 @@ JSRuntimeHandle g_js_runtime = GC_HANDLE_NULL;
 int js_sample_frames_hook(char *buf, int n)
 {
     extern int JS_SampleFrames(JSRuntimeHandle rt, char *buf, int n, int max);
-    return g_js_runtime ? JS_SampleFrames(g_js_runtime, buf, n, 6) : 0;
+    /* (CYBER_SAMPLE_JS_DEPTH=<n>: more of each stack, callers far from the leaf) */
+    static int depth;
+    if (!depth) { const char *e = getenv("CYBER_SAMPLE_JS_DEPTH"); depth = e && atoi(e) > 0 ? atoi(e) : 6; }
+    return g_js_runtime ? JS_SampleFrames(g_js_runtime, buf, n, depth) : 0;
 }
 JSContextHandle g_js_context = GC_HANDLE_NULL;
 extern void dom_referrer_apply(JSContextHandle ctx, char *url, size_t cap);
@@ -2188,6 +2191,7 @@ static GCValue net_type_error(JSContextHandle ctx, const char *msg)
 /* Settle one finished request's promise (main thread). */
 static void net_req_settle(JSContextHandle ctx, NetReq *r)
 {
+    if (r->resp.headers && http_headers_set_cookie(r->resp.headers, r->resp.headers_size)) http_doc_cookies_changed();
     if (r->done) {
         r->done(ctx, r->done_user, r->url, r->ok, r->status, &r->resp, r->err);
         return;

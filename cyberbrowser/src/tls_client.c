@@ -672,6 +672,113 @@ static int connect_within(mbedtls_net_context *net, const char *host, const char
     return ret;
 }
 
+#ifdef _WIN32
+/* Connect to host:port, its addresses raced (Happy Eyeballs, RFC 8305, lite): the families alternated, the next
+ * attempt started 250 ms after the last or at once when one fails, the first to connect kept, all given up after
+ * 15 s.  Was one blocking connect to the first address: a route that did not answer (an IPv6 one, ad and beacon
+ * hosts) held the request the system's ~21 s, and YouTube's load event behind its images 10 s (2 loads in 40).
+ * With a classifier, only addresses the thread may reach, the one connected to its space. */
+#define RACE_MAX 16
+#define RACE_STAGGER_MS 250.0
+#define RACE_TOTAL_MS 15000.0
+static int connect_race(TlsClient *client, const char *host, const char *port, bool classify, char *err, size_t errLen) {
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+    int gai = getaddrinfo(host, port, &hints, &res);
+    if (t_lookup_timed) t_lookup_done = net_now_ms();
+    if (gai != 0 || !res) {
+        if (err && errLen) snprintf(err, errLen, "Could not resolve %s", host);
+        return MBEDTLS_ERR_NET_UNKNOWN_HOST;
+    }
+    struct addrinfo *fa[RACE_MAX], *fb[RACE_MAX], *cand[RACE_MAX];
+    int na = 0, nb = 0, n = 0, spa[RACE_MAX], spb[RACE_MAX], sp[RACE_MAX];
+    bool refused = false;
+    int fam0 = res->ai_family;
+    for (struct addrinfo *a = res; a; a = a->ai_next) {
+        int spc = 0;
+        if (classify) {
+            spc = g_space_of(a->ai_addr);
+            if (!space_allowed(spc)) { refused = true; continue; }
+        }
+        if (a->ai_family == fam0) { if (na < RACE_MAX) { spa[na] = spc; fa[na++] = a; } }
+        else if (nb < RACE_MAX) { spb[nb] = spc; fb[nb++] = a; }
+    }
+    for (int i = 0; (i < na || i < nb) && n < RACE_MAX; i++) {
+        if (i < na && n < RACE_MAX) { sp[n] = spa[i]; cand[n++] = fa[i]; }
+        if (i < nb && n < RACE_MAX) { sp[n] = spb[i]; cand[n++] = fb[i]; }
+    }
+    if (!n) {
+        freeaddrinfo(res);
+        if (refused) space_refused(host, port, err, errLen);
+        else if (err && errLen) snprintf(err, errLen, "Could not resolve %s", host);
+        return MBEDTLS_ERR_NET_CONNECT_FAILED;
+    }
+    SOCKET socks[RACE_MAX];
+    for (int i = 0; i < n; i++) socks[i] = INVALID_SOCKET;
+    int started = 0, winner = -1;
+    double t0 = net_now_ms(), next_start = t0;
+    for (;;) {
+        double now = net_now_ms();
+        if (started < n && now >= next_start) {
+            int i = started++;
+            next_start = now + RACE_STAGGER_MS;
+            SOCKET so = socket(cand[i]->ai_family, cand[i]->ai_socktype, cand[i]->ai_protocol);
+            if (so == INVALID_SOCKET) { next_start = now; continue; }
+            u_long on = 1;
+            ioctlsocket(so, FIONBIO, &on);
+            int c = connect(so, cand[i]->ai_addr, (int)cand[i]->ai_addrlen);
+            if (c == 0) { socks[i] = so; winner = i; break; }
+            if (WSAGetLastError() != WSAEWOULDBLOCK) { closesocket(so); next_start = now; continue; }
+            socks[i] = so;
+            continue;
+        }
+        int live = 0;
+        fd_set w, x;
+        FD_ZERO(&w); FD_ZERO(&x);
+        for (int i = 0; i < started; i++) if (socks[i] != INVALID_SOCKET) { FD_SET(socks[i], &w); FD_SET(socks[i], &x); live++; }
+        if (!live && started >= n) break;
+        if (now - t0 >= RACE_TOTAL_MS) break;
+        double wait = 50.0;
+        if (started < n && next_start - now < wait) wait = next_start - now;
+        if (wait < 1.0) wait = 1.0;
+        if (!live) { Sleep((DWORD)wait); continue; }
+        struct timeval tv = { 0, (long)(wait * 1000.0) };
+        int r = select(0, NULL, &w, &x, &tv);
+        if (r < 0) break;
+        if (r == 0) continue;
+        for (int i = 0; i < started && winner < 0; i++) {
+            if (socks[i] == INVALID_SOCKET) continue;
+            if (FD_ISSET(socks[i], &x)) { closesocket(socks[i]); socks[i] = INVALID_SOCKET; next_start = net_now_ms(); continue; }
+            if (FD_ISSET(socks[i], &w)) {
+                int e = 0, el = sizeof(e);
+                if (getsockopt(socks[i], SOL_SOCKET, SO_ERROR, (char *)&e, &el) == 0 && e == 0) winner = i;
+                else { closesocket(socks[i]); socks[i] = INVALID_SOCKET; next_start = net_now_ms(); }
+            }
+        }
+        if (winner >= 0) break;
+    }
+    for (int i = 0; i < n; i++) if (i != winner && socks[i] != INVALID_SOCKET) closesocket(socks[i]);
+    int ret = MBEDTLS_ERR_NET_CONNECT_FAILED;
+    if (winner >= 0) {
+        u_long off = 0;
+        if (ioctlsocket(socks[winner], FIONBIO, &off) == 0) {
+            client->net.fd = (int)socks[winner];
+            if (classify) client->space = sp[winner];
+            char ip[INET6_ADDRSTRLEN + 1];
+            if (classify && getnameinfo(cand[winner]->ai_addr, (socklen_t)cand[winner]->ai_addrlen, ip, (socklen_t)sizeof(ip), NULL, 0,
+                                        NI_NUMERICHOST) == 0) dns_found(host, ip);
+            if (winner > 0) LOGI("%s: connected to its address %d of %d", host, winner + 1, n);
+            ret = 0;
+        } else closesocket(socks[winner]);
+    } else if (err && errLen) snprintf(err, errLen, "Could not connect to %s:%s (%d addresses)", host, port, n);
+    freeaddrinfo(res);
+    return ret;
+}
+#endif
+
 /* With a classifier: resolve host and pick the first address the thread may
  * reach, as a numeric host in ip (and its space); false if there is none. */
 static bool pick_address(const char *host, const char *port, char *ip, size_t ip_len, int *space,
@@ -749,6 +856,9 @@ static int tls_net_connect_to(TlsClient *client, const char *host, const char *p
             LOGW("%s: %s did not answer; looking it up", host, ip);
             dns_forget(host);
         }
+#ifdef _WIN32
+        if (!proxied) return connect_race(client, host, port, true, err, errLen);
+#endif
         /* Resolved here, so what is checked is what is connected to (no
          * second lookup to rebind).  Through a proxy, the proxy resolves:
          * the check is then only as good as this lookup. */
@@ -756,8 +866,12 @@ static int tls_net_connect_to(TlsClient *client, const char *host, const char *p
             return MBEDTLS_ERR_NET_CONNECT_FAILED;
         to = ip;
     }
-    if (!proxied)
+    if (!proxied) {
+#ifdef _WIN32
+        if (to == host) return connect_race(client, host, port, false, err, errLen);
+#endif
         return mbedtls_net_connect(net, to, port, MBEDTLS_NET_PROTO_TCP);
+    }
     LOGI("Connecting to %s:%s through proxy %s:%s", host, port, phost, pport);
     int ret = mbedtls_net_connect(net, phost, pport, MBEDTLS_NET_PROTO_TCP);
     if (ret != 0) return ret;

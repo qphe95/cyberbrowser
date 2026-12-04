@@ -95,6 +95,9 @@ bool http_download_to_file(const char *url, const char *filePath,
 /* Cookie management for media downloads */
 void http_cookie_set_for_request(const char *url, const char *set_cookie_header);
 void http_cookie_set_for_document(const char *url, const char *cookie_line);
+/* (a response this process read set cookies: document.cookie is asked for afresh) */
+void http_doc_cookies_changed(void);
+bool http_headers_set_cookie(const char *headers, size_t len);
 const char* http_cookie_get_for_request(const char *url);
 const char* http_cookie_get_for_document(const char *url);
 void http_cookie_clear(void);

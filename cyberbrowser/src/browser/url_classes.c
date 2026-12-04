@@ -620,6 +620,17 @@ static char *document_url(JSContextHandle ctx) {
     return r;
 }
 
+/* (a document's own data property, a value it was given (__cyber_url and the like): not its
+ * prototype chain's, which for the page's document goes through its named-properties proxy,
+ * a JavaScript call and a look for elements so named, ~600 times as YouTube loads) */
+static GCValue doc_own_value(JSContextHandle ctx, GCValue obj, const char *name) {
+    JSAtom a = JS_NewAtom(ctx, name);
+    JSPropertyDescriptor d = JS_PROPERTY_DESCRIPTOR_INIT;
+    int has = JS_GetOwnProperty(ctx, &d, obj, a);
+    JS_FreeAtom(ctx, a);
+    return has > 0 && !(d.flags & JS_PROP_GETSET) ? d.value : JS_UNDEFINED;
+}
+
 /* The document base URL: the first <base href> parsed against the document
  * URL, else the document URL.  Cached while both strings stay the same. */
 static struct { char *doc, *base; WUrl u; bool ok; } g_base;
@@ -673,7 +684,7 @@ static const WUrl *base_url(JSContextHandle ctx, NodeId el) {
             if (dom_valid(bl_ids[i])) base = dom_attr(bl_ids[i], "href");
         /* (none: a cloned document's base URL is its source's, kept as __cyber_base) */
         GCValue dj = base ? JS_UNDEFINED : dom_js(ctx, d);
-        GCValue kept = JS_IsObject(dj) ? JS_GetPropertyStr(ctx, dj, "__cyber_base") : JS_UNDEFINED;
+        GCValue kept = JS_IsObject(dj) ? doc_own_value(ctx, dj, "__cyber_base") : JS_UNDEFINED;
         const char *ks = JS_IsString(kept) ? JS_ToCString(ctx, kept) : NULL;
         if (ks) {
             free(doc);
@@ -778,7 +789,7 @@ static GCValue js_document_url(JSContextHandle ctx, GCValue this_val, int argc, 
     (void)argc; (void)argv;
     NodeId d = JS_IsObject(this_val) ? dom_node_of(this_val) : DOM_NULL;
     if (dom_kind(d) != DOM_K_DOCUMENT) return JS_ThrowTypeError(ctx, "Illegal invocation");
-    GCValue own = JS_GetPropertyStr(ctx, this_val, magic ? "__cyber_ct" : "__cyber_url");
+    GCValue own = doc_own_value(ctx, this_val, magic ? "__cyber_ct" : "__cyber_url");
     if (JS_IsString(own)) return own;
     if (magic) return JS_NewString(ctx, dom_is_html_document(d) ? "text/html" : "application/xml");
     NodeId page = dom_node_of(JS_GetPropertyStr(ctx, JS_GetGlobalObject(ctx), "document"));

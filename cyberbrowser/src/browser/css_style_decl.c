@@ -862,6 +862,123 @@ static const JSCFunctionListEntry g_methods[] = {
     JS_CFUNC_DEF("item", 1, js_item),
 };
 
+/* __cyberSplitRules(text): cssom.js splitRules' scan, here: a sheet's rules (or a block's), each as four
+ * UTF-16 offsets into text: its prelude's start and end (-1: to the end) and its block's start and end
+ * (-1, -1: none, an at-rule ended by ';' or by the text).  cssom.js slices, trims and names them, as it
+ * did.  (A script reading every rule of YouTube's 3.2 MB sheet, rrweb's snapshot: ~100 ms of the scan in JS.) */
+static bool ssr_ws(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f'; }
+/* (the "*" of the first "*" "/" at or after from, NULL if none) */
+static const char *ssr_comment_end(const char *t, size_t from, size_t n) {
+    for (size_t p = from; p + 1 < n;) {
+        const char *s = memchr(t + p, '*', n - p - 1);
+        if (!s) return NULL;
+        if (s[1] == '/') return s;
+        p = (size_t)(s - t) + 1;
+    }
+    return NULL;
+}
+static GCValue js_split_rules(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    (void)this_val;
+    size_t n = 0;
+    const char *t = argc > 0 ? JS_ToCStringLen(ctx, &n, argv[0]) : NULL;
+    if (!t) return JS_EXCEPTION;
+    size_t cap = 64, k = 0;
+    long long *pos = (long long *)malloc(cap * sizeof *pos);   /* byte offsets, 4 a rule; -1 kept */
+    size_t i = 0;
+    while (i < n && pos) {
+        for (;;) {
+            if (i < n && ssr_ws(t[i])) { i++; continue; }
+            if (i + 1 < n && t[i] == '/' && t[i + 1] == '*') {
+                const char *e = ssr_comment_end(t, i + 2, n);
+                i = e ? (size_t)(e - t) + 2 : n;
+                if (i < n && ssr_ws(t[i])) i++;
+                continue;
+            }
+            break;
+        }
+        if (i >= n) break;
+        if (n - i >= 4 && !memcmp(t + i, "<!--", 4)) { i += 4; continue; }
+        if (n - i >= 3 && !memcmp(t + i, "-->", 3)) { i += 3; continue; }
+        size_t start = i;
+        int depth = 0;
+        char q = 0;
+        long long pe = -2, bs = -1, be = -1;   /* (pe -2: no prelude end found) */
+        while (i < n) {
+            char c = t[i];
+            if (q) {
+                if (c == '\\') { i += 2; continue; }
+                if (c == q || c == '\n') q = 0;
+                i++;
+                continue;
+            }
+            if (c == '/' && i + 1 < n && t[i + 1] == '*') {
+                const char *e = ssr_comment_end(t, i + 2, n);
+                i = e ? (size_t)(e - t) + 2 : n;
+                continue;
+            }
+            if (c == '\\') { i += 2; continue; }
+            if (c == '"' || c == '\'') { q = c; i++; continue; }
+            if (c == '(' || c == '[') depth++;
+            else if ((c == ')' || c == ']') && depth) depth--;
+            else if (!depth && c == ';' && t[start] == '@') { pe = (long long)i; i++; break; }
+            else if (!depth && c == '{') {
+                pe = (long long)i;
+                size_t b0 = ++i;
+                int bd = 1;
+                char bq = 0;
+                while (i < n && bd) {
+                    char d = t[i];
+                    if (bq) {
+                        if (d == '\\') { i += 2; continue; }
+                        if (d == bq || d == '\n') bq = 0;
+                        i++;
+                        continue;
+                    }
+                    if (d == '/' && i + 1 < n && t[i + 1] == '*') {
+                        const char *e = ssr_comment_end(t, i + 2, n);
+                        i = e ? (size_t)(e - t) + 2 : n;
+                        continue;
+                    }
+                    if (d == '\\') { i += 2; continue; }
+                    if (d == '"' || d == '\'') bq = d;
+                    else if (d == '{') bd++;
+                    else if (d == '}') bd--;
+                    i++;
+                }
+                size_t e2 = bd ? (i < n ? i : n) : i - 1;
+                bs = (long long)b0;
+                be = (long long)e2;
+                break;
+            }
+            i++;
+        }
+        if (pe == -2) {
+            if (t[start] != '@') break;
+            pe = -1;
+        }
+        if (k + 4 > cap) { cap *= 2; long long *np = (long long *)realloc(pos, cap * sizeof *pos); if (!np) break; pos = np; }
+        pos[k++] = (long long)start; pos[k++] = pe; pos[k++] = bs; pos[k++] = be;
+    }
+    /* (byte offsets to UTF-16 ones: they only grow) */
+    size_t b = 0, u = 0;
+    GCValue arr = JS_NewArray(ctx);
+    for (size_t j = 0; pos && j < k; j++) {
+        long long v = pos[j];
+        if (v >= 0) {
+            size_t to = (size_t)v;
+            for (; b < to && b < n; b++) {
+                unsigned char ch = (unsigned char)t[b];
+                if ((ch & 0xC0) != 0x80) u += ch >= 0xF0 ? 2 : 1;
+            }
+            v = (long long)u;
+        }
+        JS_SetPropertyUint32(ctx, arr, (uint32_t)j, JS_NewInt32(ctx, (int32_t)v));
+    }
+    free(pos);
+    JS_FreeCString(ctx, t);
+    return arr;
+}
+
 void css_style_decl_install(JSContextHandle ctx, GCValue proto) {
     JSRuntimeHandle rt = JS_GetRuntime(ctx);
     if (!js_css_style_decl_class_id) JS_NewClassID(&js_css_style_decl_class_id);
@@ -871,6 +988,8 @@ void css_style_decl_install(JSContextHandle ctx, GCValue proto) {
     JS_SetPropertyFunctionList(ctx, proto, g_methods, (int)(sizeof g_methods / sizeof g_methods[0]));
     JS_DefinePropertyValueStr(ctx, JS_GetGlobalObject(ctx), "__cyberStyleDecl",
                               JS_NewCFunction(ctx, js_new_style_decl, "__cyberStyleDecl", 1), JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, JS_GetGlobalObject(ctx), "__cyberSplitRules",
+                              JS_NewCFunction(ctx, js_split_rules, "__cyberSplitRules", 1), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, JS_GetGlobalObject(ctx), "__cyberRelayout",
                               JS_NewCFunction(ctx, js_relayout, "__cyberRelayout", 0), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, JS_GetGlobalObject(ctx), "__cyberMatchContainer",

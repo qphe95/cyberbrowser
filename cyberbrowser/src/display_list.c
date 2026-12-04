@@ -4116,7 +4116,10 @@ static bool svg_text_cacheable_in(LayoutContext *ctx, PreOrderCompactionArray *a
             h = (h ^ (uint64_t)(abs_ ? c : c - idx)) * 1099511628211ull;
             h = (h ^ (uint64_t)(unsigned)sk_) * 1099511628211ull;
             LayoutBox *eb_ = ctx ? css_layout_box_for_node(ctx, c) : NULL;
-            if (eb_ && eb_->s && (svg_ext_url(eb_->s->clip_path) || svg_ext_url(eb_->s->mask_image))) { *why = 3; return false; }
+            /* (a box under a display:none one, not styled: its style the placeholder's two fields, the rest stale
+             * bytes, no strings to read) */
+            bool unstyled_ = eb_ && ((eb_->flags & LAYOUT_STYLE_SKIPPED) || !eb_->s || eb_->s->skipped);
+            if (eb_ && !unstyled_ && (svg_ext_url(eb_->s->clip_path) || svg_ext_url(eb_->s->mask_image))) { *why = 3; return false; }
             if (eb_) {
                 int bi_ = (int)(eb_ - ctx->boxes);
                 h = (h ^ (uint64_t)(uintptr_t)eb_->s) * 1099511628211ull;

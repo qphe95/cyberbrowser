@@ -41,7 +41,7 @@ static unsigned g_start_ms;   /* (CYBER_SAMPLE_START_MS: no samples before this 
 /* CYBER_SAMPLE_JS=1: each sample's JS frames too (js_quickjs.c sets the
  * hook), written to <path>.js, one line per sample. */
 int (*cyber_sampler_js_frames)(char *buf, int n);
-#define SAMPLE_JS_LEN 384
+#define SAMPLE_JS_LEN 2048
 static char *g_js;
 static bool g_js_on;
 /* The JIT's code region (quickjs_jit.c), 0 until it has one. */

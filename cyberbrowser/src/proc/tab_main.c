@@ -2366,7 +2366,10 @@ static uint8_t *net_call(uint16_t type, uint32_t id, const void *a, uint32_t ale
             reply_waited = true;
             static long rw = -1;
             if (rw < 0) { const char *e = getenv("CYBER_NET_PAINT_AFTER"); rw = e ? atol(e) : 0; if (rw < 0) rw = 0; }
-            if (rw > 0) { SleepConditionVariableCS(&g_net_cv, &g_net_lock, (DWORD)rw); continue; }
+            /* (document.cookie and the Cookie Store's list: the network process has them at hand, so 20 ms
+             * for the reply first; a load frame painted inside the read made each 12-19 ms on YouTube's watch page) */
+            long rw_ = rw > 0 ? rw : type == TN_COOKIE_GET ? 20 : 0;
+            if (rw_ > 0) { SleepConditionVariableCS(&g_net_cv, &g_net_lock, (DWORD)rw_); continue; }
         }
         if (main) {
             LeaveCriticalSection(&g_net_lock);
@@ -2386,6 +2389,11 @@ static uint8_t *net_call(uint16_t type, uint32_t id, const void *a, uint32_t ale
                 extern void css_layout_warm_viewport(double vw, double vh);
                 css_layout_warm_viewport((double)g_width, (double)g_height);   /* (its frames' size) */
                 css_layout_warm_sheets();
+                /* (and, kept waiting a while, the realms of frames its scripts may make, frame_api.c) */
+                if (GetTickCount64() - wait_start >= 30) {
+                    extern void frame_spare_realms_warm(void);
+                    frame_spare_realms_warm();
+                }
             }
             load_progress();
             http_body_observer_resume(ofn, ous);
@@ -2931,6 +2939,9 @@ load:
 
     bool reported = false, settled = false;
     unsigned long long loaded_at = GetTickCount64();
+    /* (the load event's end, as performance.timing's loadEventEnd: not the due work page_load ran after it) */
+    { extern unsigned long long page_load_end_tick(void); unsigned long long le = page_load_end_tick();
+      if (!blank && le && le >= g_start_tick && le <= loaded_at) loaded_at = le; }
     /* When the page's content last changed (a rebuilt frame; a playing
      * video's new image is not one): logged once it has not for 3 s, as the
      * time the load visibly settled. */

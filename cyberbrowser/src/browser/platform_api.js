@@ -538,6 +538,8 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
         var btoa = function btoa(data) {
             if (arguments.length < 1) throw new TypeError("Failed to execute 'btoa': 1 argument required, but only 0 present.");
             var s = String(data), out = '', i;
+            /* (natively: null when a code unit is over 255) */
+            if (typeof global.__cyberB64Encode === 'function') { var nb = global.__cyberB64Encode(s); if (nb !== null) return nb; }
             for (i = 0; i < s.length; i++) if (s.charCodeAt(i) > 255) throw bad("Failed to execute 'btoa': The string to be encoded contains characters outside of the Latin1 range.");
             for (i = 0; i + 2 < s.length; i += 3) {
                 var n = (s.charCodeAt(i) << 16) | (s.charCodeAt(i + 1) << 8) | s.charCodeAt(i + 2);
@@ -550,6 +552,8 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
         };
         var atob = function atob(data) {
             if (arguments.length < 1) throw new TypeError("Failed to execute 'atob': 1 argument required, but only 0 present.");
+            /* (natively: null when it doesn't decode, the error below) */
+            if (typeof global.__cyberB64Decode === 'function') { var nd = global.__cyberB64Decode(String(data), false); if (nd !== null) return nd; }
             var s = String(data).replace(/[\t\n\f\r ]/g, '');
             if (s.length % 4 === 0) s = s.replace(/={1,2}$/, '');
             if (s.length % 4 === 1 || /[^A-Za-z0-9+/]/.test(s)) throw bad("Failed to execute 'atob': The string to be decoded is not correctly encoded.");
@@ -3544,7 +3548,10 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
         return { x: o.x + at(inline, r.width, sc.clientWidth), y: o.y + at(block, r.height, sc.clientHeight) };
     }
     function markersUpdate(el) {
-        var sc = scrollerSubject(el), list = global.__cyberScrollMarkerTargets(el);
+        /* (no markers: none to be :target-current, no style read (YouTube's watch page: 37 such groups, ~23 ms a frame)) */
+        var list = global.__cyberScrollMarkerTargets(el);
+        if (!list.length) return;
+        var sc = scrollerSubject(el);
         var maxX = sc.scrollWidth - sc.clientWidth, maxY = sc.scrollHeight - sc.clientHeight, best = null, bestD = Infinity, bestI = Infinity;
         /* (by the block axis first, then the inline one) */
         var vert_ = /^(vertical|sideways)/.test(global.getComputedStyle(sc).writingMode || '');
@@ -3645,10 +3652,17 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
     Object.defineProperty(global, '__cyberRenderTick', { configurable: true, value: function (features) {
         var snappers = [], changed = [], again = false;
         if ((features & 8) && global.__cyberMediaCheck) global.__cyberMediaCheck();
-        var list = global.__cyberRenderElements(7);
+        /* (each with the values the layout cascaded: a getComputedStyle only for one it couldn't read) */
+        var info = global.__cyberRenderInfo ? global.__cyberRenderInfo(7) : null;
+        var list = info ? [] : global.__cyberRenderElements(7);
+        if (info) for (var e0 = 0; e0 < info.length; e0 += 2) list.push(info[e0]);
         for (var e = 0; e < list.length; e++) {
-            var c = list[e], cs = global.getComputedStyle(c);
-            var axes = snapAxes(cs);
+            var c = list[e], rv = info ? info[2 * e + 1] : 128;
+            var cs = rv & 128 ? global.getComputedStyle(c) : {
+                scrollSnapType: rv & 3 ? 'x' : 'none',
+                contentVisibility: rv & 8 ? 'auto' : 'visible',
+                scrollInitialTarget: rv & 16 ? 'nearest' : 'none' };
+            var axes = rv & 128 ? snapAxes(cs) : rv & 3 ? { x: !!(rv & 1), y: !!(rv & 2), proximity: !(rv & 4) } : null;
             if (axes) snappers.push(c, axes);
             else if (snapStates.has(c)) snapStates.delete(c);
             if (cs.contentVisibility === 'auto' && c.getClientRects().length) {
@@ -3667,8 +3681,13 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             for (var g = 0; g < groups.length; g++) markersUpdate(groups[g]);
         }
         if (features & 64) {
-            var tgs = global.__cyberRenderElements(64);
-            for (var t = 0; t < tgs.length; t++) targetGroupUpdate(tgs[t]);
+            /* (with the value the layout cascaded: a group whose scroll-target-group isn't auto skipped, not cascaded each frame) */
+            var tgi = global.__cyberRenderInfo ? global.__cyberRenderInfo(64) : null;
+            if (tgi) { for (var t = 0; t < tgi.length; t += 2) if (tgi[t + 1] & 96) targetGroupUpdate(tgi[t]); }
+            else {
+                var tgs = global.__cyberRenderElements(64);
+                for (var t2 = 0; t2 < tgs.length; t2++) targetGroupUpdate(tgs[t2]);
+            }
         }
         for (var k = 0; k < changed.length; k += 2)
             global.__cyberDispatchTrusted(changed[k], new global.ContentVisibilityAutoStateChangeEvent('contentvisibilityautostatechange', { skipped: changed[k + 1] }));
@@ -3715,26 +3734,23 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
     var viewTransitionEvents = function (doc) {
         var root = doc.documentElement, names = [], seen = {};
         if (!root || !global.AnimationEvent) return;
-        var all = doc.querySelectorAll('*');
+        /* (the named ones as the layout has them, the root first: not a cascade for every element) */
+        var named = null;
+        try { named = typeof global.__cyberVtNamed === 'function' ? global.__cyberVtNamed(root) : null; } catch (e) { named = null; }
+        var all = named ? [root].concat(named) : doc.querySelectorAll('*');
         for (var i = 0; i < all.length; i++) {
             var n = global.getComputedStyle(all[i]).viewTransitionName;
             if (all[i] === root && (!n || n === 'auto')) n = 'root';
             if (n && n !== 'none' && n !== 'auto' && !seen[n]) { seen[n] = true; names.push(n); }
         }
         if (!names.length) return;
+        /* (the page's ::view-transition-* rules, as the overlay finds them) */
         var rules = [];
-        var walk = function (list) {
-            for (var i = 0; i < list.length; i++) {
-                var r = list[i];
-                if (r.selectorText) {
-                    var m = /::view-transition-(group|image-pair|old|new)\(([^)]*)\)/.exec(r.selectorText);
-                    if (m && r.style.animationName) rules.push({ kind: m[1], name: m[2].trim(), anim: r.style.animationName });
-                } else if (r.cssRules) walk(r.cssRules);
-            }
-        };
-        for (var s = 0; s < doc.styleSheets.length; s++) {
-            try { walk(doc.styleSheets[s].cssRules); } catch (e) { /* (cross-origin) */ }
-        }
+        try {
+            vtRules(doc, root).forEach(function (r) {
+                if (/^(group|image-pair|old|new)$/.test(r.kind) && r.style.animationName) rules.push({ kind: r.kind, name: r.name, anim: r.style.animationName });
+            });
+        } catch (e) { rules = []; }
         var ua = { group: function (n) { return ['-ua-view-transition-group-anim-' + n]; }, 'image-pair': function () { return []; },
                    old: function () { return ['-ua-view-transition-fade-out', '-ua-mix-blend-mode-plus-lighter']; },
                    new: function () { return ['-ua-view-transition-fade-in', '-ua-mix-blend-mode-plus-lighter']; } };
@@ -3765,7 +3781,10 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
         if (s.indexOf('\\') < 0) return s;
         return s.replace(/\\([0-9a-fA-F]{1,6})[ \t\n]?|\\([^])/g, function (m, h, c) { return h ? String.fromCodePoint(parseInt(h, 16) || 0xFFFD) : c; });
     };
+    /* (while a capture runs: the elements named as the layout has them, the rest none without a cascade each) */
+    var vtNamedSet = null;
     var vtName = function (el) {
+        if (vtNamedSet && !vtNamedSet.has(el)) return '';
         var n = '';
         try { n = String(global.getComputedStyle(el).getPropertyValue('view-transition-name') || '').trim(); }
         catch (e) { return ''; }
@@ -3803,7 +3822,7 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
                     }
                 };
                 var sheets = el.ownerDocument.styleSheets;
-                for (var k = 0; k < sheets.length; k++) { try { walk(sheets[k].cssRules); } catch (e3) {} }
+                for (var k = 0; k < sheets.length; k++) { try { if (!sheets[k].__cyberMayHave || sheets[k].__cyberMayHave('view-transition-class')) walk(sheets[k].cssRules); } catch (e3) {} }
                 /* (the shadow tree's own !important wins over the document's) */
                 if (el.style && el.style.getPropertyPriority('view-transition-class') === 'important') v = el.style.getPropertyValue('view-transition-class');
                 v = String(v).trim();
@@ -3816,13 +3835,29 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
         to.setAttribute('style', vtStyleText(from));
         to.removeAttribute('id');
     };
+    /* (the properties written: the same list for every element, filtered once) */
+    var vtStyleProps = null, vtStylePropsN = -1;
     var vtStyleText = function (from) {
         var cs = global.getComputedStyle(from), parts = [];
-        for (var i = 0; i < cs.length; i++) {
-            var p = cs[i];
-            /* (physical properties only: logical ones and prefixed aliases say the same) */
-            if (!p || p.indexOf('view-transition') >= 0 || /^(animation|transition|-webkit-|inset|contain-intrinsic)/.test(p) ||
-                /(^|-)(block|inline)(-|$)/.test(p) || /-(start|end)-(start|end)-/.test(p)) continue;
+        if (vtStylePropsN !== cs.length || !vtStyleProps) {
+            vtStyleProps = [];
+            vtStylePropsN = cs.length;
+            for (var i = 0; i < cs.length; i++) {
+                var p = cs[i];
+                /* (physical properties only: logical ones and prefixed aliases say the same) */
+                if (!p || p.indexOf('view-transition') >= 0 || /^(animation|transition|-webkit-|inset|contain-intrinsic)/.test(p) ||
+                    /(^|-)(block|inline)(-|$)/.test(p) || /-(start|end)-(start|end)-/.test(p)) continue;
+                vtStyleProps.push(p);
+            }
+        }
+        /* (all of them in one native call, an SVG shape's (its sizes worked out in script) aside) */
+        if (typeof global.__cyberComputedText === 'function' && from.namespaceURI !== 'http://www.w3.org/2000/svg') {
+            var all = global.__cyberComputedText(from, vtStyleProps);
+            if (typeof all === 'string') { if (all) parts.push(all); }
+            else from = null;
+        } else from = null;
+        if (from === null) for (var i = 0; i < vtStyleProps.length; i++) {
+            var p = vtStyleProps[i];
             var v = cs.getPropertyValue(p);
             if (v !== '' && v != null) parts.push(p + ':' + v);
         }
@@ -3830,20 +3865,40 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
         ['width', 'height'].forEach(function (p) { var v = cs.getPropertyValue(p); if (v && v !== 'auto') parts.push(p + ':' + v); });
         return parts.join(';');
     };
+    /* (a deep clone that runs nothing: custom elements (an HTML element with a dash
+     * in its name) as cyber-vt-snap, the same unknown-element defaults, so putting
+     * the snapshot in the overlay upgrades none of them (YouTube's watch page: its
+     * Polymer elements made again, ~0.5 s an overlay)) */
+    var VT_HTML_NS = 'http://www.w3.org/1999/xhtml';
+    var vtInertClone = function (n, d) {
+        if (n.nodeType !== 1) return n.cloneNode(false);
+        var e;
+        if (n.namespaceURI === VT_HTML_NS && n.localName.indexOf('-') > 0) {
+            e = d.createElement('cyber-vt-snap');
+            for (var i = 0; i < n.attributes.length; i++) { try { e.setAttribute(n.attributes[i].name, n.attributes[i].value); } catch (x) { } }
+        } else e = n.cloneNode(false);
+        for (var c = n.firstChild; c; c = c.nextSibling) e.appendChild(vtInertClone(c, d));
+        return e;
+    };
     /* (a deep clone of el as it looks now, named descendants left out) */
     var vtSnap = function (el, isRoot, keepNamed) {
-        var c = el.cloneNode(true);
+        var c = vtInertClone(el, el.ownerDocument);
         /* (everything read first, then written: a write between reads would have each element's style worked out afresh) */
         var writes = [];
         /* (a large subtree: its descendants keep their classes and the sheets' rules, only the top's values written in;
          * every value of every element read is too slow there) */
         var big = el.getElementsByTagName('*').length > 400;
+        /* (the absolutely and fixed positioned descendants, from the layout: not a cascade for each one to find them) */
+        var posSet = null;
+        if (!isRoot && typeof global.__cyberVtNamed === 'function') {
+            try { var pl = global.__cyberVtNamed(el, true); if (pl) posSet = new Set(pl); } catch (e) { posSet = null; }
+        }
         var walk = function (a, b, top) {
             if (a.nodeType !== 1 || b.nodeType !== 1) return;
             var w = { b: b, text: top || !big ? vtStyleText(a) : null, hide: !top && !keepNamed && !!vtName(a), pos: null };
             writes.push(w);
             /* (a fixed descendant: where it is on screen, from the nearest positioned box of the clone) */
-            var apos = !top && !isRoot ? global.getComputedStyle(a).position : '';
+            var apos = !top && !isRoot && (!posSet || posSet.has(a)) ? global.getComputedStyle(a).position : '';
             if (apos === 'fixed' || apos === 'absolute') {
                 var cb = a.parentNode;
                 while (cb && cb !== el && cb.nodeType === 1 && global.getComputedStyle(cb).position === 'static') cb = cb.parentNode;
@@ -3855,6 +3910,8 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
                      ['right', 'auto'], ['bottom', 'auto'], ['margin', '0']];
                 }
             }
+            /* (not shown: nothing under it is, its descendants' values not read (YouTube's player: its menus and panels)) */
+            if (!top && w.text !== null && /(^|;)display:none(;|$)/.test(w.text)) return;
             var ak = a.childNodes, bk = b.childNodes;
             for (var i = 0; i < ak.length && i < bk.length; i++) walk(ak[i], bk[i], false);
         };
@@ -3862,16 +3919,16 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
         var heldSnap = global.__cyberVtSnapping;
         global.__cyberVtSnapping = true;
         try { walk(el, c, true); } finally { global.__cyberVtSnapping = heldSnap; }
+        /* (what is set over the values read: at the end of the same text, later declarations winning, not a
+         * setProperty each that serializes a whole computed style's text again) */
+        var topText = ';position:absolute;left:0;top:0;right:auto;bottom:auto;margin:0;transform:none;translate:none;' +
+            'rotate:none;scale:none;float:none;visibility:visible;transform-style:flat';
         writes.forEach(function (w) {
-            if (w.text !== null) w.b.setAttribute('style', w.text);
+            var extra = (w.hide ? ';visibility:hidden' : '') + (w.pos ? w.pos.map(function (d) { return ';' + d[0] + ':' + d[1]; }).join('') : '') +
+                (w.b === c ? topText : '');
+            if (w.text !== null) w.b.setAttribute('style', w.text + extra);
+            else if (extra) w.b.setAttribute('style', (w.b.getAttribute('style') || '') + extra);
             w.b.removeAttribute('id');
-            if (w.hide) w.b.style.setProperty('visibility', 'hidden');
-            if (w.pos) w.pos.forEach(function (d) { w.b.style.setProperty(d[0], d[1]); });
-        });
-        ['position:absolute', 'left:0', 'top:0', 'right:auto', 'bottom:auto', 'margin:0', 'transform:none', 'translate:none',
-         'rotate:none', 'scale:none', 'float:none', 'visibility:visible', 'transform-style:flat'].forEach(function (d) {
-            var k = d.indexOf(':');
-            c.style.setProperty(d.slice(0, k), d.slice(k + 1));
         });
         return c;
     };
@@ -3884,10 +3941,24 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
         if (!bg || /rgba\(0, 0, 0, 0\)|transparent/.test(bg)) bg = 'white';
         var r = b.getBoundingClientRect();
         var bcs = global.getComputedStyle(b);
-        return { bg: bg, x: r.left, y: r.top, snap: vtSnap(b, true), margin: [bcs.marginTop, bcs.marginRight, bcs.marginBottom, bcs.marginLeft].join(' ') };
+        /* (the named descendants hidden in it as the layout has them: not a cascade for each of the body's elements) */
+        var snap, held = vtNamedSet;
+        if (!held && typeof global.__cyberVtNamed === 'function') {
+            try { var nl = global.__cyberVtNamed(doc.documentElement); if (nl) vtNamedSet = new Set(nl); } catch (e) { vtNamedSet = held; }
+        }
+        try { snap = vtSnap(b, true); } finally { vtNamedSet = held; }
+        return { bg: bg, x: r.left, y: r.top, snap: snap, margin: [bcs.marginTop, bcs.marginRight, bcs.marginBottom, bcs.marginLeft].join(' ') };
     };
     var vtCaptureState = function (doc, scope) {
         scope = scope || doc.documentElement;
+        if (vtNamedSet || typeof global.__cyberVtNamed !== 'function') return vtCaptureStateIn(doc, scope);
+        var named = null;
+        try { named = global.__cyberVtNamed(scope); } catch (e) { named = null; }
+        if (!named) return vtCaptureStateIn(doc, scope);
+        vtNamedSet = new Set(named);
+        try { return vtCaptureStateIn(doc, scope); } finally { vtNamedSet = null; }
+    };
+    var vtCaptureStateIn = function (doc, scope) {
         var out = [], seen = {};
         /* (its descendants in tree order, into shadow trees too) */
         var els = [];
@@ -3949,9 +4020,12 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
         return out;
     };
     /* (the page's declarations for one pseudo: the * rules first, then the named) */
+    /* (a sheet's ::view-transition-* rules, as found the last time it was the same:
+     * the overlay looks again each frame, ~70 ms a walk of YouTube's rules) */
+    var VT_SHEET_RULES = typeof WeakMap === 'function' ? new WeakMap() : null;
     var vtRules = function (doc, scope) {
         scope = scope || doc.documentElement;
-        var list = [];
+        var list = [], found = null;
         var walk = function (rules) {
             for (var i = 0; i < rules.length; i++) {
                 var r = rules[i];
@@ -3967,6 +4041,13 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
                 sel.split(',').forEach(function (one) {
                     var m = /::view-transition(?:-(group-children|group|image-pair|old|new))?(?:\(\s*([^)]*)\s*\))?\s*$/.exec(one.trim());
                     if (!m) return;
+                    found.push({ one: one, m: m, style: r.style });
+                });
+            }
+        };
+        var take = function (c) {
+            var one = c.one, m = c.m, r = { style: c.style };
+            (function () {
                     var pre = one.trim().slice(0, m.index).trim();
                     /* (:active-view-transition(-type()) as the attribute that stands for them) */
                     if (pre) pre = pre.replace(/:active-view-transition-type\(([^)]*)\)/gi, function (m, args) {
@@ -3974,15 +4055,40 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
                     }).replace(/:active-view-transition(?![-\w])/gi, '[data-cyber-avt]');
                     if (pre) { var okp = false; try { okp = scope.matches(pre); } catch (e) { okp = false; } if (!okp) return; }
                     list.push({ kind: m[1] || 'root', name: (m[2] || '*').trim(), style: r.style });
-                });
-            }
+            })();
         };
         /* (the sheets of the scope's tree: a shadow root's own and adopted ones too) */
         var tr = scope.getRootNode ? scope.getRootNode() : doc, sheets = [];
         var addAll = function (l) { if (l) for (var i = 0; i < l.length; i++) sheets.push(l[i]); };
         addAll(tr && tr.styleSheets ? tr.styleSheets : doc.styleSheets);
         try { addAll(tr && tr.adoptedStyleSheets); } catch (e) { }
-        for (var i = 0; i < sheets.length; i++) { try { walk(sheets[i].cssRules); } catch (e) { } }
+        var key = global.innerWidth + 'x' + global.innerHeight;
+        for (var i = 0; i < sheets.length; i++) {
+            try {
+                var sh = sheets[i];
+                if (sh.__cyberMayHave && !sh.__cyberMayHave('::view-transition')) continue;
+                var gen = sh.__cyberGen ? sh.__cyberGen() + '|' + key : null, hit = gen !== null && VT_SHEET_RULES ? VT_SHEET_RULES.get(sh) : null;
+                var raw = sh.__cyberRawText && typeof global.__cyberSheetRulesMatching === 'function' ? sh.__cyberRawText() : null;
+                if (hit && hit.gen === gen) found = hit.found;
+                else if (raw !== null) {
+                    /* (its rules not built: the ones with ::view-transition in them, from the C parser) */
+                    found = [];
+                    (global.__cyberSheetRulesMatching(raw, '::view-transition', global.innerWidth, global.innerHeight) || []).forEach(function (g) {
+                        var st = global.__cyberStyleDecl(g.decls);
+                        String(g.sel).split(',').forEach(function (one) {
+                            var m = /::view-transition(?:-(group-children|group|image-pair|old|new))?(?:\(\s*([^)]*)\s*\))?\s*$/.exec(one.trim());
+                            if (m) found.push({ one: one, m: m, style: st });
+                        });
+                    });
+                    if (gen !== null && VT_SHEET_RULES) VT_SHEET_RULES.set(sh, { gen: gen, found: found });
+                } else {
+                    found = [];
+                    walk(sh.cssRules);
+                    if (gen !== null && VT_SHEET_RULES) VT_SHEET_RULES.set(sh, { gen: gen, found: found });
+                }
+                found.forEach(take);
+            } catch (e) { }
+        }
         return list;
     };
     var vtDecls = function (rules, kind, name, cls) {
@@ -4044,6 +4150,7 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
         }
     };
     /* (the root's view-transition-name: root unless a rule or its style says none) */
+    var VT_ROOT_RULES = typeof WeakMap === 'function' ? new WeakMap() : null;
     var vtRootNamed = function (doc) {
         var n = vtName(doc.documentElement);
         if (n) return true;
@@ -4059,7 +4166,25 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             }
         };
         var sh = doc.styleSheets;
-        for (var i = 0; i < sh.length; i++) { try { walk(sh[i].cssRules); } catch (e) { } }
+        /* (a sheet without the property: not parsed to find out; one whose rules aren't built:
+         * its :root and html rules from the C parser, kept while it stays the same) */
+        for (var i = 0; i < sh.length; i++) {
+            try {
+                var s1 = sh[i];
+                if (s1.__cyberMayHave && !s1.__cyberMayHave('view-transition-name')) continue;
+                var raw = s1.__cyberRawText && typeof global.__cyberSheetRulesMatching === 'function' ? s1.__cyberRawText() : null;
+                if (raw === null) { walk(s1.cssRules); continue; }
+                var key = s1.__cyberGen() + '|' + global.innerWidth + 'x' + global.innerHeight, hit = VT_ROOT_RULES ? VT_ROOT_RULES.get(s1) : null;
+                if (!hit || hit.key !== key) {
+                    hit = { key: key, list: [] };
+                    (global.__cyberSheetRulesMatching(raw, ':root|html', global.innerWidth, global.innerHeight, 'view-transition-name') || []).forEach(function (g) {
+                        if (/^\s*(:root|html)\s*$/i.test(g.sel)) hit.list.push({ selectorText: String(g.sel).trim(), style: global.__cyberStyleDecl(g.decls) });
+                    });
+                    if (VT_ROOT_RULES) VT_ROOT_RULES.set(s1, hit);
+                }
+                walk(hit.list);
+            } catch (e) { }
+        }
         var inl = doc.documentElement.style.getPropertyValue('view-transition-name');
         if (inl) none = String(inl).trim() === 'none';
         return !none;
@@ -4068,7 +4193,8 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
         var vtNewLive = [];
         scope = scope || doc.documentElement;
         var scoped = scope !== doc.documentElement;
-        var nu = vtCaptureState(doc, scope), rules = vtRules(doc, scope);
+        var nu = vtCaptureState(doc, scope);
+        var rules = vtRules(doc, scope);
         var byName = {}, order = [];
         /* (the root in the old state only: the old page, the viewport's size, a group of its own) */
         if (!scoped && old.root && old.rootIn && !vtRootNamed(doc)) {
@@ -4437,14 +4563,46 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
         var vtOn = true, vtMo = null;
         /* (the new images: the live elements, taken again when they change) */
         var vtSig = function (el) { var r = el.getBoundingClientRect(); return el.outerHTML.replace(/visibility:\s*hidden\s*!important;?/g, '') + '|' + r.width + 'x' + r.height; };
-        vtNewLive.forEach(function (t) { try { t.sig = vtSig(t.el); } catch (e) { t.sig = null; } });
+        /* (a change seen by an observer of each, and its size: not its markup serialized
+         * each frame; taken again at most every 250 ms while it keeps changing, as a page
+         * loading under it does (YouTube's watch page: ~100-250 ms a snapshot)) */
+        var vtSize = function (el) { var r = el.getBoundingClientRect(); return r.width + 'x' + r.height; };
+        /* (a brief transition, over in a few frames: shown as captured) */
+        if (!brief) vtNewLive.forEach(function (t) {
+            try {
+                t.size = vtSize(t.el);
+                t.dirty = false;
+                t.mo = new global.MutationObserver(function (recs) {
+                    for (var i = 0; i < recs.length; i++) {
+                        var r = recs[i];
+                        /* (its own visibility, which the overlay sets and takes back) */
+                        if (r.type === 'attributes' && r.target === t.el && r.attributeName === 'style') continue;
+                        t.dirty = true;
+                        return;
+                    }
+                });
+                t.mo.observe(t.el, { subtree: true, childList: true, attributes: true, characterData: true });
+                t.sig = '';
+            } catch (e) { t.mo = null; try { t.sig = vtSig(t.el); } catch (e2) { t.sig = null; } }
+        });
         var vtNewCheck = function () {
             vtNewLive.forEach(function (t) {
                 if (!t.el.isConnected || !t.snap.parentNode || t.sig === null) return;
-                var sg;
-                try { sg = vtSig(t.el); } catch (e) { return; }
-                if (sg === t.sig) return;
-                t.sig = sg;
+                if (t.mo) {
+                    var sz;
+                    try { sz = vtSize(t.el); } catch (e) { return; }
+                    if (!t.dirty && sz === t.size) return;
+                    var now = global.performance.now();
+                    if (t.at && now - t.at < 250) return;
+                    t.at = now;
+                    t.size = sz;
+                    t.dirty = false;
+                } else {
+                    var sg;
+                    try { sg = vtSig(t.el); } catch (e) { return; }
+                    if (sg === t.sig) return;
+                    t.sig = sg;
+                }
                 try {
                     var hv = t.el.style.getPropertyValue('visibility'), hp = t.el.style.getPropertyPriority('visibility');
                     var hold = null;
@@ -4499,12 +4657,13 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
                 vtMo.observe(doc.documentElement, { attributes: true, attributeFilter: ['class', 'style'] });
             } catch (e) { vtMo = null; }
             /* (and each frame: a sheet changed through the CSSOM, adopted ones) */
-            var fr = function () { if (!vtOn) return; check(); vtNewCheck(); global.requestAnimationFrame(fr); };
+            var fr = function () { if (!vtOn) return; check(); if (!brief) vtNewCheck(); global.requestAnimationFrame(fr); };
             global.requestAnimationFrame(fr);
         })();
         var undo = function () {
             vtOn = false;
             if (vtMo) try { vtMo.disconnect(); } catch (e) { }
+            vtNewLive.forEach(function (t) { if (t.mo) try { t.mo.disconnect(); } catch (e) { } });
             if (host.parentNode) host.parentNode.removeChild(host);
             if (ov.parentNode) ov.parentNode.removeChild(ov);
             hidden.forEach(function (h) { if (h[1]) h[0].style.setProperty('visibility', h[1], h[2]); else h[0].style.removeProperty('visibility'); });
@@ -4670,6 +4829,11 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             if (self.__cyberViewTransition) self.__cyberViewTransition.skipTransition();
             var vt = newViewTransition(function () { return update ? update() : undefined; }, types, doc, root);
             Object.defineProperty(self, '__cyberViewTransition', { value: vt, configurable: true, writable: true });
+            /* (skipped at once, its update run all the same: in a hidden document, as the standard has it; and before
+             * the document's load event, where the snapshots this engine takes in the DOM (no GPU texture of the old
+             * state) are most of the cost: YouTube's watch page starts two while loading, ~400 ms of its load) */
+            var od = doc || (root && root.ownerDocument);
+            if (od && (od.visibilityState === 'hidden' || od.readyState !== 'complete')) vt.skipTransition();
             return vt;
         };
         Object.defineProperty(global.Document.prototype, 'startViewTransition', { configurable: true, enumerable: true, writable: true,
@@ -4696,7 +4860,7 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
         };
         var sheets = global.document ? global.document.styleSheets : [];
         for (var i = 0; i < sheets.length; i++) {
-            try { walk(sheets[i].cssRules); } catch (e) { /* (cross-origin) */ }
+            try { if (!sheets[i].__cyberMayHave || sheets[i].__cyberMayHave('@view-transition')) walk(sheets[i].cssRules); } catch (e) { /* (cross-origin) */ }
         }
         return found;
     };
@@ -10489,17 +10653,24 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             if (!k) return [];
             var st = typeof global.__cyberDomStamp === 'function' ? global.__cyberDomStamp() : NaN;
             if (st === st) {
-                if (st !== namedCache.stamp || !namedCache.map) { namedCache.stamp = st; namedCache.map = new Map(); }
+                if (st !== namedCache.stamp || !namedCache.map) { namedCache.stamp = st; namedCache.map = new Map(); namedCache.cands = null; }
                 var hit = namedCache.map.get(k);
                 if (hit) return hit.slice();
-                var got = namedForNow(d, k);
+                /* (a walk of the store natively; else the named elements found once while the document stays the
+                 * same, each name looked for among them) */
+                var got;
+                if (typeof global.__cyberNamedLookup === 'function' && (got = global.__cyberNamedLookup(d, k))) { }
+                else {
+                    if (!namedCache.cands) namedCache.cands = d.querySelectorAll('embed[name], form[name], iframe[name], img[name], object[name]');
+                    got = namedForNow(d, k, namedCache.cands);
+                }
                 namedCache.map.set(k, got.slice());
                 return got;
             }
             return namedForNow(d, k);
         }
-        function namedForNow(d, k) {
-            var out = [], l = d.querySelectorAll('embed[name], form[name], iframe[name], img[name], object[name]');
+        function namedForNow(d, k, cands) {
+            var out = [], l = cands || d.querySelectorAll('embed[name], form[name], iframe[name], img[name], object[name]');
             for (var i = 0; i < l.length; i++) if (l[i].namespaceURI === XHTML && l[i].getAttribute('name') === k) out.push(l[i]);
             /* (an object by its id, an img by its id when it has a name too) */
             var byId = d.getElementById(k);
@@ -10519,10 +10690,17 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
         var base = Object.getPrototypeOf(doc);
         if (base !== DocP && base !== global.HTMLDocument.prototype) return;
         /* (between the document and HTMLDocument.prototype: a names object, the builtins first) */
-        var named = new Proxy(Object.create(global.HTMLDocument.prototype), {
+        /* (natively: the builtins found without a call into script, layout_api.c) */
+        var named = typeof global.__cyberNamesObject === 'function' && global.__cyberNamesObject(global.HTMLDocument.prototype,
+            function (k) { return namedValue(doc, k); }, function (k) { return namedFor(doc, k).length > 0; });
+        if (!named) named = new Proxy(Object.create(global.HTMLDocument.prototype), {
+            /* (the builtin first: only a property the chain lacks is looked for among the names; every
+             * document member a script reads comes here, so one walk of the chain, not two) */
             get: function (o, k, r) {
-                if (typeof k === 'string' && !(k in o)) { var v = namedValue(doc, k); if (v !== undefined) return v; }
-                return Reflect.get(o, k, r);
+                var v = Reflect.get(o, k, r);
+                /* (not the engine's own names, __cyber_url and the like, read as often as YouTube's members) */
+                if (v === undefined && typeof k === 'string' && !(k.charCodeAt(0) === 95 && k.charCodeAt(1) === 95 && (k.indexOf('__cyber') === 0 || k === '__adoptedStyleSheets')) && !(k in o)) { var nv = namedValue(doc, k); if (nv !== undefined) return nv; }
+                return v;
             },
             has: function (o, k) {
                 if (k in o) return true;

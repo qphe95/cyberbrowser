@@ -859,8 +859,9 @@ static void frame_discard_realm(Frame *f) {
     f->doc = DOM_NULL;
 }
 
-static JSContextHandle frame_new_realm(Frame *f) {
-    JSRuntimeHandle rt = JS_GetRuntime(f->parent);
+/* A window's realm, its global set up and its (new) document, before any
+ * frame holds it: nothing in it depends on the frame yet. */
+static JSContextHandle realm_make(JSRuntimeHandle rt, NodeId *doc) {
     JSContextHandle ctx = JS_NewContext(rt);
     if (!SAFE_VALID(ctx)) return GC_HANDLE_NULL;
     gc_add_root((GCHandle)ctx);
@@ -876,9 +877,61 @@ static JSContextHandle frame_new_realm(Frame *f) {
     /* The API installs a new document as the main one: keep the page's. */
     NodeId main_doc = g_dom_document;
     init_browser_api_impl(ctx, JS_GetGlobalObject(ctx));
-    f->doc = g_dom_document;
-    if (f->doc) g_dom.realm[dom_slot(f->doc)] = dom_realm_index(ctx);
+    *doc = g_dom_document;
+    if (*doc) g_dom.realm[dom_slot(*doc)] = dom_realm_index(ctx);
     g_dom_document = main_doc;
+    return ctx;
+}
+
+/* Realms made ahead, while the main thread waited on the page's document
+ * (tab_main.c): the next frames' (YouTube's watch page makes two about:blank
+ * ones, ~40 ms each to set up, in the middle of its scripts).  Only for the
+ * page realm they were made beside; gone with it (frame_api_reset).
+ * CYBER_SPARE_REALMS=0: none. */
+#define SPARE_REALMS 2
+static struct { JSContextHandle ctx; NodeId doc; JSRuntimeHandle rt; uint32_t serial; } g_spare[SPARE_REALMS];
+static int g_spare_n, g_spare_made;
+static bool spare_fits(int i) {
+    return SAFE_VALID(g_js_context) && g_spare[i].rt == JS_GetRuntime(g_js_context) &&
+           g_spare[i].serial == JS_GetContextSerial(g_js_context) && SAFE_VALID(g_spare[i].ctx);
+}
+void frame_spare_realms_warm(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("CYBER_SPARE_REALMS"); on = !(e && e[0] == '0'); }
+    extern bool page_clock_virtual(void);
+    extern bool det_clock_on(void);
+    if (!on || g_spare_n >= SPARE_REALMS || g_spare_made >= SPARE_REALMS || !SAFE_VALID(g_js_context)) return;
+    if (page_clock_virtual() || det_clock_on()) return;
+    NodeId doc = DOM_NULL;
+    extern double page_load_trace_clock(void);
+    double t0 = page_load_trace_clock();
+    JSContextHandle ctx = realm_make(JS_GetRuntime(g_js_context), &doc);
+    g_spare_made++;
+    if (t0 > 0.0) fprintf(stderr, "[load-trace] %.1f spare realm made: %.1f ms\n", t0, page_load_trace_clock() - t0);
+    if (!SAFE_VALID(ctx)) return;
+    g_spare[g_spare_n].ctx = ctx;
+    g_spare[g_spare_n].doc = doc;
+    g_spare[g_spare_n].rt = JS_GetRuntime(g_js_context);
+    g_spare[g_spare_n].serial = JS_GetContextSerial(g_js_context);
+    g_spare_n++;
+}
+
+static JSContextHandle frame_new_realm(Frame *f) {
+    JSRuntimeHandle rt = JS_GetRuntime(f->parent);
+    JSContextHandle ctx = GC_HANDLE_NULL;
+    NodeId doc = DOM_NULL;
+    while (g_spare_n > 0 && !SAFE_VALID(ctx)) {
+        int i = --g_spare_n;
+        if (spare_fits(i) && g_spare[i].rt == rt) { ctx = g_spare[i].ctx; doc = g_spare[i].doc; }
+        g_spare[i].ctx = GC_HANDLE_NULL;
+    }
+    extern double page_load_trace_clock(void);
+    double t0 = page_load_trace_clock();
+    bool spare = SAFE_VALID(ctx);
+    if (!spare) ctx = realm_make(rt, &doc);
+    if (t0 > 0.0) fprintf(stderr, "[load-trace] %.1f frame realm %s: %.1f ms\n", t0, spare ? "a spare" : "made", page_load_trace_clock() - t0);
+    if (!SAFE_VALID(ctx)) return GC_HANDLE_NULL;
+    f->doc = doc;
     f->ctx = ctx;
     f->unloaded = false;
     /* (its Resource Timing entries: from here, or from before its document's Link header preloads, platform_api.js) */
@@ -1102,6 +1155,7 @@ void frame_api_set_main_doc(NodeId doc) { g_main_doc = doc; }
 static void frame_fetch_drop(Frame *f);
 void frame_api_reset(void) {
     g_tab_nav_pending = false;
+    g_spare_n = g_spare_made = 0;   /* (their heap gone with the page's) */
     while (g_frames) {
         Frame *f = g_frames;
         g_frames = f->next;
@@ -1944,6 +1998,39 @@ static bool frame_fetch_start(Frame *f) {
     return true;
 }
 
+/* (could the document have asked for an image: an element that loads one, a style
+ * sheet (CSS images), an inline style with url(), a shadow tree; a big one, assumed so.
+ * The image cache is the whole tab's, so a frame with none (YouTube's, inserted while
+ * the page loads) needn't wait on the page's own images, ~70 ms of its main thread) */
+static bool frame_doc_may_have_images(NodeId doc) {
+    static const char *const kinds[] = { "img", "image", "picture", "input", "video", "object", "embed",
+                                         "style", "link", "template", "feimage", NULL };
+    NodeId stack[64];
+    int sp = 0, seen = 0;
+    for (NodeId n = dom_first_child(doc); n; ) {
+        if (++seen > 4000) return true;
+        if (dom_kind(n) == DOM_K_ELEMENT) {
+            if (dom_shadow_root(n)) return true;
+            const char *ln = dom_local_name(n);
+            for (int i = 0; ln && kinds[i]; i++)
+                if (!strcmp(ln, kinds[i])) return true;
+            if (dom_get_attr_str(n, "background")) return true;     /* (body, table, td: a background image) */
+            const char *st = dom_get_attr_str(n, "style");
+            if (st && strstr(st, "url(")) return true;
+            NodeId c = dom_first_child(n);
+            if (c) {
+                if (sp == 64) return true;
+                stack[sp++] = n;
+                n = c;
+                continue;
+            }
+        }
+        while (n && !dom_next_sibling(n)) n = sp ? stack[--sp] : DOM_NULL;
+        if (n) n = dom_next_sibling(n);
+    }
+    return false;
+}
+
 static void frame_load(Frame *f) {
     JSContextHandle first_ctx = GC_HANDLE_NULL;
     GCValue first_win = JS_UNDEFINED;
@@ -2450,7 +2537,7 @@ static void frame_load(Frame *f) {
         extern struct ImageCache *display_list_get_image_cache(void);
         extern bool image_cache_wait_pending_ms(struct ImageCache *c, int timeout_ms);
         struct ImageCache *ic_ = display_list_get_image_cache();
-        if (ic_) image_cache_wait_pending_ms(ic_, 2000);
+        if (ic_ && frame_doc_may_have_images(f->doc)) image_cache_wait_pending_ms(ic_, 2000);
         if (!SAFE_VALID(f->ctx)) return;
     }
     static const char lifecycle_js[] =

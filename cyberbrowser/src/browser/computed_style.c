@@ -2725,6 +2725,53 @@ GCValue js_computed_unresolved(JSContextHandle ctx, GCValue this_val, int argc, 
     return out;
 }
 
+/* __cyberComputedText(el, props): "p:v;p:v" of the element's values for each
+ * property in props (an array), as getComputedStyle(el).getPropertyValue(p)
+ * gives them, empty ones left out: a view transition's snapshot reads ~300
+ * properties of each of hundreds of elements, one call each before. */
+GCValue js_computed_text(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv)
+{
+    (void)this_val;
+    NodeId id = argc > 1 && JS_IsObject(argv[0]) ? dom_node_of(argv[0]) : DOM_NULL;
+    if (!id || dom_kind(id) != DOM_K_ELEMENT || !JS_IsObject(argv[1])) return JS_NULL;
+    int64_t n = 0;
+    GCValue lv = JS_GetPropertyStr(ctx, argv[1], "length");
+    JS_ToInt64(ctx, &n, lv);
+    ComputedStyle *cs = computed_style_new(id);
+    if (!cs) return JS_NULL;
+    size_t cap = 4096, len = 0;
+    char *buf = malloc(cap);
+    if (!buf) { computed_style_free(cs); return JS_NULL; }
+    buf[0] = 0;
+    for (int64_t i = 0; i < n; i++) {
+        GCValue pv = JS_GetPropertyUint32(ctx, argv[1], (uint32_t)i);
+        size_t pl = 0;
+        const char *p = JS_ToCStringLen(ctx, &pl, pv);
+        if (!p) continue;
+        char *v = computed_style_value(ctx, cs, p, pl);
+        if (v && v[0]) {
+            size_t need = pl + strlen(v) + 3;
+            if (len + need >= cap) {
+                while (len + need >= cap) cap *= 2;
+                char *g = realloc(buf, cap);
+                if (!g) { free(v); break; }
+                buf = g;
+            }
+            if (len) buf[len++] = ';';
+            memcpy(buf + len, p, pl); len += pl;
+            buf[len++] = ':';
+            size_t vl = strlen(v);
+            memcpy(buf + len, v, vl); len += vl;
+            buf[len] = 0;
+        }
+        free(v);
+    }
+    computed_style_free(cs);
+    GCValue out = JS_NewStringLen(ctx, buf, len);
+    free(buf);
+    return out;
+}
+
 GCValue js_compute_length(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
     (void)this_val;
     NodeId id = argc > 1 ? dom_node_of(argv[0]) : 0;

@@ -557,6 +557,12 @@ static GCValue js_cookie_list(JSContextHandle ctx, GCValue this_val, int argc, G
     JS_FreeCString(ctx, u);
     return JS_NewString(ctx, s ? s : "");
 }
+/* __cyberCookieGen(): http_download.c's count of the jar changes this process knows of */
+static GCValue js_cookie_gen(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    (void)this_val; (void)argc; (void)argv;
+    extern unsigned long http_doc_cookie_gen(void);
+    return JS_NewFloat64(ctx, (double)http_doc_cookie_gen());
+}
 static GCValue js_cookie_write(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
     (void)this_val;
     if (argc < 2) return JS_UNDEFINED;
@@ -672,6 +678,7 @@ static void ws_natives_install(JSContextHandle ctx, GCValue global) {
     JS_DefinePropertyValueStr(ctx, global, "__cyberCodecClose", JS_NewCFunction(ctx, js_codec_close, "__cyberCodecClose", 1), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, global, "__cyberBrotliDecode", JS_NewCFunction(ctx, js_brotli_decode, "__cyberBrotliDecode", 1), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, global, "__cyberCookieList", JS_NewCFunction(ctx, js_cookie_list, "__cyberCookieList", 1), JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, global, "__cyberCookieGen", JS_NewCFunction(ctx, js_cookie_gen, "__cyberCookieGen", 0), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, global, "__cyberCookieWrite", JS_NewCFunction(ctx, js_cookie_write, "__cyberCookieWrite", 2), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, global, "__cyberWsDone", JS_NewCFunction(ctx, js_ws_done, "__cyberWsDone", 0), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, global, "__cyberNoteUIR", JS_NewCFunction(ctx, js_note_uir, "__cyberNoteUIR", 1), JS_PROP_CONFIGURABLE);

@@ -53,6 +53,7 @@ typedef struct TokChunk {
     DomAttr *scratch;           /* attribute scratch */
     size_t scratch_cap;
     int fdepth, fip;            /* (svg/math open, and HTML integration points in them: no raw text in foreign content) */
+    bool more_input;            /* (streaming, more may come: a token reaching the input's end isn't kept) */
 } TokChunk;
 
 /* (foreign content's bounds as the tokenizer can see them: svg/math in, an integration point's HTML, a breakout tag out) */
@@ -410,6 +411,10 @@ static size_t tok_start_tag(TokChunk *c, size_t pos, bool serial) {
         t = &c->toks[c->n - 2];
         r->kind = TK_RAW;
         r->src = (uint32_t)rb;
+        /* (no end tag yet, more input to come: the token is read again once it has, not kept now; its text not
+         * copied each time (a 4.4 MB inline script, copied as each chunk of it came in)) */
+        if (c->more_input && p >= len) r->text = (DomStr){ 0 };
+        else
         r->text = tag == g_raw_atoms[2] || tag == g_raw_atoms[3] ? tok_text(c, h + rb, p - rb)   /* (RCDATA) */
                                                                  : dom_arena_str(&c->arena, h + rb, p - rb);
         /* Skip the exact closing tag "</tag>". */
@@ -608,6 +613,13 @@ static size_t raw_text_end(const char *h, size_t len, size_t p, const char *tn, 
             if (raw_end_at(h, len, p, tn, tl)) return p;
             p++;
             continue;
+        }
+        if (esc == 0) {
+            /* (script data: only a '<' can end it or start an escape: the next one, found at once, not each byte
+             * looked at (a 4.7 MB inline script of YouTube's results page, looked through as each chunk came in)) */
+            const char *lt = memchr(h + p, '<', len - p);
+            if (!lt) return len;
+            p = (size_t)(lt - h);
         }
         char ch = h[p];
         if (ch == '<') {
@@ -956,6 +968,7 @@ void dom_parse_set_context(NodeId el) { g_frag_context = dom_valid(el) && dom_ki
 static uint32_t build_element(Builder *b, DomTok *t, uint32_t parent, bool parent_fresh) {
     uint32_t s = dom_alloc_slot(DOM_K_ELEMENT, dom_id_of(b->owner));
     g_dom.tag[s] = t->tag;
+    dom_note_perm_tag(t->tag);
     bool at_top = parent == b->frag && g_frag_context && b->keep_top_text;
     uint32_t ns = parsed_ns(t->tag, at_top ? g_frag_context : parent);
     if (at_top && ns != DOM_NS_HTML && foreign_current(g_frag_context) && foreign_breakout_tag(t)) ns = DOM_NS_HTML;
@@ -2706,6 +2719,7 @@ NodeId dom_stream_pump(DomStream *st, bool final) {
         c->start = st->pos;
         c->limit = end;
         c->doc_start = st->pos == 0;
+        c->more_input = !last && end == st->len;   /* (not a written input's limit: tokens reaching it may be kept) */
         tokenize(c, true);
         /* Only tokens that have wholly arrived: one reaching the end of the
          * input may be cut short (a text run, a tag, a script's content). */

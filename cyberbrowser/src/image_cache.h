@@ -45,6 +45,9 @@ bool image_cache_wait_pending_ms(ImageCache *cache, int timeout_ms);
 
 /* Returns true while at least one async load has not yet completed or errored. */
 bool image_cache_has_pending(ImageCache *cache);
+/* (only what holds the document's load event: not the engine's paint images, nor re-decodes) */
+bool image_cache_has_pending_load(ImageCache *cache);
+void image_cache_log_pending_load(ImageCache *cache);
 /* True while an entry is queued or being fetched or decoded (finished ones
  * whose notification is not delivered yet do not count). */
 bool image_cache_has_work(ImageCache *cache);

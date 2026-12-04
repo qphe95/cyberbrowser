@@ -284,6 +284,8 @@ int main(int argc, char **argv) {
      * page has a canvas, before its scripts want one; CYBER_WEBGPU_LAZY_GL=1: at the first context) */
     if (!(getenv("CYBER_WEBGPU_LAZY_GL") && getenv("CYBER_WEBGPU_LAZY_GL")[0] == '1')) gl_usable();
     static ChanMsg m;
+    /* (and WebGPU's adapter at the first idle moment, CYBER_WEBGPU_LAZY_ADAPTER=1: at the first request) */
+    bool adapter_warm = getenv("CYBER_WEBGPU_LAZY_ADAPTER") && getenv("CYBER_WEBGPU_LAZY_ADAPTER")[0] == '1';
     for (;;) {
         int r;
         while ((r = chan_recv(&g_ctl, &m)) > 0) {
@@ -335,6 +337,14 @@ int main(int argc, char **argv) {
         DWORD ms = serving ? INFINITE : (DWORD)(idle_ms - (now - idle_since) + 1);
         for (int i = 0; i < MAX_CLIENTS; i++)
             if (g_clients[i] && g_clients[i]->gpu && wgpu_pending(g_clients[i]->gpu)) ms = 2;
+        if (!ready && !adapter_warm) {
+            adapter_warm = true;
+            chan_disarm(&g_ctl);
+            for (int i = 0; i < MAX_CLIENTS; i++)
+                if (g_clients[i]) chan_disarm(&g_clients[i]->chan);
+            wgpu_prewarm(g_lib_dir);
+            continue;
+        }
         if (!ready) WaitForMultipleObjects((DWORD)k, waits, FALSE, ms);
         chan_disarm(&g_ctl);
         for (int i = 0; i < MAX_CLIENTS; i++)

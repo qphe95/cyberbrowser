@@ -1167,6 +1167,24 @@ static bool g_lq_run_anyway;
 /* (reading a scroll position: an adjustment may be due, so a change anywhere counts) */
 static bool g_lq_scroll_read;
 
+/* (whether a size container holds a change (an anchor's or a changed region's box, or is one): its size
+ * may change, and what its container queries and units select below it.  A container elsewhere keeps its
+ * size, as the change's own effects on geometry are what the anchors' independence works out.  YouTube's
+ * sheets query containers, and the player reading its size, the changes under it, made 80 layouts while
+ * the watch page loaded) */
+static bool lq_container_holds_change(void)
+{
+    for (int k = 0; k < g_lq_nanchor + g_lq_ndirty; k++) {
+        int x = k < g_lq_nanchor ? g_lq_anchor[k] : g_lq_dirty[k - g_lq_nanchor];
+        for (int a = x; a >= 0; a = lq_parent(a))
+            if (g_lq_layout.boxes[a].s && g_lq_layout.boxes[a].s->container_type) {
+                if (g_lq_log > 1) { NodeId cn = g_lq_ids ? g_lq_ids[a] : 0; const char *cc = cn && dom_valid(cn) && dom_kind(cn) == DOM_K_ELEMENT ? dom_get_attr_str(cn, "class") : NULL; fprintf(stderr, "[LQ] change inside container <%s.%.40s>\n", cn && dom_valid(cn) ? dom_tag_name(cn) : "?", cc ? cc : ""); }
+                return true;
+            }
+    }
+    return false;
+}
+
 static bool lq_who_affected(void)
 {
     if (g_lq_run_anyway) return true;
@@ -1174,7 +1192,7 @@ static bool lq_who_affected(void)
     /* (a container's size may be what styles below it read) */
     {
         extern bool g_css_saw_container;
-        if (g_css_saw_container) return true;
+        if (g_css_saw_container && lq_container_holds_change()) return true;
     }
     /* (document.body.offsetWidth and the like are how a script flushes style: it
      * is what a later change transitions from.  Worth the layout where a change
@@ -1496,7 +1514,10 @@ static __attribute__((noinline)) bool lq_ensure(JSContextHandle ctx)
     /* (while the document loads: the UA trees not made yet (form_controls.js), made now, as the parser would have) */
     {
         static bool in_early_;
-        if (!in_early_) {
+        extern int g_dom_perm_seen;
+        /* (only when a permission element was ever made: five walks of the whole document
+         * before each query, thousands of queries while YouTube's watch page loads) */
+        if (!in_early_ && g_dom_perm_seen) {
             const char *rs_ = JS_ToCString(ctx, JS_GetPropertyStr(ctx, js_doc, "readyState"));
             bool loading_ = rs_ && !strcmp(rs_, "loading");
             if (rs_) JS_FreeCString(ctx, rs_);
@@ -1893,6 +1914,9 @@ static bool lq_style_ready(JSContextHandle ctx, NodeId id)
     g_lq_who = 0;
     return ok;
 }
+
+/* The layout current for element's style (its sheets and style attributes parsed). */
+bool layout_query_style_ready(JSContextHandle ctx, GCValue element) { return lq_style_ready(ctx, dom_node_of(element)); }
 
 /* The nearest styled box at or above id's place in the layout, or -1. */
 static int lq_styled_holder(NodeId id)
@@ -3252,6 +3276,361 @@ static GCValue js_shown(JSContextHandle ctx, GCValue this_val, int argc, GCValue
     return JS_TRUE;
 }
 
+/* __cyberVtNamed(scope, positioned): the elements of scope's subtree, into shadow trees,
+ * whose view-transition-name is other than none as the layout cascaded it (rendered
+ * ones), or with positioned, those absolutely or fixed positioned; null when there is
+ * no layout.  A view transition's capture asks it of every element
+ * before and after its update: a cascade each through getComputedStyle (YouTube's
+ * watch page: ~20k while it loads). */
+/* __cyberNamedLookup(doc, name): the document's elements a named property of it names (HTML 7.2.6.4,
+ * "supported property names"), in tree order: embed, form, iframe, img and object elements by their
+ * name, an object or an img with a name too by its id.  A walk of the store, not a selector query of
+ * the document each time it changed (YouTube's script reading properties the document lacks while
+ * its watch page loads, ~70 ms of querySelectorAll) */
+static GCValue js_named_lookup(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv)
+{
+    (void)this_val;
+    if (argc < 2 || !JS_IsString(argv[1])) return JS_NULL;
+    NodeId root = dom_node_of(argv[0]);
+    if (!root || !dom_valid(root)) return JS_NULL;
+    const char *k = JS_ToCString(ctx, argv[1]);
+    if (!k) return JS_NULL;
+    GCValue out = JS_NewArray(ctx);
+    uint32_t n = 0;
+    /* (the document's embed, form, iframe, img and object elements, in tree order, found once while nothing in it
+     * changes: a page's feature tests read many names the document lacks, each a walk of the whole tree before) */
+    static NodeId cand_root_, *cand_;
+    static int cand_n_, cand_cap_;
+    static uint64_t cand_stamp_;
+    extern uint64_t dom_change_stamp(void);
+    uint64_t st = dom_change_stamp();
+    if (k[0] && (!cand_ || cand_root_ != root || cand_stamp_ != st)) {
+        cand_n_ = 0;
+        cand_root_ = root;
+        cand_stamp_ = st;
+        if (!cand_) { cand_cap_ = 64; cand_ = (NodeId *)malloc((size_t)cand_cap_ * sizeof(NodeId)); }
+        for (NodeId x = dom_first_child(root); x && cand_; ) {
+            if (dom_kind(x) == DOM_K_ELEMENT && dom_ns(x) == DOM_NS_HTML) {
+                const char *t = dom_tag_name(x);
+                if (t && (!strcmp(t, "img") || !strcmp(t, "object") || !strcmp(t, "embed") || !strcmp(t, "form") || !strcmp(t, "iframe"))) {
+                    if (cand_n_ == cand_cap_) {
+                        NodeId *nc = (NodeId *)realloc(cand_, (size_t)cand_cap_ * 2 * sizeof(NodeId));
+                        if (!nc) { free(cand_); cand_ = NULL; break; }
+                        cand_ = nc; cand_cap_ *= 2;
+                    }
+                    cand_[cand_n_++] = x;
+                }
+            }
+            NodeId c = dom_first_child(x);
+            if (c) { x = c; continue; }
+            while (x && x != root && !dom_next_sibling(x)) x = dom_parent(x);
+            if (!x || x == root) break;
+            x = dom_next_sibling(x);
+        }
+    }
+    if (k[0] && cand_) {
+        for (int i = 0; i < cand_n_; i++) {
+            NodeId x = cand_[i];
+            const char *t = dom_tag_name(x);
+            bool img = t && !strcmp(t, "img"), obj = t && !strcmp(t, "object");
+            const char *nm = dom_get_attr_str(x, "name");
+            bool hit = nm && !strcmp(nm, k);
+            if (!hit && (obj || (img && nm && nm[0]))) { const char *idv = dom_get_attr_str(x, "id"); hit = idv && !strcmp(idv, k); }
+            if (hit) JS_SetPropertyUint32(ctx, out, n++, dom_js(ctx, x));
+        }
+    }
+    JS_FreeCString(ctx, k);
+    return out;
+}
+
+/* ---- the page document's named properties, the object between it and HTMLDocument.prototype ----
+ * Its reads and `in` ask its prototype first (the builtins first) and only for a name that chain
+ * lacks call script (get(name): the value or undefined; has(name)).  Was a Proxy: every document
+ * member a script read (document.body, createElement, ...) ran its get trap in JavaScript, ~45 ms of
+ * YouTube's watch page load.  __cyberNamesObject(proto, get, has). */
+typedef struct NamesCell { GCValue get, has; } NamesCell;
+static JSClassID g_names_class;
+
+static void names_mark(JSRuntimeHandle rt, GCValue v, JS_MarkFunc *mark) {
+    GCHandle h = JS_GetOpaqueHandle(v, g_names_class);
+    if (h == GC_HANDLE_NULL) return;
+    mark(rt, h);
+    NamesCell *c = (NamesCell *)gc_deref(h);
+    if (c) { JS_MarkValue(rt, c->get, mark); JS_MarkValue(rt, c->has, mark); }
+}
+
+/* (the name as a string, when it is one an element can have: not a symbol, not the engine's own) */
+static bool names_key(JSContextHandle ctx, JSAtom atom, GCValue *key) {
+    GCValue k = JS_AtomToValue(ctx, atom);
+    if (JS_IsSymbol(k)) return false;
+    if (!JS_IsString(k)) k = JS_AtomToString(ctx, atom);
+    if (!JS_IsString(k)) return false;
+    const char *s = JS_AtomToCString(ctx, atom);
+    bool own = s && s[0] == '_' && s[1] == '_' && (!strncmp(s, "__cyber", 7) || !strcmp(s, "__adoptedStyleSheets"));
+    JS_FreeCString(ctx, s);
+    if (own) return false;
+    *key = k;
+    return true;
+}
+
+static GCValue names_fn(GCValue obj, bool has) {
+    GCHandle h = JS_GetOpaqueHandle(obj, g_names_class);
+    NamesCell *c = h != GC_HANDLE_NULL ? (NamesCell *)gc_deref(h) : NULL;
+    return c ? (has ? c->has : c->get) : JS_UNDEFINED;
+}
+
+static GCValue names_get(JSContextHandle ctx, GCValue obj, JSAtom atom, GCValue receiver) {
+    GCValue proto = JS_GetPrototype(ctx, obj);
+    GCValue v = JS_IsObject(proto) ? JS_GetPropertyInternal(ctx, proto, atom, receiver, 0) : JS_UNDEFINED;
+    if (!JS_IsUndefined(v)) return v;     /* (an exception too) */
+    GCValue fn = names_fn(obj, false), key;
+    if (!JS_IsFunction(ctx, fn) || !names_key(ctx, atom, &key)) return v;
+    int has = JS_IsObject(proto) ? JS_HasProperty(ctx, proto, atom) : 0;
+    if (has) return has < 0 ? JS_EXCEPTION : v;
+    return JS_Call(ctx, fn, JS_UNDEFINED, 1, &key);
+}
+
+static int names_has(JSContextHandle ctx, GCValue obj, JSAtom atom) {
+    GCValue proto = JS_GetPrototype(ctx, obj);
+    int has = JS_IsObject(proto) ? JS_HasProperty(ctx, proto, atom) : 0;
+    if (has) return has;
+    GCValue fn = names_fn(obj, true), key;
+    if (!JS_IsFunction(ctx, fn) || !names_key(ctx, atom, &key)) return 0;
+    GCValue r = JS_Call(ctx, fn, JS_UNDEFINED, 1, &key);
+    if (JS_IsException(r)) return -1;
+    return JS_ToBool(ctx, r);
+}
+
+static JSClassExoticMethods g_names_exotic = {
+    .has_property = names_has,
+    .get_property = names_get,
+};
+
+static JSClassDef g_names_def = {
+    .class_name = "Object",
+    .gc_mark = names_mark,
+    .exotic = &g_names_exotic,
+};
+
+static GCValue js_names_object(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv)
+{
+    (void)this_val;
+    if (argc < 3 || !JS_IsObject(argv[0]) || !JS_IsFunction(ctx, argv[1]) || !JS_IsFunction(ctx, argv[2])) return JS_NULL;
+    JSRuntimeHandle rt = JS_GetRuntime(ctx);
+    if (!g_names_class) JS_NewClassID(&g_names_class);
+    if (!JS_IsRegisteredClass(rt, g_names_class)) JS_NewClass(rt, g_names_class, &g_names_def);
+    GCValue o = JS_NewObjectProtoClass(ctx, argv[0], g_names_class);
+    if (JS_IsException(o)) return o;
+    GCHandle h = gc_allocz(sizeof(NamesCell), JS_GC_OBJ_TYPE_DATA);
+    if (h == GC_HANDLE_NULL) return JS_ThrowOutOfMemory(ctx);
+    NamesCell *c = (NamesCell *)gc_deref(h);
+    c->get = argv[1];
+    c->has = argv[2];
+    gc_dirty_slot(c);
+    JS_SetOpaqueHandle(o, h);
+    return o;
+}
+
+static GCValue js_vt_named(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv)
+{
+    (void)this_val;
+    if (argc < 1 || !JS_IsObject(argv[0])) return JS_NULL;
+    NodeId root = dom_node_of(argv[0]);
+    bool positioned = argc > 1 && JS_ToBool(ctx, argv[1]);
+    if (!root || !lq_style_ready(ctx, root)) return JS_NULL;
+    GCValue out = JS_NewArray(ctx);
+    uint32_t n = 0, sp = 0, cap = 256;
+    NodeId *st = malloc(cap * sizeof *st);
+    if (!st) return JS_NULL;
+    st[sp++] = root;
+    while (sp) {
+        NodeId x = st[--sp];
+        if (dom_kind(x) == DOM_K_ELEMENT && x != root) {
+            int idx = lq_box_index(x);
+            const LayoutStyle *s = idx >= 0 && !(g_lq_layout.boxes[idx].flags & LAYOUT_STYLE_SKIPPED) ? g_lq_layout.boxes[idx].s : NULL;
+            if (s && (positioned ? s->position == CSS_POSITION_ABSOLUTE || s->position == CSS_POSITION_FIXED : s->vt_named))
+                JS_SetPropertyUint32(ctx, out, n++, dom_js(ctx, x));
+        }
+        NodeId sr = dom_kind(x) == DOM_K_ELEMENT ? dom_shadow_root(x) : DOM_NULL;
+        /* (the children pushed last to first, so taken in tree order; a shadow tree's after its host's light children) */
+        uint32_t from = sp;
+        for (int pass = 0; pass < 2; pass++) {
+            for (NodeId c = pass ? sr : dom_first_child(x); c; c = pass ? DOM_NULL : dom_next_sibling(c)) {
+                if (sp == cap) {
+                    NodeId *g = realloc(st, (cap *= 2) * sizeof *st);
+                    if (!g) { free(st); return JS_NULL; }
+                    st = g;
+                }
+                st[sp++] = c;
+            }
+        }
+        for (uint32_t a = from, b = sp; b > a + 1; a++, b--) { NodeId t = st[a]; st[a] = st[b - 1]; st[b - 1] = t; }
+    }
+    free(st);
+    return out;
+}
+
+/* __cyberSheetRulesMatching(text, needle, vw, vh): the style rules of the sheet
+ * text whose selector has needle in it (ASCII case ignored) and whose @media
+ * conditions hold at a vw x vh viewport, as { sel, decls } (decls the
+ * declarations' text), from the C parser: the view transition overlay finds the
+ * ::view-transition-* rules of YouTube's sheets so, not by building the CSSOM of
+ * all of their rules in script (~2 s). */
+static bool ascii_has_ci1(const char *h, const char *n, size_t nl)
+{
+    /* (the first byte found in either case first: a sheet of megabytes scanned so) */
+    unsigned char lo = (unsigned char)tolower((unsigned char)n[0]), up = (unsigned char)toupper((unsigned char)n[0]);
+    for (; *h; h++) {
+        unsigned char c = (unsigned char)*h;
+        if (c != lo && c != up) continue;
+        size_t k = 1;
+        while (k < nl && h[k] && (unsigned char)tolower((unsigned char)h[k]) == (unsigned char)tolower((unsigned char)n[k])) k++;
+        if (k == nl) return true;
+    }
+    return false;
+}
+/* (needle: alternatives split by |, any of them) */
+static bool ascii_has_ci(const char *h, const char *n, size_t nl)
+{
+    const char *end = n + nl;
+    while (n < end) {
+        const char *bar = memchr(n, '|', (size_t)(end - n));
+        size_t l = bar ? (size_t)(bar - n) : (size_t)(end - n);
+        if (l && ascii_has_ci1(h, n, l)) return true;
+        n += l + 1;
+    }
+    return false;
+}
+/* __cyberTextHasCI(text, needle): whether text has needle in it (ASCII case
+ * ignored; needle's alternatives split by |): the view transition overlay's
+ * look for its properties in sheets' text, a regular expression over YouTube's
+ * sheets ~120 ms. */
+static GCValue js_text_has_ci(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv)
+{
+    (void)this_val;
+    if (argc < 2) return JS_FALSE;
+    const char *text = JS_ToCString(ctx, argv[0]);
+    const char *needle = JS_ToCString(ctx, argv[1]);
+    bool has = text && needle && needle[0] && ascii_has_ci(text, needle, strlen(needle));
+    if (text) JS_FreeCString(ctx, text);
+    if (needle) JS_FreeCString(ctx, needle);
+    return JS_NewBool(ctx, has);
+}
+/* (whether a rule may have needle in its selector, with decl (when given) in its
+ * block: each place the needle is, followed by a block before any ; or }, that
+ * block (to its matching brace, comments and strings skipped) looked through
+ * for decl. False only when no rule can: the sheet isn't parsed then.) */
+static const char *css_skip_cs(const char *p)
+{
+    if (p[0] == '/' && p[1] == '*') { const char *e = strstr(p + 2, "*/"); return e ? e + 2 : p + strlen(p); }
+    if (*p == '"' || *p == '\'') {
+        char q = *p++;
+        while (*p && *p != q) { if (*p == '\\' && p[1]) p++; p++; }
+        return *p ? p + 1 : p;
+    }
+    return NULL;
+}
+static bool sheet_may_match(const char *text, const char *needle, size_t nl, const char *decl)
+{
+    size_t dl = decl ? strlen(decl) : 0;
+    const char *end = needle + nl;
+    for (const char *alt = needle; alt < end; ) {
+        const char *bar = memchr(alt, '|', (size_t)(end - alt));
+        size_t l = bar ? (size_t)(bar - alt) : (size_t)(end - alt);
+        unsigned char lo = (unsigned char)tolower((unsigned char)alt[0]), up = (unsigned char)toupper((unsigned char)alt[0]);
+        for (const char *h = text; l && *h; h++) {
+            if ((unsigned char)*h != lo && (unsigned char)*h != up) continue;
+            size_t k = 1;
+            while (k < l && h[k] && tolower((unsigned char)h[k]) == tolower((unsigned char)alt[k])) k++;
+            if (k != l) continue;
+            /* (in a selector: a block opens before a ; or } does) */
+            const char *q = h + l;
+            while (*q && *q != '{' && *q != ';' && *q != '}') q++;
+            if (*q != '{') continue;
+            if (!dl) return true;
+            int depth = 0;
+            for (const char *b = q; *b; ) {
+                const char *sk = css_skip_cs(b);
+                if (sk) { b = sk; continue; }
+                if (*b == '{') depth++;
+                else if (*b == '}') { if (--depth == 0) break; }
+                else if (tolower((unsigned char)*b) == tolower((unsigned char)decl[0]) && !strncasecmp(b, decl, dl)) return true;
+                b++;
+            }
+        }
+        alt += l + 1;
+    }
+    return false;
+}
+/* (the sheets last parsed here, by their text's length and hash: the overlay
+ * asks of the same sheet for its root rules and its ::view-transition ones) */
+static struct { size_t len; uint64_t hash; CssStylesheet *sh; unsigned use; } g_srm_cache[2];
+static unsigned g_srm_use;
+static CssStylesheet *srm_parse(const char *text, size_t tl)
+{
+    uint64_t h = 1469598103934665603ull;
+    for (size_t i = 0; i < tl; i++) h = (h ^ (unsigned char)text[i]) * 1099511628211ull;
+    int lru = 0;
+    for (int i = 0; i < 2; i++) {
+        if (g_srm_cache[i].sh && g_srm_cache[i].len == tl && g_srm_cache[i].hash == h) { g_srm_cache[i].use = ++g_srm_use; return g_srm_cache[i].sh; }
+        if (g_srm_cache[i].use < g_srm_cache[lru].use) lru = i;
+    }
+    CssStylesheet *sh = css_stylesheet_parse(text, tl);
+    if (!sh) return NULL;
+    if (g_srm_cache[lru].sh) css_stylesheet_free(g_srm_cache[lru].sh);
+    g_srm_cache[lru].sh = sh;
+    g_srm_cache[lru].len = tl;
+    g_srm_cache[lru].hash = h;
+    g_srm_cache[lru].use = ++g_srm_use;
+    return sh;
+}
+static GCValue js_sheet_rules_matching(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv)
+{
+    (void)this_val;
+    if (argc < 2) return JS_NULL;
+    size_t tl = 0;
+    const char *text = JS_ToCStringLen(ctx, &tl, argv[0]);
+    const char *needle = JS_ToCString(ctx, argv[1]);
+    double vw = 1024, vh = 768;
+    if (argc > 2) JS_ToFloat64(ctx, &vw, argv[2]);
+    if (argc > 3) JS_ToFloat64(ctx, &vh, argv[3]);
+    /* (a fifth: a text the rule's block must have, a declaration's property) */
+    const char *decl = argc > 4 && JS_IsString(argv[4]) ? JS_ToCString(ctx, argv[4]) : NULL;
+    if (!text || !needle) { if (text) JS_FreeCString(ctx, text); if (needle) JS_FreeCString(ctx, needle); return JS_NULL; }
+    size_t nl = strlen(needle);
+    GCValue out = JS_NewArray(ctx);
+    uint32_t n = 0;
+    /* (no rule that can have the needle in its selector (and decl in its block): not parsed) */
+    if (nl && sheet_may_match(text, needle, nl, decl && decl[0] ? decl : NULL)) {
+        CssStylesheet *sh = srm_parse(text, tl);
+        for (int i = 0; sh && i < sh->rule_count; i++) {
+            const CssRule *r = &sh->rules[i];
+            if (!r->selector_text || !ascii_has_ci(r->selector_text, needle, nl)) continue;
+            if (r->media_query && r->media_query[0] && !css_media_query_matches(r->media_query, vw, vh)) continue;
+            size_t cap = 64, len = 0;
+            char *d = malloc(cap);
+            if (!d) break;
+            d[0] = 0;
+            for (int k = 0; k < r->declaration_count; k++) {
+                const CssDeclaration *dc = &r->declarations[k];
+                if (!dc->property || !dc->value) continue;
+                size_t need = strlen(dc->property) + strlen(dc->value) + 16;
+                if (len + need >= cap) { while (len + need >= cap) cap *= 2; char *g = realloc(d, cap); if (!g) break; d = g; }
+                len += (size_t)snprintf(d + len, cap - len, "%s: %s%s; ", dc->property, dc->value, dc->important ? " !important" : "");
+            }
+            GCValue o = JS_NewObject(ctx);
+            JS_SetPropertyStr(ctx, o, "sel", JS_NewString(ctx, r->selector_text));
+            JS_SetPropertyStr(ctx, o, "decls", JS_NewString(ctx, d));
+            free(d);
+            JS_SetPropertyUint32(ctx, out, n++, o);
+        }
+    }
+    JS_FreeCString(ctx, text);
+    JS_FreeCString(ctx, needle);
+    if (decl) JS_FreeCString(ctx, decl);
+    return out;
+}
+
 /* __cyberLayoutClean(): whether the query layout is current, known without
  * one: valid for this realm and viewport, no relayout asked, and the cheap
  * key (lq_ensure's) as it was.  The paint-timing looks (platform_api.js)
@@ -3400,6 +3779,32 @@ static GCValue js_render_elements(JSContextHandle ctx, GCValue this_val, int arg
     return list;
 }
 
+/* __cyberRenderInfo(mask): as __cyberRenderElements, each element followed by its
+ * CSS_RV_* values (scroll-snap-type, content-visibility, scroll-initial-target as the
+ * layout cascaded them): the rendering tick reads them so each frame, not by a
+ * getComputedStyle (a cascade) of each element while a page loads. */
+static GCValue js_render_info(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv)
+{
+    (void)this_val;
+    int32_t mask = 0;
+    if (argc > 0) JS_ToInt32(ctx, &mask, argv[0]);
+    GCValue list = JS_NewArray(ctx);
+    GCValue doc = JS_GetPropertyStr(ctx, JS_GetGlobalObject(ctx), "document");
+    NodeId own = JS_IsObject(doc) ? dom_node_of(doc) : DOM_NULL;
+    const uint32_t *els;
+    const unsigned char *bits;
+    uint32_t n, k = 0;
+    css_layout_render_list(&els, &bits, &n);
+    extern const unsigned char *css_layout_render_vals(void);
+    const unsigned char *vals = css_layout_render_vals();
+    for (uint32_t i = 0; i < n; i++)
+        if ((bits[i] & mask) && dom_valid(els[i]) && dom_owner(els[i]) == own && dom_is_connected(els[i])) {
+            JS_SetPropertyUint32(ctx, list, k++, dom_js(ctx, els[i]));
+            JS_SetPropertyUint32(ctx, list, k++, JS_NewInt32(ctx, vals ? vals[i] : CSS_RV_UNKNOWN));
+        }
+    return list;
+}
+
 /* (what the tick last looked at: layout runs, relayout requests, and when) */
 static uint64_t g_tick_seen, g_tick_seen_changes;
 static unsigned long long g_tick_last;
@@ -3484,6 +3889,16 @@ void layout_api_install(JSContextHandle ctx, GCValue element_proto)
                               JS_NewCFunction(ctx, js_scroll_marker_targets, "__cyberScrollMarkerTargets", 1), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, JS_GetGlobalObject(ctx), "__cyberShown",
                               JS_NewCFunction(ctx, js_shown, "__cyberShown", 1), JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, JS_GetGlobalObject(ctx), "__cyberNamedLookup",
+                              JS_NewCFunction(ctx, js_named_lookup, "__cyberNamedLookup", 2), JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, JS_GetGlobalObject(ctx), "__cyberNamesObject",
+                              JS_NewCFunction(ctx, js_names_object, "__cyberNamesObject", 3), JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, JS_GetGlobalObject(ctx), "__cyberVtNamed",
+                              JS_NewCFunction(ctx, js_vt_named, "__cyberVtNamed", 2), JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, JS_GetGlobalObject(ctx), "__cyberTextHasCI",
+                              JS_NewCFunction(ctx, js_text_has_ci, "__cyberTextHasCI", 2), JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, JS_GetGlobalObject(ctx), "__cyberSheetRulesMatching",
+                              JS_NewCFunction(ctx, js_sheet_rules_matching, "__cyberSheetRulesMatching", 4), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, JS_GetGlobalObject(ctx), "__cyberLayoutClean",
                               JS_NewCFunction(ctx, js_layout_clean, "__cyberLayoutClean", 0), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, JS_GetGlobalObject(ctx), "__cyberAnyScrolled",
@@ -3494,6 +3909,8 @@ void layout_api_install(JSContextHandle ctx, GCValue element_proto)
                               JS_NewCFunction(ctx, js_shift_exempt, "__cyberShiftExempt", 1), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, JS_GetGlobalObject(ctx), "__cyberDisplayNone",
                               JS_NewCFunction(ctx, js_display_none, "__cyberDisplayNone", 1), JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, JS_GetGlobalObject(ctx), "__cyberRenderInfo",
+                              JS_NewCFunction(ctx, js_render_info, "__cyberRenderInfo", 1), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, JS_GetGlobalObject(ctx), "__cyberRenderElements",
                               JS_NewCFunction(ctx, js_render_elements, "__cyberRenderElements", 1), JS_PROP_CONFIGURABLE);
     {

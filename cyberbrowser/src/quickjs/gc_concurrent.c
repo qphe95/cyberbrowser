@@ -802,6 +802,9 @@ void gc_core_note_allocation(size_t bytes, bool young) {
 
 void gc_request_cycle(bool major) {
     if (!g_conc.running) return;
+    /* (a major cycle asked for while the first document loads waits, as the triggers do: page_engine.c asks for
+     * one before DOMContentLoaded, YouTube's watch page's one major cycle before its load event) */
+    if (major && g_load_shift > 0) return;
     trigger(major ? TRIG_MAJOR : TRIG_MINOR);
 }
 
@@ -1156,8 +1159,12 @@ static void gc_thread_main(void *arg) {
                 atomic_store_explicit(&g_conc.idle, 0, memory_order_seq_cst);
             t = atomic_exchange_explicit(&g_conc.trigger, 0, memory_order_acq_rel);
             if (!t && g_core.config.stress) t = TRIG_MINOR | TRIG_MAJOR;
-            if (g_promoted_since_major >= g_core.config.major_trigger) t |= TRIG_MAJOR;
-            size_t growth = g_live_after_major > g_core.config.major_trigger ? g_live_after_major : g_core.config.major_trigger;
+            /* (held while the first document loads too, as the allocation trigger is: these two started
+             * one more major cycle before YouTube's watch page's load event, ~100 ms of its main thread) */
+            int ls = g_load_shift > 0 ? g_load_shift : 0;
+            size_t mtrig = g_core.config.major_trigger << ls;
+            if (g_promoted_since_major >= mtrig) t |= TRIG_MAJOR;
+            size_t growth = g_live_after_major > mtrig ? g_live_after_major : mtrig;
             if (committed_bytes() >= g_committed_after_major + growth) t |= TRIG_MAJOR;
         }
         if (!t || atomic_load_explicit(&g_conc.abort, memory_order_acquire)) {

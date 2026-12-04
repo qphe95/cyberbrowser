@@ -16,7 +16,29 @@ var ET = global.EventTarget, Ev = global.Event, microtasks = global.__cyberMicro
 function TE(m) { return new TypeError(m); }
 function DE(name, m) { return new global.DOMException(m || name, name); }
 function isObj(x) { return x !== null && (typeof x === 'object' || typeof x === 'function'); }
-function later(f) { global.setTimeout(f, 0); }
+/* (between DOMContentLoaded and load the database's tasks wait for the load event, at most HOLD_MS: a task
+ * source the event loop may run later (HTML 8.1.7.3).  YouTube's sampled session replay starts from a
+ * transaction's callback right then and serializes every rule of its 3.2 MB sheet, ~1 s, and when it came
+ * first the load event waited for it.  The order of the held tasks is kept.) */
+var HOLD_MS = 1500, held = null, holdDone = false;
+function flushHeld() {
+    var q = held;
+    held = null;
+    holdDone = true;
+    if (q) for (var k = 0; k < q.length; k++) global.setTimeout(q[k], 0);
+}
+function holding() {
+    if (held) return true;
+    if (holdDone) return false;
+    var d = global.document;
+    if (!d || d.readyState !== 'interactive' || global.__cyberIdbNoHold || typeof global.addEventListener !== 'function') return false;
+    held = [];
+    global.addEventListener('load', flushHeld, { once: true });
+    global.setTimeout(flushHeld, HOLD_MS);
+    return true;
+}
+/* (a task queued before DOMContentLoaded that runs after it waits too) */
+function later(f) { if (holding()) held.push(f); else global.setTimeout(function () { if (holding()) held.push(f); else f(); }, 0); }
 
 /* ================================================================ keys */
 /* (a key: { t: 1 number, 2 date, 3 string, 4 binary, 5 array, v }) */

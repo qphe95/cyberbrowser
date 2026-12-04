@@ -3829,6 +3829,21 @@ GCValue JS_AtomToValue(JSContextHandle ctx, JSAtom atom)
     return __JS_AtomToValue(ctx, atom, FALSE);
 }
 
+/* A string literal's atom as its value (OP_push_atom_value): the atom array read
+ * once, without the bounds and entry checks (the bytecode's atoms are live), the
+ * rest through JS_AtomToValue. */
+static inline GCValue js_atom_literal_value(JSContextHandle ctx, JSAtom atom)
+{
+    if (likely(!__JS_AtomIsTaggedInt(atom))) {
+        GCHandle *arr = js_rt_atom_array_ptr(ctx_rt);
+        GCHandle h = arr ? arr[atom] : GC_HANDLE_NULL;
+        JSString *p = h != GC_HANDLE_NULL ? (JSString *)gc_deref(h) : NULL;
+        if (likely(p && p->atom_type == JS_ATOM_TYPE_STRING))
+            return GC_MKHANDLE(JS_TAG_STRING, h);
+    }
+    return JS_AtomToValue(ctx, atom);
+}
+
 GCValue JS_AtomToString(JSContextHandle ctx, JSAtom atom)
 {
     return __JS_AtomToValue(ctx, atom, TRUE);
@@ -21889,7 +21904,7 @@ static GCValue JS_CallInternal(JSContextHandle caller_ctx, GCValue func_obj,
             BREAK;
 #endif
         CASE(OP_push_atom_value):
-            *sp++ = JS_AtomToValue(ctx, get_u32(pc));
+            *sp++ = js_atom_literal_value(ctx, get_u32(pc));
             pc += 4;
             BREAK;
         CASE(OP_undefined):
@@ -29083,6 +29098,42 @@ static __exception int js_parse_string(JSParseState *s, int sep,
     if (pstr_init(s, b, js_literal_source_len(p, s->buf_end, sep)))
         goto fail;
     for(;;) {
+        /* (a run of plain ASCII, none of the characters that mean something here: copied at once, not a call
+         * per character (YouTube's results page: a 4.9 MB inline script of string literals, ~180 ms that way)) */
+        {
+            const uint8_t *q = p, *qe = s->buf_end;
+            while (q < qe) {
+                uint8_t ch = *q;
+                if (ch < 0x20 || ch >= 0x80 || ch == sep || ch == '\\' || ch == '$')
+                    break;
+                q++;
+            }
+            int n = (int)(q - p);
+            if (n > 0) {
+                if (b->error)
+                    goto fail;
+                if (b->len + n > b->size) {
+                    int size = max_int(b->len + n, b->size * 3 / 2);
+                    uint8_t *nb = (uint8_t *)js_plain_realloc(b->buf, (size_t)size << b->wide);
+                    if (!nb) {
+                        pstr_error(b);
+                        goto fail;
+                    }
+                    b->buf = nb;
+                    b->size = size;
+                }
+                if (!b->wide) {
+                    memcpy(b->buf + b->len, p, (size_t)n);
+                } else {
+                    uint16_t *w = (uint16_t *)b->buf + b->len;
+                    for (int i = 0; i < n; i++)
+                        w[i] = p[i];
+                }
+                b->len += n;
+                p = q;
+                continue;
+            }
+        }
         if (p >= s->buf_end)
             goto invalid_char;   /* (EOF in a string) */
         c = *p;
@@ -39844,8 +39895,9 @@ int JS_SampleFrames(JSRuntimeHandle rt, char *buf, int n, int max)
             if (po && js_class_has_bytecode(po->class_id)) {
                 JSFunctionBytecode *b = GC_DEREF_H(po->u.func.function_bytecode_handle, JSFunctionBytecodeHandle);
                 if (b) {
-                    if (b->func_name) JS_AtomGetStrRT(rt, nm, sizeof nm, b->func_name);
-                    if (b->debug.filename) JS_AtomGetStrRT(rt, fl, sizeof fl, b->debug.filename);
+                    /* (an ASCII atom comes back as its own bytes, the buffer untouched) */
+                    if (b->func_name) { const char *s = JS_AtomGetStrRT(rt, nm, sizeof nm, b->func_name); if (s && s != nm) snprintf(nm, sizeof nm, "%s", s); }
+                    if (b->has_debug && b->debug.filename) { const char *s = JS_AtomGetStrRT(rt, fl, sizeof fl, b->debug.filename); if (s && s != fl) snprintf(fl, sizeof fl, "%s", s); }
                     off = b->debug.source_offset;
                 }
             } else if (po && po->class_id == JS_CLASS_C_FUNCTION) {

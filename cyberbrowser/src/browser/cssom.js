@@ -50,8 +50,18 @@
      * Tokens (enough of CSS Syntax 3 for rules and selectors)
      * ================================================================== */
 
-    function isNameStart(c) { return /[A-Za-z_\u0080-￿]/.test(c); }
-    function isName(c) { return /[A-Za-z0-9_\-\u0080-￿]/.test(c); }
+    function isNameStart(c) {
+        if (c === undefined || c === '') return false;
+        var k = c.charCodeAt(0);
+        return (k >= 97 && k <= 122) || (k >= 65 && k <= 90) || k === 95 || k >= 0x80;
+    }
+    function isName(c) {
+        if (c === undefined || c === '') return false;
+        var k = c.charCodeAt(0);
+        return (k >= 97 && k <= 122) || (k >= 65 && k <= 90) || (k >= 48 && k <= 57) || k === 95 || k === 45 || k >= 0x80;
+    }
+    /* (a run of plain name characters, to skip in one step) */
+    var NAME_RUN = /[A-Za-z0-9_\-\u0080-\uffff]+/y;
     function isWS(c) { return c === ' ' || c === '\t' || c === '\n' || c === '\r' || c === '\f'; }
 
     /* Tokens of s: {t: 'ident'|'function'|'hash'|'string'|'number'|'percentage'|
@@ -82,7 +92,8 @@
         function name() {
             var r = '';
             while (i < n) {
-                if (isName(s[i])) r += s[i++];
+                NAME_RUN.lastIndex = i;
+                if (NAME_RUN.test(s)) { r += s.slice(i, NAME_RUN.lastIndex); i = NAME_RUN.lastIndex; }
                 else if (validEscape(i)) r += escape();
                 else break;
             }
@@ -148,7 +159,9 @@
     }
 
     /* CSSOM "serialize an identifier" / "serialize a string" */
+    var PLAIN_IDENT = /^(?:-?[A-Za-z_\u0080-\uffff]|--)[A-Za-z0-9_\-\u0080-\uffff]*$/;
     function serIdent(s) {
+        if (PLAIN_IDENT.test(s)) return s;
         var r = '';
         for (var k = 0; k < s.length; k++) {
             var c = s[k], cp = s.charCodeAt(k);
@@ -592,8 +605,57 @@
     }
     function serList(list) { return list.map(serComplex).join(', '); }
 
+    /* (most of a big sheet's selectors are tags, classes, ids and plain
+     * attributes: those serialize without the full parser) */
+    var SEL_FAST = (function () {
+        var id = '-?[A-Za-z_\\u0080-\\uffff][A-Za-z0-9_\\-\\u0080-\\uffff]*';
+        var attr = '\\[' + id + '(?:[~|^$*]?=(?:' + id + '|"[A-Za-z0-9_\\-\\u0080-\\uffff.:/#%]*"))?\\]';
+        var sub = '(?:\\.' + id + '|#' + id + '|' + attr + ')';
+        var comp = '(?:(?:' + id + '|\\*)' + sub + '*|' + sub + '+)';
+        var cplx = comp + '(?:(?:\\s*[>+~]\\s*|\\s+)' + comp + ')*';
+        return new RegExp('^\\s*' + cplx + '(?:\\s*,\\s*' + cplx + ')*\\s*$');
+    })();
+    var SEL_CANON = /^[^\s*\[>+~,]+(?:(?: | > | \+ | ~ |, )[^\s*\[>+~,]+)*$/;
+    /* (one pass over text SEL_FAST took: whitespace runs one space, combinators and commas spaced,
+     * a * before a class, id or attribute dropped, an attribute's bare value quoted.  Was a split and
+     * four replaces a part: ~110 ms of the 20k selectors of YouTube's main sheet read through cssRules) */
+    function selSpace(c) { return c === 32 || c === 9 || c === 10 || c === 13 || c === 12; }
+    function fastSelector(text) {
+        var t = text.trim();
+        if (SEL_CANON.test(t)) return t;
+        var out = '', n = t.length, i = 0, pend = false, c, d;
+        while (i < n) {
+            c = t.charCodeAt(i);
+            if (selSpace(c)) { pend = true; i++; continue; }
+            if (c === 62 || c === 43 || c === 126 || c === 44) {      /* > + ~ , */
+                out += c === 44 ? ', ' : ' ' + t[i] + ' ';
+                pend = false;
+                for (i++; i < n && selSpace(t.charCodeAt(i)); i++) { }
+                continue;
+            }
+            if (pend) { out += ' '; pend = false; }
+            if (c === 42 && i + 1 < n && ((d = t.charCodeAt(i + 1)) === 46 || d === 35 || d === 91)) { i++; continue; }
+            if (c === 91) {
+                var e = t.indexOf(']', i), a = t.slice(i, e + 1), q = a.indexOf('=');
+                if (q > 0 && a.charCodeAt(q + 1) !== 34) a = a.slice(0, q + 1) + '"' + a.slice(q + 1, a.length - 1) + '"]';
+                out += a;
+                i = e + 1;
+                continue;
+            }
+            var s = i;
+            for (; i < n; i++) {
+                c = t.charCodeAt(i);
+                if (selSpace(c) || c === 62 || c === 43 || c === 126 || c === 44 || c === 91) break;
+                if (c === 42 && i > s && i + 1 < n && ((d = t.charCodeAt(i + 1)) === 46 || d === 35 || d === 91)) break;
+            }
+            out += t.slice(s, i);
+        }
+        return out;
+    }
+
     /* The selector list of text, serialized; throws SyntaxError when invalid. */
     function parseSelectorList(text) {
+        if (NS_CTX.dflt === null && text.length < 2000 && SEL_FAST.test(text)) return fastSelector(text);
         var toks = tokenize(text);
         var p = new SelectorParser(toks);
         var list = p.list(false, false);
@@ -2407,6 +2469,19 @@
         return global.__cyberStyleDecl(text || '', rule ? function () { touched(rule); } : undefined);
     }
     function declText(d) { return d.cssText; }
+    /* A block's declarations as text, the same block's once per realm: half the blocks of a big sheet are
+     * repeats (YouTube's 3.2 MB one: 10,359 distinct of 20,341), and a script that reads every rule's cssText
+     * (rrweb's snapshot) would parse each again. */
+    var DECL_TEXT = new Map();
+    function blockDeclText(block) {
+        var t = DECL_TEXT.get(block);
+        if (t === undefined) {
+            t = declText(decls(block));
+            if (DECL_TEXT.size > 60000) DECL_TEXT.clear();
+            DECL_TEXT.set(block, t);
+        }
+        return t;
+    }
 
     function blockText(prefix, rules, indent) {
         var s = prefix + ' {';
@@ -2419,13 +2494,21 @@
     getter(CSSStyleRule.prototype, 'selectorText', function () { return this.__selector; }, function (v) {
         try { this.__selector = parseSelectorList(String(v)); touched(this); } catch (e) { /* (ignored) */ }
     });
+    /* (a style rule parsed from a sheet, no rules inside: its declarations made when first asked for, its text
+     * from blockDeclText until then) */
+    Object.defineProperty(CSSStyleRule.prototype, '__style', { configurable: true,
+        get: function () {
+            if (this.__st === null && this.__block !== null) { this.__st = decls(this.__block, this); this.__block = null; }
+            return this.__st;
+        },
+        set: function (v) { this.__st = v; this.__block = null; } });
     getter(CSSStyleRule.prototype, 'style', function () { return this.__style; }, function (v) {
         this.__style.cssText = String(v);
         touched(this);
     });
     getter(CSSStyleRule.prototype, 'cssRules', function () { return ruleList(this.__rules || (this.__rules = []), this); });
     CSSStyleRule.prototype.__text = function () {
-        var d = declText(this.__style);
+        var d = this.__st === null && this.__block !== null ? blockDeclText(this.__block) : declText(this.__style);
         var nested = this.__rules && this.__rules.length;
         if (!nested) return this.__selector + ' {' + (d ? ' ' + d + ' ' : ' ') + '}';
         var s = this.__selector + ' {';
@@ -2767,7 +2850,23 @@
 
     /* The top-level parts of text: [{at, prelude, block|null}] (block: the
      * text between the braces, or null for a statement). */
+    var PRELUDE_SKIP = /[\\"'\/()\[\];{]/g, BLOCK_SKIP = /[\\"'\/{}]/g, ITEM_SKIP = /[\\"'()\[\];{]/g, BRACE_SKIP = /[\\"'{}]/g;
+    /* (the scan in C, browser/css_style_decl.c: offsets; sliced, trimmed and named here as below) */
+    var NATIVE_SPLIT = typeof global.__cyberSplitRules === 'function' ? global.__cyberSplitRules : null;
     function splitRules(text) {
+        if (NATIVE_SPLIT && typeof text === 'string') {
+            var a = NATIVE_SPLIT(text), res = [];
+            for (var k = 0; k < a.length; k += 4) {
+                var pe = a[k + 1];
+                var pre = (pe < 0 ? text.slice(a[k]) : text.slice(a[k], pe)).trim();
+                var am = pre.charCodeAt(0) === 64 ? /^@([A-Za-z-]+)/.exec(pre) : null;
+                res.push({ at: am ? am[1].toLowerCase() : null, prelude: am ? pre.slice(am[0].length).trim() : pre, block: a[k + 2] < 0 ? null : text.slice(a[k + 2], a[k + 3]) });
+            }
+            return res;
+        }
+        return splitRulesJS(text);
+    }
+    function splitRulesJS(text) {
         var out = [], i = 0, n = text.length;
         function skipComment() {
             if (text[i] === '/' && text[i + 1] === '*') {
@@ -2785,6 +2884,7 @@
             if (text.substr(i, 3) === '-->') { i += 3; continue; }
             var start = i, depth = 0, q = null, block = null, prelude = null;
             while (i < n) {
+                if (!q) { PRELUDE_SKIP.lastIndex = i; if (!PRELUDE_SKIP.test(text)) { i = n; break; } i = PRELUDE_SKIP.lastIndex - 1; }
                 var c = text[i];
                 if (q) {
                     if (c === '\\') { i += 2; continue; }
@@ -2803,6 +2903,7 @@
                     prelude = text.slice(start, i);
                     var bstart = ++i, bd = 1, bq = null;
                     while (i < n && bd) {
+                        if (!bq) { BLOCK_SKIP.lastIndex = i; if (!BLOCK_SKIP.test(text)) { i = n; break; } i = BLOCK_SKIP.lastIndex - 1; }
                         var d = text[i];
                         if (bq) { if (d === '\\') { i += 2; continue; } if (d === bq || d === '\n') bq = null; i++; continue; }
                         if (d === '/' && text[i + 1] === '*') { var e2 = text.indexOf('*/', i + 2); i = e2 < 0 ? n : e2 + 2; continue; }
@@ -2946,6 +3047,7 @@
     function blockItem(block, i) {
         var n = block.length, j = i, depth = 0, q = null;
         while (j < n) {
+            if (!q) { ITEM_SKIP.lastIndex = j; if (!ITEM_SKIP.test(block)) { j = n; break; } j = ITEM_SKIP.lastIndex - 1; }
             var c = block[j];
             if (q) { if (c === '\\') { j += 2; continue; } if (c === q) q = null; j++; continue; }
             if (c === '\\') { j += 2; continue; }
@@ -2981,6 +3083,7 @@
     function braceEnd(block, open) {
         var d = 1, k = open + 1, q = null, n = block.length;
         while (k < n && d) {
+            if (!q) { BRACE_SKIP.lastIndex = k; if (!BRACE_SKIP.test(block)) { k = n; break; } k = BRACE_SKIP.lastIndex - 1; }
             var c = block[k];
             if (q) { if (c === '\\') { k += 2; continue; } if (c === q) q = null; k++; continue; }
             if (c === '\\') { k += 2; continue; }
@@ -3037,11 +3140,15 @@
             if (p.block === null) return null;
             var sel;
             try { sel = ctx === 'style' || relativeOk > 0 || nestedUnder(parent) ? relativeList(p.prelude, ctx === 'style') : parseSelectorList(p.prelude); } catch (e) { return null; }
-            r = makeRule(CSSStyleRule, 'style', { __selector: sel, __style: null, __rules: [] });
-            /* (what comes before the first rule inside is its own; later ones are rules of their own) */
-            var lead = leadingDecls(p.block);
-            r.__style = decls(lead[0], r);
-            r.__rules = scopeBody(lead[1], r, 'style');
+            /* (a block with no rule inside: its declarations when asked for) */
+            var flat = p.block.indexOf('{') < 0;
+            r = makeRule(CSSStyleRule, 'style', { __selector: sel, __st: null, __block: flat ? p.block : null, __rules: [] });
+            if (!flat) {
+                /* (what comes before the first rule inside is its own; later ones are rules of their own) */
+                var lead = leadingDecls(p.block);
+                r.__style = decls(lead[0], r);
+                r.__rules = scopeBody(lead[1], r, 'style');
+            }
         } else {
             switch (p.at) {
             case 'media':
@@ -3405,6 +3512,7 @@
         function (v) { this[SHEET].disabled = !!v; this.__changed(); });
     define(CSSStyleSheet.prototype, '__changed', function () {
         this[SHEET].textCache = undefined;
+        this[SHEET].gen = (this[SHEET].gen | 0) + 1;
         if (typeof global.__cyberRelayout === 'function') global.__cyberRelayout();
     });
     /* (the media layout applies it for, once a script changed its MediaList; null: its owner's attribute) */
@@ -3416,9 +3524,33 @@
     define(CSSStyleSheet.prototype, '__cyberText', function () {
         var st = this[SHEET];
         if (st.disabled) return '';
-        if (!st.modified && !st.constructed) return st.text;
+        if (!st.modified && (!st.constructed || st.raw)) return st.text;
         if (st.textCache === undefined) st.textCache = sheetRules(this).map(ruleText).join('\n');
         return st.textCache;
+    });
+    /* (its text while its rules aren't built and it isn't changed: what they would be built from; null otherwise) */
+    define(CSSStyleSheet.prototype, '__cyberRawText', function () {
+        var st = this[SHEET];
+        return !st.rules && !st.modified && typeof st.text === 'string' ? st.text : null;
+    });
+    /* (a count of the sheet's changes: what was read from its rules holds while it stays) */
+    define(CSSStyleSheet.prototype, '__cyberGen', function () { return this[SHEET].gen | 0; });
+    /* (whether the sheet may hold what re matches: its text tested while its rules
+     * are not built, so a look for rules of one kind (view transitions') parses
+     * no sheet without them) */
+    define(CSSStyleSheet.prototype, '__cyberMayHave', function (re) {
+        var st = this[SHEET];
+        if (st.rules || st.modified || typeof st.text !== 'string') return true;
+        /* (kept per sheet text and pattern: a regular expression over a large sheet each frame
+         * of a view transition cost YouTube's watch page ~300 ms) */
+        var mc = st.mayCache;
+        if (!mc || mc.text !== st.text) mc = st.mayCache = { text: st.text, by: {} };
+        var key = String(re);
+        /* (a string: a text to look for (| between alternatives), case ignored, looked for natively) */
+        if (!(key in mc.by)) mc.by[key] = typeof re === 'string' ? (typeof global.__cyberTextHasCI === 'function' ? global.__cyberTextHasCI(st.text, re + '|@import') :
+                                                                    st.text.toLowerCase().indexOf(re.toLowerCase()) >= 0 || /@import/i.test(st.text)) :
+                                           re.test(st.text) || /@import/i.test(st.text);   /* (an imported sheet's rules come with it) */
+        return mc.by[key];
     });
     Object.defineProperty(CSSStyleSheet.prototype, '__cyberModified', { get: function () { return this[SHEET].modified || this[SHEET].disabled; } });
     /* (layout reads constructed sheets\x27 cssText: their rules\x27 text) */
@@ -3453,11 +3585,21 @@
     define(CSSStyleSheet.prototype, 'replaceSync', function (text) {
         if (arguments.length < 1) throw new TypeError("Failed to execute 'replaceSync' on 'CSSStyleSheet': 1 argument required");
         if (!this[SHEET].constructed) throw domException("Failed to execute 'replaceSync': Can't call replaceSync on non-constructed CSSStyleSheets.", 'NotAllowedError');
-        var rules = parseRules(String(text), 'top', this).filter(function (r) { return r.__kind !== 'import'; });
-        for (var k = 0; k < rules.length; k++) rules[k].__sheet = this;
-        this[SHEET].rules = rules;
+        var st = this[SHEET];
+        text = String(text);
         if (this.__ruleList) this.__ruleList = null;
-        this[SHEET].modified = true;
+        /* (no @import: the text as given until someone reads or changes the rules, the
+         * JS parse and reserialization skipped for every component sheet a page adopts) */
+        if (!/@import/i.test(text)) {
+            st.text = text; st.rules = null; st.raw = true; st.modified = false;
+            this.__changed();
+            return;
+        }
+        var rules = parseRules(text, 'top', this).filter(function (r) { return r.__kind !== 'import'; });
+        for (var k = 0; k < rules.length; k++) rules[k].__sheet = this;
+        st.rules = rules;
+        st.raw = false;
+        st.modified = true;
         this.__changed();
     });
     define(CSSStyleSheet.prototype, 'replace', function (text) {
@@ -3491,9 +3633,10 @@
         initSheet(sh, el, text, { media: el.getAttribute('media') || '', title: el.getAttribute('title'), href: href });
         if (tag === 'link') {
             /* the sheet's text, when it can be read (same origin) */
-            /* (same origin and already fetched for layout: that text, no second download) */
+            /* (already fetched for layout: that text, no second download (a cross-origin one's too: its rules stay
+             * closed to script by origin_clean, below); YouTube's Google Fonts sheets were fetched again, 9 ms) */
             var cached;
-            try { cached = new URL(href, document.baseURI).origin === location.origin && typeof __cyberCachedSheetText === 'function' ? __cyberCachedSheetText(href) : undefined; } catch (e) { }
+            try { cached = typeof __cyberCachedSheetText === 'function' ? __cyberCachedSheetText(href) : undefined; } catch (e) { }
             if (typeof cached === 'string') sh[SHEET].text = cached;
             else try {
                 var x = new XMLHttpRequest();

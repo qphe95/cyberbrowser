@@ -145,7 +145,9 @@ typedef struct ImageEntry {
     ImageLoadCallback callback;
     void *user_data;
     bool notify_pending;
+    bool loaded_once;                   /* (its first fetch and decode done, or failed: image_cache_has_pending_load) */
     bool queued;                        /* in the work queue */
+    bool working;                       /* (taken from it by a worker, not done yet) */
     struct ImageEntry *qnext;
 } ImageEntry;
 
@@ -1218,6 +1220,14 @@ static void enqueue_locked(ImageCache *c, ImageEntry *e)
 
 static void notify_locked(ImageCache *c, ImageEntry *e)
 {
+    int st_ = atomic_load(&e->state);
+    if ((st_ == ST_READY || st_ == ST_ERROR) && !e->loaded_once) {
+        extern double page_load_trace_clock(void);
+        double tr_ = page_load_trace_clock();
+        if (tr_ > 0.0 && e->source && strncmp(e->source, "cyber-", 6))
+            fprintf(stderr, "[load-trace] %.1f image in (%s): %.100s\n", tr_, st_ == ST_READY ? "ok" : "error", e->source);
+        e->loaded_once = true;
+    }
     e->notify_pending = true;
     pthread_cond_broadcast(&c->progress);
 }
@@ -1346,9 +1356,11 @@ static void *worker_main(void *arg)
         c->qhead = e->qnext;
         if (!c->qhead) c->qtail = NULL;
         e->queued = false;
+        e->working = true;
         pthread_mutex_unlock(&c->mu);
         work_entry(c, e);
         pthread_mutex_lock(&c->mu);
+        e->working = false;
         c->busy--;
         pthread_cond_broadcast(&c->progress);
     }
@@ -1873,6 +1885,41 @@ bool image_cache_has_pending(ImageCache *c)
     return pending;
 }
 
+/* What holds a document's load event (HTML: an img being fetched delays it, as do the
+ * images its style asks for): an image not yet fetched and decoded once, or whose element
+ * has not been told yet.  Not the engine's own paint images ("cyber-..." gradients, masks,
+ * canvas and SVG tiles, which the frames painted while waiting make), nor an image decoded
+ * again at another size: either kept YouTube's watch page from its load event while it kept
+ * painting (~0.5 s past its last fetch). */
+/* (the load-trace line of what still holds the load event when its wait gave up) */
+void image_cache_log_pending_load(ImageCache *c)
+{
+    if (!c) return;
+    pthread_mutex_lock(&c->mu);
+    for (int k = 0; k < c->count; k++) {
+        ImageEntry *e = c->entries[k];
+        if (e->source && !strncmp(e->source, "cyber-", 6)) continue;
+        if (!((!e->loaded_once && (e->queued || e->working)) || (e->notify_pending && e->callback))) continue;
+        fprintf(stderr, "[load-trace] image holding the load: queued %d working %d notify %d %.150s\n",
+                e->queued, e->working, e->notify_pending, e->source ? e->source : "?");
+    }
+    pthread_mutex_unlock(&c->mu);
+}
+
+bool image_cache_has_pending_load(ImageCache *c)
+{
+    if (!c) return false;
+    pthread_mutex_lock(&c->mu);
+    bool pending = false;
+    for (int k = 0; k < c->count && !pending; k++) {
+        ImageEntry *e = c->entries[k];
+        if (e->source && !strncmp(e->source, "cyber-", 6)) continue;
+        pending = (!e->loaded_once && (e->queued || e->working)) || (e->notify_pending && e->callback);
+    }
+    pthread_mutex_unlock(&c->mu);
+    return pending;
+}
+
 bool image_cache_get(ImageCache *c, int handle,
                      int *out_width, int *out_height, int *out_channels,
                      uint8_t **out_pixels)
@@ -2151,6 +2198,7 @@ static int put_pixels(ImageCache *c, const char *key, int w, int h, ImagePixels 
     ImagePixels *old = atomic_exchange(&e->pixels, px);
     if (!old || old->width != px->width || old->height != px->height) atomic_fetch_add(&g_shape_gen, 1);
     atomic_store(&e->state, ST_READY);
+    e->loaded_once = true;
     if (old) {
         if (c->nretired == c->capretired) {
             c->capretired = c->capretired ? c->capretired * 2 : 16;

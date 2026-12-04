@@ -395,6 +395,105 @@ GCValue js_match_media(JSContextHandle ctx, GCValue this_val, int argc, GCValue 
     return result;
 }
 
+/* (a string's code units as bytes, when each is under 256: what btoa takes; the
+ * engine hands strings out as UTF-8) */
+static unsigned char *b64_latin1_of(JSContextHandle ctx, GCValue v, size_t *n, bool *ok)
+{
+    size_t ul = 0;
+    const char *u = JS_ToCStringLen(ctx, &ul, v);
+    *ok = false;
+    if (!u) return NULL;
+    unsigned char *o = malloc(ul + 1);
+    if (!o) return NULL;
+    size_t k = 0;
+    for (size_t i = 0; i < ul; ) {
+        unsigned char c = (unsigned char)u[i];
+        if (c < 0x80) { o[k++] = c; i++; }
+        else if ((c & 0xE0) == 0xC0 && i + 1 < ul) {
+            unsigned cp = ((c & 0x1Fu) << 6) | ((unsigned char)u[i + 1] & 0x3Fu);
+            if (cp > 255) { free(o); return NULL; }
+            o[k++] = (unsigned char)cp; i += 2;
+        } else { free(o); return NULL; }
+    }
+    *n = k;
+    *ok = true;
+    return o;
+}
+/* (bytes as a string of code units under 256) */
+static GCValue b64_latin1_string(JSContextHandle ctx, const unsigned char *b, size_t n)
+{
+    char *u = malloc(n * 2 + 1);
+    if (!u) return JS_NULL;
+    size_t k = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (b[i] < 0x80) u[k++] = (char)b[i];
+        else { u[k++] = (char)(0xC0 | (b[i] >> 6)); u[k++] = (char)(0x80 | (b[i] & 0x3F)); }
+    }
+    GCValue r = JS_NewStringLen(ctx, u, k);
+    free(u);
+    return r;
+}
+/* __cyberB64Encode(s): btoa's base64 of a string's code units, or null when one
+ * is 256 or over. In script it cost YouTube's watch page ~50 ms. */
+static GCValue js_b64_encode(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv)
+{
+    (void)this_val;
+    if (argc < 1) return JS_NULL;
+    size_t n = 0;
+    bool ok = false;
+    unsigned char *s = b64_latin1_of(ctx, argv[0], &n, &ok);
+    if (!ok) { free(s); return JS_NULL; }
+    static const char T[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    char *o = malloc((n + 2) / 3 * 4 + 1);
+    if (!o) { free(s); return JS_NULL; }
+    size_t j = 0, i = 0;
+    for (; i + 2 < n; i += 3) {
+        unsigned t = ((unsigned)s[i] << 16) | ((unsigned)s[i + 1] << 8) | s[i + 2];
+        o[j++] = T[t >> 18]; o[j++] = T[(t >> 12) & 63]; o[j++] = T[(t >> 6) & 63]; o[j++] = T[t & 63];
+    }
+    if (n - i == 1) { unsigned t = (unsigned)s[i] << 16; o[j++] = T[t >> 18]; o[j++] = T[(t >> 12) & 63]; o[j++] = '='; o[j++] = '='; }
+    else if (n - i == 2) { unsigned t = ((unsigned)s[i] << 16) | ((unsigned)s[i + 1] << 8); o[j++] = T[t >> 18]; o[j++] = T[(t >> 12) & 63]; o[j++] = T[(t >> 6) & 63]; o[j++] = '='; }
+    GCValue r = JS_NewStringLen(ctx, o, j);
+    free(o);
+    free(s);
+    return r;
+}
+/* __cyberB64Decode(s, bytes): forgiving-base64 decode (Infra), null on failure;
+ * the bytes as an ArrayBuffer when bytes, else as a string (atob's). data: URLs
+ * and atob in script cost YouTube's watch page ~150 ms. */
+static GCValue js_b64_decode(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv)
+{
+    (void)this_val;
+    if (argc < 1) return JS_NULL;
+    bool bytes = argc > 1 && JS_ToBool(ctx, argv[1]);
+    size_t n = 0;
+    bool ok = false;
+    unsigned char *s = b64_latin1_of(ctx, argv[0], &n, &ok);
+    if (!ok) { free(s); return JS_NULL; }
+    /* (ASCII white space out) */
+    size_t m = 0;
+    for (size_t i = 0; i < n; i++) if (s[i] != ' ' && s[i] != 9 && s[i] != 10 && s[i] != 12 && s[i] != 13) s[m++] = s[i];
+    if (m % 4 == 0 && m && s[m - 1] == '=') { m--; if (m && s[m - 1] == '=') m--; }
+    if (m % 4 == 1) { free(s); return JS_NULL; }
+    unsigned char *o = malloc(m / 4 * 3 + 3);
+    if (!o) { free(s); return JS_NULL; }
+    unsigned buf = 0, bits = 0;
+    size_t j = 0;
+    for (size_t i = 0; i < m; i++) {
+        unsigned char c = s[i];
+        int v = c >= 'A' && c <= 'Z' ? c - 'A' : c >= 'a' && c <= 'z' ? c - 'a' + 26 : c >= '0' && c <= '9' ? c - '0' + 52 :
+                c == '+' ? 62 : c == '/' ? 63 : -1;
+        if (v < 0) { free(o); free(s); return JS_NULL; }
+        buf = (buf << 6) | (unsigned)v;
+        bits += 6;
+        if (bits >= 8) { bits -= 8; o[j++] = (unsigned char)((buf >> bits) & 0xFF); }
+    }
+    free(s);
+    GCValue r = bytes ? JS_NewArrayBufferCopy(ctx, o, j) : b64_latin1_string(ctx, o, j);
+    free(o);
+    return r;
+}
+
 // Real base64 encode
 GCValue js_btoa(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
     (void)this_val;
@@ -2875,6 +2974,10 @@ void init_browser_api_impl(JSContextHandle ctx, GCValue global) {
         extern GCValue js_compute_length(JSContextHandle, GCValue, int, GCValue *);
         extern GCValue js_computed_unresolved(JSContextHandle, GCValue, int, GCValue *);
         extern GCValue js_has_anim_spec(JSContextHandle, GCValue, int, GCValue *);
+        extern GCValue js_computed_text(JSContextHandle, GCValue, int, GCValue *);
+        JS_DefinePropertyValueStr(ctx, window, "__cyberB64Encode", JS_NewCFunction(ctx, js_b64_encode, "__cyberB64Encode", 1), JS_PROP_CONFIGURABLE);
+        JS_DefinePropertyValueStr(ctx, window, "__cyberB64Decode", JS_NewCFunction(ctx, js_b64_decode, "__cyberB64Decode", 2), JS_PROP_CONFIGURABLE);
+        JS_DefinePropertyValueStr(ctx, window, "__cyberComputedText", JS_NewCFunction(ctx, js_computed_text, "__cyberComputedText", 2), JS_PROP_CONFIGURABLE);
         JS_DefinePropertyValueStr(ctx, window, "__cyberHasAnimSpec", JS_NewCFunction(ctx, js_has_anim_spec, "__cyberHasAnimSpec", 1), JS_PROP_CONFIGURABLE);
         JS_DefinePropertyValueStr(ctx, window, "__cyberComputedValue", JS_NewCFunction(ctx, js_computed_unresolved, "__cyberComputedValue", 2), JS_PROP_CONFIGURABLE);
         JS_DefinePropertyValueStr(ctx, window, "__cyberComputeLength", JS_NewCFunction(ctx, js_compute_length, "__cyberComputeLength", 2), JS_PROP_CONFIGURABLE);

@@ -125,6 +125,11 @@ typedef enum {
 /* The computed style of a box: what the cascade produced, shared by the
  * boxes whose styles are equal (LayoutBox.s).  The layout passes only read
  * it; what they compute is in LayoutBox. */
+/* LayoutStyle.render_vals: scroll-snap-type's axes and strictness, content-visibility: auto,
+ * scroll-initial-target: nearest, or a value not read here (the tick asks getComputedStyle);
+ * scroll-target-group: auto, or its value not read here */
+enum { CSS_RV_SNAP_X = 1, CSS_RV_SNAP_Y = 2, CSS_RV_SNAP_MANDATORY = 4, CSS_RV_CV_AUTO = 8,
+       CSS_RV_INITIAL_NEAREST = 16, CSS_RV_TG_AUTO = 32, CSS_RV_TG_UNKNOWN = 64, CSS_RV_UNKNOWN = 128 };
 typedef struct LayoutStyle {    /* Parsed CSS width/height values before box-sizing conversion.  width/height
      * above always store the final border-box totals. */
     double css_width, css_height;
@@ -261,6 +266,7 @@ typedef struct LayoutStyle {    /* Parsed CSS width/height values before box-siz
      * being positioned: a bit per property (contain, transform, filter...). */
     unsigned short abs_cb;         /* (1024: will-change: position, for absolute descendants only) */
     unsigned char wc_sc;           /* (will-change names what makes a stacking context: 1 always, 2 z-index: when positioned or a flex / grid item) */
+    unsigned char vt_named;        /* view-transition-name other than none (__cyberVtNamed) */
     unsigned char height_stretch;   /* height: stretch */
     unsigned char stretch_drop;     /* (margins a block-axis stretch leaves on: 1 top, 2 right, 4 bottom, 8 left) */
     unsigned char minmax_content;   /* (min/max width/height given as min-content, max-content or fit-content: bits as minmax_stretch) */
@@ -360,6 +366,8 @@ typedef struct LayoutStyle {    /* Parsed CSS width/height values before box-siz
     unsigned char skipped;
     /* CSS_FEAT_* of the declarations that applied (css_note_property). */
     unsigned char render_features;
+    /* (their values, for the rendering tick (__cyberRenderInfo): CSS_RV_*) */
+    unsigned char render_vals;
 
     /* em-unit margins/paddings resolve against the element's FINAL computed
      * font-size, which is only known after the pass-3 font-size fixup.

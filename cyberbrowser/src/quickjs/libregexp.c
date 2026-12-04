@@ -3354,7 +3354,31 @@ int lre_exec(uint8_t **capture,
         }
     }
 
+    /* A search (not sticky) whose pattern starts with a plain ASCII character: a match starts only where
+     * that character is, so go there first, and with none there is no match.  The bytecode's own search
+     * loop otherwise pushes a backtrack state at every position (YouTube's rrweb snapshot runs a url(...)
+     * pattern over each of 20k rules' text). */
+    {
+        const uint8_t *pc = bc_buf + RE_HEADER_LEN;
+        if (!(re_flags & LRE_FLAG_STICKY) && pc[0] == REOP_split_goto_first && pc[5] == REOP_any &&
+            pc[6] == REOP_goto && pc[11] == REOP_save_start && pc[12] == 0 && pc[13] == REOP_char) {
+            uint32_t ch = get_u16(pc + 14);
+            if (ch < 128) {
+                if (s->cbuf_type == 0) {
+                    const uint8_t *f = cptr < s->cbuf_end ? memchr(cptr, (int)ch, (size_t)(s->cbuf_end - cptr)) : NULL;
+                    if (!f) { ret = 0; goto done; }
+                    cptr = f;
+                } else {
+                    const uint16_t *p = (const uint16_t *)cptr, *e = (const uint16_t *)s->cbuf_end;
+                    while (p < e && *p != ch) p++;
+                    if (p >= e) { ret = 0; goto done; }
+                    cptr = (const uint8_t *)p;
+                }
+            }
+        }
+    }
     ret = lre_exec_backtrack(s, capture, bc_buf + RE_HEADER_LEN, cptr);
+ done:
 
     if (s->stack_buf != s->static_stack_buf) {
         if (s->stack_size <= RE_STACK_CACHE_MAX &&

@@ -856,6 +856,8 @@ function determineReferrer(req) {
 
 /* ---- data: URLs (Fetch 4.2.3) ---- */
 function percentDecodeBytes(b) {
+    /* (no % in it: as it is) */
+    if (b instanceof Uint8Array && b.indexOf(37) < 0) return b;
     var out = [], i = 0;
     var hex = function (c) { return (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102); };
     for (; i < b.length; i++) {
@@ -867,6 +869,7 @@ function percentDecodeBytes(b) {
     return new Uint8Array(out);
 }
 function forgivingBase64(s) {
+    if (typeof __cyberB64Decode === 'function') { var nb = __cyberB64Decode(s, true); return nb === null ? null : new Uint8Array(nb); }
     s = s.replace(/[\t\n\f\r ]/g, '');
     if (s.length % 4 === 0) s = s.replace(/==?$/, '');
     if (s.length % 4 === 1 || /[^A-Za-z0-9+/]/.test(s)) return null;

@@ -193,7 +193,18 @@ var jobChain = P.resolve();
 function job(f) { var p = jobChain.then(f); jobChain = p.catch(function () { }); return p; }
 function sameScript(w, url, type) { return w && w.scriptURL === url && w.type === type; }
 function newestOf(r) { return workerRec(r.installing) || workerRec(r.waiting) || workerRec(r.active); }
+/* (a page still loading: its registration's job waits for its load event, as a browser's runs on
+ * a thread of its own, the worker's script (run on the page's thread here) not in the page's way
+ * (YouTube's watch page: ~80 ms of its load)) */
+function afterPageLoad() {
+    var d = global.document;
+    if (!d || typeof d.readyState !== 'string' || d.readyState === 'complete' || typeof global.addEventListener !== 'function') return P.resolve();
+    return new P(function (res) { global.addEventListener('load', function () { global.setTimeout(res, 0); }, { once: true }); });
+}
 function register(scriptURL, scopeURL, opts) {
+    return afterPageLoad().then(function () { return registerNow(scriptURL, scopeURL, opts); });
+}
+function registerNow(scriptURL, scopeURL, opts) {
     return job(function () {
         var h = hub(), r = null;
         regsOf(myOrigin()).forEach(function (x) { if (x.scope === scopeURL) r = x; });

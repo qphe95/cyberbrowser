@@ -269,6 +269,11 @@ static inline const char *dom_doctype_system_id(NodeId id) { return dom_name_str
 NodeId dom_create_pi(const char *target, size_t tn, const char *data, size_t dn, NodeId owner);
 /* Flags derived from the tag name (CE candidate, raw text, void). */
 uint16_t dom_tag_flags(CssAtom tag);
+/* Whether an element named as a permission element (usermedia, geolocation,
+ * permission, camera, microphone) was ever made: form_controls.js's scan for
+ * them before each layout query while a document loads skipped if not. */
+extern int g_dom_perm_seen;
+void dom_note_perm_tag(CssAtom tag);
 /* The media elements created so far (a parsed one has no script to start its
  * load: browser/media_source_api.c looks them over), and forgetting them. */
 const NodeId *dom_media_elements(uint32_t *n);

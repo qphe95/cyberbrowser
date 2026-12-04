@@ -1123,6 +1123,7 @@ static void media_fetch_done(JSContextHandle ctx, void *user, const char *url, b
         if (g_players[i]->plain && g_players[i]->fetching && g_players[i]->load_id == (uintptr_t)user) p = g_players[i];
     if (!p) return;     /* (it has moved on) */
     MEDIA_LOG("fetched %s: status %d, %zu bytes %s", p->url, status, resp ? resp->size : 0, err ? err : "");
+    { extern double page_load_trace_clock(void); if (page_load_trace_clock() > 0.0) fprintf(stderr, "[load-trace] %.1f media fetched: %zu bytes %.100s\n", page_load_trace_clock(), resp ? resp->size : 0, p->url ? p->url : "-"); }
     p->fetching = false;
     p->stalled = false;
     const uint8_t *d = ok && status >= 200 && status < 300 && resp ? (const uint8_t *)resp->data : NULL;
@@ -1165,6 +1166,7 @@ static void player_fetch(MediaPlayer *p) {
     p->fetching = true;
     p->net = NET_LOADING;
     p->fetch_ms = (unsigned long long)page_clock_now_ms();
+    { extern double page_load_trace_clock(void); if (page_load_trace_clock() > 0.0) fprintf(stderr, "[load-trace] %.1f media fetch: %.100s\n", page_load_trace_clock(), p->url ? p->url : "-"); }
     p->stalled = p->stalled_sent = false;
     /* (its destination, audio or video: Fetch Metadata, Mixed Content's upgrade) */
     {
@@ -1392,6 +1394,14 @@ static void settle_waiters(JSContextHandle ctx, GCValue waiters, int settle) {
         if (JS_IsException(r)) JS_GetException(ctx);
     }
     root_value(waiters, false);
+}
+
+/* (the resource selection a load() asked for, now, a stable state (HTML 4.8.11.5 "await a stable state"):
+ * the load event's wait, where a player with no source left waiting for the next media tick held it a
+ * few turns of the page's timers, ~240 ms on YouTube's watch page) */
+void media_select_pending_now(JSContextHandle ctx) {
+    for (int i = 0; i < g_nplayers; i++)
+        if (g_players[i]->select_pending) player_select(ctx, g_players[i]);
 }
 
 int media_tick(JSContextHandle ctx) {
@@ -1808,6 +1818,15 @@ bool media_video_playing(void) {
 }
 
 /* (a plain resource being fetched with no frame yet: its delaying-the-load-event flag) */
+/* (the load trace: the plain players holding the load event) */
+void media_log_delays(void) {
+    for (int i = 0; i < g_nplayers; i++) {
+        MediaPlayer *p = g_players[i];
+        if (p->plain && (p->fetching || p->select_pending) && !p->error && p->ready < HAVE_CURRENT_DATA)
+            fprintf(stderr, "[load-trace] media holding the load: fetching %d select %d ready %d fetch_ms %llu %.120s\n",
+                    p->fetching, p->select_pending, p->ready, p->fetch_ms, p->url ? p->url : "-");
+    }
+}
 bool media_delays_load(void) {
     for (int i = 0; i < g_nplayers; i++) {
         MediaPlayer *p = g_players[i];

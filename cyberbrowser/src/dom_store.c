@@ -447,9 +447,19 @@ NodeId dom_create_document(void) {
     return dom_id_of(s);
 }
 
+int g_dom_perm_seen;
+void dom_note_perm_tag(CssAtom tag) {
+    if (g_dom_perm_seen) return;
+    const char *s = css_atom_str(tag);
+    if (!s || !strchr("ugpcmUGPCM", s[0])) return;
+    static const char *const k[] = { "usermedia", "geolocation", "permission", "camera", "microphone" };
+    for (int i = 0; i < 5; i++) if (!strcasecmp(s, k[i])) { g_dom_perm_seen = 1; return; }
+}
+
 NodeId dom_create_element(CssAtom tag, NodeId owner) {
     uint32_t s = dom_alloc_slot(DOM_K_ELEMENT, owner);
     g_dom.tag[s] = tag;
+    dom_note_perm_tag(tag);
     g_dom.flags[s] = dom_tag_flags(tag);
     if (g_dom.flags[s] & DOMF_MEDIA) dom_media_note(s);
     return dom_id_of(s);
@@ -609,6 +619,7 @@ void dom_set_element_name(NodeId id, uint32_t ns, const char *prefix, size_t pn,
     uint32_t s = dom_slot(id);
     css_atom_reserve(1);
     g_dom.tag[s] = css_atom_intern(local, ln);
+    dom_note_perm_tag(g_dom.tag[s]);
     /* (raw text and void are HTML elements' ways of parsing and serializing) */
     uint16_t tf = dom_tag_flags(g_dom.tag[s]);
     g_dom.flags[s] = (uint16_t)((g_dom.flags[s] & ~(DOMF_CE_CANDIDATE | DOMF_RAW_TEXT | DOMF_VOID)) |

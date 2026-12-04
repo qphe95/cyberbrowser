@@ -1127,6 +1127,20 @@ uint64_t gc_os_now_ns(void);
 static bool g_parsed;
 bool page_parsed(void) { return g_parsed; }
 
+/* (DOMContentLoaded straight after parsing, its due timers after it: real time only,
+ * the page's virtual or deterministic clock keeps the old order; CYBER_DCL_PUMP=1 too) */
+void timer_microtask_checkpoint(JSContextHandle ctx);
+bool page_dcl_now(void) {
+    static int off = -1;
+    if (off < 0) off = getenv("CYBER_DCL_PUMP") ? 1 : 0;
+    return !off && !page_clock_virtual() && !det_clock_on();
+}
+
+/* (when the load event's listeners were done: loadEventEnd, the load time tab_main logs; the due work
+ * page_load runs after it is not the load's) */
+static unsigned long long g_load_end_tick;
+unsigned long long page_load_end_tick(void) { return g_load_end_tick; }
+static unsigned long long page_tick_now(void);
 static void dispatch_page_lifecycle_events(JSContextHandle ctx) {
     g_parsed = true;
     const char *dcl_js =
@@ -1142,20 +1156,28 @@ static void dispatch_page_lifecycle_events(JSContextHandle ctx) {
     if (tr0_) fprintf(stderr, "[load-trace] %.1f DOMContentLoaded dispatched (%.1f ms: listeners %.1f, due work %.1f, images %.1f)\n", page_load_trace_clock(),
                       page_load_trace_clock() - tr0_, tr1_ - tr0_, tr2_ - tr1_, page_load_trace_clock() - tr2_);
     unsigned long long until = gc_os_now_ns() / 1000000ull + 10000ull;
-    while (g_loop_images && image_cache_has_pending(g_loop_images) && gc_os_now_ns() / 1000000ull < until) {
+    if (tr0_ && g_loop_images && image_cache_has_pending_load(g_loop_images)) image_cache_log_pending_load(g_loop_images);
+    while (g_loop_images && image_cache_has_pending_load(g_loop_images) && gc_os_now_ns() / 1000000ull < until) {
         image_cache_wait_pending_ms(g_loop_images, 5);
         pump_due_work(ctx);
         load_point();       /* (the page shown, and the user's input taken, while its images come) */
     }
+    if (g_loop_images && gc_os_now_ns() / 1000000ull >= until) image_cache_log_pending_load(g_loop_images);
     if (g_loop_images) image_cache_process_pending(g_loop_images);
     if (tr0_) fprintf(stderr, "[load-trace] %.1f images in\n", page_load_trace_clock());
     /* (media fetching for its first frame: the load event after it) */
     {
         extern bool media_delays_load(void);
-        while (media_delays_load() && gc_os_now_ns() / 1000000ull < until) {
+        /* (an image a timer started meanwhile holds it too: one "delay the load event" check, HTML's) */
+        extern void media_select_pending_now(JSContextHandle ctx);
+        media_select_pending_now(ctx);
+        if (tr0_) { extern void media_log_delays(void); media_log_delays(); }
+        while ((media_delays_load() || (g_loop_images && image_cache_has_pending_load(g_loop_images))) &&
+               gc_os_now_ns() / 1000000ull < until) {
             if (g_loop_images) image_cache_wait_pending_ms(g_loop_images, 5);
             pump_due_work(ctx);
             load_point();
+            media_select_pending_now(ctx);
         }
         /* (async scripts still downloading when parsing ended: run as they come, the load event after them) */
         extern int html_late_async_pending(void);
@@ -1164,6 +1186,8 @@ static void dispatch_page_lifecycle_events(JSContextHandle ctx) {
         extern int frame_api_fetches_pending(void);
         unsigned long long until_s = gc_os_now_ns() / 1000000ull + 20000ull;
         extern bool frame_api_pending(void);
+        if (tr0_) fprintf(stderr, "[load-trace] %.1f media and late images in; async %d, frame fetches %d, frames %d\n", page_load_trace_clock(),
+                          html_late_async_pending(), frame_api_fetches_pending(), (int)frame_api_pending());
         while ((html_late_async_pending() || frame_api_fetches_pending() || frame_api_pending()) && gc_os_now_ns() / 1000000ull < until_s) {
             html_late_async_poll(ctx);
             if (!html_late_async_pending() && !frame_api_fetches_pending() && !frame_api_pending()) break;
@@ -1171,13 +1195,18 @@ static void dispatch_page_lifecycle_events(JSContextHandle ctx) {
             pump_due_work(ctx);
             load_point();
         }
+        if (tr0_) fprintf(stderr, "[load-trace] %.1f media, async scripts and frames in (async %d, frame fetches %d)\n", page_load_trace_clock(), html_late_async_pending(), frame_api_fetches_pending());
     }
     {
         extern void dom_fire_parsed_preloads(JSContextHandle ctx);
         dom_fire_parsed_preloads(ctx);
         extern void dom_csp_parsed_styles(JSContextHandle ctx);
         dom_csp_parsed_styles(ctx);
-        pump_due_work(ctx);
+        /* (real time: the load event now, the page's due timers after it (the pump after the lifecycle
+         * events): its next turn of timers came first, YouTube's scheduler tick, 50-90 ms before the
+         * watch page's load event; the virtual and deterministic clocks keep the old order) */
+        if (page_dcl_now()) timer_microtask_checkpoint(ctx);
+        else pump_due_work(ctx);
     }
     if (tr0_) fprintf(stderr, "[load-trace] %.1f media in, load next\n", page_load_trace_clock());
     const char *load_js =
@@ -1187,6 +1216,7 @@ static void dispatch_page_lifecycle_events(JSContextHandle ctx) {
         "window.dispatchEvent(loadEvt);"
         "document.dispatchEvent(loadEvt);";
     JS_Eval(ctx, load_js, strlen(load_js), "<lifecycle>", JS_EVAL_TYPE_GLOBAL);
+    g_load_end_tick = page_tick_now();
 }
 
 static GCValue get_global_document(JSContextHandle ctx) {
@@ -1906,7 +1936,8 @@ bool page_load(void) {
                 fprintf(stderr, "[SIG] hook eval ok\n");
             }
         }
-        pump_due_work(g_ctx);
+        if (page_dcl_now()) timer_microtask_checkpoint(g_ctx);
+        else pump_due_work(g_ctx);
 
         /* Neutralise YouTube's error-logging paths before lifecycle timers fire.
          * The helper g.En("yt.logging.errors.log") creates empty objects along
@@ -2175,6 +2206,7 @@ void gc_cleanup(void);
  * reach, as roots): a new runtime holds nothing the last page made. */
 #ifdef _WIN32
 #include <windows.h>
+static unsigned long long page_tick_now(void) { return GetTickCount64(); }
 static double load_trace_now(void) {
     FILETIME ft;
     GetSystemTimePreciseAsFileTime(&ft);
@@ -2225,6 +2257,8 @@ static void static_diff_write(StaticSect *ss, int n, const char *path0) {
     }
     fclose(f);
 }
+#else
+static unsigned long long page_tick_now(void) { return 0; }
 #endif
 
 /* CYBER_HEAP_DIFF=<file> (diagnostic): the process heaps' busy blocks before

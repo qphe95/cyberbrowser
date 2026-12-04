@@ -564,6 +564,9 @@ static WGPUErrorType pop_scope(Obj *dv) {
  * ends it for all (it then aborts on the others), so every id is the one
  * handle with a reference of its own. */
 static WGPUAdapter g_shared_adapter;
+/* (asked for before any page did, one for each power preference, undefined, low-power and high-performance:
+ * wgpu_prewarm; the first request's then the process's adapter, as it always was, without the wait) */
+static WGPUAdapter g_warm[3];
 
 /* G_REQUEST_ADAPTER: the GPU, if the block list lets it be used. */
 static void request_adapter(WgpuClient *c, uint32_t id, int opts, Out *o) {
@@ -580,11 +583,15 @@ static void request_adapter(WgpuClient *c, uint32_t id, int opts, Out *o) {
     ci.mode = WGPUCallbackMode_AllowProcessEvents;
     ci.callback = on_adapter;
     if (!g_shared_adapter) {
-        g_got = 0;
-        g_adapter = NULL;
-        w.InstanceRequestAdapter(g_instance, &ro, ci);
-        wait_for(&g_got);
-        g_shared_adapter = g_adapter;
+        int wi = ro.powerPreference == WGPUPowerPreference_LowPower ? 1 : ro.powerPreference == WGPUPowerPreference_HighPerformance ? 2 : 0;
+        if (g_warm[wi]) g_shared_adapter = g_warm[wi];
+        else {
+            g_got = 0;
+            g_adapter = NULL;
+            w.InstanceRequestAdapter(g_instance, &ro, ci);
+            wait_for(&g_got);
+            g_shared_adapter = g_adapter;
+        }
     }
     g_adapter = g_shared_adapter;
     if (!g_adapter) { put_u8(o, V_NULL); return; }
@@ -622,6 +629,27 @@ static void request_adapter(WgpuClient *c, uint32_t id, int opts, Out *o) {
     for (const Name *f = FEATURES; f->s; f++)
         if (w.AdapterHasFeature(g_adapter, (WGPUFeatureName)f->v)) put_str(o, f->s, strlen(f->s));
     w.AdapterInfoFreeMembers(info);
+}
+
+/* The process's adapter asked for now, as a page's first requestAdapter() would (no power preference), so that
+ * one doesn't wait for wgpu to start and look at the GPUs (~300 ms: YouTube's watch page asked while it loaded,
+ * its load event behind it). */
+void wgpu_prewarm(const wchar_t *dir) {
+    if (g_shared_adapter || !load(dir)) return;
+    static const WGPUPowerPreference prefs[3] = { WGPUPowerPreference_Undefined, WGPUPowerPreference_LowPower, WGPUPowerPreference_HighPerformance };
+    for (int k = 0; k < 3; k++) {
+        if (g_warm[k]) continue;
+        WGPURequestAdapterOptions ro = WGPU_REQUEST_ADAPTER_OPTIONS_INIT;
+        ro.powerPreference = prefs[k];
+        WGPURequestAdapterCallbackInfo ci = WGPU_REQUEST_ADAPTER_CALLBACK_INFO_INIT;
+        ci.mode = WGPUCallbackMode_AllowProcessEvents;
+        ci.callback = on_adapter;
+        g_got = 0;
+        g_adapter = NULL;
+        w.InstanceRequestAdapter(g_instance, &ro, ci);
+        wait_for(&g_got);
+        g_warm[k] = g_adapter;
+    }
 }
 
 /* The limits a device has, as WebGPU names them. */
