@@ -1636,6 +1636,26 @@
         var measureCtx = null;
         var pending = false;
         var mo = null;
+        /* (the document's live lists kept from run to run: found again only after a tree change, where new ones each
+         * run walked the whole document each time, every attribute or text change on the page) */
+        var lists = null, listsDoc = null;
+        function listOf(doc, tag) {
+            if (listsDoc !== doc) { lists = Object.create(null); listsDoc = doc; }
+            return lists[tag] || (lists[tag] = doc.getElementsByTagName(tag));
+        }
+        /* (the headings looked at again only after a tree change, a heading attribute's or a call not from the observer) */
+        var headsAll = true;
+        function onMutations(recs) {
+            if (!headsAll && recs) {
+                for (var r = 0; r < recs.length; r++) {
+                    var rec = recs[r];
+                    if (rec.type === 'childList' || (rec.type === 'attributes' && (rec.attributeName === 'headingoffset' || rec.attributeName === 'headingreset' || rec.attributeName === 'data-cyber-hl'))) { headsAll = true; break; }
+                }
+            }
+            if (pending) return;
+            pending = true;
+            Promise.resolve().then(renderAll);
+        }
         function renderAll() {
             pending = false;
             var doc = global.document;
@@ -1643,14 +1663,16 @@
             /* (the observer made now, at run time: setup is restored from a snapshot for each page) */
             if (!mo) {
                 try {
-                    mo = new global.MutationObserver(schedule);
+                    mo = new global.MutationObserver(onMutations);
                     mo.observe(doc, { childList: true, subtree: true, attributes: true, characterData: true });
                 } catch (e) { }
             }
-            var sels = doc.getElementsByTagName('select');
+            var heads = headsAll || listsDoc !== doc;
+            headsAll = false;
+            var sels = listOf(doc, 'select');
             for (var i = 0; i < sels.length; i++) { if (sels[i].namespaceURI !== 'http://www.w3.org/1999/xhtml') continue; try { render(sels[i]); } catch (e) { } }
             /* (headings whose level headingoffset moves: that level, for :heading() and the UA sheet) */
-            if (doc.querySelector('[headingoffset], [headingreset]') || doc.querySelector('[data-cyber-hl]')) {
+            if (heads && (doc.querySelector('[headingoffset], [headingreset]') || doc.querySelector('[data-cyber-hl]'))) {
                 var hs = doc.querySelectorAll('h1, h2, h3, h4, h5, h6');
                 for (var hi = 0; hi < hs.length; hi++) {
                     var hel = hs[hi], lvl = +hel.localName.charAt(1), off = 0;
@@ -1668,9 +1690,9 @@
             /* (a details element: its UA tree, its summary and the rest in ::details-content (::part(cbdetailscontent)); made
              * only where a sheet names that, other details as they were) */
             /* (or where its summary is inline-level: the rest a block after it, not on its line) */
-            var dcu = detailsContentUsed(doc);
             {
-                var dts = doc.getElementsByTagName('details');
+                var dts = listOf(doc, 'details');
+                var dcu = dts.length ? detailsContentUsed(doc) : false;
                 for (var di = 0; di < dts.length; di++) {
                     var de = dts[di];
                     if (de.namespaceURI !== 'http://www.w3.org/1999/xhtml' || de[DETUA] || de.shadowRoot) continue;
@@ -1690,7 +1712,7 @@
                 }
             }
             for (var pt = 0; pt < PERM_TAGS.length; pt++) {
-                var pe = doc.getElementsByTagName(PERM_TAGS[pt]);
+                var pe = listOf(doc, PERM_TAGS[pt]);
                 for (var j = 0; j < pe.length; j++) { if (pe[j].namespaceURI === 'http://www.w3.org/1999/xhtml') { try { permRender(pe[j]); } catch (e) { } } }
             }
         }
@@ -1709,7 +1731,7 @@
         var DETUA = Symbol('detailsUA');
         function detailsContentUsed(doc) {
             /* (the <style> elements themselves: reading styleSheets would load every link's sheet) */
-            var ss = doc.getElementsByTagName('style');
+            var ss = listOf(doc, 'style');
             for (var i = 0; i < ss.length; i++) if (/details-content/.test(ss[i].textContent || '')) return true;
             return false;
         }
@@ -1782,6 +1804,7 @@
             if (rules || icr) bs.textContent = (rules ? ':host { ' + rules + ' }' : '') + icr;
         }
         function schedule() {
+            headsAll = true;
             if (pending) return;
             pending = true;
             Promise.resolve().then(renderAll);

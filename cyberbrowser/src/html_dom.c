@@ -3376,7 +3376,18 @@ static void mir_reorder(void) {
 /* Bring the mirror up to date; NULL when this page needs the serializer
  * (then the next update rebuilds).  *changed: anything differs from the
  * previous update. */
-/* (the mirror's elements ser_has_native_props names, found again after nodes were added or moved) */
+/* (the mirror's elements ser_has_native_props names, found again after nodes were added or moved; a frame reads
+ * them again each time.  Not an img, source, button, audio or video: what their getters add to their attributes
+ * (src, type, value, alt, ...) are reflections and defaults, which a change marks dirty; reading them each frame
+ * was all of a frame's mirror update on github.com (68 elements, ~0.3 ms).  CYBER_MIR_NATIVES_ALL=1: every one) */
+static bool mir_native_frame_tag(const char *tag) {
+    static int all = -1;
+    if (all < 0) all = cyber_getenv("CYBER_MIR_NATIVES_ALL") ? 1 : 0;
+    if (all) return true;
+    static const char *const skip[] = { "img", "source", "button", "audio", "video", NULL };
+    for (int i = 0; skip[i]; i++) if (strcmp(tag, skip[i]) == 0) return false;
+    return true;
+}
 static void mir_natives_scan(void) {
     g_mir.nnatives = 0;
     g_mir.natives_ok = false;
@@ -3386,7 +3397,7 @@ static void mir_natives_scan(void) {
         if (!po_array_is_active(&d->array, i)) continue;
         HtmlNode *hn = (HtmlNode *)po_array_payload(&d->array, i);
         if (!hn || hn->type != HTML_NODE_ELEMENT || !hn->store_id || !hn->tag_name) continue;
-        if (!ser_has_native_props(hn->tag_name)) continue;
+        if (!ser_has_native_props(hn->tag_name) || !mir_native_frame_tag(hn->tag_name)) continue;
         if (g_mir.nnatives == g_mir.cap_natives) {
             int nc = g_mir.cap_natives ? g_mir.cap_natives * 2 : 64;
             NodeId *nn = (NodeId *)realloc(g_mir.natives, (size_t)nc * sizeof(NodeId));

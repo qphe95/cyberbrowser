@@ -1569,8 +1569,21 @@ int anim_tick(double now, AnimEvent *out, int cap, bool *live)
     return n;
 }
 
+/* (the documents found again only after rows or the tree changed: each frame walked every row, a page's thousands of
+ * idle transition bases included.  CYBER_ANIM_DOCS_MEMO=0: each time) */
 int anim_docs(NodeId *out, int cap)
 {
+    static int memo_env = -1;
+    if (memo_env < 0) { const char *e = getenv("CYBER_ANIM_DOCS_MEMO"); memo_env = !(e && e[0] == '0'); }
+    enum { MEMO_MAX = 16 };
+    static NodeId m_docs[MEMO_MAX];
+    static int m_n = -1, m_cap;
+    static uint64_t m_rows, m_sv;
+    if (memo_env && m_n >= 0 && m_cap == cap && m_rows == g_anim_rows_gen && m_sv == g_dom.structure_version) {
+        int n = 0;
+        for (int i = 0; i < m_n; i++) if (dom_valid(m_docs[i])) out[n++] = m_docs[i];
+        return n;
+    }
     int n = 0;
     for (int r = 0; r < A.n; r++) {
         if (!bit(A.alive, r) || !dom_valid(A.el[r])) continue;
@@ -1579,6 +1592,10 @@ int anim_docs(NodeId *out, int cap)
         while (i < n && out[i] != d) i++;
         if (i == n && n < cap) out[n++] = d;
     }
+    if (cap <= MEMO_MAX) {
+        for (int i = 0; i < n; i++) m_docs[i] = out[i];
+        m_n = n; m_cap = cap; m_rows = g_anim_rows_gen; m_sv = g_dom.structure_version;
+    } else m_n = -1;
     return n;
 }
 
@@ -1906,7 +1923,8 @@ bool anim_live_composited_only(void)
     bool any = false;
     double now_ = anim_now();
     for (int r = 0; r < A.n; r++) {
-        if (!bit(A.alive, r) || !dom_valid(A.el[r]) || A.kind[r] == K_BASE) continue;
+        /* (the kind first: most rows are idle transition bases, and the others' checks each a cache miss) */
+        if (A.kind[r] == K_BASE || !bit(A.alive, r) || !dom_valid(A.el[r])) continue;
         if (row_still(r, now_)) { any = true; continue; }
         bool in = false;
         for (int k = 0; k < g_comp_n && !in; k++) in = g_comp_el[k] == A.el[r] && g_comp_ps[k] == A.ps[r];

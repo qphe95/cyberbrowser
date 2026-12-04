@@ -2561,6 +2561,9 @@ void page_turn(bool run_timers, bool wait, int width, int height, PageTurn *out)
             }
             seen = html_mirror_change_seq();
         }
+        /* (its title and the start of its body printed for a new document only: the same one again each frame
+         * searched the whole tree for its title) */
+        bool doc_fresh = new_doc && new_doc != g_doc;
         if (new_doc && new_doc == g_doc) {
             html_document_free(new_doc);   /* (the same document: one reference is enough) */
         } else if (new_doc) {
@@ -2572,12 +2575,12 @@ void page_turn(bool run_timers, bool wait, int width, int height, PageTurn *out)
         if (new_doc) {
 
             /* Print metadata from the rebuilt native document. */
-            if (!page_quiet()) {
+            if (!page_quiet() && doc_fresh) {
                 const char *title = get_title_text(g_doc);
                 printf("Title: %s\n", title ? title : "(none)");
                 printf("DOM nodes: %d\n", g_doc->array.count);
+                print_body_snippet(g_doc);
             }
-            print_body_snippet(g_doc);
 
             /* CSS is applied by the layout engine (css_layout_run) which
              * has its own complete stylesheet collection + selector matching

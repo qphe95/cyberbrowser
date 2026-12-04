@@ -879,7 +879,9 @@ int main(int argc, char *argv[]) {
             }
             for (size_t k = 0; k < sizeof(scen) / sizeof(scen[0]); k++) {
                 char js[2048];
-                snprintf(js, sizeof(js), "%s(%d);", scen[k].js, n);
+                /* (CYBER_BENCH_JS=<function source>: run in place of the append scenario, as (f)(n)) */
+                const char *bjs_ = k == 1 && getenv("CYBER_BENCH_JS") ? getenv("CYBER_BENCH_JS") : scen[k].js;
+                snprintf(js, sizeof(js), "(%s)(%d);", bjs_ ? bjs_ : "0", n);
                 uint64_t kept0, built0, kept1, built1, fs0, fb0, fs1, fb1;
                 css_layout_tree_stats(&kept0, &built0);
                 css_layout_flow_stats(&fs0, &fb0);

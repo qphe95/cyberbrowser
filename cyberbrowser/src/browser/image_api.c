@@ -321,24 +321,80 @@ void image_api_install(JSContextHandle ctx, GCValue img_proto)
 }
 
 extern void dom_note_request(JSContextHandle ctx, GCValue el, const char *url, const char *dest);
+static void scan_one(JSContextHandle ctx, ImageCache *ic, NodeId id)
+{
+    char *url = img_url_of(id);
+    if (url) {
+        int w, h;
+        if (img_csp(ctx, id, url, 0)) {
+            if (!image_cache_known(ic, url)) dom_note_request(ctx, dom_js(ctx, id), url, dom_get_attr_str(id, "crossorigin") ? "image:cors" : "image");
+            image_cache_natural_size(ic, url, &w, &h);   /* starts the fetch */
+        }
+        free(url);
+    }
+}
+
+/* (an <img>'s source attributes, hashed: a plain one is looked at again only when they change) */
+static uint64_t scan_key(NodeId id)
+{
+    static const char *const names[] = { "src", "srcset", "sizes", "crossorigin", "referrerpolicy" };
+    uint64_t h = 1469598103934665603ull;
+    for (size_t k = 0; k < sizeof names / sizeof names[0]; k++) {
+        const char *v = dom_get_attr_str(id, names[k]);
+        if (v) for (const unsigned char *p = (const unsigned char *)v; *p; p++) h = (h ^ *p) * 1099511628211ull;
+        h = (h ^ (v ? 0x100u : 0x200u)) * 1099511628211ull;
+    }
+    return h;
+}
+
+/* The connected <img>s of the last whole scan, while the tree stays as it was: each frame scanned every node and
+ * resolved every image's URL again (srcset picking and URL parsing included), every frame of an animation.  One with
+ * a srcset or in a <picture> (the viewport picks its candidate) is looked at each time; a plain one when its source
+ * attributes change.  CYBER_IMG_SCAN_MEMO=0: the whole store scanned each time. */
+static struct { NodeId id; uint64_t key; bool dyn; } *g_scan;
+static int g_scan_n, g_scan_cap;
+static uint64_t g_scan_sv = ~0ull;
+static const char *g_scan_base;
+static bool g_scan_ok;
 void image_api_scan(JSContextHandle ctx)
 {
-    (void)ctx;
     ImageCache *ic = display_list_get_image_cache();
     if (!ic) return;
+    static int memo_env = -1;
+    if (memo_env < 0) { const char *e = getenv("CYBER_IMG_SCAN_MEMO"); memo_env = !(e && e[0] == '0'); }
+    if (memo_env && g_scan_ok && g_scan_sv == g_dom.structure_version && g_scan_base == g_cyber_start_url) {
+        for (int i = 0; i < g_scan_n; i++) {
+            NodeId id = g_scan[i].id;
+            if (!dom_valid(id)) continue;
+            if (!g_scan[i].dyn) {
+                uint64_t k = scan_key(id);
+                if (k == g_scan[i].key) continue;
+                g_scan[i].key = k;
+            }
+            scan_one(ctx, ic, id);
+        }
+        return;
+    }
+    g_scan_n = 0;
+    g_scan_ok = true;
     for (uint32_t s = 1; s < g_dom.count; s++) {
         NodeId id = dom_id_of(s);
         if (!dom_valid(id) || !is_img(id) || !dom_is_connected(id)) continue;
-        char *url = img_url_of(id);
-        if (url) {
-            int w, h;
-            if (img_csp(ctx, id, url, 0)) {
-                if (!image_cache_known(ic, url)) dom_note_request(ctx, dom_js(ctx, id), url, dom_get_attr_str(id, "crossorigin") ? "image:cors" : "image");
-                image_cache_natural_size(ic, url, &w, &h);   /* starts the fetch */
-            }
-            free(url);
+        scan_one(ctx, ic, id);
+        if (g_scan_n == g_scan_cap) {
+            int nc = g_scan_cap ? g_scan_cap * 2 : 64;
+            void *ne = realloc(g_scan, (size_t)nc * sizeof *g_scan);
+            if (!ne) { g_scan_ok = false; continue; }
+            g_scan = ne; g_scan_cap = nc;
         }
+        g_scan[g_scan_n].id = id;
+        g_scan[g_scan_n].key = scan_key(id);
+        g_scan[g_scan_n].dyn = dom_get_attr_str(id, "srcset") || display_list_picture_srcset(id);
+        g_scan_n++;
     }
+    /* (the scan's own requests and fetches may change the tree: read after) */
+    g_scan_sv = g_dom.structure_version;
+    g_scan_base = g_cyber_start_url;
 }
 
 /* (:animated-image: an <img> whose image, in, has frames; a GIF's or an APNG's) */

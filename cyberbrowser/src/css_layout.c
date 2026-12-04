@@ -28513,9 +28513,24 @@ static void layout_resolve_fonts_pass(LayoutContext *ctx)
 {
     g_fsm_pass++;
     const LayoutBox *last = NULL;
+    /* (a style seen before in the pass: its slot again, its fields not read: most boxes share a style with others,
+     * and each read of one a cache miss.  Only styles with no float or clear to resolve, no font-size-adjust and no
+     * word-spacing percentage.  CYBER_FONT_STYLE_MEMO=0: each box's fields read) */
+    static int sm_env = -1;
+    if (sm_env < 0) { const char *e_ = cyber_getenv("CYBER_FONT_STYLE_MEMO"); sm_env = !(e_ && e_[0] == '0'); }
+    enum { FSM_N = 512 };
+    struct { const LayoutStyle *s; int slot; } fsm[FSM_N];
+    if (sm_env) memset(fsm, 0, sizeof fsm);
+    bool any_ws_pct = !sm_env;
     for (int i = 0; i < ctx->tree.count; i++) {
         LayoutBox *b = &ctx->boxes[i];
         if (b->flags & LAYOUT_STYLE_SKIPPED) continue;   /* a placeholder: no font */
+        unsigned fh_ = 0;
+        if (sm_env) {
+            fh_ = ((uint32_t)((uintptr_t)b->s >> 4) * 2654435761u) >> 23;
+            if (fsm[fh_].s == b->s) { b->font_slot = fsm[fh_].slot; continue; }
+            if (b->s->ws_pct_set) any_ws_pct = true;
+        }
         /* (float, clear: inline-start, inline-end by the direction of the block it is in) */
         if ((b->s->float_logical && b->s->float_side) || (b->s->clear_logical && b->s->clear)) {
             int p = ctx->tree.nodes[i].parent_idx;
@@ -28537,9 +28552,10 @@ static void layout_resolve_fonts_pass(LayoutContext *ctx)
         }
         b->font_slot = style_font_slot_memo(b->s);
         last = b;
+        if (sm_env && !b->s->ws_pct_set && !b->s->float_logical && !b->s->clear_logical) { fsm[fh_].s = b->s; fsm[fh_].slot = b->font_slot; }
     }
     /* (word-spacing percentages: of each box's own font size) */
-    for (int i = 0; i < ctx->tree.count; i++) {
+    for (int i = 0; any_ws_pct && i < ctx->tree.count; i++) {
         LayoutBox *b = &ctx->boxes[i];
         if ((b->flags & LAYOUT_STYLE_SKIPPED) || !b->s->ws_pct_set) continue;
         LAYOUT_STYLE_PUT(ctx, b, word_spacing, (float)(b->s->ws_px + b->s->ws_pct * b->s->font_size));   /* (of the font size, as browsers have it) */
@@ -56072,6 +56088,17 @@ bool css_layout_document(LayoutContext *ctx, CssStylesheet *sheet)
      * preorder so nested translations accumulate. */
     bool any_ct_ = false;   /* (any background clipped to its text) */
     for (int i = 0; i < ctx->tree.count && !any_ct_; i++) any_ct_ = ctx->boxes[i].s && ctx->boxes[i].s->bg_clip == 3;
+    /* (any canvas whose elements it draws, with content or layoutsubtree: drawable elements looked for only then, each
+     * element box's attributes searched for one otherwise.  CYBER_OFFS_CANVAS_GATE=0: every box) */
+    static int cg_env_ = -1;
+    if (cg_env_ < 0) { const char *e_ = cyber_getenv("CYBER_OFFS_CANVAS_GATE"); cg_env_ = !(e_ && e_[0] == '0'); }
+    bool any_dcanvas_ = !cg_env_;
+    for (int i = 0; i < ctx->tree.count && !any_dcanvas_; i++) {
+        if (ctx->boxes[i].flags & LAYOUT_STYLE_SKIPPED) continue;
+        const HtmlNode *n_ = css_layout_box_node(ctx, i);
+        any_dcanvas_ = n_ && n_->type == HTML_NODE_ELEMENT && n_->tag_name && (n_->tag_name[0] | 32) == 'c' && !strcasecmp(n_->tag_name, "canvas") &&
+                       n_->store_id && (layout_node_attribute((HtmlNode *)n_, "content") || layout_node_attribute((HtmlNode *)n_, "layoutsubtree"));
+    }
     for (int k = 0; k < ctx->tree.count; k++) {
         int i = ctx->tree.preorder[k];
         LayoutBox *b = &ctx->boxes[i];
@@ -56087,14 +56114,14 @@ bool css_layout_document(LayoutContext *ctx, CssStylesheet *sheet)
         double dca_ = 1.0;
         if (par >= 0 && ctx->boxes[par].s->display != CSS_DISPLAY_NONE) {
             const HtmlNode *pn_ = css_layout_box_node(ctx, par), *cn_ = css_layout_box_node(ctx, i);
-            if (pn_ && cn_ && pn_->type == HTML_NODE_ELEMENT && pn_->tag_name && !strcasecmp(pn_->tag_name, "canvas") && pn_->store_id && cn_->store_id) {
+            if (pn_ && cn_ && pn_->type == HTML_NODE_ELEMENT && pn_->tag_name && (pn_->tag_name[0] | 32) == 'c' && !strcasecmp(pn_->tag_name, "canvas") && pn_->store_id && cn_->store_id) {
                 extern float canvas2d_elem_alpha(uint32_t canvas, uint32_t el);
                 dca_ = canvas2d_elem_alpha((uint32_t)pn_->store_id, (uint32_t)cn_->store_id);
             }
         }
         /* (a drawable element deeper in such a canvas: drawn on its own, its ancestors' opacity up to the canvas none of it) */
         int opar_ = par;
-        if (par >= 0 && dca_ == 1.0) {
+        if (any_dcanvas_ && par >= 0 && dca_ == 1.0) {
             const HtmlNode *cn_ = css_layout_box_node(ctx, i);
             if (cn_ && cn_->type == HTML_NODE_ELEMENT && cn_->store_id && layout_node_attribute((HtmlNode *)cn_, "drawable"))
                 for (int a_ = ctx->tree.nodes[par].parent_idx, d_ = 0; a_ >= 0 && d_ < 64; a_ = ctx->tree.nodes[a_].parent_idx, d_++) {
