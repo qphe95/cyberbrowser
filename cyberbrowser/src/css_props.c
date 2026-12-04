@@ -6018,6 +6018,24 @@ static bool grid_template_split(const char *v, char **rows, char **cols, char **
     }
     char *left = sl ? strndup(v, (size_t)(sl - v)) : strdup(v);
     char *right = sl ? strdup(sl + 1) : NULL;
+    /* (each string a word of its own: minified, "a a"1fr"b b" has no space around the size between them) */
+    if (strings && left) {
+        size_t L = strlen(left);
+        char *sp = (char *)malloc(L * 3 + 1);
+        if (sp) {
+            size_t o = 0;
+            char q = 0;
+            for (size_t k = 0; k < L; k++) {
+                char c = left[k];
+                if (!q && (c == '"' || c == '\'')) { if (o && !isspace((unsigned char)sp[o - 1])) sp[o++] = ' '; q = c; sp[o++] = c; continue; }
+                if (q && c == q) { sp[o++] = c; q = 0; if (k + 1 < L && !isspace((unsigned char)left[k + 1])) sp[o++] = ' '; continue; }
+                sp[o++] = c;
+            }
+            sp[o] = 0;
+            free(left);
+            left = sp;
+        }
+    }
     bool ok = true;
     if (!strings) {
         if (!sl || grid_slash(right)) ok = false;

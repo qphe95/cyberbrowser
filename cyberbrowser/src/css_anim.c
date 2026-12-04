@@ -232,6 +232,9 @@ static void tf_identity(const TfFn *f, TfFn *o)
               !strcmp(f->name, "opacity") || !strcmp(f->name, "saturate");
     for (int i = 0; i < f->n; i++) {
         o->v[i] = sc ? (f->unit[i][0] == '%' ? 100.0 : 1.0) : 0.0;
+        /* (a calc()'s terms nothing too: kept, translate(calc(-100% + 28px)) was its own identity, and none to it
+         * stood still at its start) */
+        if (!sc) for (int c = 0; c < f->cn[i]; c++) o->cv[i][c] = 0.0;
         if (!strcmp(f->name, "matrix")) o->v[i] = i == 0 || i == 3 ? 1.0 : 0.0;
         if (!strcmp(f->name, "matrix3d")) o->v[i] = i % 5 == 0 ? 1.0 : 0.0;
         if (!strcmp(f->name, "rotate3d") && i < 3) o->v[i] = f->v[i];
@@ -427,6 +430,32 @@ static const char *tf_mix_text(const char *a, const char *b, double t)
     for (int i = 0; i < na; i++) if (tf_singular(&A[i])) return NULL;
     for (int i = 0; i < nb; i++) if (tf_singular(&B[i])) return NULL;
     if (na == 0 && nb == 0) return NULL;
+    /* (inset()'s sides as the box shorthand gives them, all four: inset(0 100% 0 0) to inset(0) flipped halfway) */
+    for (int s_ = 0; s_ < 2; s_++) {
+        TfFn *F = s_ ? B : A;
+        int nf = s_ ? nb : na;
+        for (int i = 0; i < nf; i++) {
+            TfFn *f = &F[i];
+            if (strcmp(f->name, "inset") || f->n < 1 || f->n > 3) continue;
+            bool words_ = false;
+            for (int k = 0; k < f->n; k++) words_ = words_ || f->word[k];
+            if (words_) continue;
+            static const int map_[4][4] = { { 0 }, { 0, 0, 0, 0 }, { 0, 1, 0, 1 }, { 0, 1, 2, 1 } };
+            TfFn g = *f;
+            for (int k = 0; k < 4; k++) {
+                int from = map_[f->n][k];
+                g.v[k] = f->v[from];
+                memcpy(g.unit[k], f->unit[from], sizeof g.unit[k]);
+                g.word[k] = 0;
+                g.sep[k] = k ? ' ' : 0;
+                g.cn[k] = f->cn[from];
+                memcpy(g.cv[k], f->cv[from], sizeof g.cv[k]);
+                memcpy(g.cu[k], f->cu[from], sizeof g.cu[k]);
+            }
+            g.n = 4;
+            *f = g;
+        }
+    }
     if (na == 0) { for (int i = 0; i < nb; i++) tf_identity(&B[i], &I[i]); memcpy(A, I, sizeof(TfFn) * (size_t)nb); na = nb; }
     if (nb == 0) { for (int i = 0; i < na; i++) tf_identity(&A[i], &I[i]); memcpy(B, I, sizeof(TfFn) * (size_t)na); nb = na; }
     if (na != nb) return NULL;
@@ -447,12 +476,7 @@ static const char *tf_mix_text(const char *a, const char *b, double t)
             }
             /* (a bare 0 takes the other's unit) */
             const char *u = ua[0] ? ua : ub;
-            if (ua[0] && ub[0] && strcasecmp(ua, ub)) {
-                /* (a shape's px and %: as calc() between them) */
-                bool shape = !strcmp(A[i].name, "shape") || !strcmp(A[i].name, "polygon") || !strcmp(A[i].name, "inset") ||
-                             !strcmp(A[i].name, "xywh") || !strcmp(A[i].name, "circle") || !strcmp(A[i].name, "ellipse");
-                if (!shape && strcmp(A[i].name, "rect")) return NULL;
-                /* (every term of both, the same units together) */
+            if (A[i].cn[k] || B[i].cn[k]) {   /* (two calc()s, or one and a length or bare 0: the same way, before units are compared (a calc()'s is "calc"; translateX(calc(-100% + 28px)) to none went nowhere)) */
                 double tv[6], xv[3];
                 const char *tu[6], *xu[3];
                 int tn = tf_terms(&A[i], k, tv, tu);
@@ -470,7 +494,12 @@ static const char *tf_mix_text(const char *a, const char *b, double t)
                 at += (size_t)snprintf(o + at, at < cap ? cap - at : 0, ")");
                 continue;
             }
-            if (A[i].cn[k] || B[i].cn[k]) {   /* (two calc()s, or one and a bare 0: the same way) */
+            if (ua[0] && ub[0] && strcasecmp(ua, ub)) {
+                /* (a shape's px and %: as calc() between them) */
+                bool shape = !strcmp(A[i].name, "shape") || !strcmp(A[i].name, "polygon") || !strcmp(A[i].name, "inset") ||
+                             !strcmp(A[i].name, "xywh") || !strcmp(A[i].name, "circle") || !strcmp(A[i].name, "ellipse");
+                if (!shape && strcmp(A[i].name, "rect")) return NULL;
+                /* (every term of both, the same units together) */
                 double tv[6], xv[3];
                 const char *tu[6], *xu[3];
                 int tn = tf_terms(&A[i], k, tv, tu);
@@ -1925,9 +1954,12 @@ bool anim_live_composited_only(void)
     for (int r = 0; r < A.n; r++) {
         /* (the kind first: most rows are idle transition bases, and the others' checks each a cache miss) */
         if (A.kind[r] == K_BASE || !bit(A.alive, r) || !dom_valid(A.el[r])) continue;
-        if (row_still(r, now_)) { any = true; continue; }
         bool in = false;
         for (int k = 0; k < g_comp_n && !in; k++) in = g_comp_el[k] == A.el[r] && g_comp_ps[k] == A.ps[r];
+        /* (one standing still the last layout left to the compositor, painted at rest there: laid out
+         * once more to paint where it holds (an ended slot's, at rest on the GPU, showed its element
+         * again at opacity 1)) */
+        if (row_still(r, now_)) { if (in) return false; any = true; continue; }
         if (!in) return false;
         any = true;
     }

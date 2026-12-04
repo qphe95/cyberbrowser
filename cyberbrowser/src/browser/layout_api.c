@@ -2187,11 +2187,13 @@ int layout_query_clip_rects(JSContextHandle ctx, GCValue element, uint32_t stop,
         cur = p;
         if (!id || !b->s->overflow || is_root_element(id) || is_tag(id, "body")) continue;
         double dx, dy, m = b->s->overflow_clip ? b->s->overflow_clip_margin : 0.0;
+        /* (client coordinates, as layout_query_element_box gives the target's: the shift taken off, not added;
+         * added, a clipped target scrolled into view was measured against clips twice the scroll away) */
         lq_client_shift(id, p, &dx, &dy);
-        out[n][0] = b->x + dx + b->s->border_left - m;
-        out[n][1] = b->y + dy + b->s->border_top - m;
-        out[n][2] = b->x + dx + b->width - b->s->border_right + m;
-        out[n][3] = b->y + dy + b->height - b->s->border_bottom + m;
+        out[n][0] = b->x - dx + b->s->border_left - m;
+        out[n][1] = b->y - dy + b->s->border_top - m;
+        out[n][2] = b->x - dx + b->width - b->s->border_right + m;
+        out[n][3] = b->y - dy + b->height - b->s->border_bottom + m;
         n++;
     }
     return n;

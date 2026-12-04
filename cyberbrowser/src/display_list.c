@@ -3523,6 +3523,19 @@ static void svg_serialize(PreOrderCompactionArray *arr, int idx, SvgBuf *b, bool
         AnimVal av_;
         slot_op_ = anim_value(n->store_id, 0, ANIM_OPACITY, anim_now(), &av_);
     }
+    /* (an animation's opacity on one not a slot: its value now, the box's (the rules' cascade below has none of it;
+     * left out, an ended one's held opacity 0 showed the element at 1)) */
+    char anim_op_[40];
+    anim_op_[0] = 0;
+    if (!slot_k_ && !root && t_svg_ctx && n->store_id) {
+        AnimVal ov_;
+        if (anim_value(n->store_id, 0, ANIM_OPACITY, anim_now(), &ov_)) {
+            LayoutBox *ob_ = css_layout_box_for_node(t_svg_ctx, idx);
+            double o_ = ob_ && ob_->s && ob_->s->opacity_set ? ob_->s->opacity : ov_.x;
+            o_ = o_ < 0.0 ? 0.0 : o_ > 1.0 ? 1.0 : o_;
+            snprintf(anim_op_, sizeof anim_op_, "opacity:%g", o_);
+        }
+    }
     if (cpid[0]) {
         sb_puts(b, " clip-path=\"url(#");
         sb_puts(b, cpid);
@@ -3532,13 +3545,15 @@ static void svg_serialize(PreOrderCompactionArray *arr, int idx, SvgBuf *b, bool
     /* (the style rules' presentation properties, then its own style attribute over them) */
     SvgCasc casc = { NULL, 0, 0, false, 0, { { 0 } }, { { 0 } } };
     if (!root && t_svg_ctx) css_layout_dom_cascade(t_svg_ctx, idx, svg_var_holder(t_svg_ctx, arr, idx), svg_casc_decl, &casc);
-    bool styled_ = casc.n || slot_op_;
+    bool styled_ = casc.n || slot_op_ || anim_op_[0];
     if (styled_) {
         const char *own = node_attribute_value(n, "style");
         sb_puts(b, " style=\"");
         if (casc.n) sb_escaped(b, casc.t, casc.n);
         if (own && *own && !cpid[0]) { if (casc.n) sb_puts(b, ";"); sb_escaped(b, own, strlen(own)); }   /* (its clip-path made an element: not the one in its style) */
         if (slot_op_) sb_puts(b, casc.n || (own && *own) ? ";opacity:1" : "opacity:1");
+        /* (after a ';' already there none more: plutosvg's style parser stops at an empty declaration) */
+        if (anim_op_[0]) { if (b->n && b->s[b->n - 1] != ';' && b->s[b->n - 1] != '"') sb_puts(b, ";"); sb_puts(b, anim_op_); }
         sb_puts(b, "\"");
     }
     free(casc.t);

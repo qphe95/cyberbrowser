@@ -566,7 +566,9 @@ static bool fp_offsets(const MediaYuv *y, uint32_t *off, uint32_t *committed) {
             ok = y->stride[k] >= (int)pw && q >= p->base && (uint64_t)(q - p->base) + span <= p->committed;
             if (ok) off[k] = (uint32_t)(q - p->base);
         }
-        *committed = p->committed;
+        /* (only for a frame in the pool: one outside it, an AV1 frame libdav1d decoded into its own memory, is copied
+         * to the arena and named there, which a pool size left in the message had the GPU read from the pool instead) */
+        *committed = ok ? p->committed : 0;
     }
     ReleaseSRWLockShared(&g_fp_lock);
     return ok;

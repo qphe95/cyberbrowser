@@ -1226,14 +1226,28 @@ static void parse_style(const char* data, int length, element_t* element, plutos
 {
     const char* it = data;
     const char* end = it + length;
-    while(it < end && IS_CSS_STARTNAMECHAR(*it)) {
+    /* (a declaration it can't read (a custom property's "--x: 0", an empty one ";;") skipped to the next ';', as
+     * CSS does: stopping there lost every declaration after it) */
+    while(it < end) {
+        while(it < end && (*it == ';' || *it == ' ' || *it == '\t' || *it == '\n' || *it == '\r'))
+            ++it;
+        if(it >= end)
+            break;
+        if(!IS_CSS_STARTNAMECHAR(*it)) {
+            while(it < end && *it != ';')
+                ++it;
+            continue;
+        }
         data = it++;
         while(it < end && IS_CSS_NAMECHAR(*it))
             ++it;
         int id = cssattributeid(data, it - data);
         skip_ws(&it, end);
-        if(it >= end || *it != ':')
-            return;
+        if(it >= end || *it != ':') {
+            while(it < end && *it != ';')
+                ++it;
+            continue;
+        }
         ++it;
         skip_ws(&it, end);
         data = it;
@@ -1242,7 +1256,6 @@ static void parse_style(const char* data, int length, element_t* element, plutos
         length = rtrim(data, it) - data;
         if(id && element)
             add_attribute(element, document, id, data, length);
-        skip_ws_delim(&it, end, ';');
     }
 }
 

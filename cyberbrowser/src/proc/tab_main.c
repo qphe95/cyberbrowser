@@ -1778,17 +1778,43 @@ static void click(int32_t x, int32_t y) { mouse_input(3, x, y, 0); }
 /* A move waits for what comes after it: the last of a run of them is the
  * one the page sees (the UI sends one per mouse message; a busy page would
  * get them all at once). */
+/* (the last of each 60th of a second the moves came in, up to MOVE_Q of them, the page given each in turn: as
+ * Chrome gives one a frame at 60 Hz, though a busy page's frames here come slower.  github.com's grid trail
+ * puts a cell where each pointermove is: one a 30 ms frame left half its cells out.  CYBER_MOVE_BUCKETS=0: the
+ * last alone, as before) */
+enum { MOVE_Q = 8 };
 static bool g_move_pending;
-static int32_t g_move_x, g_move_y;
+static int32_t g_mq_x[MOVE_Q], g_mq_y[MOVE_Q];
+static double g_mq_t[MOVE_Q];
+static int g_mq_n;
+static void queue_move(int32_t x, int32_t y, double t) {
+    static int on_ = -1;
+    if (on_ < 0) { const char *e = getenv("CYBER_MOVE_BUCKETS"); on_ = !(e && e[0] == '0'); }
+    if (!(t > 0.0)) t = qpc_ms();
+    if (g_mq_n && (!on_ || t - g_mq_t[g_mq_n - 1] < 1000.0 / 60.0)) { g_mq_x[g_mq_n - 1] = x; g_mq_y[g_mq_n - 1] = y; }
+    else {
+        if (g_mq_n == MOVE_Q) {
+            memmove(g_mq_x, g_mq_x + 1, (MOVE_Q - 1) * sizeof g_mq_x[0]);
+            memmove(g_mq_y, g_mq_y + 1, (MOVE_Q - 1) * sizeof g_mq_y[0]);
+            memmove(g_mq_t, g_mq_t + 1, (MOVE_Q - 1) * sizeof g_mq_t[0]);
+            g_mq_n--;
+        }
+        g_mq_x[g_mq_n] = x; g_mq_y[g_mq_n] = y; g_mq_t[g_mq_n] = t;
+        g_mq_n++;
+    }
+    g_move_pending = true;
+}
 static void flush_move(void) {
     if (!g_move_pending) return;
     /* (not while the document is still parsing: the page sees the last one once it has, as browsers send hover
      * at a frame, not between parser chunks.  Each hit test laid out a half-parsed document anew, and the hover
      * recheck that the first move starts kept doing so: on github.com 570 ms of forced layouts before
      * DOMContentLoaded, delaying its hero.  A press goes at once, moving the pointer there itself) */
-    if (g_loading && !page_parsed()) return;
+    if (g_loading && !page_parsed()) { if (g_mq_n > 1) { g_mq_x[0] = g_mq_x[g_mq_n - 1]; g_mq_y[0] = g_mq_y[g_mq_n - 1]; g_mq_t[0] = g_mq_t[g_mq_n - 1]; g_mq_n = 1; } return; }
     g_move_pending = false;
-    mouse_input(0, g_move_x, g_move_y, 0);
+    int n = g_mq_n;
+    g_mq_n = 0;
+    for (int i = 0; i < n; i++) mouse_input(0, g_mq_x[i], g_mq_y[i], 0);
 }
 
 static void key_input(const UtKey *k) {
@@ -1908,12 +1934,11 @@ static void handle(const ChanMsg *m) {
         /* (a press held: its moves and release can be outside the viewport) */
         if (mm.x < -100000 || mm.y < -100000 || mm.x > 100000 || mm.y > 100000) return;
         if (mm.kind == UT_MOUSE_MOVE) {
-            g_move_pending = true;
-            g_move_x = mm.x;
-            g_move_y = mm.y;
+            queue_move(mm.x, mm.y, mm.t_ms);
             return;
         }
         g_move_pending = false;
+        g_mq_n = 0;
         trace(mm.kind == UT_MOUSE_DOWN ? "mouse down in" : "mouse up in", (unsigned)mm.y);
         mouse_input((int)mm.kind, mm.x, mm.y + shown_offset(), mm.button);
         return;

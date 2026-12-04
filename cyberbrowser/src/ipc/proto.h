@@ -119,6 +119,8 @@ typedef struct UtMouse {
     uint32_t kind;      /* UT_MOUSE_* */
     int32_t x, y;       /* in the viewport */
     uint32_t button;    /* 0 left, 1 middle, 2 right */
+    double t_ms;        /* (when the UI had it, its QueryPerformanceCounter in ms: moves the tab takes in a burst put back
+                         * in the 60ths of a second they came in) */
 } UtMouse;
 
 enum { UT_KEY_DOWN = 0, UT_KEY_UP, UT_KEY_CHAR };

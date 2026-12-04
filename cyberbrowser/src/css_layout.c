@@ -3562,7 +3562,8 @@ static void css_apply_grid_template(LayoutBox *box, const char *value)
         }
         const char *s = p;
         int depth = 0;
-        while (*p && (depth > 0 || !isspace((unsigned char)*p))) {
+        /* (a size ends at the next row's string too: "a a"1fr"b b", minified, has no space there) */
+        while (*p && (depth > 0 || (!isspace((unsigned char)*p) && *p != '"' && *p != '\''))) {
             if (*p == '(' || *p == '[') depth++;
             else if (*p == ')' || *p == ']') depth--;
             p++;

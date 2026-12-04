@@ -1302,7 +1302,7 @@ static void mouse_to_page(Win *w, uint32_t kind, int x, int y, uint32_t button) 
       if (tr && kind != UT_MOUSE_MOVE) ui_log("[input] %.1f mouse %s %d,%d button %u", ui_now_ms(), kind == UT_MOUSE_DOWN ? "down" : "up", x, y - CONTENT_Y, button); }
     w->last_mx = x;
     w->last_my = y;
-    UtMouse m = { kind, x, y - CONTENT_Y, button };
+    UtMouse m = { kind, x, y - CONTENT_Y, button, ui_now_ms() };
     send_active(w, UT_MOUSE, &m, sizeof(m));
 }
 
@@ -1721,6 +1721,8 @@ static bool script_command(void) {
         return done;
     }
     if (sscanf(g_cmd, "click %d %d", &a, &b) == 2) { UtPoint p = { a, b }; send_active(w, UT_CLICK, &p, sizeof(p)); return true; }
+    /* (the mouse moved to x,y of the page, no button: a script's pointer moves, a drag's trail) */
+    if (sscanf(g_cmd, "move %d %d", &a, &b) == 2) { mouse_to_page(w, UT_MOUSE_MOVE, a, b + CONTENT_Y, 0); return true; }
     if (sscanf(g_cmd, "scroll %d", &a) == 1) { scroll(w, a); return true; }
     { int c_ = 0; if (sscanf(g_cmd, "smoothwheel %d %d %d", &a, &b, &c_) == 3) { smooth_scroll(w, c_, a, b); return true; } }
     { int c; if (sscanf(g_cmd, "wheel %d %d %d", &a, &b, &c) == 3) { scroll_at(w, c, a, b); return true; } }
