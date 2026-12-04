@@ -1775,6 +1775,13 @@ static bool script_command(void) {
     }
     if (sscanf(g_cmd, "window %d", &a) == 1) { if (a >= 0 && a < MAX_WINS && g_wins[a].used) g_focus = a; return true; }
     if (!strncmp(g_cmd, "close", 5)) { close_tab(g_focus, w->active); return true; }
+    /* topmost / notopmost: the window over other programs' (not activated),
+     * so a measurement sees what a user's window in front gets: Windows
+     * holds back the presents of one hidden behind others */
+    if (!strcmp(g_cmd, "topmost") || !strcmp(g_cmd, "notopmost")) {
+        SetWindowPos(w->wnd, g_cmd[0] == 't' ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        return true;
+    }
     if (sscanf(g_cmd, "resize %d %d", &a, &b) == 2) {
         RECT r = { 0, 0, a, b };
         AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);

@@ -1192,6 +1192,7 @@ static double g_last_vsync, g_period = 1000.0 / 60.0;   /* (wait_vsync's: when i
 static bool g_moving;               /* (something moved at vsync the last time round) */
 
 /* Present every window with something new to show. */
+#define PH_(name, t0) do { if (gpu_trace() && stat_now() - (t0) > 4.0) fprintf(stderr, "[gpu] %.1f phase %s: %.1f ms\n", (t0), name, stat_now() - (t0)); } while (0)
 static void present_dirty(void) {
     for (int i = 0; i < MAX_WINDOWS; i++) {
         Window *w = &g_windows[i];
@@ -1207,7 +1208,9 @@ static void present_dirty(void) {
         GpuOverlay ov[TG_ANIM_MAX + 1];
         uint32_t nov = overlays(c, ts, (int64_t)row + c->ras_y + c->at.origin_y, ov, TG_ANIM_MAX + 1);
         bool over = nov > 0;
+        double pv_ = stat_now();
         bool presented = g_be->present(w->hwnd, w->w, w->h, c->target, row, ov, nov);
+        PH_("be->present", pv_);
         stat_add(ST_PRESENT, t0);
         if (gpu_trace()) fprintf(stderr, "[gpu] %.1f present row %d (page y %d; %u scrolls ahead, curve %lld ahead [frame y %u seq %u, seen %lld, to %.0f, %u steps]%s): %.1f ms\n", t0, row, (int)(row + (int64_t)c->ras_y + (int64_t)c->at.origin_y), c->nscrolls, (long long)curve_ahead(c, t0), c->at.scroll_y, c->at.scroll_seq, (long long)c->seen_cum, c->curve.to, c->nsteps, over ? ", overlays" : "", stat_now() - t0);
         if (presented && !w->shown) {
@@ -2439,7 +2442,31 @@ static void wait_vsync(void) {
     g_show_at = target + (g_be->wait_presented ? 2.0 : 1.0) * period;
 }
 
+/* The system timer at 1 ms here too, as the tab and UI ask: this process has
+ * no window of its own, and Windows 11 otherwise holds its waits (the 1 ms
+ * look-again between frames, the vsync timer) to the 15.6 ms tick, a stall of
+ * 15-18 ms in a scroll several times a second.  Power throttling off as well:
+ * EcoQoS slowed the frames while the window wasn't in front. */
+static void gpu_fine_timer(void) {
+    PROCESS_POWER_THROTTLING_STATE st;
+    memset(&st, 0, sizeof st);
+    st.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    st.ControlMask = PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION | PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+    st.StateMask = 0;
+    SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &st, sizeof st);
+    /* (the frame loop above the tabs' threads, as Chrome's display compositor
+     * runs: a page busy on every core while it scrolls, electrek's, took the
+     * CPU from it for a whole 15 ms slice about once a wheel notch) */
+    if (!getenv("CYBER_GPU_NORMAL_PRIO")) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    if (getenv("CYBER_GPU_COARSE_TIMER")) return;   /* (the old: the default tick) */
+    typedef LONG(NTAPI * SetRes)(ULONG, BOOLEAN, PULONG);
+    SetRes set = (SetRes)(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtSetTimerResolution");
+    ULONG actual = 0;
+    if (set) set(5000, TRUE, &actual);   /* (100 ns units: 0.5 ms) */
+}
+
 int main(int argc, char **argv) {
+    gpu_fine_timer();
     if (argc < 5 || strcmp(argv[1], "--chan") ||
         !chan_attach(&g_ctl, spawn_handle_from_arg(argv[2]), spawn_handle_from_arg(argv[3]),
                      spawn_handle_from_arg(argv[4]), 1)) {
@@ -2513,7 +2540,9 @@ int main(int argc, char **argv) {
              * frames a second at most when nothing scrolls: a pulsing dot needs
              * no more, and a display's 500 would keep the GPU busy for it) */
             /* (the slots the tab drives: their table read, what moved drawn) */
+            double ph0_ = stat_now();
             if (c && c->host_pend) host_settle(c, false);
+            PH_("host_settle", ph0_);
             /* (each frame's copy starts the wait again: with a 60 fps video beside it, another's redraw waited
              * seconds, its frames copied and never shown) */
             if (c && c->nredraw && c->host_pend && now - c->redraw_since > REDRAW_WAIT_MS) host_settle(c, true);
@@ -2522,8 +2551,11 @@ int main(int argc, char **argv) {
                 c->nredraw = 0;
                 for (int k = 0; k < n; k++) redraw_image_id(c, c->redraw_ids[k]);
             }
+            PH_("settle+redraws", ph0_);
             if (c && (c->slots_live || gpu_trace())) {
+                double ps_ = stat_now();
                 bool st_ = slots_step(c), sh_ = false;
+                PH_("slots_step", ps_);
                 for (int k = 0; st_ && k < MAX_WINDOWS; k++)
                     if (g_windows[k].hwnd && g_windows[k].tab == c->tab && g_windows[k].shown) sh_ = slots_moving = true;
                 if (gpu_trace() && c->slots_live && (!st_ || !sh_)) {
@@ -2550,7 +2582,9 @@ int main(int argc, char **argv) {
         /* (the window the scroll is coming to, a band of it a round) */
         for (int i = 0; i < MAX_CLIENTS; i++) {
             Client *c = g_clients[i];
+            double pr_ = stat_now();
             if (c && raster_ahead(c, now)) animating = true;
+            PH_("raster_ahead", pr_);
         }
         /* (the slots: paced at vsync, but no reason to break off a tab's messages for a present: theirs is drawn already) */
         g_moving = animating;
@@ -2575,7 +2609,8 @@ int main(int argc, char **argv) {
                 if (p_ && known_ > 0.0 && p_->period != g_period) p_->period = g_period;
             }
         }
-        present_dirty();
+        { double pp_ = stat_now(); present_dirty(); PH_("present_dirty", pp_); }
+        { double pf_ = stat_now(); fflush(stderr); PH_("fflush", pf_); }
         fflush(stderr);
         HANDLE waits[MAX_CLIENTS + 2];
         int n = 0;

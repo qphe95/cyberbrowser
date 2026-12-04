@@ -1264,6 +1264,10 @@ static bool submit_render(void) {
 
 static bool vk_render_body(GpuTarget **tp, uint32_t w, uint32_t h, const DisplayList *dl, GpuTexture *const *atlases,
                            GpuTexture *const *images);
+/* (images the next render reads made textures first, in its commands: vk_composite's) */
+static Img *g_pre_img[16];   /* (VK_OVERLAYS_MAX + 1 at most) */
+static int g_pre_n;
+static int g_comp_sync = -1;   /* (CYBER_COMPOSITE_SYNC=1: the old, a submit of their own, waited for) */
 static bool vk_render(GpuTarget **tp, uint32_t w, uint32_t h, const DisplayList *dl, GpuTexture *const *atlases,
                       GpuTexture *const *images) {
     if (g_rs_sync < 0) g_rs_sync = getenv("CYBER_GPU_SYNC_RENDER") ? 1 : 0;
@@ -1535,6 +1539,8 @@ static bool vk_render_body(GpuTarget **tp, uint32_t w, uint32_t h, const Display
 
     double rt_items = rt_now();
     if (!begin()) return false;
+    for (int k = 0; k < g_pre_n; k++) barrier(g_cb, g_pre_img[k]->img, &g_pre_img[k]->layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    g_pre_n = 0;
     VkClearValue white = { { { g_clear_alpha, g_clear_alpha, g_clear_alpha, g_clear_alpha } } };
     VkRenderPassBeginInfo rb = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
     rb.framebuffer = t->fb;
@@ -3249,10 +3255,22 @@ static bool vk_canvas_run(const TgCanOp *ops_in, uint32_t nops, const float *tab
  * compositing flags); w 0: t's width. */
 static bool vk_composite(GpuTarget **out, uint32_t w, uint32_t h, GpuTarget *t, int32_t src_y, const GpuOverlay *ov, uint32_t nov) {
     if (nov > VK_OVERLAYS_MAX) nov = VK_OVERLAYS_MAX;
-    if (!begin()) return false;
-    barrier(g_cb, t->img.img, &t->img.layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    for (uint32_t k = 0; k < nov; k++) barrier(g_cb, ov[k].t->img.img, &ov[k].t->img.layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    if (!submit(VK_NULL_HANDLE)) return false;
+    /* (the page and its layers made textures in the render's own commands,
+     * only those not one already: a submit of their own here, waited for,
+     * waited for all the queue had too, the last present's copy and the
+     * tab's draws, 3 to 13 ms of a scroll's frames on electrek) */
+    g_pre_n = 0;
+    if (g_comp_sync < 0) g_comp_sync = getenv("CYBER_COMPOSITE_SYNC") ? 1 : 0;
+    if (g_comp_sync) {
+        if (!begin()) return false;
+        barrier(g_cb, t->img.img, &t->img.layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        for (uint32_t k = 0; k < nov; k++) barrier(g_cb, ov[k].t->img.img, &ov[k].t->img.layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        if (!submit(VK_NULL_HANDLE)) return false;
+    } else {
+        if (t->img.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) { g_pre_img[g_pre_n] = &t->img; g_pre_n++; }
+        for (uint32_t k = 0; k < nov; k++)
+            if (ov[k].t->img.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) { g_pre_img[g_pre_n] = &ov[k].t->img; g_pre_n++; }
+    }
     GpuTexture tex[VK_OVERLAYS_MAX + 1];
     GpuTexture *imgs[VK_OVERLAYS_MAX + 1];
     memset(tex, 0, sizeof(tex));
@@ -3304,7 +3322,9 @@ static bool vk_composite(GpuTarget **out, uint32_t w, uint32_t h, GpuTarget *t, 
     dl.count = dl.capacity = n;
     uint32_t cw = w ? w : t->img.w, ch = h ? h : t->img.h;
     if (cw > t->img.w) cw = t->img.w;
-    return vk_render(out, cw, ch, &dl, imgs, imgs);
+    bool r_ = vk_render(out, cw, ch, &dl, imgs, imgs);
+    g_pre_n = 0;
+    return r_;
 }
 
 /* (the same into a window-sized target of their own, presented) */
