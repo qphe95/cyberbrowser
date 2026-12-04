@@ -131,6 +131,8 @@ typedef struct LayoutStyle {    /* Parsed CSS width/height values before box-siz
     /* Set when width/height were explicitly assigned (even to 0): an explicit
      * zero is a real size, not "auto". */
     unsigned char width_set, height_set;
+    /* (width or height said auto by a style rule: bit 1 width, 2 height -- an <svg>'s attributes are hints it beats) */
+    unsigned char wh_auto;
     /* Set when visibility was explicitly assigned (for inheritance). */
     unsigned char visibility_set;
     /* (pointer-events: none, inherited; pe_set its own) */
@@ -542,6 +544,9 @@ typedef struct LayoutStyle {    /* Parsed CSS width/height values before box-siz
     const char *border_shape;  /* (border-shape as written; NULL none) */
     uint32_t tfill_rgba;            /* (-webkit-text-fill-color: tfill_set 1 a color of its own, else the text's color; inherited) */
     unsigned char tfill_set, tfill_given;
+    float tstroke_w;                /* (-webkit-text-stroke-width, px; inherited) */
+    uint32_t tstroke_rgba;          /* (-webkit-text-stroke-color: tstroke_cur 0 this color, 1 the text's; inherited) */
+    unsigned char tstroke_cur, tstroke_given;   /* (given: 1 the width, 2 the color, of its own) */
     const char *content_img;   /* (content: url() on an element: the absolute URL of the image replacing it; NULL none) */
     /* (ruby: ruby_role 1 container, 2 base, 3 text, 4 base container, 5 text container, 6 a column's box;
      * an annotation's column box + 1 (ruby_col), its level, the next annotation of the same column + 1;
@@ -1612,4 +1617,6 @@ void css_layout_bench_report(const char *label);
 
 /* (a list item: display list-item, or an inline-block one) */
 #define CSS_IS_LI(s) ((s)->display == CSS_DISPLAY_LIST_ITEM || ((s)->inl_li == 2 && (s)->display == CSS_DISPLAY_INLINE_BLOCK))
+/* (a font whose glyphs are painted off their fragment onto the line's baseline: not one em tall) */
+bool css_layout_text_y_far(float ascent_plus_descent);
 #endif /* CSS_LAYOUT_H */

@@ -66,6 +66,26 @@ static void fetch_publish(void *arg) {
     pthread_mutex_unlock(&g_mu);
 }
 
+/* (one entry's fetch, as a worker does it: e->state 1, g_mu not held) */
+static void fetch_run(FetchEntry *e, DomFetchFn fn) {
+    HttpBuffer b = { 0 };
+    char err[256] = { 0 };
+    bool ok = fn(e->url, &b, err, sizeof(err));
+    FetchDone d = { e, &b, ok, err };
+    if (ok && b.data && b.size)
+        js_struct_index_scan_fetched(e->url, b.data, b.size, fetch_publish, &d);
+    else
+        fetch_publish(&d);
+}
+static void *fetch_one(void *arg) {
+    FetchEntry *e = (FetchEntry *)arg;
+    pthread_mutex_lock(&g_mu);
+    DomFetchFn fn = g_fetcher;
+    pthread_mutex_unlock(&g_mu);
+    fetch_run(e, fn);
+    return NULL;
+}
+
 static void *fetch_worker(void *arg) {
     (void)arg;
     pthread_mutex_lock(&g_mu);
@@ -183,6 +203,26 @@ bool dom_fetch_script(const char *url, HttpBuffer *out, char *err, size_t err_le
         g_stats.sync_fetches++;
         pthread_mutex_unlock(&g_mu);
         return fn(url, out, err, err_len);
+    }
+    if (e->state == 0) {
+        /* (still queued, behind others' slow fetches, a frame's ad scripts say, that hold every worker: started now,
+         * on a thread of its own) */
+        FetchEntry **pp = &g_qhead, *prev = NULL;
+        while (*pp && *pp != e) { prev = *pp; pp = &(*pp)->qnext; }
+        if (*pp == e) {
+            *pp = e->qnext;
+            if (g_qtail == e) g_qtail = prev;
+            e->qnext = NULL;
+            e->state = 1;
+            pthread_t t;
+            if (pthread_create(&t, NULL, fetch_one, e) == 0) pthread_detach(t);
+            else {
+                DomFetchFn fn = g_fetcher;
+                pthread_mutex_unlock(&g_mu);
+                fetch_run(e, fn);
+                pthread_mutex_lock(&g_mu);
+            }
+        }
     }
     if (e->state < 2) {
         double t0 = now_ms();

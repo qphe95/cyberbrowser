@@ -11721,10 +11721,18 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             Object.defineProperty(global, 'external', { configurable: true, enumerable: true, get: function external() { return ext; }, set: function (v) { Object.defineProperty(global, 'external', { value: v, writable: true, configurable: true, enumerable: true }); } });
         }
         if (!('origin' in global)) {
+            /* (a document whose origin leads back here, e.g. a worker's script setting
+               self.document = self, is skipped the second time: no endless recursion) */
+            var originBusy = false;
             Object.defineProperty(global, 'origin', { configurable: true, enumerable: true,
                 get: function origin() {
                     try {
-                        if (global.document && global.document.origin) return global.document.origin;
+                        if (!originBusy && global.document && global.document !== global) {
+                            var dorig;
+                            originBusy = true;
+                            try { dorig = global.document.origin; } finally { originBusy = false; }
+                            if (dorig) return dorig;
+                        }
                         var o = global.location.origin;
                         /* (an about:blank or srcdoc document: its creator's origin, as its base URL comes from it; not a sandboxed one's) */
                         if ((!o || o === 'null') && global.location.protocol === 'about:' && global.document && global.document.baseURI &&

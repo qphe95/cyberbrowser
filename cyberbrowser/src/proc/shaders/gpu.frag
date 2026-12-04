@@ -100,6 +100,19 @@ void main() {
         int sx = clamp(int(floor((it.uv.x + u * (it.uv.z - it.uv.x)) * float(ts.x))), 0, ts.x - 1);
         float c = texelFetch(tex, ivec2(sx, sy), 0).r;
         if (c <= 0.0) discard;
+        // (the coverage as Chrome's Skia makes it for the text's luminance, SkMaskGamma: light text on dark
+        // heavier than its raw coverage, dark text on light about as it is; gamma 1.95 and contrast 1 fit
+        // Chrome's ink on Windows, black on white to white on black)
+        {
+            float L = clamp(dot(rgb, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+            const float G = 1.95;
+            float dst = 1.0 - L, linSrc = pow(L, G), linDst = pow(dst, G);
+            float s = c + (1.0 - c) * linDst * c;
+            if (abs(L - dst) >= 1.0 / 256.0) {
+                float o = pow(linSrc * s + (1.0 - s) * linDst, 1.0 / G);
+                c = clamp((o - dst) / (L - dst), 0.0, 1.0);
+            } else c = s;
+        }
         a *= c;
     } else if (type == IMAGE) {
         g_pm = it.info.z == 1;

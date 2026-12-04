@@ -1587,6 +1587,68 @@ static void run_ready_async(HtmlPageStream *ps, bool wait) {
     }
 }
 
+/* Async scripts of the main page still downloading when its parsing ended: they don't hold DOMContentLoaded (HTML
+ * "the end" waits for the deferred ones only).  Each runs once its prefetch is in, from a task; the load event waits
+ * for them (page_engine.c).  CYBER_ASYNC_HOLDS_DCL=1: waited for before DOMContentLoaded, as before. */
+static QueuedScript *g_late_async;
+static JSContextHandle g_late_ctx;
+static int g_late_run = 1000000;
+static bool g_late_armed;
+int html_late_async_pending(void) {
+    int n = 0;
+    for (QueuedScript *e = g_late_async; e; e = e->next) n++;
+    return n;
+}
+static void late_async_arm(JSContextHandle ctx);
+void html_late_async_poll(JSContextHandle ctx) {
+    if (!g_late_async || ctx != g_late_ctx || !SAFE_VALID(ctx)) return;
+    for (QueuedScript **pp = &g_late_async; *pp; ) {
+        QueuedScript *e = *pp;
+        if (dom_fetch_outcome(e->url) == 0) { pp = &e->next; continue; }
+        *pp = e->next;
+        HtmlPageStream *tmp = (HtmlPageStream *)calloc(1, sizeof(*tmp));
+        if (tmp) {
+            tmp->ctx = ctx;
+            tmp->normalized = true;
+            tmp->run = g_late_run;
+            run_script(tmp, e->script, true);
+            g_late_run = tmp->run;
+            free(tmp);
+        }
+        gc_value_root(e->script, false);
+        free(e);
+        pp = &g_late_async;     /* (it may have changed the list: a new document) */
+        if (ctx != g_late_ctx) return;
+    }
+    if (g_late_async) late_async_arm(ctx);
+}
+static GCValue js_late_async_task(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    (void)this_val; (void)argc; (void)argv;
+    g_late_armed = false;
+    html_late_async_poll(ctx);
+    return JS_UNDEFINED;
+}
+static void late_async_arm(JSContextHandle ctx) {
+    if (g_late_armed) return;
+    GCValue g = JS_GetGlobalObject(ctx);
+    GCValue st = JS_GetPropertyStr(ctx, g, "setTimeout");
+    if (!JS_IsFunction(ctx, st)) return;
+    GCValue a[2] = { JS_NewCFunction(ctx, js_late_async_task, "lateAsync", 0), JS_NewInt32(ctx, 10) };
+    GCValue r = JS_Call(ctx, st, g, 2, a);
+    if (JS_IsException(r)) JS_GetException(ctx);
+    else g_late_armed = true;
+}
+static void late_async_drop(void) {
+    bool live = SAFE_VALID(g_late_ctx);
+    while (g_late_async) {
+        QueuedScript *e = g_late_async;
+        g_late_async = e->next;
+        if (live) gc_value_root(e->script, false);
+        free(e);
+    }
+    g_late_armed = false;
+}
+
 /* A script element the parser has just inserted. */
 void timer_microtask_checkpoint(JSContextHandle ctx);
 
@@ -1961,6 +2023,8 @@ HtmlPageStream *html_page_stream_begin(void) {
  * streaming. */
 void html_page_stream_abandon(void) {
     g_page = NULL;
+    late_async_drop();
+    g_late_ctx = GC_HANDLE_NULL;
 }
 
 /* A frame's page (browser/frame_api.c): parsed into ctx's document, its
@@ -2173,6 +2237,7 @@ bool html_page_stream_finish(HtmlPageStream *ps, JsExecResult *out_result) {
         QueuedScript *e = ps->defer.head;
         ps->defer.head = e->next;
         run_ready_async(ps, false);
+        { extern double page_load_trace_clock(void); if (!ps->frame && page_load_trace_clock() > 0.0) fprintf(stderr, "[load-trace] %.1f deferred script %.100s\n", page_load_trace_clock(), e->url); }
         run_script(ps, e->script, e->url[0] != '\0');
         gc_value_root(e->script, false);
         free(e);
@@ -2180,10 +2245,32 @@ bool html_page_stream_finish(HtmlPageStream *ps, JsExecResult *out_result) {
     ps->defer.tail = NULL;
     extern double page_load_trace_clock(void);
     double lt0_ = page_load_trace_clock();
+    {
+        static int hold = -1;
+        if (hold < 0) hold = getenv("CYBER_ASYNC_HOLDS_DCL") ? 1 : 0;
+        if (!ps->frame && !hold) {
+            /* (those fetched run now; the rest, still coming, after DOMContentLoaded) */
+            run_ready_async(ps, false);
+            if (ps->async.head) {
+                late_async_drop();
+                g_late_ctx = ctx;
+                QueuedScript **tail = &g_late_async;
+                for (QueuedScript *e = ps->async.head; e; ) {
+                    QueuedScript *nx = e->next;
+                    if (e->url[0] && dom_fetch_outcome(e->url) == 0) { e->next = NULL; *tail = e; tail = &e->next; }
+                    else { run_script(ps, e->script, e->url[0] != '\0'); gc_value_root(e->script, false); free(e); }
+                    e = nx;
+                }
+                ps->async.head = ps->async.tail = NULL;
+                g_late_run = ps->run + 1000;
+                if (g_late_async) late_async_arm(ctx);
+            }
+        }
+    }
     run_ready_async(ps, true);
     double lt1_ = page_load_trace_clock();
     js_quickjs_pump_timers_and_jobs();
-    if (lt0_ > 0.0) fprintf(stderr, "[load-trace] %.1f after the deferred scripts: async ones %.1f ms, timers and jobs %.1f ms\n", lt0_, lt1_ - lt0_, page_load_trace_clock() - lt1_);
+    if (lt0_ > 0.0) fprintf(stderr, "[load-trace] %.1f after the deferred scripts%s: async ones %.1f ms, timers and jobs %.1f ms\n", lt0_, ps->frame ? " (a frame's)" : " (the page's)", lt1_ - lt0_, page_load_trace_clock() - lt1_);
     if (ps->frame)
         platform_log(LOG_LEVEL_INFO, "frame", "Ran %d frame scripts (%d without an exception) for %s",
                      ps->run, ps->ok, ps->base_url);

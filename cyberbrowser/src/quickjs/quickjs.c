@@ -9021,6 +9021,10 @@ static void build_backtrace(JSContextHandle ctx, GCValue error_obj,
             return;
         }
     }
+    /* (at most 10 frames, V8's default Error.stackTraceLimit: an error
+       thrown deep in a recursion otherwise walks and prints every frame, and
+       a page catching one per level spins for seconds) */
+    int frames_left = 10;
     for(sf = js_rt_current_stack_frame(ctx_rt); sf != NULL; sf = JS_SF_PREV(sf)) {
         if (sf->js_mode & JS_MODE_BACKTRACE_BARRIER)
             break;
@@ -9028,6 +9032,8 @@ static void build_backtrace(JSContextHandle ctx, GCValue error_obj,
             backtrace_flags &= ~JS_BACKTRACE_FLAG_SKIP_FIRST_LEVEL;
             continue;
         }
+        if (frames_left-- <= 0)
+            break;
         func_name_str = get_prop_string(ctx, sf->cur_func, JS_ATOM_name);
         if (!func_name_str || func_name_str[0] == '\0')
             str1 = "<anonymous>";

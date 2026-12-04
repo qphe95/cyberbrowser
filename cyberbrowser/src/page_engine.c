@@ -1157,6 +1157,20 @@ static void dispatch_page_lifecycle_events(JSContextHandle ctx) {
             pump_due_work(ctx);
             load_point();
         }
+        /* (async scripts still downloading when parsing ended: run as they come, the load event after them) */
+        extern int html_late_async_pending(void);
+        extern void html_late_async_poll(JSContextHandle ctx);
+        /* (and iframes whose documents are still coming, frame_api.c frame_fetch_start: an iframe delays its parent's load) */
+        extern int frame_api_fetches_pending(void);
+        unsigned long long until_s = gc_os_now_ns() / 1000000ull + 20000ull;
+        extern bool frame_api_pending(void);
+        while ((html_late_async_pending() || frame_api_fetches_pending() || frame_api_pending()) && gc_os_now_ns() / 1000000ull < until_s) {
+            html_late_async_poll(ctx);
+            if (!html_late_async_pending() && !frame_api_fetches_pending() && !frame_api_pending()) break;
+            platform_sleep_ms(2);
+            pump_due_work(ctx);
+            load_point();
+        }
     }
     {
         extern void dom_fire_parsed_preloads(JSContextHandle ctx);

@@ -25,6 +25,7 @@
  * Nodes are wrapped in their document's realm (dom_wrap_set_realm_resolver),
  * so a parent reaching into a same-origin frame gets the frame's objects. */
 #include <string.h>
+#include <pthread.h>
 #include "cyber_env.h"
 #include <ctype.h>
 #include <stdlib.h>
@@ -101,6 +102,7 @@ typedef struct Frame {
     char initpol[40];           /* its referrer policy for this navigation (the iframe's referrerpolicy, else its document's; "" unknown) */
     /* (a navigation a service worker answers, sw.js: 1 waiting for it, 2 its response in sw_buf, 3 the network's, 4 a network error) */
     int sw_state;
+    struct FrameFetch *nf;      /* (its document being fetched off the main thread: frame_fetch_start) */
     bool prefetched_nav;        /* (its document a speculation rule's prefetch: deliveryType navigational-prefetch) */
     uint8_t *post_body;         /* (a form's POST navigation of it: the body and its Content-Type, __cyberFramePost) */
     size_t post_len;
@@ -1097,11 +1099,13 @@ static bool g_tab_nav_pending;
 NodeId frame_api_main_doc(void) { return g_main_doc; }
 void frame_api_set_main_doc(NodeId doc) { g_main_doc = doc; }
 
+static void frame_fetch_drop(Frame *f);
 void frame_api_reset(void) {
     g_tab_nav_pending = false;
     while (g_frames) {
         Frame *f = g_frames;
         g_frames = f->next;
+        frame_fetch_drop(f);
         free(f->hist);
         free(f->vt_carry);
         free(f);
@@ -1848,6 +1852,98 @@ static void frame_freeze_children(JSContextHandle ctx, bool frozen) {
 }
 
 static bool parent_scripts_pending(const Frame *f);
+/* An iframe's document fetched on a thread of its own, so a slow one (an ad's cookie sync, say) holds up neither the
+ * parent's parsing nor its DOMContentLoaded; frame_load takes the response when it is in.  The parent's load event
+ * waits for them (page_engine.c).  CYBER_SYNC_FRAMES=1: fetched in frame_load, on the main thread, as before. */
+typedef struct FrameFetch {
+    pthread_mutex_t mu;
+    bool done, abandoned;
+    char url[8192];
+    int mode;
+    char initiator[512];
+    const char *dest;
+    HttpBuffer buf;
+    bool ok;
+    char err[256];
+    char final_url[8192];
+} FrameFetch;
+static int g_frame_fetches;     /* (started, not yet taken or abandoned) */
+int frame_api_fetches_pending(void) { return g_frame_fetches; }
+static void frame_fetch_free(FrameFetch *j) {
+    http_free_buffer(&j->buf);
+    pthread_mutex_destroy(&j->mu);
+    free(j);
+}
+static void *frame_fetch_thread(void *arg) {
+    FrameFetch *j = (FrameFetch *)arg;
+    http_request_context_set(j->mode, j->initiator);
+    extern void http_next_destination(const char *d);
+    http_next_destination(j->dest);
+    HttpBuffer b = {0};
+    char err[256] = {0};
+    bool ok = http_get_to_memory(j->url, &b, err, sizeof err);
+    pthread_mutex_lock(&j->mu);
+    bool gone = j->abandoned;
+    j->buf = b;
+    j->ok = ok;
+    snprintf(j->err, sizeof j->err, "%s", err);
+    snprintf(j->final_url, sizeof j->final_url, "%s", http_last_url());
+    j->done = true;
+    pthread_mutex_unlock(&j->mu);
+    if (gone) frame_fetch_free(j);
+    return NULL;
+}
+static void frame_fetch_drop(Frame *f) {
+    FrameFetch *j = f->nf;
+    if (!j) return;
+    f->nf = NULL;
+    g_frame_fetches--;
+    pthread_mutex_lock(&j->mu);
+    bool done = j->done;
+    j->abandoned = true;
+    pthread_mutex_unlock(&j->mu);
+    if (done) frame_fetch_free(j);
+}
+static bool frame_fetch_done(Frame *f) {
+    pthread_mutex_lock(&f->nf->mu);
+    bool d = f->nf->done;
+    pthread_mutex_unlock(&f->nf->mu);
+    return d;
+}
+/* (an iframe's plain https navigation: started now, off the main thread; false when it is frame_load's to fetch) */
+static bool frame_fetch_start(Frame *f) {
+    static int sync = -1;
+    if (sync < 0) sync = cyber_getenv("CYBER_SYNC_FRAMES") ? 1 : 0;
+    if (sync || f->nf || f->popup || f->post_body || f->traverse || f->sw_state != 0 || strncmp(f->url, "https://", 8)) return false;
+    if (!dom_valid(f->iframe) || !SAFE_VALID(f->parent)) return false;
+    const char *ln_ = dom_local_name(f->iframe);
+    if (!ln_ || strcmp(ln_, "iframe")) return false;
+    if (dom_get_attr_str(f->iframe, "csp")) return false;
+    { Frame *pf = frame_of_realm(f->parent); if (pf && pf->req_csp[0]) return false; }
+    FrameFetch *j = (FrameFetch *)calloc(1, sizeof *j);
+    if (!j) return false;
+    pthread_mutex_init(&j->mu, NULL);
+    snprintf(j->url, sizeof j->url, "%s", f->url);
+    j->mode = HTTP_MODE_FRAME;
+    char *po = realm_origin(f->parent);
+    snprintf(j->initiator, sizeof j->initiator, "%s", f->init_origin[0] ? f->init_origin : po ? po : "");
+    free(po);
+    j->dest = "iframe";
+    /* (its Referer: the initiating document's URL by the navigation's policy, as frame_load notes it) */
+    if (f->referrer[0] && strlen(f->referrer) < 2000) {
+        const char *pl = f->initpol[0] ? f->initpol : dom_get_attr_str(f->iframe, "referrerpolicy");
+        char note[2400];
+        snprintf(note, sizeof note, "|%s|%s", pl && pl[0] ? pl : "-", f->referrer);
+        http_note_url_destination(j->url, note);
+    }
+    pthread_t th;
+    if (pthread_create(&th, NULL, frame_fetch_thread, j) != 0) { frame_fetch_free(j); return false; }
+    pthread_detach(th);
+    f->nf = j;
+    g_frame_fetches++;
+    return true;
+}
+
 static void frame_load(Frame *f) {
     JSContextHandle first_ctx = GC_HANDLE_NULL;
     GCValue first_win = JS_UNDEFINED;
@@ -2006,6 +2102,15 @@ static void frame_load(Frame *f) {
     } else if (!blank && f->sw_state == 4 && !strcmp(f->sw_url, url)) {
         f->sw_state = 0;
         fetched = false;
+    } else if (!blank && f->nf && !strcmp(f->nf->url, url) && frame_fetch_done(f)) {
+        /* (fetched on its own thread: that response, its final URL the one redirects reached) */
+        FrameFetch *j = f->nf;
+        buf = j->buf;
+        memset(&j->buf, 0, sizeof j->buf);
+        fetched = j->ok;
+        snprintf(err, sizeof err, "%s", j->err);
+        http_set_last_url(j->final_url);
+        frame_fetch_drop(f);
     } else if (!blank && f->popup && prefetched_for(url)) {
         /* (a top-level navigation a speculation rule prefetched: that response, used once) */
         Prefetched *p_ = prefetched_for(url);
@@ -2317,8 +2422,9 @@ static void frame_load(Frame *f) {
     /* (its own frames waiting to load: loaded first, so its load event comes after theirs) */
     for (int guard_ = 0; guard_ < 64 && SAFE_VALID(f->ctx); guard_++) {
         Frame *c = g_frames;
+        /* (one whose document comes on a thread of its own: loaded by frame_api_process once it is in) */
         while (c && !(c->parent == f->ctx && c->state == FRAME_PENDING && dom_valid(c->iframe) && dom_is_connected(c->iframe) &&
-                      !c->closing && !parent_scripts_pending(c))) c = c->next;
+                      !c->closing && !parent_scripts_pending(c) && !((c->nf || frame_fetch_start(c)) && !frame_fetch_done(c)))) c = c->next;
         if (!c) break;
         frame_load(c);
     }
@@ -2687,12 +2793,19 @@ int frame_api_process(void) {
     if (g_processing || g_frames_held || (!g_frames && !g_messages)) return 0;
     g_processing = true;
     int done = deliver_messages();
+    /* (frames loaded in one turn: about 40 ms of them, the rest in the turns after.  A page whose ad frames each make
+     * more (cookie syncs) had every one loaded in the turn that found them, the page's own parsing and scripts held up
+     * for tens of seconds; Chrome loads them elsewhere.  CYBER_FRAME_BUDGET_MS, 0: all of them, as before) */
+    static long budget = -2;
+    if (budget == -2) { const char *e = cyber_getenv("CYBER_FRAME_BUDGET_MS"); budget = e ? atol(e) : 40; }
+    unsigned long long t_end = budget > 0 ? platform_get_time_ms() + (unsigned long long)budget : 0;
     for (Frame **pp = &g_frames; *pp; ) {
         Frame *f = *pp;
         if (!dom_valid(f->iframe) || f->closing || (!f->popup && !dom_is_connected(f->iframe))) {
             /* the iframe left its document: its browsing context goes, its document and its frames' unloaded first
              * (pagehide and unload, HTML "destroy a child navigable"; a keepalive fetch from them still goes) */
             if (SAFE_VALID(f->ctx) && f->state == FRAME_LOADED && !f->dead) frame_unload_tree(f);
+            frame_fetch_drop(f);
             frame_discard_realm(f);
             frame_history_free(f);
             *pp = f->next;
@@ -2729,7 +2842,11 @@ int frame_api_process(void) {
                 }
             }
         }
+        /* (its document coming on a thread of its own: loaded once it is in) */
+        if (f->nf && (f->state != FRAME_PENDING || strcmp(f->nf->url, f->url))) frame_fetch_drop(f);
+        if (f->state == FRAME_PENDING && (f->nf || frame_fetch_start(f)) && !frame_fetch_done(f)) { pp = &f->next; continue; }
         if (f->state == FRAME_PENDING) {
+            if (t_end && done > 0 && platform_get_time_ms() >= t_end) break;
             frame_load(f);
             done++;
             pp = &g_frames;         /* (scripts may have changed the list) */
@@ -2776,7 +2893,7 @@ static void frame_ensure(Frame *f) {
 
 bool frame_api_pending(void) {
     for (Frame *f = g_frames; f; f = f->next)
-        if (f->state == FRAME_PENDING && !parent_scripts_pending(f)) return true;
+        if (f->state == FRAME_PENDING && !parent_scripts_pending(f) && !(f->nf && !frame_fetch_done(f))) return true;
     return g_messages != NULL;
 }
 

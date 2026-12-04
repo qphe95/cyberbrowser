@@ -2314,7 +2314,8 @@ int js_quickjs_network_pending(void)
     pthread_mutex_lock(&g_net_mutex);
     int n = g_net_inflight;
     pthread_mutex_unlock(&g_net_mutex);
-    return n + dom_pending_stylesheet_loads() + http_ws_pending();
+    extern int frame_api_fetches_pending(void);
+    return n + dom_pending_stylesheet_loads() + http_ws_pending() + frame_api_fetches_pending();
 }
 
 /* The heap is about to go: requests still out are left to finish unheard. */

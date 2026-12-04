@@ -4749,6 +4749,7 @@ static void mk_position(const char *t, double aw, double ah, double tw, double t
 /* A mask element's content over w x h (user space from the box's corner), straight RGBA;
  * vec: recorded for the GPU instead (*vec, *vn: svg_render_vec's), NULL returned. */
 static __thread bool t_mk_ext;   /* (the mask element in another document) */
+static __thread double t_mk_ux, t_mk_uy;   /* (user space content: its origin's offset from the box's corner, t_mk_svg's) */
 static uint8_t *mk_mask_element(LayoutContext *ctx, HtmlNode *mn, const LayoutBox *box, int w, int h, uint8_t **vec, size_t *vn)
 {
     SvgBuf b = { 0 };
@@ -4757,7 +4758,8 @@ static uint8_t *mk_mask_element(LayoutContext *ctx, HtmlNode *mn, const LayoutBo
     bool obb = cu && !strcasecmp(cu, "objectBoundingBox");
     {
         double kx = obb ? 1.0 / (box->width > 0 ? box->width : 1.0) : 1.0, ky = obb ? 1.0 / (box->height > 0 ? box->height : 1.0) : 1.0;
-        snprintf(head, sizeof head, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"%d\" height=\"%d\" viewBox=\"%f %f %f %f\">", w, h, -256.0 * kx, -256.0 * ky, w * kx, h * ky);
+        double ox = obb ? 0.0 : t_mk_ux, oy = obb ? 0.0 : t_mk_uy;
+        snprintf(head, sizeof head, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"%d\" height=\"%d\" viewBox=\"%f %f %f %f\">", w, h, (-256.0 + ox) * kx, (-256.0 + oy) * ky, w * kx, h * ky);
     }
     sb_puts(&b, head);
     LayoutContext *keep = t_svg_ctx;
@@ -4851,6 +4853,9 @@ static void mk_layer_mask(LayoutContext *ctx, const LayoutBox *box, const MkLaye
             HtmlNode *mn = ctx->doc ? html_document_get_element_by_id(ctx->doc, id) : NULL;
             if (!mn || !mn->tag_name || strcasecmp(mn->tag_name, "mask")) { ctx->doc = doc0_; return; }
             int bw = (int)ceil(box->width), bh = (int)ceil(box->height);
+            /* (an SVG element's user space: its viewport's, the margin box's corner (dl_vec_mask), not its box's -- Electrek's
+             * logo, a gradient path from -246 masked to the letters, was masked off the picture) */
+            double usx = t_mk_svg ? box->x - box->margin_left : box->x, usy = t_mk_svg ? box->y - box->margin_top : box->y;
             /* (its region: -10%, 120% of the box unless it says, in the box's terms or user space) */
             const char *mu = node_attribute_value(mn, "maskUnits");
             bool user = mu && !strcasecmp(mu, "userSpaceOnUse");
@@ -4864,7 +4869,7 @@ static void mk_layer_mask(LayoutContext *ctx, const LayoutBox *box, const MkLaye
             /* (the texture's name: the element's subtree and the box's size) */
             uint64_t hs = 1469598103934665603ull;
             {
-                float bx[2] = { (float)box->width, (float)box->height };
+                float bx[4] = { (float)box->width, (float)box->height, (float)(box->x - usx), (float)(box->y - usy) };
                 hs = mk_mix(hs, bx, sizeof bx);
                 HtmlNode *walk[64];
                 int w = 0;
@@ -4889,7 +4894,9 @@ static void mk_layer_mask(LayoutContext *ctx, const LayoutBox *box, const MkLaye
                 t_mk_ext = ctx->doc != doc0_;
                 uint8_t *vec = NULL;
                 size_t vn = 0;
+                t_mk_ux = box->x - usx; t_mk_uy = box->y - usy;
                 uint8_t *px = mk_mask_element(ctx, mn, box, mw, mh, &vec, &vn);
+                t_mk_ux = t_mk_uy = 0.0;
                 t_mk_ext = false;
                 if (!px && !vec) { ctx->doc = doc0_; return; }
                 if (vec) image_cache_put_vec(g_image_cache, key, mw, mh, vec, vn);
@@ -4905,7 +4912,7 @@ static void mk_layer_mask(LayoutContext *ctx, const LayoutBox *box, const MkLaye
             if (!strcasecmp(L->mode, "luminance")) alpha = false;
             m->image_handle = mk_texture(key, mw, mh);
             m->ix = (float)(box->x - 256.0); m->iy = (float)(box->y - 256.0); m->iw = (float)mw; m->ih = (float)mh;
-            m->x = (float)(box->x + rx); m->y = (float)(box->y + ry); m->w = (float)rw; m->h = (float)rh;
+            m->x = (float)((user ? usx : box->x) + rx); m->y = (float)((user ? usy : box->y) + ry); m->w = (float)rw; m->h = (float)rh;
             m->angle_deg = alpha ? 0.0f : 1.0f;
             { ctx->doc = doc0_; return; }
         }
@@ -5224,6 +5231,21 @@ static bool dl_svg_text_node(const LayoutContext *ctx, int i)
         if (!strcasecmp(pn->tag_name, "foreignObject")) return false;
         if (!strcasecmp(pn->tag_name, "text") && !in_text) { in_text = true; if (!svg_text_as_paths((LayoutContext *)ctx, arr, p)) return false; }
         if (!strcasecmp(pn->tag_name, "svg")) return in_text;
+    }
+    return false;
+}
+/* (a text node in an svg with no foreignObject between: the svg paints it or nothing does -- a <desc>'s,
+ * a <title>'s, stray text in a <g>; The Verge's logo drew "The Verge logo." over itself) */
+static bool dl_svg_owned_text(const LayoutContext *ctx, int i)
+{
+    if (!ctx->doc || !dl_layout_has_svg(ctx)) return false;
+    PreOrderCompactionArray *arr = &ctx->doc->array;
+    for (int p = po_array_parent(arr, ctx->tree.nodes[i].dom_node_idx); p >= 0; p = po_array_parent(arr, p)) {
+        HtmlNode *pn = (HtmlNode *)po_array_payload(arr, p);
+        if (!pn || pn->type != HTML_NODE_ELEMENT || !pn->tag_name) continue;
+        /* (a <text>'s is dl_svg_text_node's to decide: drawn as paths, or here when it cannot be) */
+        if (!strcasecmp(pn->tag_name, "foreignObject") || !strcasecmp(pn->tag_name, "text")) return false;
+        if (!strcasecmp(pn->tag_name, "svg")) return true;
     }
     return false;
 }
@@ -10701,6 +10723,17 @@ static void paint_input_text(LayoutContext *ctx, DisplayList *dl, int i, HtmlNod
     else if (s->text_align == CSS_TEXT_ALIGN_CENTER) x = cx + (cw - w) / 2.0;
     /* (where a line of its content's height puts its text: the em box centred in it, as text fragments are) */
     double y = cy + (ch - fs) / 2.0;
+    {
+        /* (on the baseline layout gives it: its line centred in the content box, the ascent and descent whole
+         * pixels with the leading split around them, as text fragments now are) */
+        float a_ = 0.8f, d_ = 0.2f, g_ = 0.0f;
+        if (s->writing_mode == 0 && text_shaper_vmetrics(font, &a_, &d_, &g_) && css_layout_text_y_far(a_ + d_) &&
+            fabsf(a_ - text_shaper_raw_ascent(font)) <= 1e-4f && fabsf(text_shaper_get_size_adjust(font) - 1.0f) <= 1e-4f) {
+            double adv_ = s->line_height > 0.0 ? s->line_height : lh;
+            double ra = round(a_ * fs), rd = round(d_ * fs);
+            y = cy + (ch - adv_) / 2.0 + ra + floor((adv_ - ra - rd) / 2.0) - (double)text_shaper_raw_ascent(font) * fs;
+        }
+    }
     /* (a button's label of lines: each centred, one under the other, the whole centred in the content box) */
     if (btn && (strchr(v, '\n') || strchr(v, '\r'))) {
         double lhl = s->line_height > 0.0 ? s->line_height : lh;
@@ -13404,7 +13437,7 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
          * Skip nodes whose box has collapsed to the viewport root; they have
          * not been positioned and would all overlap at the origin. */
         if (default_font && ctx->doc) {
-            if (node && node->type == HTML_NODE_TEXT && !dl_svg_text_node(ctx, i) && !dl_fallback_text(node) &&
+            if (node && node->type == HTML_NODE_TEXT && !dl_svg_text_node(ctx, i) && !dl_svg_owned_text(ctx, i) && !dl_fallback_text(node) &&
                 css_layout_node_text(ctx, node) && css_layout_node_text(ctx, node)[0] &&
                 (!text_is_whitespace(css_layout_node_text(ctx, node)) || dl_frags_ell(ctx, i) || dl_frags_deco(ctx, i) ||
                  (g_hl_nseg && node->store_id && dl_hl_node_has(node->store_id)))) {
@@ -13740,6 +13773,23 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
                                                         (float)(box->y + fr->dy + fr->ov), scale, (fr->level & 1) != 0, fr_r,
                                                         fr_g, fr_b, fr_a, dl))
                                 return false;
+                            /* (-webkit-text-stroke: the glyphs' outlines in its color, over their fill) */
+                            if (box->s->tstroke_w > 0.0f && !vert_text) {
+                                float sc_[4];
+                                if (box->s->tstroke_cur) { sc_[0] = (float)box->s->color_r; sc_[1] = (float)box->s->color_g; sc_[2] = (float)box->s->color_b; sc_[3] = (float)box->s->color_a; }
+                                else {
+                                    uint32_t v = box->s->tstroke_rgba;
+                                    sc_[0] = (float)(v >> 24) / 255.0f; sc_[1] = (float)((v >> 16) & 255) / 255.0f;
+                                    sc_[2] = (float)((v >> 8) & 255) / 255.0f; sc_[3] = (float)(v & 255) / 255.0f;
+                                }
+                                sc_[3] *= op;
+                                if (sc_[3] > 0.0f) {
+                                    text_shaper_set_stroke(box->s->tstroke_w);
+                                    text_shaper_shape_span(font, run_text, fr->start, fr->end, (float)(box->x + fr->dx) + rj_dx,
+                                                           (float)(box->y + fr->dy + fr->ov), scale, (fr->level & 1) != 0, sc_[0], sc_[1], sc_[2], sc_[3], dl);
+                                    text_shaper_set_stroke(0.0f);
+                                }
+                            }
                             if (t_caret_box == i && t_caret_at >= fr->start && t_caret_at + t_caret_len <= fr->end) {
                                 /* (a block caret over a character: that character in the caret's text color) */
                                 float px_ = (float)(box->x + fr->dx) + (t_caret_at > fr->start ? text_shaper_span_width(font, run_text, fr->start, t_caret_at, scale) : 0.0f);
@@ -13933,7 +13983,7 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
                                     /* (on the block's baseline for the line) */
                                     /* (as the block's own text there: its font's paint offset, as layout gives text
                                      * of a font far from one em (LayoutTextFrag.ov), not the fragment's) */
-                                    double eov = fabsf(a1 + d1 - 1.0f) > 0.35f && fabsf(a1 - text_shaper_raw_ascent(ef)) <= 1e-4f
+                                    double eov = css_layout_text_y_far(a1 + d1) && fabsf(a1 - text_shaper_raw_ascent(ef)) <= 1e-4f
                                                  ? efs * (1.0 - (double)(a1 + d1)) * 0.5 : 0.0;
                                     float ey = fr->ell_abs ? (float)(box->y + fr->ell_top + eov) : (float)(box->y + fr->dy + fr->ov + (double)a0 * fs - (double)a1 * efs + (double)fr->ell_by);
                                     text_shaper_set_spacing(es->letter_spacing, es->word_spacing, (float)(efs / 16.0));
@@ -13996,6 +14046,16 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
                         if (!(nlh > 0.5f * fs && nlh <= 3.0f * fs + 0.01f)) nlh = (float)(fs * 1.5);
                         double lh = box->s->line_height > 0.0 ? box->s->line_height : nlh;
                         double half_leading = (lh - fs) * 0.5;
+                        {
+                            /* (its baseline where a line's is: the ascent and descent whole pixels, the leading split
+                             * around them, the ascent side its floor -- a list marker on its item's text's baseline) */
+                            float a_ = 0.8f, d_ = 0.2f, g_ = 0.0f;
+                            if (!vert_text && text_shaper_vmetrics(font, &a_, &d_, &g_) && css_layout_text_y_far(a_ + d_) &&
+                                fabsf(a_ - text_shaper_raw_ascent(font)) <= 1e-4f && fabsf(text_shaper_get_size_adjust(font) - 1.0f) <= 1e-4f) {
+                                double ra = round(a_ * fs), rd = round(d_ * fs);
+                                half_leading = ra + floor((lh - ra - rd) / 2.0) - (double)text_shaper_raw_ascent(font) * fs;
+                            }
+                        }
                         if (!text_shaper_shape_to_display_list_scaled(font,
                                                            run_text,
                                                            (float)box->x,

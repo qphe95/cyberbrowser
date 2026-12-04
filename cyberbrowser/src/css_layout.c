@@ -680,6 +680,7 @@ static const LayoutBox *layout_box_template(void)
         box->s->font_size_set = 0;
         box->s->width_set = 0;
         box->s->height_set = 0;
+        box->s->wh_auto = 0;
         box->s->visibility_set = 0;
         box->s->pe_none = box->s->pe_set = 0;
         box->s->img_px = box->s->img_px_set = 0;
@@ -1900,6 +1901,7 @@ static double layout_note_minmax(LayoutBox *box, int which, const char *value)
         box->s->minmax_pct_bits &= (unsigned char)~bit;
         return -1.0;
     }
+    if ((which & 1) && strcasecmp(value, "auto") == 0) return *cur[which];   /* (max-width/height: auto is invalid, the declaration dropped) */
     if (!strcasecmp(value, "stretch") || !strcasecmp(value, "-webkit-fill-available")) {
         box->s->minmax_pct_bits &= (unsigned char)~bit;
         box->s->minmax_stretch |= bit;
@@ -6853,6 +6855,40 @@ static void layout_apply_declaration_in(LayoutBox *box, const CssDeclaration *de
                          !strcasecmp(value, "content-box") ? 3 : !strcasecmp(value, "border-box") ? 4 : 0;
         return;
     }
+    if (prop[0] == '-' && (!strcasecmp(prop, "-webkit-text-stroke-width") || !strcasecmp(prop, "-webkit-text-stroke-color") ||
+                           !strcasecmp(prop, "-webkit-text-stroke"))) {
+        /* (-webkit-text-stroke: a width (a line-width) and a color, either or both in the shorthand) */
+        bool sh = !strcasecmp(prop, "-webkit-text-stroke"), wp = sh || !strcasecmp(prop, "-webkit-text-stroke-width"), cp = sh || !wp;
+        if (wp) { box->s->tstroke_w = 0.0f; box->s->tstroke_given |= 1; }
+        if (cp) { box->s->tstroke_cur = 1; box->s->tstroke_given |= 2; }
+        char buf[256];
+        snprintf(buf, sizeof buf, "%s", value);
+        /* (each space-separated part outside parentheses: a width or a color) */
+        char *p = buf;
+        while (*p) {
+            while (*p == ' ') p++;
+            if (!*p) break;
+            char *q = p;
+            int depth = 0;
+            while (*q && (depth > 0 || *q != ' ')) { if (*q == '(') depth++; else if (*q == ')') depth--; q++; }
+            char save = *q;
+            *q = 0;
+            double cr, cg, cb, ca;
+            if (wp && (!strcasecmp(p, "thin") || !strcasecmp(p, "medium") || !strcasecmp(p, "thick")))
+                box->s->tstroke_w = !strcasecmp(p, "thin") ? 1.0f : !strcasecmp(p, "medium") ? 3.0f : 5.0f;
+            else if (cp && !strcasecmp(p, "currentcolor")) box->s->tstroke_cur = 1;
+            else if (cp && css_parse_color(p, &cr, &cg, &cb, &ca)) {
+                box->s->tstroke_cur = 0;
+                box->s->tstroke_rgba = (uint32_t)(cr * 255.0 + 0.5) << 24 | (uint32_t)(cg * 255.0 + 0.5) << 16 | (uint32_t)(cb * 255.0 + 0.5) << 8 | (uint32_t)(ca * 255.0 + 0.5);
+            } else if (wp) {
+                CssLen l = css_parse_len(p, box->s->font_size);
+                if (l.pct == 0.0 && l.px > 0.0) box->s->tstroke_w = (float)l.px;
+            }
+            *q = save;
+            p = q;
+        }
+        return;
+    }
     if (prop[0] == '-' && !strcasecmp(prop, "-webkit-text-fill-color")) {
         double cr, cg, cb, ca;
         box->s->tfill_given = 1;
@@ -7441,6 +7477,7 @@ static void layout_apply_declaration_in(LayoutBox *box, const CssDeclaration *de
             box->s->css_width = l.pct > 0.0 ? 0.0 : l.px;
         }
         if (!box->s->width_keyword) box->s->width_set = (strcasecmp(value, "auto") != 0);
+        box->s->wh_auto = (unsigned char)((box->s->wh_auto & ~1) | (!strcasecmp(value, "auto") ? 1 : 0));
     } else if (PK(13)) {
         box->s->height_stretch = 0;
         if (!strcasecmp(value, "stretch") || !strcasecmp(value, "-webkit-fill-available")) {
@@ -7473,6 +7510,7 @@ static void layout_apply_declaration_in(LayoutBox *box, const CssDeclaration *de
             box->s->h_lh = e && e != value && !strncasecmp(e, "lh", 2) && !e[2] ? (float)k : 0.0f;
         }
         box->s->height_set = (strcasecmp(value, "auto") != 0);
+        box->s->wh_auto = (unsigned char)((box->s->wh_auto & ~2) | (!strcasecmp(value, "auto") ? 2 : 0));
     } else if (PK(14)) {
         box->s->min_width = layout_note_minmax(box, 0, value);
         if (strcasecmp(value, "auto") == 0) box->s->min_size_set &= (unsigned char)~1;
@@ -14416,6 +14454,10 @@ static const char *g_ua_stylesheet_css =
     "h|input[type=radio i] { margin: 3px 3px 0px 5px; }\n"
     /* (the system colors that are what controls are filled with) */
     "h|input:is([type=submit i], [type=reset i], [type=button i], [type=color i]) { background-color: ButtonFace; }\n"
+    /* (and their text's: not the page's around them, as browsers' sheets have it (HN's grey cell greyed its
+     * "add comment" button)) */
+    "h|input, h|textarea { color: FieldText; }\n"
+    "h|input:is([type=submit i], [type=reset i], [type=button i]), h|button { color: ButtonText; }\n"
     "h|input:is([type=submit i], [type=reset i], [type=button i]) { padding: 1px 6px; }\n"
     "h|input:not([type]), h|input:is([type=text i], [type=password i], [type=email i], [type=number i], [type=date i], [type=search i], [type=tel i], [type=url i]), h|textarea { background-color: Field; }\n"
     "h|select { border: 1px solid #767676; box-sizing: border-box; }\n"
@@ -14501,7 +14543,9 @@ static bool layout_collect_document_stylesheets(LayoutContext *ctx, LayoutStyleS
             "@namespace \"http://www.w3.org/1999/xhtml\";\n"
             "li { list-style-position: inside; }\n"
             "li :is(dir, menu, ol, ul) { list-style-position: outside; }\n"
-            ":is(dir, menu, ol, ul) :is(dir, menu, ol, ul, li) { list-style-position: unset; }\n";
+            ":is(dir, menu, ol, ul) :is(dir, menu, ol, ul, li) { list-style-position: unset; }\n"
+            /* (and a form's end margin, HTML 15.3.3: HN's comments 13px higher without it) */
+            "form { margin-block-end: 1em; }\n";
         layout_sheet_list_add_text(list, qli, strlen(qli), NULL);
         list->items[list->nitems - 1].ua = true;
     }
@@ -21640,6 +21684,8 @@ static void style_finish_box_em0(bool em_defer, LayoutBox *box, const LayoutBox 
             memcpy(box->s->tsh_rgba, parent->s->tsh_rgba, sizeof box->s->tsh_rgba);
         }
         if (!box->s->tfill_given) { box->s->tfill_set = parent->s->tfill_set; box->s->tfill_rgba = parent->s->tfill_rgba; }
+        if (!(box->s->tstroke_given & 1)) box->s->tstroke_w = parent->s->tstroke_w;
+        if (!(box->s->tstroke_given & 2)) { box->s->tstroke_cur = parent->s->tstroke_cur; box->s->tstroke_rgba = parent->s->tstroke_rgba; }
         /* (the content language: its lang attribute's, else its parent's) */
         box->s->ot_clang = parent->s->ot_clang;
         if (element && g_layout_ctx && box >= g_layout_ctx->boxes && box < g_layout_ctx->boxes + g_layout_ctx->tree.count) {
@@ -29566,6 +29612,10 @@ static void layout_svg_size_in0(const LayoutBox *b, HtmlNode *dom, double pcw, d
     else if (b->s->height_set) h = b->s->css_height;
     const char *wa = layout_node_attribute(dom, "width");
     const char *ha = layout_node_attribute(dom, "height");
+    /* (an <svg>'s width and height are presentation hints: a rule's width or height auto beats
+     * them, and the size is its ratio's -- The Verge's big rotated logo, height="100%" under height: auto, was as
+     * tall as its card, not 149px) */
+    if (dom->store_id && dom_ns(dom->store_id) == DOM_NS_SVG && dom->tag_name && !strcasecmp(dom->tag_name, "svg")) { if (b->s->wh_auto & 1) wa = NULL; if (b->s->wh_auto & 2) ha = NULL; }
     bool canvas = dom->tag_name && strcasecmp(dom->tag_name, "canvas") == 0;
     /* (a canvas's attributes are its bitmap's size: its natural size, below) */
     double zf = b->s->zoom > 0.0f ? (double)b->s->zoom : 1.0;
@@ -30425,6 +30475,15 @@ static double layout_intrinsic_compute(LayoutContext *ctx, int idx, bool want_ma
         if (!strcasecmp(tag, "svg") && !(wa && wa[0]) && !layout_node_attribute(dom, "height") && !box->s->width_set && !(box->s->width_percent > 0.0) && !box->s->height_set &&
             (layout_node_attribute(dom, "viewBox") || (box->s->aspect_ratio_prop && box->s->aspect_ratio > 0.0)))
             content = 0.0;
+        /* (an <svg> of a ratio and a CSS height, its width auto: the width the height gives through the ratio -- Electrek's
+         * header icons, height 1.125rem in flex links, made each link 300px and pushed them off the page) */
+        if (!strcasecmp(tag, "svg") && !(wa && wa[0]) && !box->s->width_set && !(box->s->width_percent > 0.0) && !box->s->width_keyword &&
+            box->s->height_set && !(box->s->height_percent > 0.0) && !box->s->h_kw && box->s->writing_mode == 0 &&
+            (layout_node_attribute(dom, "viewBox") || (box->s->aspect_ratio_prop && box->s->aspect_ratio > 0.0))) {
+            double w_ = -1.0, h_ = -1.0;
+            layout_svg_size_in(box, dom, 0.0, 0.0, &w_, &h_);
+            if (w_ >= 0.0) content = w_;
+        }
         /* (an <svg> of a width and height, its height auto: under a max-height, the width that leaves through its ratio) */
         const char *ha_ = layout_node_attribute(dom, "height");
         if (!strcasecmp(tag, "svg") && content > 0.0 && wa && wa[0] && !strchr(wa, 0x25) && ha_ && ha_[0] && !strchr(ha_, 0x25) &&
@@ -38621,6 +38680,14 @@ static double ifc_va_offset0(const LayoutBox *b, const IfcVa *v, const IfcVa *p)
 /* The item a flex or grid container's first or last baseline comes from: the
  * first or last line's, the one at that end of it on the screen. */
 static bool grid_column_lanes(const LayoutStyle *s);
+/* (a font whose glyphs need the paint offset onto the line's baseline: any not one em tall; CYBER_OLD_TEXT_Y=1:
+ * only those far from it, as before 2026-12-03) */
+bool css_layout_text_y_far(float ad)
+{
+    static int old = -1;
+    if (old < 0) old = getenv("CYBER_OLD_TEXT_Y") ? 1 : 0;
+    return fabsf(ad - 1.0f) > (old ? 0.35f : 1e-4f);
+}
 static int layout_baseline_item(LayoutContext *ctx, int i, bool first)
 {
     const LayoutBox *b = layout_box(ctx, i);
@@ -38698,6 +38765,7 @@ static double frag_baseline(const LayoutBox *cb, const IfcVa *m, double dy)
     return cb->y + dy + (m->A - (m->adv - m->fs) / 2.0);
 }
 
+static bool grid_base_items(LayoutContext *ctx, int i);
 static __thread int t_bw_mc = -1;   /* (the multicol container being mapped) */
 static __thread int t_lanes_bl;   /* (asking a lane item for a real baseline) */
 static __thread double t_bw_cut = 1e30;
@@ -38824,6 +38892,11 @@ static double layout_baseline_walk(LayoutContext *ctx, int i, int depth, bool fi
                 double y = frag_baseline(cb, &m, tf->f[q].dy);
                 if (isnan(v) || (first ? y < v : y > v)) v = y;
             }
+        } else if (cb->s->inline_level && (cb->s->display == CSS_DISPLAY_FLEX || grid_base_items(ctx, c)) && !t_bw_marker &&
+                   (cb->s->writing_mode != 0) == (ib->s->writing_mode != 0)) {
+            /* (an inline flex or grid on the line: its own baseline, as the line set it, not lines walked in it: The Verge's
+             * menu button, an inline-flex in an inline-block, stood on its bottom edge, its nav 6px taller than Chrome's) */
+            v = layout_baseline_walk(ctx, c, depth + 1, cb->s->baseline_src != 2, true);
         } else if (cb->s->overflow == 0 || (t_bw_marker && cb->s->display == CSS_DISPLAY_BLOCK) ||
                    (first && atomic && cb->s->display == CSS_DISPLAY_BLOCK && ib->s->display == CSS_DISPLAY_BLOCK)) {   /* (a flex or grid item's block that clips: its lines still) */
             t_bw_cut = cut;
@@ -39261,7 +39334,9 @@ static void ifc_line_extent(LayoutContext *ctx, const IfcItems *I, IfcLines *V, 
         for (int q = t0; q < t1; q++) {
             const IfcTok *t = &I->t[q];
             if (t->drop) continue;
-            if (!((t->kind == IFC_WORD && t->end > t->start) || (t->kind == IFC_SPACE && t->kept))) continue;
+            /* (a <br> counts as text, as Chrome and WebKit have it: HN's comments put their text a <br>'s line below
+             * the header, and with none it went over the header) */
+            if (!((t->kind == IFC_WORD && t->end > t->start) || (t->kind == IFC_SPACE && t->kept) || t->kind == IFC_BR)) continue;
             int e = V->tel[q];
             if (e < 0) root_text = true;
             for (int f = e; f >= 0 && qtext; f = V->el[f].parent) qtext[f] = 1;
@@ -40604,9 +40679,9 @@ static void ifc_layout(LayoutContext *ctx, int idx, int c0, int stop, const IfcR
                      * of more or less than one em: where it is painted only (LayoutTextFrag.ov), the
                      * baselines read from fragments, line-clamp's, tables', markers', as before) */
                     if (fabsf(a_ - text_shaper_raw_ascent(mf_)) > 1e-4f) ov_dy = off_;
-                    /* (only one far from it (Mona Sans 1.41 em): markers, highlights and ellipses are painted
-                     * where the glyphs were, which those near one em (Times 1.11, Arial 1.12, Segoe UI 1.33) keep) */
-                    else if (fabsf(a_ + d_ - 1.0f) > 0.35f) ov_paint = off_;
+                    /* (any font: its glyphs on the line's baseline, as Chrome draws them -- those near one em too:
+                     * Segoe UI (1.33 em) was 3px low at 16px, 10px at 60px, PolySans (1.2) on The Verge 3px) */
+                    else if (css_layout_text_y_far(a_ + d_)) ov_paint = off_;
                 }
                 /* (size-adjust: its em box that much bigger, centred the same) */
                 float sa_ = mf_ ? text_shaper_get_size_adjust(mf_) : 1.0f;
@@ -53468,14 +53543,18 @@ static void layout_static_position0(LayoutContext *ctx, int idx, double *sx, dou
 /* ---- CSS Anchor Positioning ----
  * An absolutely positioned box's anchor() and anchor-size() are numbers once
  * its containing block is known; position-area is a part of that block. */
-static int *g_anchor_boxes;     /* the boxes with an anchor-name, in tree order */
-static int g_anchor_n;
+/* (per thread, and kept by each layout around its own use: layouts run on
+   several threads, and one may start inside another) */
+static __thread int *g_anchor_boxes;     /* the boxes with an anchor-name, in tree order */
+static __thread int g_anchor_n;
+static __thread LayoutContext *g_anchor_ctx;   /* (the layout the list is of) */
 
 static void layout_anchor_collect(LayoutContext *ctx)
 {
     g_anchor_n = 0;
     free(g_anchor_boxes);
     g_anchor_boxes = NULL;
+    g_anchor_ctx = ctx;
     if (!g_layout_anchor_any) return;
     g_anchor_boxes = (int *)malloc((size_t)ctx->tree.count * sizeof(int));
     if (!g_anchor_boxes) return;
@@ -53533,6 +53612,7 @@ bool g_anchor_used;
 static int layout_anchor_find(LayoutContext *ctx, int self, const char *name, size_t nl)
 {
     g_anchor_used = true;   /* (a box positioned by an anchor: an anchor's transform moves it, css_anim.c) */
+    if (g_anchor_ctx != ctx) layout_anchor_collect(ctx);   /* (a multicol's boxes placed during the flow: before the list was made) */
     int cb = anchor_cb_of(ctx, self);
     int self_tl = -2;
     for (int k = g_anchor_n - 1; k >= 0; k--) {
@@ -55477,6 +55557,12 @@ static void layout_position_absolute_subtree(LayoutContext *ctx, int idx)
 static void layout_flow_job(Job *j)
 {
     LayoutContext *ctx = (LayoutContext *)j->ctx;
+    /* (the anchor list: this layout's own, the one it may run inside kept) */
+    int *anchor_was = g_anchor_boxes, anchor_n_was = g_anchor_n;
+    LayoutContext *anchor_ctx_was = g_anchor_ctx;
+    g_anchor_boxes = NULL;
+    g_anchor_n = 0;
+    g_anchor_ctx = NULL;
     if (ctx->tree.root_idx >= 0) layout_node_serial(ctx, ctx->tree.root_idx);
     /* (a right-to-left block flow at the root: its block start the viewport's right edge) */
     if (ctx->tree.root_idx >= 0) {
@@ -55513,6 +55599,10 @@ static void layout_flow_job(Job *j)
     if (ctx->flow && ctx->flow->pass) ctx->flow->pass = 2;
     layout_anchor_collect(ctx);
     if (ctx->tree.count > 0) layout_position_absolute_subtree(ctx, ctx->tree.root_idx);
+    free(g_anchor_boxes);
+    g_anchor_boxes = anchor_was;
+    g_anchor_n = anchor_n_was;
+    g_anchor_ctx = anchor_ctx_was;
     layout_flow_snap(ctx, true);
 }
 
@@ -59033,7 +59123,7 @@ double css_layout_marker_text_top(LayoutContext *ctx, int idx, double *font_size
         const LayoutTextFragList *tl = &ctx->text_frags[x];
         if (!ctx->text_frags || tl->n <= 0 || tl->f[0].w <= 0.0) continue;
         *font_size = ctx->boxes[x].s->font_size;
-        return ctx->boxes[x].y + tl->f[0].dy;
+        return ctx->boxes[x].y + tl->f[0].dy + tl->f[0].ov;   /* (where its glyphs are painted) */
     }
     return NAN;
 }

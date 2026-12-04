@@ -72,6 +72,8 @@ typedef struct {
 typedef struct Strike {
     const TextShaper *face;
     int          size_q;
+    int          stroke_q;  /* (-webkit-text-stroke: its width in quarter pixels, the glyphs a ring about their outlines; 0 the glyphs) */
+    int          pad;       /* (and the pixels its bitmaps reach past the glyphs' boxes, each way) */
     int          embolden;
     float        scale;
     StrikeGlyph *glyphs;    /* open addressing by glyph index */
@@ -114,23 +116,25 @@ static uint32_t utf8_decode(const char **ptr)
     return 0xFFFD; /* replacement character */
 }
 
-static uint32_t strike_bucket(const TextShaper *s, int size_q)
+static uint32_t strike_bucket(const TextShaper *s, int size_q, int stroke_q)
 {
-    uint32_t h = (uint32_t)((uintptr_t)s >> 4) * 0x9E3779B1u ^ (uint32_t)size_q * 0x85EBCA6Bu;
+    uint32_t h = (uint32_t)((uintptr_t)s >> 4) * 0x9E3779B1u ^ (uint32_t)size_q * 0x85EBCA6Bu ^ (uint32_t)stroke_q * 0xC2B2AE35u;
     return (h ^ h >> 16) & (TS_STRIKE_BUCKETS - 1);
 }
 
 /* Font s at size_q / 4 pixels, made the first time. */
-static Strike *ts_strike(const TextShaper *s, int size_q)
+static Strike *ts_strike(const TextShaper *s, int size_q, int stroke_q)
 {
-    uint32_t b = strike_bucket(s, size_q);
+    uint32_t b = strike_bucket(s, size_q, stroke_q);
     for (Strike *k = g_strikes[b]; k; k = k->next)
-        if (k->face == s && k->size_q == size_q) return k;
+        if (k->face == s && k->size_q == size_q && k->stroke_q == stroke_q) return k;
     Strike *k = (Strike *)calloc(1, sizeof(Strike));
     if (!k) return NULL;
     float px = (float)size_q * 0.25f;
     k->face = s;
     k->size_q = size_q;
+    k->stroke_q = stroke_q;
+    k->pad = stroke_q > 0 ? (int)ceilf((float)stroke_q * 0.125f) + 1 : 0;
     k->scale = stbtt_ScaleForMappingEmToPixels(&s->font, px) * (s->adj > 0.0f ? s->adj : 1.0f);
     k->embolden = s->embolden ? (int)roundf((float)s->embolden * px / s->size_pixels) : 0;
     if (s->embolden && k->embolden < 1) k->embolden = 1;
@@ -204,12 +208,12 @@ static StrikeGlyph *strike_glyph(Strike *k, int gi)
         float sy, shift;
         strike_vsnap(k, gi, &sy, &shift);
         stbtt_GetGlyphBitmapBoxSubpixel(&k->face->font, gi, k->scale, sy, 0.0f, shift, &ix0, &iy0, &ix1, &iy1);
-        int gw = ix1 - ix0;
+        int gw = ix1 - ix0, pd = k->pad;
         g->glyph_index = gi;
-        g->xoff = (int16_t)ix0;
-        g->yoff = (int16_t)iy0;
-        g->bw = (uint16_t)(gw > 0 ? gw + k->embolden : 0);
-        g->bh = (uint16_t)(iy1 > iy0 ? iy1 - iy0 : 0);
+        g->xoff = (int16_t)(ix0 - pd);
+        g->yoff = (int16_t)(iy0 - pd);
+        g->bw = (uint16_t)(gw > 0 ? gw + k->embolden + 2 * pd : 0);
+        g->bh = (uint16_t)(iy1 > iy0 ? iy1 - iy0 + 2 * pd : 0);
         g->ref.id = -1;
         g->ref.gen = 0;
         k->count++;
@@ -221,6 +225,66 @@ static GlyphAtlas *ts_atlas(void)
 {
     if (!g_atlas) g_atlas = glyph_atlas_create(TS_ATLAS_PAGE, TS_ATLAS_BUDGET);
     return g_atlas;
+}
+
+/* A stroked glyph's bitmap (-webkit-text-stroke): the part of each pixel within half the stroke's width of the
+ * glyph's outline, centred on it as Chrome strokes it.  The glyph is rasterized at 4x (where its fill is, and as
+ * snapped), each subpixel then in the ring when its own side of the outline has the other within that distance. */
+static void strike_stroke(const Strike *k, const StrikeGlyph *g, uint8_t *dst, int stride)
+{
+    const int F = 4;
+    int bw = g->bw, bh = g->bh;
+    for (int y = 0; y < bh; y++) memset(dst + (size_t)y * stride, 0, (size_t)bw);
+    float sy, shift;
+    strike_vsnap(k, g->glyph_index, &sy, &shift);
+    int hx0, hy0, hx1, hy1;
+    stbtt_GetGlyphBitmapBoxSubpixel(&k->face->font, g->glyph_index, k->scale * F, sy * F, 0.0f, shift * F, &hx0, &hy0, &hx1, &hy1);
+    int hw = hx1 - hx0, hh = hy1 - hy0;
+    if (hw <= 0 || hh <= 0 || (size_t)hw * hh > 4u << 20) return;
+    /* (the 4x grid of the stroked bitmap: its origin at the low-res box's, in 4x pixels) */
+    int ox = g->xoff * F, oy = g->yoff * F, W = bw * F, H = bh * F;
+    uint8_t *hi = (uint8_t *)calloc((size_t)hw * hh, 1);
+    uint8_t *m = (uint8_t *)calloc((size_t)W * H, 1);
+    if (!hi || !m) { free(hi); free(m); return; }
+    stbtt_MakeGlyphBitmapSubpixel(&k->face->font, hi, hw, hh, hw, k->scale * F, sy * F, 0.0f, shift * F, g->glyph_index);
+    for (int y = 0; y < hh; y++) {
+        int Y = hy0 + y - oy;
+        if (Y < 0 || Y >= H) continue;
+        for (int x = 0; x < hw; x++) {
+            int X = hx0 + x - ox;
+            if (X >= 0 && X < W && hi[(size_t)y * hw + x] >= 128) m[(size_t)Y * W + X] = 1;
+        }
+    }
+    free(hi);
+    /* (half the width, in 4x pixels: a subpixel is in the ring when one within it is on the outline's other side) */
+    float R = (float)k->stroke_q * 0.25f * 0.5f * F;
+    int Ri = (int)ceilf(R);
+    int no = 0, (*offs)[2] = (int (*)[2])malloc(sizeof(int[2]) * (size_t)(2 * Ri + 1) * (2 * Ri + 1));
+    if (!offs) { free(m); return; }
+    for (int dy = -Ri; dy <= Ri; dy++)
+        for (int dx = -Ri; dx <= Ri; dx++)
+            if ((float)(dx * dx + dy * dy) <= R * R + 0.25f) { offs[no][0] = dx; offs[no][1] = dy; no++; }
+    uint16_t *acc = (uint16_t *)calloc((size_t)bw * bh, sizeof(uint16_t));
+    if (!acc) { free(m); free(offs); return; }
+    for (int Y = 0; Y < H; Y++)
+        for (int X = 0; X < W; X++) {
+            uint8_t v = m[(size_t)Y * W + X];
+            bool ring = false;
+            for (int o = 0; o < no && !ring; o++) {
+                int x2 = X + offs[o][0], y2 = Y + offs[o][1];
+                uint8_t v2 = x2 >= 0 && x2 < W && y2 >= 0 && y2 < H ? m[(size_t)y2 * W + x2] : 0;
+                if (v2 != v) ring = true;
+            }
+            if (ring) acc[(size_t)(Y / F) * bw + X / F]++;
+        }
+    for (int y = 0; y < bh; y++)
+        for (int x = 0; x < bw; x++) {
+            unsigned c = acc[(size_t)y * bw + x] * 255u / (unsigned)(F * F);
+            dst[(size_t)y * stride + x] = (uint8_t)(c > 255 ? 255 : c);
+        }
+    free(acc);
+    free(m);
+    free(offs);
 }
 
 /* Where glyph g's bitmap is in the atlas, rasterized into it if it is not
@@ -235,6 +299,10 @@ static bool strike_place(Strike *k, StrikeGlyph *g, GaRect *r)
     }
     int stride = glyph_atlas_page_size(g_atlas);
     uint8_t *dst = glyph_atlas_page_pixels(g_atlas, r->page) + (size_t)r->y * stride + r->x;
+    if (k->stroke_q > 0) {
+        strike_stroke(k, g, dst, stride);
+        return true;
+    }
     int e = k->embolden, bw = g->bw, bh = g->bh, gw = bw - e;
     float sy, shift;
     strike_vsnap(k, g->glyph_index, &sy, &shift);
@@ -999,6 +1067,9 @@ static bool ts_palette_color(const TextShaper *o, int pal, uint32_t e, float *rg
 
 static bool ts_draw_glyph(DisplayList *dl, const TextShaper *o, int gi, float pen_x, float base_y, float scale,
                           float r, float g, float b, float a);
+/* (-webkit-text-stroke: the width the glyphs drawn now are strokes of, quarter pixels; 0 the glyphs themselves) */
+static __thread int t_stroke_q;
+void text_shaper_set_stroke(float width_px) { t_stroke_q = width_px > 0.0f ? (int)lroundf(width_px * 4.0f) : 0; if (width_px > 0.0f && t_stroke_q < 1) t_stroke_q = 1; if (t_stroke_q > 128) t_stroke_q = 128; }
 
 /* (glyph gi's color layers, if it has any: drawn; false: it's a plain glyph) */
 static bool ts_draw_color_glyph(DisplayList *dl, const TextShaper *o, int gi, float pen_x, float base_y, float scale,
@@ -1047,8 +1118,9 @@ static bool ts_draw_glyph(DisplayList *dl, const TextShaper *o, int gi, float pe
     }
     float px = o->size_pixels * scale;
     GaRect rc;
-    if (fabsf(scale - 1.0f) > 0.01f && px >= 4.0f && px <= 512.0f) {
-        Strike *k = ts_strike(o, ts_size_q(px));
+    /* (a stroke's pass: every glyph from its own strike, the drawn size's) */
+    if ((fabsf(scale - 1.0f) > 0.01f || t_stroke_q > 0) && px >= 4.0f && px <= 512.0f) {
+        Strike *k = ts_strike(o, ts_size_q(px), t_stroke_q);
         StrikeGlyph *sg = k ? strike_glyph(k, gi) : NULL;
         if (sg) {
             bool placed = strike_place(k, sg, &rc);
@@ -1057,7 +1129,8 @@ static bool ts_draw_glyph(DisplayList *dl, const TextShaper *o, int gi, float pe
                                     placed ? &rc : NULL, gi, r, g, b, a);
         }
     }
-    Strike *k = ts_strike(o, ts_size_q(o->size_pixels));
+    if (t_stroke_q > 0) return true;   /* (a size no strike is made at: no stroke) */
+    Strike *k = ts_strike(o, ts_size_q(o->size_pixels), 0);
     StrikeGlyph *sg = k ? strike_glyph(k, gi) : NULL;
     if (!sg) return true;
     bool placed = strike_place(k, sg, &rc);
@@ -1353,7 +1426,7 @@ bool text_shaper_glyph_rect(const TextShaper *s, float size_px, uint32_t codepoi
     float xa;
     ts_metric(s, codepoint, &gi, &xa, &owner);
     const TextShaper *o = ts_owner_shaper(s, owner);
-    Strike *k = o ? ts_strike(o, ts_size_q(size_px)) : NULL;
+    Strike *k = o ? ts_strike(o, ts_size_q(size_px), 0) : NULL;
     StrikeGlyph *g = k ? strike_glyph(k, gi) : NULL;
     return g && strike_place(k, g, out);
 }
@@ -2464,6 +2537,7 @@ static uint64_t span_state(void)
     h = span_mix(h, &t_word_sp, sizeof t_word_sp);
     h = span_mix(h, &t_emit_last_sp, sizeof t_emit_last_sp);
     h = span_mix(h, &text_shaper_base_shift, sizeof text_shaper_base_shift);
+    h = span_mix(h, &t_stroke_q, sizeof t_stroke_q);   /* (a stroke's glyphs are not the fill's) */
     return h;
 }
 

@@ -451,6 +451,14 @@ static inline const string_t* find_attribute(const element_t* element, int id, b
                 const string_t* value = &attribute->value;
                 if(inherit && value->length == 7 && strncmp(value->data, "inherit", 7) == 0)
                     break;
+                /* (an empty one, fill="": no value, as browsers have it -- the parent's; The Verge's sign-in icon went black) */
+                if(inherit) {
+                    size_t k = 0;
+                    while(k < value->length && (value->data[k] == ' ' || value->data[k] == '\t' || value->data[k] == '\n' || value->data[k] == '\r'))
+                        ++k;
+                    if(k == value->length)
+                        break;
+                }
                 return value;
             }
 

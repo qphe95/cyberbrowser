@@ -97,6 +97,8 @@ float text_shaper_normal_line_height(const TextShaper *shaper, float font_size);
  * text drawn at scale) added to every advance this thread measures or draws
  * after the call, until it is set again (0, 0: none). */
 void text_shaper_set_spacing(float letter_px, float word_px, float scale);
+/* -webkit-text-stroke: the glyphs drawn from now on are rings of this width (px) about their outlines; 0 the glyphs */
+void text_shaper_set_stroke(float width_px);
 /* OpenType features (4-byte tags, as 'smcp' = 0x736d6370) the text measured
  * and drawn next takes: their single and alternate substitutions; n = 0 none. */
 void text_shaper_set_features(const uint32_t *tags, int n);
