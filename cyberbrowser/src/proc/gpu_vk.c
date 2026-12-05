@@ -3325,7 +3325,9 @@ static bool vk_composite(GpuTarget **out, uint32_t w, uint32_t h, GpuTarget *t, 
     tex[0].img = t->img;
     tex[0].rgba = true;
     imgs[0] = &tex[0];
-    DisplayListCmd cmds[1 + 3 * VK_OVERLAYS_MAX];
+    DisplayListCmd cmds[1 + 3 * VK_OVERLAYS_MAX + 8 * VK_OVERLAYS_MAX];
+    DisplayMask bfm[4 * VK_OVERLAYS_MAX];
+    int nbfm = 0;
     memset(cmds, 0, sizeof(cmds));
     int n = 0;
     DisplayListCmd *c = &cmds[n++];
@@ -3344,6 +3346,19 @@ static bool vk_composite(GpuTarget **out, uint32_t w, uint32_t h, GpuTarget *t, 
         imgs[k + 1] = &tex[k + 1];
         const float *f = ov[k].xf;
         bool ident = f[0] == 1.0f && f[1] == 0.0f && f[2] == 0.0f && f[3] == 1.0f && f[4] == 0.0f && f[5] == 0.0f;
+        /* (its backdrop-filters: the page under each rect filtered, an empty group of
+         * mask kind 10, the layer then over it; only where it is not moved) */
+        for (uint32_t b = 0; ident && ov[k].alpha >= 1.0f && b < ov[k].nbf && b < 4; b++) {
+            bfm[nbfm] = ov[k].bf[b];
+            for (int e = 0; e < 2; e++) {
+                c = &cmds[n++];
+                c->type = e ? DL_MASK_END : DL_MASK_BEGIN;
+                c->x = bfm[nbfm].x; c->y = bfm[nbfm].y; c->w = bfm[nbfm].w; c->h = bfm[nbfm].h;
+                c->a = 1.0f;
+                c->u.mask_index = nbfm;
+            }
+            nbfm++;
+        }
         if (!ident) {
             c = &cmds[n++];
             c->type = DL_XFORM;
@@ -3368,6 +3383,8 @@ static bool vk_composite(GpuTarget **out, uint32_t w, uint32_t h, GpuTarget *t, 
     memset(&dl, 0, sizeof(dl));
     dl.cmds = cmds;
     dl.count = dl.capacity = n;
+    dl.masks = bfm;
+    dl.mask_count = dl.mask_capacity = nbfm;
     uint32_t cw = w ? w : t->img.w, ch = h ? h : t->img.h;
     if (cw > t->img.w) cw = t->img.w;
     bool r_ = vk_render(out, cw, ch, &dl, imgs, imgs);

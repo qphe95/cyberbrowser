@@ -1267,7 +1267,10 @@ static void work_entry(ImageCache *c, ImageEntry *e)
         if (e->orient >= 5) { int t = w; w = h; h = t; }
         atomic_store(&e->nat_w, w);
         atomic_store(&e->nat_h, h);
-        if (atomic_exchange(&e->asked_unsized, 0)) g_size_generation++;
+        if (atomic_exchange(&e->asked_unsized, 0)) {
+            g_size_generation++;
+            if (getenv("CYBER_IMG_SIZE_LOG")) fprintf(stderr, "[img-size] %.120s %dx%d\n", e->source, w, h);
+        }
         atomic_store(&e->dims, dims | 8u);   /* (8: known) */
         atomic_store(&e->ratio, dims & 4u && ratio > 0.0f ? ratio : h > 0 ? (float)w / (float)h : 0.0f);
         pthread_mutex_lock(&c->mu);
@@ -1558,7 +1561,21 @@ int image_cache_request(ImageCache *c, const char *url_or_path, int want_w, int 
     return handle;
 }
 
+static bool natural_size_in(ImageCache *c, const char *url_or_path, int *out_w, int *out_h, bool layout);
 bool image_cache_natural_size(ImageCache *c, const char *url_or_path, int *out_w, int *out_h)
+{
+    return natural_size_in(c, url_or_path, out_w, out_h, true);
+}
+/* (for painting alone, a background's or a border image's: its size come in moves no box, so no layout is
+ * asked again for it (image_cache_size_generation); the pixels' coming repaints.  YouTube's storyboard
+ * sheets, a layout each while scrubbing.  CYBER_IMG_PAINT_ASK=1: as a layout's) */
+bool image_cache_natural_size_paint(ImageCache *c, const char *url_or_path, int *out_w, int *out_h)
+{
+    static int env = -1;
+    if (env < 0) { const char *e = getenv("CYBER_IMG_PAINT_ASK"); env = e && e[0] == '1'; }
+    return natural_size_in(c, url_or_path, out_w, out_h, env != 0);
+}
+static bool natural_size_in(ImageCache *c, const char *url_or_path, int *out_w, int *out_h, bool layout)
 {
     if (out_w) *out_w = 0;
     if (out_h) *out_h = 0;
@@ -1571,7 +1588,7 @@ bool image_cache_natural_size(ImageCache *c, const char *url_or_path, int *out_w
         w = atomic_load(&e->nat_w);
         h = atomic_load(&e->nat_h);
         st = atomic_load(&e->state);
-        if (w <= 0) atomic_store(&e->asked_unsized, 1);
+        if (w <= 0 && layout) atomic_store(&e->asked_unsized, 1);
     }
     pthread_mutex_unlock(&c->mu);
     if (st == ST_ERROR || st == ST_QUEUED || st == ST_FETCHING) return false;

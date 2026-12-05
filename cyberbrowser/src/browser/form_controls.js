@@ -1653,8 +1653,41 @@
                 }
             }
             if (pending) return;
+            /* (only a change that reaches what it renders: a select, details, datalist or permission element, one inside
+             * it or holding it, or one added; YouTube's scrubbing changed styles and text dozens of times a second, each a
+             * run over the document's controls) */
+            if (!headsAll && recs && !mutationsReach(recs)) return;
             pending = true;
             Promise.resolve().then(renderAll);
+        }
+        var WATCH_TAGS = ['select', 'details', 'datalist'];
+        var WATCH_SEL = 'select, details, datalist, usermedia, geolocation, permission, camera, microphone';
+        function mutationsReach(recs) {
+            var doc = global.document;
+            if (!doc) return true;
+            var w = [];
+            var tags = WATCH_TAGS.concat(PERM_TAGS);
+            for (var t = 0; t < tags.length; t++) {
+                var l = listOf(doc, tags[t]);
+                for (var i = 0; i < l.length; i++) { if (w.length >= 32) return true; w.push(l[i]); }
+            }
+            var touches = function (n) {
+                if (!n) return false;
+                for (var k = 0; k < w.length; k++) if (w[k] === n || w[k].contains(n) || n.contains(w[k])) return true;
+                return false;
+            };
+            for (var r = 0; r < recs.length; r++) {
+                var rec = recs[r];
+                if (rec.type === 'childList') {
+                    var ad = rec.addedNodes;
+                    for (var a = 0; a < ad.length; a++) {
+                        var an = ad[a];
+                        if (an.nodeType === 1 && (an.matches(WATCH_SEL) || an.querySelector(WATCH_SEL))) return true;
+                    }
+                }
+                if (touches(rec.target)) return true;
+            }
+            return false;
         }
         function renderAll() {
             pending = false;

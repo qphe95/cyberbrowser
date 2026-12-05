@@ -3667,7 +3667,8 @@
         var ok = dragEv(D, s, 'dragstart', F.x, F.y, true);
         if (!ok) return false;
         pointer.drag = D;
-        if (pointer.active) { chainState(pointer.active, 2, false); pointer.active = null; }
+        if (pointer.active) { chainState(pointer.active, 2, false); pointer.active = null; hoverResync(); }
+        if (global.__cyberLqHeld) global.__cyberLqHeld(false);
         return true;
     }
     function dragMove(x, y) {
@@ -3718,11 +3719,36 @@
     }
     /* (the pointer now over t: the boundary events, out of what it was over and into t; a press or release where the
      * element under it changed (its last one removed) has them first too, as browsers fire them) */
+    /* (:hover from was's chain to t's.  The main button held: only elements in the :active chain gain or lose it,
+     * as Chromium has it (Document::UpdateHoverActiveState); the others keep theirs till the release
+     * (hoverResync).  A YouTube scrub flipped the scrubber's and the progress bar's :hover at every move,
+     * the scrubber one step behind the pointer, each a full restyle) */
+    function hoverTo(was, t) {
+        var ac = pointer.active && pointer.active.__cyberActiveChain;
+        if (!ac) { chainState(was, 1, false); chainState(t, 1, true); return; }
+        var a;
+        for (a = was; a; a = flatParent(a)) {
+            if (a.nodeType !== 1) continue;
+            if (ac.indexOf(a) >= 0) global.__cyberElState(a, 1, false);
+            else { if (!pointer.hoverHeld) pointer.hoverHeld = []; if (pointer.hoverHeld.indexOf(a) < 0) pointer.hoverHeld.push(a); }
+        }
+        for (a = t; a; a = flatParent(a)) if (a.nodeType === 1 && ac.indexOf(a) >= 0) global.__cyberElState(a, 1, true);
+        pointer.hoverStale = true;
+    }
+    function hoverResync() {
+        if (!pointer.hoverStale) return;
+        pointer.hoverStale = false;
+        var held = pointer.hoverHeld || [];
+        pointer.hoverHeld = null;
+        var over = pointer.over, chain = [];
+        for (var a = over; a; a = flatParent(a)) if (a.nodeType === 1) chain.push(a);
+        held.forEach(function (h) { if (chain.indexOf(h) < 0) global.__cyberElState(h, 1, false); });
+        if (over) chainState(over, 1, true);
+    }
     function overTo(t, x, y) {
         var was = pointer.over;
         if (was === t) return;
-        chainState(was, 1, false);
-        chainState(t, 1, true);
+        hoverTo(was, t);
         var common = was && was.isConnected ? commonAncestor(was, t) : null;
         if (was && was.isConnected) {
             bothEvents(was, x, y, 0, 'pointerout', 'mouseout', t);
@@ -3790,7 +3816,7 @@
             pointer.pressed = t;
             /* (a press outside the viewport is on nothing of the page's) */
             if (x >= 0 && y >= 0 && x < global.innerWidth && y < global.innerHeight) pointer.lastDown = t;
-            if (button === 0) { chainState(t, 2, true); pointer.active = t; }
+            if (button === 0) { chainState(t, 2, true); pointer.active = t; if (global.__cyberLqHeld) global.__cyberLqHeld(true); }
             global.__cyberLastInput = 'mouse';
             if (pointer.over && pointer.over !== t && !pointer.over.isConnected) overTo(t, x, y);
             var canceled = !bothEvents(t, x, y, button, 'pointerdown', 'mousedown');
@@ -3812,7 +3838,8 @@
                 return;
             }
             /* (the primary button up: nothing :active any more, wherever it was let go) */
-            if (button === 0 && pointer.active) { chainState(pointer.active, 2, false); pointer.active = null; }
+            if (button === 0 && pointer.active) { chainState(pointer.active, 2, false); pointer.active = null; hoverResync(); }
+            if (button === 0 && global.__cyberLqHeld) global.__cyberLqHeld(false);
             var t = hitAt(x, y);
             if (!t) return;
             var into = frameInput(t);

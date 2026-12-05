@@ -1677,7 +1677,7 @@ static void go_ahead(void) {
 static bool script_command(void) {
     char arg[PROTO_URL_MAX + 64] = "";
     int a = 0, b = 0;
-    DWORD now = GetTickCount();
+    DWORD now = timeGetTime();   /* (1 ms with the script's timer period; GetTickCount moves in 15.6 ms steps) */
     if (!g_wins[g_focus].used) return true;
     Win *w = &g_wins[g_focus];
     Tab *t = active_tab(w);
@@ -1841,7 +1841,7 @@ static void script_step(void) {
                 fclose(g_script); g_script = NULL; return;
             }
             g_cmd_pending = true;
-            g_cmd_start = GetTickCount();
+            g_cmd_start = timeGetTime();
             g_cmd_seq++;
             script_log_cmd(g_cmd);
         }

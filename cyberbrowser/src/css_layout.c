@@ -11040,7 +11040,15 @@ static const LayoutContext *g_cq_ctx;   /* (what's being styled) */
 static CqBox *g_cq_box;                 /* (by DOM node: a node's place in the document moves as others come and go) */
 static unsigned g_cq_gen;
 static unsigned g_cq_salt_gen;          /* (cq_salt_bump: some elements' gates came out otherwise) */
-unsigned css_layout_cq_gen(void) { return g_cq_gen * 2654435761u + g_cq_salt_gen; }   /* (display_list.c: what kept SVG text depends on) */
+/* (display_list.c: what kept SVG text depends on.  Not the salt: a salted element restyled has another style,
+ *  and kept text hashes its subtree's styles; every player icon on YouTube was made again when one
+ *  element's gate changed.  CYBER_SVG_CQ_SALT=1: the salt too) */
+unsigned css_layout_cq_gen(void)
+{
+    static int salt_ = -1;
+    if (salt_ < 0) { const char *e_ = getenv("CYBER_SVG_CQ_SALT"); salt_ = e_ && e_[0] == '1'; }
+    return g_cq_gen * 2654435761u + (salt_ ? g_cq_salt_gen : 0u);
+}
 /* Elements whose container queries or units came out otherwise in a new
  * table, the others' as before: a salt in their style keys
  * (style_cache_prepare), so those alone miss the cache and restyle, their
@@ -49465,6 +49473,90 @@ static bool po_inside_root(const LayoutContext *ctx, int bi)
     return true;
 }
 
+/* (a px value, "12.5px" or "0", nothing else) */
+static bool po_px(const char *v, double *out)
+{
+    if (!v) return false;
+    while (*v == ' ') v++;
+    char *e = NULL;
+    double d = strtod(v, &e);
+    if (e == v) return false;
+    if (e[0] == 'p' && e[1] == 'x') e += 2;
+    else if (d != 0.0) return false;
+    while (*e == ' ') e++;
+    if (*e) return false;
+    *out = d;
+    return true;
+}
+/* An absolutely positioned box's left (ax 0) or top (ax 1) moved from one px value to another: the box and
+ * what is inside it move by as much, nothing else (its size its own: a width given, or a top with bottom auto;
+ * the far inset auto; inside a clip that isn't a scroller's, so no scroll range moves; no anchors on the page,
+ * no fixed or sticky box inside it).  YouTube's volume handle, moved each step of a drag and read back at once
+ * through the event's offsetX: a forced layout of the page for one 12px box.  CYBER_PAINT_ONLY_INSET=0: refused */
+static bool po_inset_move(LayoutContext *ctx, int bi, int ax, const char *va, const char *vb, double *nv)
+{
+    static int env = -1;
+    if (env < 0) { const char *e = cyber_getenv("CYBER_PAINT_ONLY_INSET"); env = !(e && e[0] == '0'); }
+    extern bool g_anchor_used;
+    const LayoutBox *box = &ctx->boxes[bi];
+    const LayoutStyle *s = box->s;
+    double a = 0.0, b = 0.0;
+    if (!env || g_anchor_used || !s || s->position != CSS_POSITION_ABSOLUTE || !po_px(va, &a) || !po_px(vb, &b)) return false;
+    if (s->zoom > 0.0f && s->zoom != 1.0f) return false;
+    if (ax == 0) {
+        if ((s->positioned_sides & LAYOUT_SIDE_RIGHT) || (s->inset_pct_bits & 8) || fabs(box->left - a) > 0.01) return false;
+        if (!(s->width_set || s->width_percent > 0.0) || s->width_keyword) return false;
+    } else {
+        if ((s->positioned_sides & LAYOUT_SIDE_BOTTOM) || (s->inset_pct_bits & 1) || fabs(box->top - a) > 0.01) return false;
+    }
+    if (!po_transform_clipped(ctx, bi)) return false;
+    /* (what is inside: a few boxes, none fixed or sticky) */
+    int stack[64], sn = 0, seen = 0;
+    stack[sn++] = bi;
+    while (sn > 0) {
+        int c = stack[--sn];
+        if (++seen > 64) return false;
+        const LayoutStyle *cs = ctx->boxes[c].s;
+        if (c != bi && cs && (cs->position == CSS_POSITION_FIXED || cs->position == CSS_POSITION_STICKY)) return false;
+        for (int ch = ctx->tree.nodes[c].first_child_idx; ch >= 0; ch = ctx->tree.nodes[ch].next_sibling_idx) {
+            if (sn >= 64) return false;
+            stack[sn++] = ch;
+        }
+    }
+    *nv = b;
+    return true;
+}
+
+/* (attributes besides the style changed: one a rule tests, or layout reads, matters; aria-valuenow and the like,
+ * which YouTube's sliders set at each step with their handle's style, don't.  CYBER_PAINT_ONLY_ATTRS=0: any refused) */
+static const HtmlAttribute *po_attr(const HtmlAttribute *a, const char *name)
+{
+    for (; a; a = a->next) if (a->name && !strcmp(a->name, name)) return a;
+    return NULL;
+}
+static bool po_other_attrs_matter(const LayoutContext *ctx, const HtmlMirrorChange *c)
+{
+    static int env = -1;
+    if (env < 0) { const char *e = cyber_getenv("CYBER_PAINT_ONLY_ATTRS"); env = !(e && e[0] == '0'); }
+    if (!env) return true;
+    const HtmlAttribute *c0 = po_attr(c->old_attrs, "class"), *c1 = po_attr(c->new_attrs, "class");
+    const HtmlAttribute *i0 = po_attr(c->old_attrs, "id"), *i1 = po_attr(c->new_attrs, "id");
+    LayoutAttrOwner owner = { { c0 ? c0->value : NULL, c1 ? c1->value : NULL }, { i0 ? i0->value : NULL, i1 ? i1->value : NULL } };
+    for (int pass = 0; pass < 2; pass++)
+        for (const HtmlAttribute *a = pass ? c->old_attrs : c->new_attrs; a; a = a->next) {
+            if (!a->name || !strcmp(a->name, "style")) continue;
+            const HtmlAttribute *o = po_attr(pass ? c->new_attrs : c->old_attrs, a->name);
+            if (pass && o) continue;
+            const char *ov = pass ? a->value : (o ? o->value : NULL), *nv = pass ? NULL : a->value;
+            if (ov && nv && !strcmp(ov, nv)) continue;
+            if (css_layout_attr_change_matters(ctx, &owner, a->name, ov, nv)) {
+                if (cyber_getenv("CYBER_PAINT_ONLY_LOG")) fprintf(stderr, "[paint-only] attribute %s [%.40s -> %.40s]\n", a->name, ov ? ov : "", nv ? nv : "");
+                return true;
+            }
+        }
+    return false;
+}
+
 static int g_po_log = -1;
 #define PO_WHY(w_, n_, id_) do { if (g_po_log < 0) g_po_log = cyber_getenv("CYBER_PAINT_ONLY_LOG") ? 1 : 0; if (g_po_log) { const char *cl_ = (id_) ? dom_get_attr_str((id_), "class") : NULL; fprintf(stderr, "[paint-only] no: %s (%zu changes; <%s.%.60s>)\n", (w_), (size_t)(n_), (id_) ? dom_tag_name(id_) : "-", cl_ ? cl_ : ""); } } while (0)
 static int g_po_moved[64], g_po_nmoved = -1;
@@ -49499,15 +49591,44 @@ bool css_layout_paint_only(LayoutContext *ctx, HtmlDocument *doc, double vw, dou
     PoWrite *w = (PoWrite *)calloc(nch * 3, sizeof(PoWrite));
     if (!w) return false;
     int nw = 0;
+    struct { int box; double v[2]; int has; } mvs_[8];   /* (left/top moves, po_inset_move) */
+    int nmv_ = 0;
+    bool skipped_ = false;   /* (attributes no rule reads changed: the display list made again, not patched) */
+    bool baked_ = false;     /* (a translation in the boxes' places moved them: the list made again too) */
     bool ok = true;
     for (size_t i = 0; i < nch && ok; i++) {
         const HtmlMirrorChange *c = &ch[i];
-        if (c->kind != HTML_MIRROR_ATTRS || !c->style_only || c->state_changed) { PO_WHY(c->kind != HTML_MIRROR_ATTRS ? "children or sheets" : !c->style_only ? "other attributes" : "state", nch, c->id); ok = false; break; }
+        if (c->kind != HTML_MIRROR_ATTRS || c->state_changed || (!c->style_only && po_other_attrs_matter(ctx, c))) {
+            if (c->state_changed && cyber_getenv("CYBER_PAINT_ONLY_LOG")) fprintf(stderr, "[paint-only] state changed\n"); PO_WHY(c->kind != HTML_MIRROR_ATTRS ? "children or sheets" : !c->style_only ? "other attributes" : "state", nch, c->id); ok = false; break; }
+        /* (its style as it was, only attributes no rule reads changed: nothing of it to do) */
+        if (!c->style_only) {
+            char *s0_ = po_style_text(c->old_attrs), *s1_ = po_style_text(c->new_attrs);
+            bool same_ = (!s0_ && !s1_) || (s0_ && s1_ && !strcmp(s0_, s1_));
+            free(s0_);
+            free(s1_);
+            if (same_) {
+                if (cyber_getenv("CYBER_PAINT_ONLY_LOG")) {
+                    const char *cl_ = dom_get_attr_str(c->id, "class");
+                    fprintf(stderr, "[paint-only] skip <%s.%.40s>:", dom_tag_name(c->id), cl_ ? cl_ : "");
+                    for (const HtmlAttribute *a_ = c->new_attrs; a_; a_ = a_->next) {
+                        const HtmlAttribute *o_ = po_attr(c->old_attrs, a_->name);
+                        if (!o_ || !o_->value || !a_->value || strcmp(o_->value, a_->value)) fprintf(stderr, " %s=[%.30s -> %.30s]", a_->name, o_ && o_->value ? o_->value : "-", a_->value ? a_->value : "");
+                    }
+                    fputc('\n', stderr);
+                }
+                skipped_ = true;   /* (what it paints may still differ: an SVG's d or transform, drawn from its attributes) */
+                continue;
+            }
+        }
         int di = html_mirror_index_of(doc, c->id);
         LayoutBox *box = di >= 0 ? css_layout_box_for_node(ctx, di) : NULL;
         if (!box || !box->s || box->s->display == CSS_DISPLAY_NONE) { PO_WHY("no box", nch, c->id); ok = false; break; }
         int bi = (int)(box - ctx->boxes);
-        if (anim_has(c->id, 0) || box->s->anim_spec) { PO_WHY("animation or transition", nch, c->id); ok = false; break; }
+        /* (something moving on it, or (below) a property it transitions changing: the layout's animation pass decides.
+         * CYBER_PAINT_ONLY_SPEC=0: any transition or animation it has, even idle, refused) */
+        static int spec_env_ = -1;
+        if (spec_env_ < 0) { const char *e_ = cyber_getenv("CYBER_PAINT_ONLY_SPEC"); spec_env_ = !(e_ && e_[0] == '0'); }
+        if (spec_env_ ? anim_has_moving(c->id, 0, anim_now()) : (anim_has(c->id, 0) || box->s->anim_spec)) { PO_WHY("animation or transition", nch, c->id); ok = false; break; }
         /* (one the tab's compositor moves, a slot or a layer: its transform and opacity are the table's, painted at rest) */
         bool moved_ = css_layout_slot_mark(ctx, bi) || css_layout_comp_mark(ctx, bi);
         /* (what differs: opacity, color and transform alone) */
@@ -49527,6 +49648,15 @@ bool css_layout_paint_only(LayoutContext *ctx, HtmlDocument *doc, double vw, dou
                 /* (translate, rotate, scale: none, or not given, the same) */
                 if ((!strcasecmp(p, "translate") || !strcasecmp(p, "rotate") || !strcasecmp(p, "scale")) &&
                     (!va || !strcasecmp(va, "none")) && (!vb || !strcasecmp(vb, "none"))) continue;
+                if (spec_env_ && box->s->anim_spec && anim_spec_may_transition(box->s->anim_spec, p)) {
+                    if (cyber_getenv("CYBER_PAINT_ONLY_LOG")) {
+                        char sp_[200];
+                        snprintf(sp_, sizeof sp_, "%s", box->s->anim_spec);
+                        for (char *z_ = sp_; *z_; z_++) if (*z_ == 0x1F) *z_ = '|';
+                        fprintf(stderr, "[paint-only] transitioned %s [%s -> %s]: spec %s\n", p, va ? va : "-", vb ? vb : "-", sp_);
+                    }
+                    PO_WHY("transitioned property", nch, c->id); ok = false; break;
+                }
                 int k = -1;
                 for (int z = 0; z < 3; z++) if (!strcasecmp(p, k_po_prop[z])) k = z;
                 /* (a transform: what it moves can reach past its scroller's edge, the scrollable overflow a layout's) */
@@ -49536,6 +49666,20 @@ bool css_layout_paint_only(LayoutContext *ctx, HtmlDocument *doc, double vw, dou
                     if (ext_env_ < 0) { const char *e_ = cyber_getenv("CYBER_PAINT_ONLY_EXTENT"); ext_env_ = !(e_ && e_[0] == '0'); }
                     if (ext_env_ && po_chain_viewport(ctx, bi)) ext_chk = true;
                     else { PO_WHY("transform", nch, c->id); ok = false; }
+                }
+                if (k < 0 && !moved_ && (!strcasecmp(p, "left") || !strcasecmp(p, "top"))) {
+                    int ax_ = !strcasecmp(p, "left") ? 0 : 1;
+                    double nv_ = 0.0;
+                    if (po_inset_move(ctx, bi, ax_, va, vb, &nv_)) {
+                        if (nmv_ < 8) {
+                            int q_ = 0;
+                            while (q_ < nmv_ && mvs_[q_].box != bi) q_++;
+                            if (q_ == nmv_) { memset(&mvs_[nmv_], 0, sizeof mvs_[0]); mvs_[nmv_].box = bi; nmv_++; }
+                            mvs_[q_].v[ax_] = nv_;
+                            mvs_[q_].has |= 1 << ax_;
+                            continue;
+                        }
+                    }
                 }
                 if (k < 0) { PO_WHY(p, nch, c->id); ok = false; }
                 else chg[k] = true;
@@ -49633,18 +49777,53 @@ bool css_layout_paint_only(LayoutContext *ctx, HtmlDocument *doc, double vw, dou
                 const LayoutStyle *ps = pi >= 0 ? ctx->boxes[pi].s : NULL;
                 if (ps) { st->color_r = ps->color_r; st->color_g = ps->color_g; st->color_b = ps->color_b; st->color_a = ps->color_a; }
             } else {
+                /* (a translation the layout puts into the boxes' places, its relative-offset pass: the
+                 * box and what is inside it moved by as much as it changed.  YouTube's fine-scrubbing
+                 * strip, a translateX, was left where the last layout had it) */
+                double tx0 = st->has_translate ? st->translate_x + st->translate_xpct * box->width : 0.0;
+                double ty0 = st->has_translate ? st->translate_y + st->translate_ypct * box->height : 0.0;
                 layout_anim_write(st, w[i].prop, &w[i].v);
                 if (w[i].tf_cb > 0) st->abs_cb |= 1;
                 else if (w[i].tf_cb < 0) { st->abs_cb &= (unsigned short)~1u; st->tf_text = NULL; if (!(st->abs_cb & 2)) st->has_translate = 0; }
+                double tdx = (st->has_translate ? st->translate_x + st->translate_xpct * box->width : 0.0) - tx0;
+                double tdy = (st->has_translate ? st->translate_y + st->translate_ypct * box->height : 0.0) - ty0;
+                if (tdx != 0.0 || tdy != 0.0) {
+                    box->x += tdx;
+                    box->y += tdy;
+                    box->rel_dx += (float)tdx;
+                    box->rel_dy += (float)tdy;
+                    layout_offset_subtree(ctx, w[i].box, tdx, tdy);
+                    baked_ = true;
+                }
             }
             if (w[i].prop == ANIM_COLOR) layout_anim_color_down(ctx, w[i].box, st);
             if (w[i].prop == ANIM_OPACITY) layout_anim_opacity_down(ctx, w[i].box, st);
             if (ctx->slot_ver && w[i].box < ctx->base_count) ctx->slot_ver[w[i].box] = 0;
         }
+        for (int i = 0; i < nmv_; i++) {
+            LayoutBox *box = &ctx->boxes[mvs_[i].box];
+            LayoutStyle *st = layout_style_own(ctx, box, true);
+            double dx = 0.0, dy = 0.0;
+            if (mvs_[i].has & 1) { dx = mvs_[i].v[0] - box->left; st->left = mvs_[i].v[0]; box->left = mvs_[i].v[0]; }
+            if (mvs_[i].has & 2) { dy = mvs_[i].v[1] - box->top; st->top = mvs_[i].v[1]; box->top = mvs_[i].v[1]; }
+            box->x += dx;
+            box->y += dy;
+            if (cyber_getenv("CYBER_PAINT_ONLY_LOG")) {
+                HtmlNode *n_ = css_layout_box_node(ctx, mvs_[i].box);
+                const char *cl_ = NULL;
+                for (HtmlAttribute *a_ = n_ ? n_->attributes : NULL; a_; a_ = a_->next) if (a_->name && !strcmp(a_->name, "class")) cl_ = a_->value;
+                int last_ = mvs_[i].box;
+                for (int q_ = ctx->tree.nodes[last_].first_child_idx; q_ >= 0; q_ = ctx->tree.nodes[q_].next_sibling_idx) last_ = q_;
+                fprintf(stderr, "[paint-only] moved box %d <%s.%.40s> by %.2f,%.2f (children to %d)\n", mvs_[i].box, n_ && n_->tag_name ? n_->tag_name : "?", cl_ ? cl_ : "", dx, dy, last_);
+            }
+            layout_offset_subtree(ctx, mvs_[i].box, dx, dy);
+            if (ctx->slot_ver && mvs_[i].box < ctx->base_count) ctx->slot_ver[mvs_[i].box] = 0;
+        }
         ctx->layout_gen++;
         ctx->po_base = ctx->tree_seq;
         ctx->po_seq = from + nch;
-        g_po_nmoved = 0;
+        g_po_nmoved = nmv_ || skipped_ ? -1 : 0;
+        (void)baked_;   /* (the list's patch moves its commands itself, display_list_patch; CYBER_DL_PATCH_CHECK compares) */
         for (int i = 0; i < nw && g_po_nmoved >= 0; i++) {
             if (w[i].prop != ANIM_TRANSFORM || w[i].tf_cb || w[i].from_parent || g_po_nmoved == 64) { g_po_nmoved = -1; break; }
             int q = 0;
@@ -49653,7 +49832,7 @@ bool css_layout_paint_only(LayoutContext *ctx, HtmlDocument *doc, double vw, dou
         }
         static int lg = -1;
         if (lg < 0) lg = cyber_getenv("CYBER_PAINT_ONLY_LOG") ? 1 : 0;
-        if (lg) fprintf(stderr, "[paint-only] %zu changes, %d values written, no layout\n", nch, nw);
+        if (lg) fprintf(stderr, "[paint-only] %zu changes, %d values written, %d boxes moved, no layout\n", nch, nw, nmv_);
     }
     free(w);
     return ok;
@@ -49955,7 +50134,7 @@ static void layout_animate_marker(LayoutContext *ctx, LayoutAnimUd *u, int i, No
 /* Elements the last style pass styled, on a page where something declares a
  * transition (computed_style.c: a style pass is when they start); more than
  * fit: -1, every one. */
-#define ANIM_RESTYLED_MAX 256
+#define ANIM_RESTYLED_MAX 4096
 static NodeId g_anim_restyled[ANIM_RESTYLED_MAX];
 static int g_anim_restyled_n;
 /* (the list as it is, for one that isn't the last to want it) */
@@ -50392,6 +50571,25 @@ static void layout_animate(LayoutContext *ctx, const CssStyleSet *set)
             if (ctx->style_left && ctx->style_left[i]) continue;
             NodeId el = ctx->ids[i];
             if (!el) continue;
+            /* (one under display:none, not styled: no transition starts there) */
+            { const LayoutBox *b_ = layout_box(ctx, i); if (b_->s && b_->s->skipped) continue; }
+            /* (one restyled only because its animation wrote its last style: its own style as the rules give it
+             * the same as last time, nothing of it read can have changed but what runs; YouTube's spinner, a
+             * few dozen of its values looked at again after every forced layout.  CYBER_ANIM_RESTYLED_SAME=0: listed) */
+            {
+                static int same_env_ = -1;
+                if (same_env_ < 0) { const char *e_ = cyber_getenv("CYBER_ANIM_RESTYLED_SAME"); same_env_ = !(e_ && e_[0] == '0'); }
+                const LayoutBox *b_ = layout_box(ctx, i);
+                if (same_env_ && b_->s && anim_has(el, 0)) {
+                    typedef struct { NodeId el; LayoutStyle s; } RsSame;
+                    static RsSame *rs_;
+                    if (!rs_) rs_ = (RsSame *)calloc(64, sizeof(RsSame));
+                    RsSame *m_ = rs_ ? &rs_[((uint32_t)el * 2654435761u) >> 26] : NULL;
+                    bool same_ = m_ && m_->el == el && !memcmp(&m_->s, b_->s, sizeof(LayoutStyle));
+                    if (m_) { m_->el = el; memcpy(&m_->s, b_->s, sizeof(LayoutStyle)); }
+                    if (same_) continue;
+                }
+            }
             g_anim_restyled_gen++;
             g_anim_restyled_stamp = dom_change_stamp();
             if (g_anim_restyled_n == ANIM_RESTYLED_MAX) { g_anim_restyled_n = -1; break; }

@@ -1418,7 +1418,10 @@ void page_frame_build(PageFrame *f, HtmlDocument *doc, ImageCache *images, int w
     {
         extern bool anim_any(void);
         extern bool anim_live_composited_only(void);
-        if (f->valid && f->layout.doc == doc && f == page_frame() && !(anim_any() && !anim_live_composited_only()))
+        /* (nothing moving: not the idle transitions' rows anim_any counts, which YouTube always has.  CYBER_PO_MOVING=0: those too) */
+        static int pom_env_ = -1;
+        if (pom_env_ < 0) { const char *e_ = cyber_getenv("CYBER_PO_MOVING"); pom_env_ = !(e_ && e_[0] == '0'); }
+        if (f->valid && f->layout.doc == doc && f == page_frame() && !((pom_env_ ? anim_moving_any() : anim_any()) && !anim_live_composited_only()))
             po_ = css_layout_paint_only(&f->layout, doc, (double)width, (double)height);
     }
     /* (only transforms that move, or nothing: the last list patched, css_layout_paint_only_moved;
@@ -1729,6 +1732,7 @@ LayoutContext *page_shared_layout(JSContextHandle ctx) {
  * query reads them as they are), takes it as it is.  CYBER_SHARED_ADOPT=0:
  * each lays it out. */
 static struct { uint64_t gen, version, img_gen, relayouts; const HtmlDocument *doc; double vw, vh; int by; } g_shared_laid;
+static int mv_env_ = -1;
 void page_shared_note(int by, const HtmlDocument *doc, double vw, double vh) {
     extern uint64_t page_dom_version(void);
     extern uint64_t g_dom_relayout_requests;
@@ -1739,11 +1743,15 @@ void page_shared_note(int by, const HtmlDocument *doc, double vw, double vh) {
     g_shared_laid.doc = doc;
     g_shared_laid.vw = vw;
     g_shared_laid.vh = vh;
-    g_shared_laid.by = g_frame.layout.laid_anims ? 0 : by;
+    /* (laid out with something moving: what it is depends on who laid it out, a frame paints the compositor's at rest.
+     * Not the idle transitions' rows anim_any counts, which YouTube always has.  CYBER_SHARED_MOVING=0: those too) */
+    if (mv_env_ < 0) { const char *e_ = cyber_getenv("CYBER_SHARED_MOVING"); mv_env_ = !(e_ && e_[0] == '0'); }
+    g_shared_laid.by = (mv_env_ ? anim_moving_any() : g_frame.layout.laid_anims) ? 0 : by;
 }
 bool page_shared_current(int by, const HtmlDocument *doc, double vw, double vh) {
     static int env = -1;
     if (env < 0) { const char *e = cyber_getenv("CYBER_SHARED_ADOPT"); env = !(e && e[0] == '0'); }
+    if (mv_env_ < 0) { const char *e_ = cyber_getenv("CYBER_SHARED_MOVING"); mv_env_ = !(e_ && e_[0] == '0'); }
     extern uint64_t page_dom_version(void);
     extern uint64_t g_dom_relayout_requests;
     static int slog_ = -1;
@@ -1751,11 +1759,12 @@ bool page_shared_current(int by, const HtmlDocument *doc, double vw, double vh) 
     if (slog_)
         fprintf(stderr, "[shared] ask %d: laid by %d, gen %d, version %d, img %d, relayouts %d, doc %d, vp %d, anims %d\n", by, g_shared_laid.by,
                 g_shared_laid.gen == g_frame.layout.layout_gen, g_shared_laid.version == page_dom_version(), g_shared_laid.img_gen == image_cache_size_generation(),
-                g_shared_laid.relayouts == g_dom_relayout_requests, g_shared_laid.doc == doc, g_shared_laid.vw == vw && g_shared_laid.vh == vh, (int)anim_any());
+                g_shared_laid.relayouts == g_dom_relayout_requests, g_shared_laid.doc == doc, g_shared_laid.vw == vw && g_shared_laid.vh == vh, (int)anim_moving_any());
+    { static int dl_; if (slog_ && anim_any() && ++dl_ % 20 == 0) { extern void anim_debug_live(void); anim_debug_live(); } }
     return env && g_shared_laid.by == by && g_shared_laid.gen == g_frame.layout.layout_gen && g_frame.layout.tree.count > 0 &&
            g_shared_laid.version == page_dom_version() && g_shared_laid.img_gen == image_cache_size_generation() &&
            g_shared_laid.relayouts == g_dom_relayout_requests && g_shared_laid.doc == doc && g_shared_laid.vw == vw && g_shared_laid.vh == vh &&
-           !anim_any();
+           !(mv_env_ ? anim_moving_any() : anim_any());
 }
 const HtmlDocument *page_shared_doc(void) { return g_doc; }
 static bool g_page_is_youtube;

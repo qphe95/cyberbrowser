@@ -38,6 +38,8 @@ static size_t g_skipped;
 static char *g_path;
 static unsigned g_max_ms;
 static unsigned g_start_ms;   /* (CYBER_SAMPLE_START_MS: no samples before this long after the start) */
+/* (CYBER_SAMPLE_FROM=<prefix>: no samples until a console message starting with it, cyber_sampler_mark) */
+static volatile LONG g_from_wait;
 /* CYBER_SAMPLE_JS=1: each sample's JS frames too (js_quickjs.c sets the
  * hook), written to <path>.js, one line per sample. */
 int (*cyber_sampler_js_frames)(char *buf, int n);
@@ -266,6 +268,7 @@ static DWORD WINAPI sampler_main(LPVOID arg) {
             Sleep(left_us > 1500 ? (DWORD)(left_us / 1000) : 0);
         }
         if (g_start_ms && (next.QuadPart - start.QuadPart) * 1000 / freq.QuadPart < g_start_ms) continue;
+        if (g_from_wait) continue;
         if (!reserve_sample()) break;
         if (SuspendThread(g_target) == (DWORD)-1) break;
         if (g_jit_os_busy) {
@@ -309,6 +312,7 @@ void cyber_sampler_start(void) {
     if (max_ms && atoi(max_ms) > 0) g_max_ms = (unsigned)atoi(max_ms);
     const char *st_ms = getenv("CYBER_SAMPLE_START_MS");
     if (st_ms && atoi(st_ms) > 0) g_start_ms = (unsigned)atoi(st_ms);
+    { const char *fr = getenv("CYBER_SAMPLE_FROM"); if (fr && fr[0]) g_from_wait = 1; }
     g_path = strdup(p);
     g_js_on = getenv("CYBER_SAMPLE_JS") != NULL;
     g_workers_on = getenv("CYBER_SAMPLE_WORKERS") != NULL;
@@ -332,9 +336,10 @@ void cyber_sampler_start(void) {
  * sampling there (console_api.c), so a profile covers the work up to a point
  * the page marks. */
 void cyber_sampler_mark(const char *msg) {
-    static const char *until;
+    static const char *until, *from;
     static int init;
-    if (!init) { init = 1; until = getenv("CYBER_SAMPLE_UNTIL"); }
+    if (!init) { init = 1; until = getenv("CYBER_SAMPLE_UNTIL"); from = getenv("CYBER_SAMPLE_FROM"); }
+    if (from && from[0] && msg && !strncmp(msg, from, strlen(from))) InterlockedExchange(&g_from_wait, 0);
     if (!until || !until[0] || !g_thread || !msg || strncmp(msg, until, strlen(until))) return;
     InterlockedExchange(&g_stop, 1);
     write_samples();

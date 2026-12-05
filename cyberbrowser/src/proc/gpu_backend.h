@@ -23,6 +23,10 @@ typedef struct GpuOverlay {
     float xf[6];
     float alpha;
     bool smooth;
+    /* (its backdrop-filters, in its pixels: what is under each rect filtered
+     * before the layer goes over it, as the page's own list would have it) */
+    const DisplayMask *bf;
+    uint32_t nbf;
 } GpuOverlay;
 
 typedef struct GpuBackend {

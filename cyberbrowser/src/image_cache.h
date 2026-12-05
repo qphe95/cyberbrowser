@@ -68,6 +68,7 @@ void image_cache_retry_failed(ImageCache *cache, const char *url_or_path);
 /* Moves when a natural size a layout asked for and didn't get arrives (on the
  * loading thread): layouts from before it are out of date. */
 uint64_t image_cache_size_generation(void);
+bool image_cache_natural_size_paint(ImageCache *c, const char *url_or_path, int *out_w, int *out_h);
 bool image_cache_natural_size(ImageCache *cache, const char *url_or_path,
                               int *out_w, int *out_h);
 bool image_cache_get_natural(ImageCache *cache, int handle, int *out_w, int *out_h);

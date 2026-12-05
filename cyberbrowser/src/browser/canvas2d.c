@@ -626,7 +626,7 @@ static void c2d_img_of(JSContextHandle ctx, GCValue src, C2dImg *o)
     if (!url || !ic) return;
     /* (at its natural size when known: asking for no size re-decodes a vector image) */
     int nw0 = 0, nh0 = 0;
-    image_cache_natural_size(ic, url, &nw0, &nh0);
+    image_cache_natural_size_paint(ic, url, &nw0, &nh0);
     int hd = image_cache_request(ic, url, nw0, nh0);
     if (hd < 0) return;
     int w = 0, h = 0;

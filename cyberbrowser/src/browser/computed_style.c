@@ -52,6 +52,7 @@ struct ComputedStyle {
     int refs;           /* its holders: whoever made it, children sharing it as their parent, the parent cache */
     double anim_t;      /* (the animation time it was taken at, for the parent cache) */
     uint64_t lay_gen;   /* (and the layout it was taken from) */
+    uint64_t key;       /* (layout_query_style_key when taken: the same again, its declarations kept) */
 };
 
 ComputedStyle *computed_style_new(NodeId el) {
@@ -125,6 +126,62 @@ static bool first_line_allows(const char *prop) {
     return false;
 }
 
+/* (a declaration's longhands, and a longhand's parsed value, by property and
+ * text: the same rules' declarations come again at each cascade, every
+ * getComputedStyle after a change; the parser's state here is always its
+ * default one, so what it gives is the text's alone; CYBER_CS_MEMO=0 off) */
+typedef struct { const CssPropDef *p; char *val; int n; char **vals; char *parsed; bool parse; } CsMemo;
+static CsMemo g_csm[2048];
+static int g_csm_on = -1;
+static CsMemo *csm_slot(const CssPropDef *p, const char *value, bool parse) {
+    if (g_csm_on < 0) { const char *e = getenv("CYBER_CS_MEMO"); g_csm_on = !(e && e[0] == '0'); }
+    if (!g_csm_on) return NULL;
+    uint32_t h = 2166136261u ^ (uint32_t)(uintptr_t)p ^ (parse ? 0x9e3779b9u : 0u);
+    for (const unsigned char *s = (const unsigned char *)value; *s; s++) h = (h ^ *s) * 16777619u;
+    return &g_csm[(h ^ (h >> 15)) & 2047];
+}
+static bool csm_hit(const CsMemo *m, const CssPropDef *p, const char *value, bool parse) {
+    return m && m->val && m->p == p && m->parse == parse && !strcmp(m->val, value);
+}
+static void csm_clear(CsMemo *m) {
+    for (int i = 0; m->vals && i < m->n; i++) free(m->vals[i]);
+    free(m->vals); free(m->val); free(m->parsed);
+    memset(m, 0, sizeof *m);
+}
+/* (css_prop_expand, through the memo: its count, the values copies) */
+static int csm_expand(const CssPropDef *p, const char *value, char ***out) {
+    CsMemo *m = csm_slot(p, value, false);
+    if (!csm_hit(m, p, value, false)) {
+        char **v = NULL;
+        int n = css_prop_expand(p, value, &v);
+        if (!m) { *out = v; return n; }
+        csm_clear(m);
+        m->p = p; m->parse = false; m->val = strdup(value); m->n = n; m->vals = n > 0 ? v : NULL;
+        if (n <= 0) { for (int i = 0; v && i < n; i++) free(v[i]); if (v && m->vals != v) free(v); }
+    }
+    *out = NULL;
+    if (m->n <= 0) return m->n;
+    char **c = calloc((size_t)m->n, sizeof(char *));
+    if (!c) return -1;
+    for (int i = 0; i < m->n; i++) c[i] = strdup(m->vals[i] ? m->vals[i] : "");
+    *out = c;
+    return m->n;
+}
+/* (css_prop_parse of a substituted value, through the memo: a copy, or NULL) */
+static char *csm_parse(const CssPropDef *p, const char *value) {
+    extern bool g_css_parse_substituted;
+    CsMemo *m = csm_slot(p, value, true);
+    if (!csm_hit(m, p, value, true)) {
+        g_css_parse_substituted = true;
+        char *v = css_prop_parse(p, value);
+        g_css_parse_substituted = false;
+        if (!m) return v;
+        csm_clear(m);
+        m->p = p; m->parse = true; m->val = strdup(value); m->parsed = v;
+    }
+    return m->parsed ? strdup(m->parsed) : NULL;
+}
+
 static void collect(void *ud, const char *prop, const char *value, bool important) {
     CST("decl %s: %s", prop, value);
     (void)important;
@@ -156,7 +213,7 @@ static void collect(void *ud, const char *prop, const char *value, bool importan
             return;
         }
         char **vals = NULL;
-        if (css_prop_expand(p, value, &vals) != n) {
+        if (csm_expand(p, value, &vals) != n) {
             /* (border-color in a quirks-mode document: its hashless hex colors) */
             extern char *layout_quirk_hashless(const char *prop, const char *v);
             char *q = cs->el && dom_valid(cs->el) ? layout_quirk_hashless(p->name, value) : NULL;
@@ -181,10 +238,7 @@ static void collect(void *ud, const char *prop, const char *value, bool importan
         return;
     }
     if (unresolved) { set_spec(cs, p, "unset"); return; }
-    extern bool g_css_parse_substituted;
-    g_css_parse_substituted = true;
-    char *v = css_prop_parse(p, value);
-    g_css_parse_substituted = false;
+    char *v = csm_parse(p, value);
     /* (a quirks-mode document's hashless hex color, css_layout.c's quirk) */
     if (!v && cs->el && dom_valid(cs->el)) {
         extern char *layout_quirk_hashless(const char *prop, const char *v);
@@ -214,9 +268,26 @@ static void refresh(JSContextHandle ctx, ComputedStyle *cs) {
         cs->comp = calloc((size_t)n, sizeof(char *));
         if (!cs->spec || !cs->comp) return;
     }
+    GCValue el = dom_js(ctx, cs->el);
+    /* (its declarations as when last taken, the document changed elsewhere: kept, the used values and the
+     * computed ones taken again.  YouTube's scrubbing read the tooltip's display and transition-property
+     * at each move, every declaration of it cascaded each time.  CYBER_CS_KEEP=0: always taken again) */
+    static int keep_env = -1;
+    if (keep_env < 0) { const char *e_ = getenv("CYBER_CS_KEEP"); keep_env = !(e_ && e_[0] == '0'); }
+    uint64_t key = 0;
+    if (keep_env && !cs->pseudo && JS_IsObject(el) && dom_kind(cs->el) == DOM_K_ELEMENT && dom_is_connected(cs->el)) {
+        extern uint64_t layout_query_style_key(JSContextHandle ctx, GCValue element);
+        key = layout_query_style_key(ctx, el);
+        if (key && cs->taken && cs->styled && cs->key == key && layout_query_cascade(ctx, el, NULL, NULL, &cs->used)) {
+            for (int i = 0; i < n; i++) if (cs->comp[i]) { free(cs->comp[i]); cs->comp[i] = NULL; }
+            if (cs->parent) { computed_style_free(cs->parent); cs->parent = NULL; }   /* (what it inherits: taken again) */
+            CST("kept %u", (unsigned)cs->el);
+            goto taken;
+        }
+    }
     snapshot_clear(cs);
     cs->taken = true;
-    GCValue el = dom_js(ctx, cs->el);
+    cs->key = key;
     CST("query");
     if (cs->pseudo) {
         memset(&cs->used, 0, sizeof cs->used);
@@ -232,6 +303,8 @@ static void refresh(JSContextHandle ctx, ComputedStyle *cs) {
                      layout_query_cascade(ctx, el, collect, cs, &cs->used);
     }
     CST("queried %d", cs->styled);
+    if (!cs->styled) cs->key = 0;
+taken:
     cs->stamp = dom_change_stamp();     /* (the query may have laid out) */
     GCValue win = JS_GetGlobalObject(ctx);
     double v = 0;
@@ -294,6 +367,19 @@ static ComputedStyle *parent_of(JSContextHandle ctx, ComputedStyle *cs) {
         double now = (double)anim_time_ms();
         extern uint64_t g_lq_layouts;
         if (e && e->el == p && e->taken && e->stamp == dom_change_stamp() && e->anim_t == now && e->lay_gen == g_lq_layouts) {
+            e->refs++;
+            cs->parent = e;
+            return e;
+        }
+        /* (the same parent's, taken before: taken again in place, its declarations kept where its key is the same.
+         * CYBER_CS_KEEP=0: a new one) */
+        static int keep_env = -1;
+        if (keep_env < 0) { const char *e_ = getenv("CYBER_CS_KEEP"); keep_env = !(e_ && e_[0] == '0'); }
+        if (keep_env && e && e->el == p && e->taken && !e->pseudo) {
+            e->stamp = ~(uint64_t)0;   /* (stale whatever changed: the animation time, the layout) */
+            refresh(ctx, e);
+            e->anim_t = now;
+            e->lay_gen = g_lq_layouts;
             e->refs++;
             cs->parent = e;
             return e;
@@ -1262,9 +1348,9 @@ void computed_style_after_restyle(JSContextHandle ctx)
 {
     extern int css_layout_take_restyled(NodeId *out, int cap);
     extern int css_layout_peek_restyled(NodeId *out, int cap);
-    static NodeId els[1024];
+    static NodeId els[4096];
     static uint64_t seen[64];
-    int n = g_frame_pass ? css_layout_peek_restyled(els, 1024) : css_layout_take_restyled(els, 1024);
+    int n = g_frame_pass ? css_layout_peek_restyled(els, 4096) : css_layout_take_restyled(els, 4096);
     if (!n || g_in_hook || g_in_calc) return;
     /* (a whole page restyled: as many as is reasonable, of those with transitions) */
     static int rot;

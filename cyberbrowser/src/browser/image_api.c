@@ -108,7 +108,7 @@ static GCValue img_natural(JSContextHandle ctx, GCValue this_val, bool height)
     if (!id || !ic) return JS_NewInt32(ctx, 0);
     char *url = img_url_of(id);
     int w = 0, h = 0;
-    if (url) image_cache_natural_size(ic, url, &w, &h);
+    if (url) image_cache_natural_size_paint(ic, url, &w, &h);
     /* (an image without a natural width or height of its own, an SVG's: 300 by 150, or by its ratio; a zero one, 0) */
     unsigned dims = 0;
     float ratio = 0.0f;
@@ -256,7 +256,7 @@ static GCValue img_set_attr(JSContextHandle ctx, GCValue this_val, const char *n
                 /* (the request noted before the cache is asked of it: asking makes the entry and starts its fetch) */
                 dom_note_request(ctx, this_val, url, dom_get_attr_str(id, "crossorigin") ? "image:cors" : "image");
                 image_cache_retry_failed(ic, url);
-                image_cache_natural_size(ic, url, &w, &h);
+                image_cache_natural_size_paint(ic, url, &w, &h);
             }
             free(url);
         }
@@ -328,7 +328,7 @@ static void scan_one(JSContextHandle ctx, ImageCache *ic, NodeId id)
         int w, h;
         if (img_csp(ctx, id, url, 0)) {
             if (!image_cache_known(ic, url)) dom_note_request(ctx, dom_js(ctx, id), url, dom_get_attr_str(id, "crossorigin") ? "image:cors" : "image");
-            image_cache_natural_size(ic, url, &w, &h);   /* starts the fetch */
+            image_cache_natural_size_paint(ic, url, &w, &h);   /* starts the fetch */
         }
         free(url);
     }
@@ -591,7 +591,7 @@ int image_api_tick(JSContextHandle ctx)
             int w, h;
             /* (its request: an image's, cors with a crossorigin attribute, the element's referrer policy) */
             dom_note_request(ctx, el, url, dom_get_attr_str(id, "crossorigin") ? "image:cors" : "image");
-            image_cache_natural_size(ic, url, &w, &h);
+            image_cache_natural_size_paint(ic, url, &w, &h);
             pend_add(id, url, el);
             free(url);
             continue;

@@ -463,7 +463,7 @@ static void emit_background_image_one(const LayoutContext *ctx, DisplayList *dl,
     int nw = 0, nh = 0;
     const char *grad = s->bg_grad;
     if (grad) nw = nh = 1;   /* (a gradient: no size of its own, the tile's) */
-    else if (!image_cache_natural_size(g_image_cache, s->background_image_url, &nw, &nh) || nw <= 0 || nh <= 0) {
+    else if (!image_cache_natural_size_paint(g_image_cache, s->background_image_url, &nw, &nh) || nw <= 0 || nh <= 0) {
         image_cache_request(g_image_cache, s->background_image_url, 0, 0);
         return;
     }
@@ -761,7 +761,7 @@ static bool emit_border_image(DisplayList *dl, const LayoutBox *box, float op)
         if (nw < 1 || nh < 1 || !grad_image_key(s->bi_grad, nw, nh, key, sizeof key)) return true;
         handle = image_cache_request(g_image_cache, key, nw, nh);
     } else {
-        if (!image_cache_natural_size(g_image_cache, s->bi_src, &nw, &nh) || nw <= 0 || nh <= 0) {
+        if (!image_cache_natural_size_paint(g_image_cache, s->bi_src, &nw, &nh) || nw <= 0 || nh <= 0) {
             image_cache_request(g_image_cache, s->bi_src, 0, 0);
             return true;   /* (loading: no border meanwhile) */
         }
@@ -3717,8 +3717,49 @@ static void svg_serialize(PreOrderCompactionArray *arr, int idx, SvgBuf *b, bool
                 HtmlNode *pn = (HtmlNode *)po_array_payload(arr, p);
                 if (pn && pn->type == HTML_NODE_ELEMENT) chain[nch++] = p;
             }
-            for (int k = nch - 1; k >= 0; k--) css_layout_dom_cascade(t_svg_ctx, chain[k], svg_var_holder(t_svg_ctx, arr, chain[k]), svg_casc_decl, &rc);
-            css_layout_dom_cascade(t_svg_ctx, idx, svg_var_holder(t_svg_ctx, arr, idx), svg_casc_decl, &rc);
+            /* (what its ancestors and it give, as last time while their styles are the same ones: each
+             * serialization cascaded every ancestor again, YouTube's volume icon each frame of a drag.
+             * Keyed by each one's interned style and custom properties.  CYBER_SVG_ROOT_MEMO=0: always) */
+            extern unsigned css_layout_cq_gen(void);
+            static int rm_env = -1;
+            if (rm_env < 0) { const char *e_ = getenv("CYBER_SVG_ROOT_MEMO"); rm_env = !(e_ && e_[0] == '0'); }
+            enum { RM_N = 64 };
+            static __thread struct { uint64_t key; uint32_t node; char *t; size_t n; } rm_[RM_N];
+            HtmlNode *rn_ = (HtmlNode *)po_array_payload(arr, idx);
+            uint64_t key_ = 1469598103934665603ull;
+            bool keyed_ = rm_env && rn_ && rn_->store_id && nch < 64;
+            LayoutContext *xc_ = t_svg_ctx;
+            key_ = (key_ ^ (uint64_t)xc_->style_gen) * 1099511628211ull;
+            key_ = (key_ ^ (uint64_t)css_layout_cq_gen()) * 1099511628211ull;
+            key_ = (key_ ^ (uint64_t)(uintptr_t)xc_->doc) * 1099511628211ull;
+            for (int k = -1; keyed_ && k < nch; k++) {
+                int d_ = k < 0 ? idx : chain[k];
+                HtmlNode *dn_ = (HtmlNode *)po_array_payload(arr, d_);
+                LayoutBox *eb_ = css_layout_box_for_node(xc_, d_);
+                if (!dn_ || !eb_ || (eb_->flags & LAYOUT_STYLE_SKIPPED) || !eb_->s || eb_->s->skipped) { keyed_ = false; break; }
+                int bi_ = (int)(eb_ - xc_->boxes);
+                key_ = (key_ ^ (uint64_t)dn_->store_id) * 1099511628211ull;
+                key_ = (key_ ^ (uint64_t)(uintptr_t)eb_->s) * 1099511628211ull;
+                if (xc_->custom_props && bi_ >= 0 && bi_ < xc_->tree.count) key_ = (key_ ^ (uint64_t)(uintptr_t)xc_->custom_props[bi_]) * 1099511628211ull;
+            }
+            unsigned rs_ = keyed_ ? (rn_->store_id * 2654435761u >> 8) % RM_N : 0;
+            if (keyed_ && rm_[rs_].node == rn_->store_id && rm_[rs_].key == key_) {
+                if (rm_[rs_].n) {
+                    rc.t = (char *)malloc(rm_[rs_].n + 1);
+                    if (rc.t) { memcpy(rc.t, rm_[rs_].t, rm_[rs_].n + 1); rc.n = rm_[rs_].n; rc.cap = rm_[rs_].n + 1; }
+                }
+            } else {
+                for (int k = nch - 1; k >= 0; k--) css_layout_dom_cascade(t_svg_ctx, chain[k], svg_var_holder(t_svg_ctx, arr, chain[k]), svg_casc_decl, &rc);
+                css_layout_dom_cascade(t_svg_ctx, idx, svg_var_holder(t_svg_ctx, arr, idx), svg_casc_decl, &rc);
+                if (keyed_) {
+                    char *c_ = rc.n ? (char *)malloc(rc.n + 1) : NULL;
+                    if (!rc.n || c_) {
+                        if (c_) { memcpy(c_, rc.t, rc.n); c_[rc.n] = 0; }
+                        free(rm_[rs_].t);
+                        rm_[rs_].t = c_; rm_[rs_].n = rc.n; rm_[rs_].node = rn_->store_id; rm_[rs_].key = key_;
+                    }
+                }
+            }
         }
         if ((root_style && root_style[0]) || rc.n) {
             sb_puts(b, " style=\"");

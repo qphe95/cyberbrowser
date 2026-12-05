@@ -70,11 +70,21 @@
 static LayoutContext g_lq_own;
 static LayoutContext *g_lq_lc = &g_lq_own;
 static bool g_lq_shared;
-/* CYBER_SHARED_LAYOUT=1: queries lay out the page frame's own LayoutContext (off by default, see lq_ensure) */
+/* CYBER_SHARED_LAYOUT=1: queries lay out the page frame's own LayoutContext (off by default, see lq_ensure).
+ * CYBER_SHARED_LAYOUT=2: only while the main button is held (a drag: dom_events.js __cyberLqHeld), the frame and the
+ * drag's queries laying the page out once between them; YouTube's scrub ~15% less CPU a move, but the queries'
+ * paint-only path is off while shared (the volume drag's), so not yet the default */
+static bool g_lq_held;
 static int lq_shared_env(void) {
     static int e_ = -1;
-    if (e_ < 0) { const char *e = cyber_getenv("CYBER_SHARED_LAYOUT"); e_ = e && e[0] == '1'; }
-    return e_;
+    if (e_ < 0) { const char *e = cyber_getenv("CYBER_SHARED_LAYOUT"); e_ = e && e[0] == '1' ? 1 : e && e[0] == '2' ? 2 : 0; }
+    return e_ == 1 || (e_ == 2 && g_lq_held);
+}
+static GCValue js_lq_held(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv)
+{
+    (void)this_val;
+    g_lq_held = argc > 0 && JS_ToBool(ctx, argv[0]);
+    return JS_UNDEFINED;
 }
 #define g_lq_layout (*g_lq_lc)
 static HtmlDocument *g_lq_doc;
@@ -1260,25 +1270,53 @@ static bool lq_who_affected_at(int qi)
 }
 
 extern uint64_t g_anim_frame;
-static uint64_t g_lq_anim_frame, g_lq_anim_rows, g_lq_anim_rows_layout;
+static uint64_t g_lq_anim_frame, g_lq_anim_rows, g_lq_anim_rows_layout, g_lq_anim_rows_place;
 static uint64_t g_lq_img_gen;
 
 /* (a frame of running transitions or animations since the last layout, one
  * that can change what is asked: a frame of animations that only paint, on
  * other boxes than the asked one and its ancestors, leaves its answer;
  * CYBER_LQ_ANIM_ALL=1 lays out again for any frame) */
+/* (a hit test's layout: an element whose boxes none can be hit (pointer-events: none, visibility: hidden, or none at all), its
+ * transform moving changes nothing found.  YouTube's buffering spinner turned at each frame, and each move's hit test laid
+ * the page out again.  CYBER_LQ_HIT_SKIP=0: any moving transform counts) */
+static bool g_lq_hitting;
+static bool lq_unhittable(NodeId el)
+{
+    static int env = -1;
+    if (env < 0) { const char *e = cyber_getenv("CYBER_LQ_HIT_SKIP"); env = !(e && e[0] == '0'); }
+    if (!env || !g_lq_valid) return false;
+    int idx = lq_box_index(el);
+    if (idx < 0) return lq_hidden_holder(el) >= 0;   /* (inside a display:none subtree) */
+    int stack[128], sn = 0, seen = 0;
+    stack[sn++] = idx;
+    while (sn > 0) {
+        int c = stack[--sn];
+        if (++seen > 128) return false;
+        const LayoutStyle *s = g_lq_layout.boxes[c].s;
+        if (!s) return false;
+        if (!s->pe_none && s->visibility == CSS_VISIBILITY_VISIBLE) return false;
+        for (int ch = g_lq_layout.tree.nodes[c].first_child_idx; ch >= 0; ch = g_lq_layout.tree.nodes[ch].next_sibling_idx) {
+            if (sn >= 128) return false;
+            stack[sn++] = ch;
+        }
+    }
+    return true;
+}
 static bool lq_anim_moved(void)
 {
     if (g_anim_frame == g_lq_anim_frame) return false;
     /* (one started or ended since: its value came or went, whatever it moves;
      * one of a property that only paints: no size, and no box but its own) */
     if (anim_rows_layout_gen() != g_lq_anim_rows_layout) return true;
-    if (anim_rows_gen() != g_lq_anim_rows && g_lq_ask != LQ_ASK_SIZE) return true;
+    /* (one that only colors: only a style asked for can see it come or go) */
+    if (anim_rows_gen() != g_lq_anim_rows && g_lq_ask == LQ_ASK_STYLE) return true;
+    if (anim_rows_place_gen() != g_lq_anim_rows_place && g_lq_ask != LQ_ASK_SIZE) return true;
     if (!anim_any()) return false;
     static int all_env = -1;
     if (all_env < 0) { const char *e = cyber_getenv("CYBER_LQ_ANIM_ALL"); all_env = e && e[0] == '1'; }
     _Static_assert((int)LQ_ASK_STYLE == (int)ANIM_ASK_STYLE && (int)LQ_ASK_EXTENT == (int)ANIM_ASK_EXTENT, "ask kinds");
-    return all_env || anim_live_affects(g_lq_who, (int)g_lq_ask);
+    return all_env || anim_live_affects_ex(g_lq_who, (int)g_lq_ask, g_lq_hitting ? lq_unhittable : NULL);
 }
 
 /* Add the regions of every change since the cached layout; false when one
@@ -1721,7 +1759,35 @@ static __attribute__((noinline)) bool lq_ensure(JSContextHandle ctx)
         /* (only repainting changes since, a script's tween of opacity, color or transform: those boxes'
          * styles made again in place, no layout (css_layout_paint_only); github.com's observers and style
          * reads laid the page out again at each step of its hero's animation) */
-        else if (!g_lq_shared && !lq_fresh && !relayout && css_layout_paint_only(&g_lq_layout, doc, vw, vh)) g_lq_valid = true;
+        else if (!g_lq_shared && !lq_fresh && !relayout && css_layout_paint_only(&g_lq_layout, doc, vw, vh)) {
+            g_lq_valid = true;
+            /* (CYBER_PO_VERIFY=1: laid out in full after, each box's place compared with what paint-only left) */
+            static int pov_ = -1;
+            if (pov_ < 0) pov_ = cyber_getenv("CYBER_PO_VERIFY") ? 1 : 0;
+            int nb_ = g_lq_layout.tree.count;
+            double *bx_ = pov_ && nb_ > 0 ? (double *)malloc((size_t)nb_ * 4 * sizeof(double)) : NULL;
+            if (bx_) {
+                for (int q = 0; q < nb_; q++) { const LayoutBox *b_ = &g_lq_layout.boxes[q]; bx_[q * 4] = b_->x; bx_[q * 4 + 1] = b_->y; bx_[q * 4 + 2] = b_->width; bx_[q * 4 + 3] = b_->height; }
+                g_lq_valid = css_layout_run(&g_lq_layout, doc, NULL, vw, vh);
+                int bad_ = 0;
+                if (g_lq_layout.tree.count != nb_) fprintf(stderr, "[po-verify] box count %d -> %d\n", nb_, g_lq_layout.tree.count);
+                else for (int q = 0; q < nb_; q++) {
+                    const LayoutBox *b_ = &g_lq_layout.boxes[q];
+                    if (b_->width == 0.0 && b_->height == 0.0 && bx_[q * 4 + 2] == 0.0 && bx_[q * 4 + 3] == 0.0) continue;   /* (empty: hidden SVGs' places drift each layout) */
+                    if (!lq_rendered(q)) continue;   /* (unrendered: the same) */
+                    if (fabs(bx_[q * 4] - b_->x) > 0.01 || fabs(bx_[q * 4 + 1] - b_->y) > 0.01 || fabs(bx_[q * 4 + 2] - b_->width) > 0.01 || fabs(bx_[q * 4 + 3] - b_->height) > 0.01) {
+                        if (bad_++ < 4) {
+                            HtmlNode *n_ = css_layout_box_node(&g_lq_layout, q);
+                            fprintf(stderr, "[po-verify] box %d <%s> %.2f,%.2f %.2fx%.2f, laid out %.2f,%.2f %.2fx%.2f\n", q, n_ && n_->tag_name ? n_->tag_name : "?",
+                                    bx_[q * 4], bx_[q * 4 + 1], bx_[q * 4 + 2], bx_[q * 4 + 3], b_->x, b_->y, b_->width, b_->height);
+                        }
+                    }
+                }
+                fprintf(stderr, "[po-verify] %d of %d boxes differ\n", bad_, nb_);
+                free(bx_);
+                if (g_lq_valid) css_layout_paint_only_note(&g_lq_layout);
+            }
+        }
         else {
             /* (CYBER_LQ_PHASES=n: forced layouts' phase medians, printed each n of them) */
             static int lqph_ = -1, lqph_n_;
@@ -1775,6 +1841,7 @@ static __attribute__((noinline)) bool lq_ensure(JSContextHandle ctx)
         g_lq_maps_gen = css_layout_maps_gen();
         g_lq_anim_frame = g_anim_frame;
         g_lq_anim_rows = anim_rows_gen();
+        g_lq_anim_rows_place = anim_rows_place_gen();
         g_lq_anim_rows_layout = anim_rows_layout_gen();
         g_lq_change_pos0 = g_lq_change_pos;
     } else {
@@ -2076,7 +2143,43 @@ bool layout_query_cascade(JSContextHandle ctx, GCValue element, LayoutCascadeFn 
         memcpy(used->padding, p, sizeof p);
         memcpy(used->border, r, sizeof r);
     }
+    if (!fn) return true;   /* (the used values alone: the declarations as last taken, layout_query_style_key) */
     return css_layout_element_cascade(&g_lq_layout, idx, fn, ud);
+}
+
+/* What element's cascaded declarations come of, as a key (0: none to keep by): its box's style, contents and
+ * all, its custom properties, the rules' generation, its attributes and states.  The same key, the same
+ * declarations: a computed-style snapshot taken again keeps them (computed_style.c refresh) */
+uint64_t layout_query_style_key(JSContextHandle ctx, GCValue element)
+{
+    NodeId id = dom_node_of(element);
+    if (!id || !lq_style_ready(ctx, id)) return 0;
+    int idx = lq_box_index(id);
+    if (idx < 0 || (g_lq_layout.boxes[idx].flags & LAYOUT_STYLE_SKIPPED) || !g_lq_layout.boxes[idx].s) return 0;
+    const LayoutBox *b = &g_lq_layout.boxes[idx];
+    uint64_t h = 1469598103934665603ull;
+#define SK_MIX(p_, n_) do { const unsigned char *q_ = (const unsigned char *)(p_); for (size_t k_ = 0; k_ < (size_t)(n_); k_++) h = (h ^ q_[k_]) * 1099511628211ull; } while (0)
+    const void *sp = b->s;
+    SK_MIX(&sp, sizeof sp);
+    SK_MIX(b->s, sizeof(LayoutStyle));
+    const void *cp = g_lq_layout.custom_props && idx < g_lq_layout.tree.count ? (const void *)g_lq_layout.custom_props[idx] : NULL;
+    SK_MIX(&cp, sizeof cp);
+    SK_MIX(&g_lq_layout.style_gen, sizeof g_lq_layout.style_gen);
+    SK_MIX(&g_lq_maps_gen, sizeof g_lq_maps_gen);
+    const void *dp = g_lq_doc;
+    SK_MIX(&dp, sizeof dp);
+    uint32_t st = dom_element_state(id);
+    SK_MIX(&st, sizeof st);
+    int na = dom_attr_count(id);
+    for (int i = 0; i < na; i++) {
+        const DomAttr *a = dom_attr_at(id, i);
+        if (!a) continue;
+        SK_MIX(&a->name, sizeof a->name);
+        if (a->value.s) SK_MIX(a->value.s, a->value.len);
+        h = (h ^ 0xffu) * 1099511628211ull;
+    }
+#undef SK_MIX
+    return h ? h : 1;
 }
 
 char *layout_query_custom(JSContextHandle ctx, GCValue element, const char *name)
@@ -2594,7 +2697,7 @@ static GCValue lq_scroll_read(JSContextHandle ctx, GCValue this_val, bool top)
      * is snapped to, for its re-snap.  CYBER_SCROLL_READ_LAYOUT=1: as before) */
     static int rl_env = -1;
     if (rl_env < 0) { const char *e = cyber_getenv("CYBER_SCROLL_READ_LAYOUT"); rl_env = e && e[0] == '1'; }
-    if (!rl_env && !lq_shared_env() && !g_dom_scrolls.n && !capturing) {
+    if (!rl_env && !lq_shared_env() && !g_lq_shared && !g_dom_scrolls.n && !capturing) {
         NodeId nid = dom_node_of(this_val);
         PageFrame *pf = page_frame();
         if (nid && pf && pf->valid) {
@@ -2691,7 +2794,9 @@ LayoutContext *layout_query_hit_layout(JSContextHandle ctx)
     LqAsk ask = g_lq_ask;
     g_lq_who = 0;   /* (no one box: any change counts) */
     g_lq_ask = LQ_ASK_POS;
+    g_lq_hitting = true;
     bool ok = lq_ensure(ctx);
+    g_lq_hitting = false;
     g_lq_who = who;
     g_lq_ask = ask;
     return ok && g_lq_valid ? &g_lq_layout : NULL;
@@ -3877,6 +3982,8 @@ void layout_api_install(JSContextHandle ctx, GCValue element_proto)
     { extern GCValue js_tt_script_trust(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv);
       JS_DefinePropertyValueStr(ctx, JS_GetGlobalObject(ctx), "__cyberScriptTrust",
                                 JS_NewCFunction(ctx, js_tt_script_trust, "__cyberScriptTrust", 1), JS_PROP_CONFIGURABLE); }
+    JS_DefinePropertyValueStr(ctx, JS_GetGlobalObject(ctx), "__cyberLqHeld",
+                              JS_NewCFunction(ctx, js_lq_held, "__cyberLqHeld", 1), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, JS_GetGlobalObject(ctx), "__cyberCachedSheetText",
                               JS_NewCFunction(ctx, js_cached_sheet_text, "__cyberCachedSheetText", 1), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, JS_GetGlobalObject(ctx), "__cyberResourceEntries",

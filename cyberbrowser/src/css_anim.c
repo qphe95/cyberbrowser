@@ -68,6 +68,12 @@ uint64_t anim_rows_gen(void) { return g_anim_rows_gen; }
 static uint64_t g_anim_rows_layout_gen;
 uint64_t anim_rows_layout_gen(void) { return g_anim_rows_layout_gen; }
 static bool row_paint_only(int r);
+/* (and those whose coming or going can move a box where it is drawn: all but
+ * a property that only colors what is there, opacity, colors, a clip-path;
+ * a transform's does) */
+static uint64_t g_anim_rows_place_gen;
+uint64_t anim_rows_place_gen(void) { return g_anim_rows_place_gen; }
+static bool row_color_only(int r);
 
 static double (*g_clock)(void);
 
@@ -925,6 +931,7 @@ static int row_new(NodeId el, int ps, int kind, int prop)
     A.live_n++;
     g_anim_rows_gen++;
     if (!row_paint_only(r)) g_anim_rows_layout_gen++;
+    if (!row_color_only(r)) g_anim_rows_place_gen++;
     return r;
 }
 
@@ -941,6 +948,7 @@ static void row_free(int r)
     A.live_n--;
     g_anim_rows_gen++;
     if (!row_paint_only(r)) g_anim_rows_layout_gen++;
+    if (!row_color_only(r)) g_anim_rows_place_gen++;
 }
 
 /* An animation row and its tracks. */
@@ -1805,7 +1813,16 @@ static bool row_paint_only(int r)
            (!g_anchor_used && (p == ANIM_TRANSFORM || p == ANIM_ROTATE || p == ANIM_SCALE));
 }
 
-bool anim_live_affects(NodeId who, int ask)
+static bool row_color_only(int r)
+{
+    if (A.kind[r] != K_TRACK && A.kind[r] != K_TRANS) return false;
+    int p = A.prop[r];
+    /* (not a filter: one makes a containing block for fixed boxes in it) */
+    return p == ANIM_OPACITY || p == ANIM_CLIP_PATH || ANIM_IS_COLOR(p);
+}
+
+bool anim_live_affects(NodeId who, int ask) { return anim_live_affects_ex(who, ask, NULL); }
+bool anim_live_affects_ex(NodeId who, int ask, bool (*skip)(NodeId el))
 {
     /* (no element asked about (the viewport's, every observed size): what
      * moves a box, and for what isn't a size, a transform or color anywhere) */
@@ -1826,7 +1843,11 @@ bool anim_live_affects(NodeId who, int ask)
         if (!moves && p != ANIM_COLOR) { if (dbg) fprintf(stderr, "[anim-why] prop %s on <%s>\n", k_props[p], dom_tag_name(e)); return true; }
         /* (a size: neither a transform nor a color changes one) */
         if (ask == ANIM_ASK_SIZE) continue;
-        if (nowho) return true;
+        if (nowho && skip && moves && skip(e)) continue;   /* (a hit test: nothing of it can be hit) */
+        if (nowho) {
+            if (dbg) { const char *cl_ = dom_get_attr_str(e, "class"); fprintf(stderr, "[anim-why] nowho: %s on <%s.%.40s> kind %d\n", k_props[p], dom_tag_name(e), cl_ ? cl_ : "", (int)A.kind[r]); }
+            return true;
+        }
         /* (a transform: the geometry of its box and those inside it; color: the
          * style that inherits it) */
         if (moves ? ask == ANIM_ASK_STYLE : ask != ANIM_ASK_STYLE) continue;
@@ -1946,6 +1967,50 @@ bool anim_has_moving(NodeId el, int ps, double now)
         if (A.ps[r] != ps) continue;
         if (A.kind[r] == K_TRANS) return true;
         if (A.kind[r] == K_ANIM && !row_still(r, now)) return true;
+    }
+    return false;
+}
+
+/* Whether a change of property `prop` on an element with this spec can start a transition (its
+ * transition-property list names it, all or a shorthand of it, with a duration or delay past 0), or the spec
+ * names an animation at all.  (YouTube's scrub tooltip transitions its opacity alone; it moves by left.) */
+bool anim_spec_may_transition(const char *spec, const char *prop)
+{
+    if (!spec) return false;
+    const char *at[ANIM_NFIELD], *end[ANIM_NFIELD];
+    SpecList L[ANIM_NFIELD];
+    spec_split(spec, at, end);
+    for (int f = 0; f < ANIM_NFIELD; f++) list_split(at[f], end[f], &L[f]);
+    char buf[128];
+    for (int j = 0; j < L[ANIM_F_NAME].n; j++)
+        if (strcasecmp(list_item(&L[ANIM_F_NAME], j, "none", buf, sizeof buf), "none")) return true;
+    int p = anim_prop_of(prop);
+    int tn = L[ANIM_F_TPROP].n ? L[ANIM_F_TPROP].n : 1;
+    for (int j = 0; j < tn; j++) {
+        const char *nm = list_item(&L[ANIM_F_TPROP], j, "all", buf, sizeof buf);
+        bool cov = !strcasecmp(nm, "all") || !strcasecmp(nm, prop) || (p >= 0 && anim_prop_of(nm) == p);
+        if (!cov && p >= ANIM_LEFT && p <= ANIM_BOTTOM)
+            cov = !strcasecmp(nm, "inset") || (!strcasecmp(nm, "inset-block") && (p == ANIM_TOP || p == ANIM_BOTTOM)) ||
+                  (!strcasecmp(nm, "inset-inline") && (p == ANIM_LEFT || p == ANIM_RIGHT));
+        if (!cov && strcasecmp(nm, "none") && anim_prop_of(nm) < 0 && strcasecmp(nm, "inset") && strncasecmp(nm, "inset-", 6)) cov = true;   /* (a shorthand not known here: it may) */
+        if (!cov) continue;
+        char b2[64];
+        double dur = parse_time(list_item(&L[ANIM_F_TDUR], j, "0s", b2, sizeof b2));
+        double del = parse_time(list_item(&L[ANIM_F_TDELAY], j, "0s", b2, sizeof b2));
+        if ((dur > 0 ? dur : 0) + del > 0) return true;
+    }
+    return false;
+}
+
+/* (anything whose values move from frame to frame: a transition, an animation not paused, ended or in its
+ * delay; not the idle transitions' base rows, which anim_any counts: a page with transitions has those always) */
+bool anim_moving_any(void)
+{
+    if (g_ncancels > 0) return true;
+    double now_ = anim_now();
+    for (int r = 0; r < A.n; r++) {
+        if (A.kind[r] == K_BASE || A.kind[r] == K_TRACK || !bit(A.alive, r) || !dom_valid(A.el[r])) continue;
+        if (A.kind[r] == K_TRANS || !row_still(r, now_)) return true;
     }
     return false;
 }

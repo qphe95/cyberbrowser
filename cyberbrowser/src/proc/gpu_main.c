@@ -79,6 +79,8 @@ typedef struct Client {
     /* What stays put (TG_LAYER): two targets, the one shown (layer_shown 1
      * or 2; 0 none) and the next frame's; their frames. */
     GpuTarget *layer[2];
+    DisplayMask layer_bf[2][4];         /* (each one's backdrop-filters: what the composite filters under it) */
+    uint32_t layer_nbf[2];
     uint32_t layer_frame[2];
     bool layer_ok[2];
     int layer_shown;
@@ -1062,6 +1064,7 @@ static uint32_t overlays(Client *c, double t, int64_t view_y, GpuOverlay *ov, ui
                 memcpy(L->last, rest_, sizeof(rest_));
             }
             GpuOverlay *o = &ov[n++];
+            memset(o, 0, sizeof(*o));
             o->t = L->t;
             o->xf[0] = L->last[0]; o->xf[1] = L->last[1]; o->xf[2] = L->last[2]; o->xf[3] = L->last[3];
             o->xf[4] = L->last[4];
@@ -1078,6 +1081,7 @@ static uint32_t overlays(Client *c, double t, int64_t view_y, GpuOverlay *ov, ui
         for (int q = 0; q < 7; q++) m[q] = L->s[i0][q] + (L->s[i1][q] - L->s[i0][q]) * fr;
         /* (the layer's pixels to the page, where the animation has them then, to the window) */
         GpuOverlay *o = &ov[n++];
+        memset(o, 0, sizeof(*o));
         o->t = L->t;
         o->xf[0] = m[0]; o->xf[1] = m[1]; o->xf[2] = m[2]; o->xf[3] = m[3];
         o->xf[4] = m[0] * (float)L->a.x + m[2] * (float)L->a.y + m[4];
@@ -1091,6 +1095,8 @@ static uint32_t overlays(Client *c, double t, int64_t view_y, GpuOverlay *ov, ui
         o->t = c->layer[c->layer_shown - 1];
         o->xf[0] = o->xf[3] = 1.0f;
         o->alpha = 1.0f;
+        o->bf = c->layer_bf[c->layer_shown - 1];
+        o->nbf = c->layer_nbf[c->layer_shown - 1];
     }
     return n;
 }
@@ -1278,6 +1284,22 @@ static void layer(Client *c, const uint8_t *m, uint32_t len) {
     int nx = c->layer_shown == 1 ? 1 : 0;
     if (f.height > GPU_MAX_H) return;
     c->layer_ok[nx] = g_be->render_layer(&c->layer[nx], f.width, f.height, dl, g_atlases, g_images);
+    /* (its backdrop-filters: drawn in it over nothing, so the composite filters
+     * the page under each before the layer goes on; only those under no
+     * transform but a move, their rects moved to the layer's pixels) */
+    c->layer_nbf[nx] = 0;
+    float cur_[6] = { 1, 0, 0, 1, 0, 0 };
+    for (int i = 0; i < dl->count && c->layer_nbf[nx] < 4; i++) {
+        const DisplayListCmd *k = &dl->cmds[i];
+        if (k->type == DL_XFORM) { memcpy(cur_, k->u.xf, sizeof(cur_)); continue; }
+        if (k->type != DL_MASK_BEGIN || k->u.mask_index < 0 || k->u.mask_index >= dl->mask_count) continue;
+        const DisplayMask *mk = &dl->masks[k->u.mask_index];
+        if (mk->kind != 10 || mk->w <= 0.0f || mk->h <= 0.0f || cur_[0] != 1.0f || cur_[1] != 0.0f || cur_[2] != 0.0f || cur_[3] != 1.0f) continue;
+        DisplayMask *o_ = &c->layer_bf[nx][c->layer_nbf[nx]++];
+        *o_ = *mk;
+        o_->x += cur_[4];
+        o_->y += cur_[5];
+    }
     c->layer_frame[nx] = f.frame;
 }
 
