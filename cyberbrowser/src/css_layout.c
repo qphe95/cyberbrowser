@@ -23739,11 +23739,6 @@ static void layout_pseudo_detach_ex(LayoutContext *ctx, bool park)
     layout_rebuild_orders(ctx);
 }
 
-static void layout_pseudo_detach(LayoutContext *ctx)
-{
-    layout_pseudo_detach_ex(ctx, true);
-}
-
 /* The parked box of element store id id on side side (-1: none). */
 static int layout_parked_find(const LayoutContext *ctx, const int *tab, int cap, uint32_t id, int side)
 {
@@ -27254,6 +27249,7 @@ static void layout_apply_stylesheet(LayoutContext *ctx, CssStylesheet *sheet)
             if (P.flip) style_maps_flip();
         }
     }
+    ctx->sc_arena_gen = g_sc_arena_gen;
     if (g_sjl < 0) g_sjl = cyber_getenv("CYBER_STYLE_JOBLOG") ? 1 : 0;
     atomic_store(&g_sjl_busy, 0); atomic_store(&g_sjl_max, 0); atomic_store(&g_sjl_n, 0); atomic_store(&g_sjl_pos, -1);
     double sjl_t0 = layout_now_ms();
@@ -57111,8 +57107,11 @@ static bool layout_tree_keep(LayoutContext *ctx, HtmlDocument *doc, bool prune)
     STAGE_BEGIN();
     rs_ck_build(ctx, ch, nch);
     STAGE("t: rs ck");
-    /* (its pseudo-element boxes come again after the style pass) */
-    layout_pseudo_detach(ctx);
+    /* (its pseudo-element boxes come again after the style pass; not parked
+     * when the style cache moved to new maps since this context's style pass:
+     * the pseudo records' declaration lists may be in an arena since freed,
+     * as when iframes of other viewports styled in between) */
+    layout_pseudo_detach_ex(ctx, !ctx->sc_arena_gen || ctx->sc_arena_gen == g_sc_arena_gen);
     STAGE("t: detach");
 
     /* The elements whose attributes, and whose children, changed: where a

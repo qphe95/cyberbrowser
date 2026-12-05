@@ -1327,6 +1327,11 @@ static bool vk_render_body(GpuTarget **tp, uint32_t w, uint32_t h, const Display
     static int lvl_mask[GPU_MAX_DEPTH + 1];
     static uint32_t lvl_op[GPU_MAX_DEPTH + 1], lvl_items[GPU_MAX_DEPTH + 1];
     static bool lvl_skip[GPU_MAX_DEPTH + 1];
+    /* (the transform in force at each level's begin: its end's blend takes the mask through it, not through
+     * whatever a transformed child left in force, the list writing transforms only before what draws: a
+     * rotated control in YouTube's player turned the player's rounded clip, the video shown as a triangle) */
+    static float lvl_xfi[GPU_MAX_DEPTH + 1][6];
+    static bool lvl_xf_on[GPU_MAX_DEPTH + 1];
     /* (a rounded rectangle's clip over a few records that don't overlap, at
      * no transform: drawn with each record, its coverage times the rounded
      * rectangle's in the shader (info[1], the mask + 1), not saved and
@@ -1393,11 +1398,53 @@ static bool vk_render_body(GpuTarget **tp, uint32_t w, uint32_t h, const Display
             }
             /* (under a transform: the box's bounds through it, with the filter's reach in its space) */
             if (xf_on) xf_bounds(xfm, m->x - g, m->y - g, m->x + m->w + g, m->y + m->h + g, mb);
+            if (m->kind == 9) {
+                /* (and what its subtree draws past its box, the filter's reach around that too: the rest
+                 * went straight onto the target, through neither the filter nor the clip after it (ex_rx),
+                 * as YouTube's volume knob's track, its pseudo-elements, past the slider's overflow: hidden) */
+                float lx[6];
+                memcpy(lx, xfm, sizeof lx);
+                bool lon = xf_on;
+                double ub[4] = { 1e30, 1e30, -1e30, -1e30 };
+                int depth = 0;
+                for (int k = i + 1; k < dl->count; k++) {
+                    const DisplayListCmd *q = &dl->cmds[k];
+                    if (q->type == DL_XFORM) {
+                        memcpy(lx, q->u.xf, sizeof lx);
+                        lon = !(lx[0] == 1.0f && lx[1] == 0.0f && lx[2] == 0.0f && lx[3] == 1.0f && lx[4] == 0.0f && lx[5] == 0.0f);
+                        continue;
+                    }
+                    if (q->type == DL_MASK_END) { if (depth-- == 0) break; continue; }
+                    double qb[4] = { q->x - g, q->y - g, q->x + q->w + g, q->y + q->h + g };
+                    if (q->type == DL_MASK_BEGIN) {
+                        depth++;
+                        /* (a nested filter's own reach: its box, as its begin grows it) */
+                        const DisplayMask *qm = q->u.mask_index >= 0 && q->u.mask_index < dl->mask_count ? &dl->masks[q->u.mask_index] : NULL;
+                        if (!qm || qm->kind != 9) continue;
+                        double qg = g + fabs(qm->ix) + fabs(qm->iy) + 3.0 * qm->blur + 2.0;
+                        qb[0] = qm->x - qg; qb[1] = qm->y - qg; qb[2] = qm->x + qm->w + qg; qb[3] = qm->y + qm->h + qg;
+                    } else if (q->w <= 0.0f || q->h <= 0.0f) continue;
+                    if (lon) xf_bounds(lx, qb[0], qb[1], qb[2], qb[3], qb);
+                    if (qb[0] < ub[0]) ub[0] = qb[0];
+                    if (qb[1] < ub[1]) ub[1] = qb[1];
+                    if (qb[2] > ub[2]) ub[2] = qb[2];
+                    if (qb[3] > ub[3]) ub[3] = qb[3];
+                }
+                /* (all of it, the clip outside it (ex_rx) too: what is past that the blend puts back as it was) */
+                if (ub[2] > ub[0] && ub[3] > ub[1]) {
+                    if (floor(ub[0]) < mb[0]) mb[0] = floor(ub[0]);
+                    if (floor(ub[1]) < mb[1]) mb[1] = floor(ub[1]);
+                    if (ceil(ub[2]) > mb[2]) mb[2] = ceil(ub[2]);
+                    if (ceil(ub[3]) > mb[3]) mb[3] = ceil(ub[3]);
+                }
+            }
             Op op = { OP_SAVE, 0, 0, NULL, level,
                       { clampi(mb[0], 0, W), clampi(mb[1], 0, H), clampi(mb[2], 0, W), clampi(mb[3], 0, H) }, m->kind == 8 || m->kind == 9 || m->kind == 10 };
             if (level >= GPU_MAX_DEPTH) return false;
             lvl_mask[level] = c->u.mask_index;
             lvl_items[level] = nitems;
+            memcpy(lvl_xfi[level], xfi, sizeof(xfi));
+            lvl_xf_on[level] = xf_on;
             lvl_op[level] = nops;
             lvl_skip[level] = op.box[2] <= op.box[0] || op.box[3] <= op.box[1];
             if (!lvl_skip[level] && !op_push(&nops, op)) return false;
@@ -1427,9 +1474,10 @@ static bool vk_render_body(GpuTarget **tp, uint32_t w, uint32_t h, const Display
             if (mi < 0 || mi >= dl->mask_count) continue;
             o->info[1] = mi;
             o->info[3] = level;
-            if (xf_on) {
-                memcpy(o->xf0, xfi, 4 * sizeof(float));
-                o->xf1[0] = xfi[4]; o->xf1[1] = xfi[5]; o->xf1[2] = 1.0f;
+            if (lvl_xf_on[level]) {
+                const float *bx = lvl_xfi[level];
+                memcpy(o->xf0, bx, 4 * sizeof(float));
+                o->xf1[0] = bx[4]; o->xf1[1] = bx[5]; o->xf1[2] = 1.0f;
             }
             const DisplayMask *m = &dl->masks[mi];
             GpuTexture *mt = m->kind == 1 && m->image_handle >= 0 && m->image_handle < GPU_MAX_IMAGES

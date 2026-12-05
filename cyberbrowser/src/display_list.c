@@ -2057,9 +2057,11 @@ static void border_dark(const float c[4], float out[4])
  * f0..f1 of its width from the outer edge, in color c, its corners joined
  * to the neighbouring sides along the diagonals (mask kind 6) at the ends
  * cuts names (1 its first going clockwise, 2 its second); at the others it
- * fills the corner. */
+ * fills the corner.  A wedge (a whole side of a rounded border, inside
+ * its ring): the side's mask the whole border box, the side going on inward
+ * between its diagonals, so the ring's rounded corners are all filled. */
 static void border_band(DisplayList *dl, float bx, float by, float bw, float bh, const float bwid[4], int side,
-                        float f0, float f1, const float c[4], unsigned cuts)
+                        float f0, float f1, const float c[4], unsigned cuts, bool wedge)
 {
     float t = bwid[side];
     if (t <= 0.0f || f1 <= f0 || c[3] <= 0.0f) return;
@@ -2070,8 +2072,9 @@ static void border_band(DisplayList *dl, float bx, float by, float bw, float bh,
     m.y = side == 2 ? by + bh - t : by;
     m.w = side == 0 || side == 2 ? bw : t;
     m.h = side == 0 || side == 2 ? t : bh;
+    if (wedge) { m.x = bx; m.y = by; m.w = bw; m.h = bh; }
     for (int k = 0; k < 4; k++) m.border[k] = bwid[k];
-    m.angle_deg = (float)side;
+    m.angle_deg = (float)(side + (wedge ? 4 : 0));
     m.nstops = 2;
     m.stop_pos[0] = f0;
     m.stop_pos[1] = f1;
@@ -2148,7 +2151,7 @@ static void border_dashes(DisplayList *dl, float bx, float by, float bw, float b
  * thirds and the 3D styles' shades as Blink draws them).  Sides indexed as
  * the style's (0 left, 1 right, 2 top, 3 bottom). */
 static void paint_border_sides(DisplayList *dl, const LayoutBox *box, float bx, float by, float bw, float bh,
-                               const float col[4][4], const float bwid[4])
+                               const float col[4][4], const float bwid[4], bool rounded)
 {
     static const int style_k[4] = { 2, 1, 3, 0 };   /* top, right, bottom, left -> style index */
     for (int side = 0; side < 4; side++) {
@@ -2180,21 +2183,21 @@ static void paint_border_sides(DisplayList *dl, const LayoutBox *box, float bx, 
         border_dark(c, dark);
         if (st == CSS_BORDER_DOUBLE && t >= 3.0f) {
             float third = floorf((t + 1.0f) / 3.0f);
-            border_band(dl, bx, by, bw, bh, bwid, side, 0.0f, third / t, c, cuts);
-            border_band(dl, bx, by, bw, bh, bwid, side, (t - third) / t, 1.0f, c, cuts);
+            border_band(dl, bx, by, bw, bh, bwid, side, 0.0f, third / t, c, cuts, false);
+            border_band(dl, bx, by, bw, bh, bwid, side, (t - third) / t, 1.0f, c, cuts, false);
         } else if (st == CSS_BORDER_DASHED || st == CSS_BORDER_DOTTED) {
             border_dashes(dl, bx, by, bw, bh, bwid, side, c, st == CSS_BORDER_DOTTED, cuts);
         } else if (st == CSS_BORDER_INSET || st == CSS_BORDER_OUTSET) {
             bool darker = top_left == (st == CSS_BORDER_INSET);
-            border_band(dl, bx, by, bw, bh, bwid, side, 0.0f, 1.0f, darker ? dark : c, cuts);
+            border_band(dl, bx, by, bw, bh, bwid, side, 0.0f, 1.0f, darker ? dark : c, cuts, rounded);
         } else if (st == CSS_BORDER_GROOVE || st == CSS_BORDER_RIDGE) {
             /* (the outer half as inset for groove, outset for ridge; the
              * inner half the other) */
             bool outer_dark = top_left == (st == CSS_BORDER_GROOVE);
-            border_band(dl, bx, by, bw, bh, bwid, side, 0.0f, 0.5f, outer_dark ? dark : c, cuts);
-            border_band(dl, bx, by, bw, bh, bwid, side, 0.5f, 1.0f, outer_dark ? c : dark, cuts);
+            border_band(dl, bx, by, bw, bh, bwid, side, 0.0f, 0.5f, outer_dark ? dark : c, cuts, false);
+            border_band(dl, bx, by, bw, bh, bwid, side, 0.5f, 1.0f, outer_dark ? c : dark, cuts, false);
         } else {
-            border_band(dl, bx, by, bw, bh, bwid, side, 0.0f, 1.0f, c, cuts);
+            border_band(dl, bx, by, bw, bh, bwid, side, 0.0f, 1.0f, c, cuts, rounded);
         }
     }
 }
@@ -5953,7 +5956,7 @@ static void gap_rule_piece(DisplayList *dl, const LayoutBox *box, int axis, int 
     float bwid[4] = { 0.0f, 0.0f, 0.0f, 0.0f };   /* (top, right, bottom, left) */
     if (axis == 0) { rs.border_style[0] = (unsigned char)style; memcpy(col[0], c, 4 * sizeof(float)); bwid[3] = w; }
     else { rs.border_style[3] = (unsigned char)style; memcpy(col[3], c, 4 * sizeof(float)); bwid[2] = h; }
-    paint_border_sides(dl, &rb, x, y, w, h, (const float (*)[4])col, bwid);
+    paint_border_sides(dl, &rb, x, y, w, h, (const float (*)[4])col, bwid, false);
 }
 
 /* A grid's or flex container's gap decorations, column rules then row rules
@@ -10412,8 +10415,11 @@ static bool build_display_list_once(LayoutContext *ctx, DisplayList *dl)
                     c[2] = c[3] = -1e30f;
                 }
             }
-            /* (a CPU filter: what clips it clips its result; into it, nothing yet) */
-            if (t_flt_clip && (dl_box_filter_cpu(b, flt_tf) || dl_box_filter_moves_gpu(b, flt_tf)) && !(c[0] > c[2])) {
+            /* (a CPU filter: what clips it clips its result; into it, nothing yet.  A clip with
+             * nothing in it stays the box's own, all it draws cut: the result's clip is used only
+             * where it has width, so a zero-width one let all of it out, as YouTube's volume
+             * slider, its track and knob in a 0px-wide overflow: hidden panel, a drop-shadow on the knob) */
+            if (t_flt_clip && (dl_box_filter_cpu(b, flt_tf) || dl_box_filter_moves_gpu(b, flt_tf)) && c[0] < c[2] && c[1] < c[3]) {
                 memcpy(t_flt_clip[i], c, sizeof(c));
                 c[0] = c[1] = -1e30f;
                 c[2] = c[3] = 1e30f;
@@ -12926,7 +12932,7 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
                         for (int k = 0; k < 4; k++) { col_[k][0] = col_[k][1] = col_[k][2] = col_[k][3] = 1.0f; }
                         LayoutBox lb_ = *box;
                         lb_.x = 0.0; lb_.y = 0.0;
-                        paint_border_sides(&tl_, &lb_, 0.0f, 0.0f, (float)box->width, (float)box->height, (const float (*)[4])col_, bwid_);
+                        paint_border_sides(&tl_, &lb_, 0.0f, 0.0f, (float)box->width, (float)box->height, (const float (*)[4])col_, bwid_, false);
                         image_cache_put_dl(g_image_cache, key_, W_, H_, &tl_);
                         display_list_free(&tl_);
                     }
@@ -14594,7 +14600,7 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
                         else if (memcmp(col[cq[q]], col[cq[first]], sizeof col[0])) alike = false;
                     }
                     if (alike && first >= 0) display_list_add_rect(dl, bx, by, bw, bh, col[cq[first]][0], col[cq[first]][1], col[cq[first]][2], col[cq[first]][3]);
-                    else if (first >= 0) paint_border_sides(dl, box, bx, by, bw, bh, col, bwid);
+                    else if (first >= 0) paint_border_sides(dl, box, bx, by, bw, bh, col, bwid, true);
                     dl_add_mask_cmd(dl, DL_MASK_END, mi, &ring);
                 }
             } else if (!border_uniform(box, col, bwid) && box->s->table_role == 4 && box->s->border_collapse &&
@@ -14624,7 +14630,7 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
                     if (bwid[2] > 0.0f) display_list_add_rect(dl, bx + bwid[3], by + bh - bwid[2], mw, bwid[2], cb[0], cb[1], cb[2], cb[3]);
                 }
             } else if (!border_uniform(box, col, bwid)) {
-                paint_border_sides(dl, box, bx, by, bw, bh, col, bwid);
+                paint_border_sides(dl, box, bx, by, bw, bh, col, bwid, false);
             } else {
             if (bwid[0] > 0.0f) display_list_add_rect(dl, bx, by, bw, bwid[0], ct[0], ct[1], ct[2], ct[3]);
             if (bwid[2] > 0.0f) display_list_add_rect(dl, bx, by + bh - bwid[2], bw, bwid[2], cb[0], cb[1], cb[2], cb[3]);
@@ -14762,7 +14768,7 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
                     display_list_add_rect(dl, ox, oy + ow, ow, ohh - 2.0f * ow, oc[0], oc[1], oc[2], oc[3]);
                     display_list_add_rect(dl, ox + oww - ow, oy + ow, ow, ohh - 2.0f * ow, oc[0], oc[1], oc[2], oc[3]);
                 } else {
-                    paint_border_sides(dl, &ob, ox, oy, oww, ohh, ocol, obw);
+                    paint_border_sides(dl, &ob, ox, oy, oww, ohh, ocol, obw, false);
                 }
             }
             /* (put off: kept aside, unless it went round a rounded mask of the box's own) */

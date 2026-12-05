@@ -1182,6 +1182,10 @@ typedef struct LayoutContext {
      * keeps it when no element's children changed since. */
     bool tree_keep;
     uint64_t tree_seq;
+    /* The style cache's arena generation its last style pass left: kept
+     * pseudo records and custom-property maps live in those arenas, which a
+     * flip by another context (the query layout's) may free. */
+    uint32_t sc_arena_gen;
     /* A context whose trees are kept (layout_api's queries): its flow pass
      * leaves a record on a tree just built too, for the next run to reuse. */
     bool flow_rec_built;

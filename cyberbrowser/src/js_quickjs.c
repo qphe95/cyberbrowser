@@ -2445,6 +2445,8 @@ GCValue js_cyber_http(JSContextHandle ctx, GCValue this_val, int argc, GCValue *
     if (argc > 3 && JS_IsObject(argv[3])) {
         bytes = JS_GetArrayBuffer(ctx, &blen, argv[3]);
         if (!bytes) {
+            /* (not an ArrayBuffer: the TypeError that left pending, cleared; it made a later step of the page's fail) */
+            JS_GetException(ctx);
             size_t off = 0, l = 0, el = 0;
             GCValue ab = JS_GetTypedArrayBuffer(ctx, argv[3], &off, &l, &el);
             if (!JS_IsException(ab)) {

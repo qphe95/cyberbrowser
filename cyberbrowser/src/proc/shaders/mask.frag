@@ -158,7 +158,13 @@ float mask_alpha(int mi, vec2 p) {
     if (kind == 6) {
         // A border side, as raster_cpu.c's kind 6: turned to be the top one.
         vec4 b = m.border;      // top, right, bottom, left
-        int side = int(m.misc.x + 0.5) & 3;
+        int sd = int(m.misc.x + 0.5);
+        int side = sd & 3;
+        // (side + 4, a wedge: a side of a rounded border, its box the whole
+        // border box; past its own width it goes on inward between its two
+        // diagonals, to where it meets the opposite side, for the ring
+        // around it to cut: the rounded corners' curves are all its)
+        bool wedge = sd >= 4;
         float u, v, len, a, c, t;
         if (side == 0) { u = p.x - m.box.x; v = p.y - m.box.y; len = m.box.z; a = b[3]; c = b[1]; t = b[0]; }
         else if (side == 2) { u = m.box.x + m.box.z - p.x; v = m.box.y + m.box.w - p.y; len = m.box.z; a = b[1]; c = b[3]; t = b[2]; }
@@ -166,10 +172,20 @@ float mask_alpha(int mi, vec2 p) {
         else { u = p.y - m.box.y; v = m.box.x + m.box.z - p.x; len = m.box.w; a = b[0]; c = b[2]; t = b[1]; }
         if (t <= 0.0) return 0.0;
         float f0 = stop_pos(m, 0) * t, f1 = stop_pos(m, 1) * t;
-        float cov = clamp(v - f0 + 0.5, 0.0, 1.0) * clamp(f1 - v + 0.5, 0.0, 1.0);
-        // (an end not cut, stop_alpha 0 there: the side fills its corner)
-        if (stop_alpha(m, 0) > 0.5) cov *= clamp((a > 0.0 ? (u * t - v * a) / sqrt(a * a + t * t) : u) + 0.5, 0.0, 1.0);
-        if (stop_alpha(m, 1) > 0.5) cov *= clamp((c > 0.0 ? ((len - u) * t - v * c) / sqrt(c * c + t * t) : len - u) + 0.5, 0.0, 1.0);
+        float far_ = f1;
+        if (wedge) {
+            float span = side == 0 || side == 2 ? m.box.w : m.box.z;
+            float opp = side == 0 ? b[2] : side == 2 ? b[0] : side == 1 ? b[3] : b[1];
+            far_ = span * t / max(t + opp, 1e-4);
+        }
+        float cov = clamp(v - f0 + 0.5, 0.0, 1.0) * clamp(far_ - v + 0.5, 0.0, 1.0);
+        // (an end not cut, stop_alpha 0 there: the side fills its corner;
+        // a wedge past its width cut there too, a pixel past the diagonal:
+        // its neighbour, cut on it, the same color, no seam between them)
+        bool past = wedge && v > t;
+        bool cut0 = stop_alpha(m, 0) > 0.5, cut1 = stop_alpha(m, 1) > 0.5;
+        if (cut0 || past) cov *= clamp((a > 0.0 ? (u * t - v * a) / sqrt(a * a + t * t) : u) + (cut0 ? 0.5 : 1.5), 0.0, 1.0);
+        if (cut1 || past) cov *= clamp((c > 0.0 ? ((len - u) * t - v * c) / sqrt(c * c + t * t) : len - u) + (cut1 ? 0.5 : 1.5), 0.0, 1.0);
         return cov;
     }
     if (kind == 4) {

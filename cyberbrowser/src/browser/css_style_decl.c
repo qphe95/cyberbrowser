@@ -577,7 +577,15 @@ GCValue css_style_decl_new_empty_readonly(JSContextHandle ctx) {
     return obj;
 }
 
-bool css_style_decl_is(JSContextHandle ctx, GCValue obj) { return block_of(ctx, obj) != NULL; }
+/* (a question: nothing thrown for what isn't one, as block_of's check does; a
+ * TypeError left pending made a later step of whatever asked fail with it, as
+ * focusing what a click pressed: its getComputedStyle's first call) */
+bool css_style_decl_is(JSContextHandle ctx, GCValue obj) {
+    (void)ctx;
+    GCHandle h = JS_GetOpaqueHandle(obj, js_css_style_decl_class_id);
+    StyleCell *c = h != GC_HANDLE_NULL ? (StyleCell *)gc_deref(h) : NULL;
+    return c && c->b;
+}
 
 void css_style_decl_set_owner(JSContextHandle ctx, GCValue obj, NodeId owner) {
     StyleBlock *b = block_of(ctx, obj);

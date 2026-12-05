@@ -6823,7 +6823,7 @@ static int expand_background_position(const char *v, char **out) {
     char **xs = calloc((size_t)(np ? np : 1), sizeof(char *)), **ys = calloc((size_t)(np ? np : 1), sizeof(char *));
     int ok = np > 0;
     for (int i = 0; i < np && ok; i++) {
-        Parsed P;
+        Parsed P = { 0 };
         if (!parts[i][0] || !parse_type("bg-position", parts[i], &P)) ok = 0;
         else bg_position_xy(&P, 0, &xs[i], &ys[i]);
         parsed_free(&P);
@@ -6845,7 +6845,7 @@ static int expand_layers(const char *v, char **out, const char **names, int n, c
     for (int k = 0; k < nm; k++) cols[k] = calloc((size_t)(np ? np : 1), sizeof(char *));
     bool ok = np > 0;
     for (int l = 0; l < np && ok; l++) {
-        Parsed P;
+        Parsed P = { 0 };
         if (!parts[l][0] || !parse_type(type, parts[l], &P)) { ok = false; parsed_free(&P); break; }
         int m[16];
         members(&P, 0, m, nm);

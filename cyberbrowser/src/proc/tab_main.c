@@ -1464,7 +1464,7 @@ static void prepare_anim_layers(const DisplayList *dl, unsigned char *layers) {
                         else if (depth) { int b_ = open[--depth]; if ((g_route[b_] & ab) && !(g_route[i] & ab)) { g_route[i] |= ab; if (moved_n < moved_cap) moved[moved_n++] = -1 - i; } }
                         continue;
                     }
-                    if (i <= first || g_route[i] != 1 || c->w <= 0.0f || c->h <= 0.0f || c->a <= 0.0f) continue;
+                    if (i <= first || g_route[i] != 1 || c->w <= 0.0f || c->h <= 0.0f || (c->a <= 0.0f && c->type != DL_IMAGE)) continue;   /* (an image's a unused, 0: it goes over too, or its box's background in the layer covers it) */
                     float b[4] = { 1e30f, 1e30f, -1e30f, -1e30f };
                     box_under(b, xf, c->x, c->y, c->w, c->h);
                     if (!rect_meets(b, r)) continue;
@@ -1553,7 +1553,7 @@ static void prepare_anim_layers(const DisplayList *dl, unsigned char *layers) {
                     else if (depth) { int b_ = open[--depth]; if (g_route[b_] & ab) g_route[i] |= ab; }
                     continue;
                 }
-                if (i <= first || g_route[i] != 1 || c->w <= 0.0f || c->h <= 0.0f || c->a <= 0.0f) continue;
+                if (i <= first || g_route[i] != 1 || c->w <= 0.0f || c->h <= 0.0f || (c->a <= 0.0f && c->type != DL_IMAGE)) continue;   /* (an image's a unused, 0: it goes over too, or its box's background in the layer covers it) */
                 float b[4] = { 1e30f, 1e30f, -1e30f, -1e30f };
                 box_under(b, xf, c->x, c->y, c->w, c->h);
                 if (!rect_meets(b, r)) continue;
@@ -1887,7 +1887,12 @@ static void flush_scroll(void) {
 /* What an input call returned: a link to open in a new tab, to the UI. */
 static void input_result(JSContextHandle ctx, GCValue r) {
     if (JS_IsException(r)) {
-        JS_GetException(ctx);
+        /* (said: an input step that threw leaves the rest of it undone, a press without its click) */
+        GCValue exc = JS_GetException(ctx);
+        const char *es = JS_ToCString(ctx, exc);
+        GCValue st = JS_IsObject(exc) ? JS_GetPropertyStr(ctx, exc, "stack") : JS_UNDEFINED;
+        const char *ss = JS_IsString(st) ? JS_ToCString(ctx, st) : NULL;
+        fprintf(stderr, "[input] exception: %s\n%s\n", es ? es : "?", ss ? ss : "");
         return;
     }
     const char *s = JS_ToCString(ctx, r);
