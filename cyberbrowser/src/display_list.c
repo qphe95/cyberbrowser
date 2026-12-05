@@ -3,6 +3,7 @@
  */
 
 #include "http_download.h"
+#include "tls_lazy.h"
 #include "display_list.h"
 #include "css_anim.h"
 #include "platform.h"
@@ -1168,8 +1169,12 @@ static uint8_t *grad_raster(const char *g, int w, int h)
     }
     if (!method[0] && modern) snprintf(method, sizeof method, "in oklab");
     enum { LUTN = 1024 };
-    static __thread double lut[63][LUTN + 1][4];
     bool use_lut = method[0] && n <= 64 && (strcasecmp(method, "in srgb") || has_none);   /* (srgb-linear too) */
+    /* (on the heap for the call: as a static __thread table, 2 MB, it was in every thread's TLS block, ~40
+     * threads' worth of committed memory in a tab, ~115 MB) */
+    double (*lut)[LUTN + 1][4] = NULL;
+    if (use_lut && !(lut = (double (*)[LUTN + 1][4])malloc(sizeof(*lut) * (size_t)(n > 1 ? (n - 1 < 63 ? n - 1 : 63) : 1))))
+        use_lut = false;
     if (use_lut)
         for (int i = 1; i < n && i <= 63; i++)
             for (int k = 0; k <= LUTN; k++) {
@@ -1188,7 +1193,7 @@ static uint8_t *grad_raster(const char *g, int w, int h)
         int lutn = LUTN, nseg = n - 1 < 63 ? n - 1 : 63;
         G->ntab = n * 5 + (use_lut ? nseg * (lutn + 1) * 4 : 0);
         G->tab = (float *)malloc((size_t)G->ntab * sizeof(float));
-        if (!G->tab) return NULL;
+        if (!G->tab) { free(lut); return NULL; }
         for (int i = 0; i < n; i++) {
             G->tab[i * 5] = (float)st[i].pos;
             for (int q = 0; q < 4; q++) G->tab[i * 5 + 1 + q] = (float)st[i].c[q];
@@ -1209,6 +1214,7 @@ static uint8_t *grad_raster(const char *g, int w, int h)
         memcpy(o->p, pp, sizeof pp);
         G->ok = true;
     }
+    free(lut);
     return NULL;
 }
 
@@ -4372,7 +4378,8 @@ svg_have_hash:;
     bool fresh_ = false;
     /* (two ways of 4096: at 256 direct a page's few hundred SVGs took turns, each drawn again every frame) */
     enum { SE_N = 4096 };
-    static __thread struct { uint32_t node; const void *doc; uint64_t h; uint32_t color, used; } se_last[SE_N];
+    typedef struct { uint32_t node; const void *doc; uint64_t h; uint32_t color, used; } SeLast;
+    TLS_LAZY(SeLast, se_last, SE_N);
     static __thread uint32_t se_clock;
     int ss_ = -1;
     if (rn_ && rn_->store_id) {

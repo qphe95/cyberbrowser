@@ -1031,6 +1031,59 @@ void gc_forbid_check_slow(const char *what) {
     }
 }
 
+/* Diagnostics (QJS_GC_DATA_SITES=1): the call stack that made each live data block, in a direct-mapped table by
+ * address (a later block at a colliding address replaces one), reported by gc_data_sites_report(). */
+typedef struct { uintptr_t h; uint32_t site, type; } DataSite;
+#define DSITE_N (1u << 24)
+static DataSite *g_dsites;
+static int g_dsites_on = -1;
+static void dsite_note(GCHandle h, JSGCObjectTypeEnum type) {
+    if (g_dsites_on < 0) {
+        g_dsites_on = getenv("QJS_GC_DATA_SITES") != NULL;
+        if (g_dsites_on) {
+            g_dsites = (DataSite *)calloc(DSITE_N, sizeof(DataSite));
+            if (!g_sites) g_sites = (AllocSite *)calloc(SITE_SLOTS, sizeof(AllocSite));
+            if (!g_dsites || !g_sites) g_dsites_on = 0;
+        }
+    }
+    if (!g_dsites_on) return;
+    DataSite *e = &g_dsites[((uintptr_t)h >> 4) & (DSITE_N - 1)];
+    e->site = alloc_site_here();
+    e->type = type;
+    e->h = (uintptr_t)h;
+}
+typedef struct { uint64_t bytes[SITE_SLOTS]; uint64_t n[SITE_SLOTS]; uint64_t unknown; uint32_t type; } DsAgg;
+static void dsite_cb(GCHandle h, void *d) {
+    DsAgg *a = (DsAgg *)d;
+    uint64_t sz = gc_header_total_size(gc_header_from_handle(h));
+    DataSite *e = &g_dsites[((uintptr_t)h >> 4) & (DSITE_N - 1)];
+    if (e->h != (uintptr_t)h || e->type != a->type || !e->site) { a->unknown += sz; return; }
+    a->bytes[e->site] += sz;
+    a->n[e->site]++;
+}
+void gc_data_sites_report(int type, int top) {
+    if (g_dsites_on != 1) return;
+    static DsAgg a;
+    memset(&a, 0, sizeof(a));
+    a.type = (uint32_t)type;
+    gc_for_each_object_of_type((JSGCObjectTypeEnum)type, dsite_cb, &a);
+    extern char __ImageBase;
+    fprintf(stderr, "[gc sites] type %d: unknown %.1f MB\n", type, a.unknown / 1048576.0);
+    for (int k = 0; k < top; k++) {
+        uint32_t best = 0;
+        for (uint32_t i = 1; i < SITE_SLOTS; i++) if (a.bytes[i] > a.bytes[best]) best = i;
+        if (!a.bytes[best]) break;
+        fprintf(stderr, "[gc sites] %8.2f MB %8llu blocks:", a.bytes[best] / 1048576.0, (unsigned long long)a.n[best]);
+        for (int j = 0; j < g_sites[best].n; j++) {
+            uintptr_t pc = (uintptr_t)g_sites[best].frames[j], base = (uintptr_t)&__ImageBase;
+            if (pc >= base && pc < base + 0x10000000) fprintf(stderr, " 0x%llx", (unsigned long long)(pc - base + 0x140000000ull));
+            else fprintf(stderr, " ext");
+        }
+        fprintf(stderr, "\n");
+        a.bytes[best] = 0;
+    }
+}
+
 static GCHandle gc_alloc_in(size_t size, JSGCObjectTypeEnum type, bool old, bool permanent) {
     gc_forbid_check("gc allocation");
     if (!g_gc.initialized && !gc_init()) return GC_HANDLE_NULL;
@@ -1063,6 +1116,7 @@ static GCHandle gc_alloc_in(size_t size, JSGCObjectTypeEnum type, bool old, bool
         e->site = g_sites ? alloc_site_here() : 0;
     }
     gc_core_set_alive(h);
+    if (__builtin_expect(g_dsites_on != 0, 0)) dsite_note(h, type);
     GC_TRACE(h, type == JS_GC_OBJ_TYPE_STACK_FRAME ? "allocated (frame)" : "allocated");
     if (type == JS_GC_OBJ_TYPE_JS_CONTEXT)
         gc_core_registry_add(&g_core.contexts, h);

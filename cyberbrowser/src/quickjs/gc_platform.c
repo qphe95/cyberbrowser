@@ -5,6 +5,7 @@
 #define _GNU_SOURCE
 #endif
 #include "gc_platform.h"
+#include "../tls_lazy.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -58,7 +59,7 @@ bool gc_os_write_watch_pull(void *addr, size_t size, GCDirtyPageFn fn, void *opa
      * call that ran out of buffer space would also reset pages it did not
      * report.) */
     enum { BATCH = 4096 };
-    static _Thread_local void *pages[BATCH];
+    TLS_LAZY(void *, pages, BATCH);
     uint8_t *cur = (uint8_t *)addr;
     uint8_t *end = cur + size;
     while (cur < end) {

@@ -89,6 +89,10 @@ void js_struct_index_set_precompile(void *(*announce)(const char *data, size_t l
                                     void (*start)(void *ticket, uint8_t *copy, size_t len,
                                                   JSStructIndex *ix));
 
+/* known(url, data, len): nonzero when the fetched script's bytecode is cached (code_cache.c): then it is
+ * neither scanned nor compiled ahead. */
+void js_struct_index_set_known(int (*known)(const char *url, const char *data, size_t len));
+
 typedef struct JSStructIndexStats {
     uint64_t built, claimed, waited, stopped_early;
     double scan_ms, wait_ms;

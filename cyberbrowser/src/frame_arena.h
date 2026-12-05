@@ -42,6 +42,9 @@ char *frame_arena_strndup(FrameArena *a, const char *s, size_t n);
 void frame_arena_absorb(FrameArena *dst, FrameArena *src);
 /* Return every block to the pool; the arena is empty afterwards. */
 void frame_arena_reset(FrameArena *a);
+/* Shrinks a's blocks in place to what they hold (no address moves); the arena takes no more allocations
+ * into them (a later frame_arena_alloc starts a new block).  For an arena kept after it is filled. */
+void frame_arena_shrink(FrameArena *a);
 /* Blocks currently sitting in the global pool (statistics). */
 size_t frame_arena_pool_blocks(void);
 

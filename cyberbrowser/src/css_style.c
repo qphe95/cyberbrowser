@@ -214,10 +214,39 @@ static void sd_pool_push(CssStyleDoc *d, CssAtom a, const char *v)
 }
 
 /* Atoms an element's features may intern (css_atom_reserve). */
+/* Upper bound on the atoms compiling a selector interns: each is a name, a value or a nested selector's text, so at
+ * most one per run of name characters or quoted string, doubled for forms made from one (lowered, prefixed).
+ * (Was half the text's length: YouTube's long class names reserved a 16 MB table plus an 8 MB id index.) */
+static size_t sel_atom_estimate(const char *s)
+{
+    size_t runs = 0;
+    bool in = false;
+    for (; *s; s++) {
+        unsigned char c = (unsigned char)*s;
+        bool nm = isalnum(c) || c == '-' || c == '_' || c == '\\' || c >= 0x80;
+        if ((nm && !in) || c == '"' || c == '\'') runs++;
+        in = nm;
+    }
+    return 2 * runs + 2;
+}
+
+/* Upper bound on the atoms sd_element_features interns for node: tag, id, the namespace name, each attribute's name
+ * (and its *| form) and each class token.  (Was 2 + half of every attribute value's length: an SVG path's d= or a
+ * long style= reserved thousands, and YouTube's atom table reached 24 MB.) */
 static size_t sd_atom_estimate(HtmlNode *node)
 {
-    size_t est = 2;
-    for (HtmlAttribute *a = node->attributes; a; a = a->next) est += 2 + strlen(a->value) / 2;
+    size_t est = 4;
+    for (HtmlAttribute *a = node->attributes; a; a = a->next) {
+        est += 2;
+        if (a->name && a->value && strcasecmp(a->name, "class") == 0) {
+            bool in = false;
+            for (const char *p = a->value; *p; p++) {
+                bool sp = css_sel_is_space(*p);
+                if (!sp && !in) est++;
+                in = !sp;
+            }
+        }
+    }
     return est;
 }
 
@@ -2139,7 +2168,7 @@ static CssStyleSet *styleset_compile(const CssStyleSet *from, CssStylesheet *con
         nrules += sheets[s]->rule_count;
         for (int r = 0; r < sheets[s]->rule_count; r++)
             if (sheets[s]->rules[r].selector_text)
-                est += strlen(sheets[s]->rules[r].selector_text) / 2 + 2;
+                est += sel_atom_estimate(sheets[s]->rules[r].selector_text);
     }
     css_atom_reserve(est);
     S->atom_html = atom_cstr("html");

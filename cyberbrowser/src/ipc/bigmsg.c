@@ -1,5 +1,6 @@
 /* bigmsg.c - messages of any size over libchan (bigmsg.h). */
 #include "bigmsg.h"
+#include "../tls_lazy.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -10,7 +11,7 @@ bool big_send(Chan *c, uint16_t type, const void *a, uint32_t alen, const void *
     if (total > BIG_MAX || type == BIG_MORE) return false;
     const uint8_t *piece[3] = { (const uint8_t *)a, (const uint8_t *)b, (const uint8_t *)d };
     uint32_t plen[3] = { a ? alen : 0, b ? blen : 0, d ? dlen : 0 };
-    static __thread uint8_t part[CHAN_MSG_MAX];
+    TLS_LAZY(uint8_t, part, CHAN_MSG_MAX);
     uint32_t t32 = (uint32_t)total;
     memcpy(part, &t32, 4);
     uint32_t used = 4;

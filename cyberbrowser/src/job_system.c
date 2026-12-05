@@ -365,3 +365,11 @@ void job_graph_run(Job *root)
     tl_index = -1;
     atomic_store(&g_owner_busy, 0);
 }
+
+/* (diagnostics, CYBER_MEM: what the pool threads' arenas hold) */
+size_t job_arenas_cap(void)
+{
+    size_t c = 0;
+    for (int i = 0; g_thr && i < g_nthreads; i++) c += g_thr[i].arena.cap;
+    return c;
+}

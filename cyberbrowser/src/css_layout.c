@@ -5,6 +5,7 @@
  */
 
 #include "cyber_env.h"
+#include "tls_lazy.h"
 #include "cyber_profile.h"
 #include "css_layout.h"
 #include "css_parser.h"
@@ -882,11 +883,15 @@ typedef struct LayoutParkedPseudo {
 
 static void layout_text_frags_free(LayoutContext *ctx);
 
+/* (diagnostics, CYBER_MEM: what layout contexts' arenas hold) */
+_Atomic size_t g_ctx_arena_cap;
+
 void css_layout_tree_free(LayoutContext *ctx)
 {
     if (!ctx) return;
     if (g_layout_ctx == ctx) g_layout_ctx = NULL;
     free((void *)ctx->custom_props);
+    atomic_fetch_sub(&g_ctx_arena_cap, ctx->arena.cap);
     frame_arena_reset(&ctx->arena);
     free(ctx->float_stack);
     layout_spare_give(&g_spare_nodes, ctx->tree.nodes, (size_t)ctx->tree.count * sizeof(LayoutNodeRef));
@@ -15097,6 +15102,16 @@ static size_t style_maps_bytes(void)
  * custom properties on many elements) would otherwise copy all of them in
  * every pass. */
 static size_t g_sc_maps_live;
+/* (diagnostics, CYBER_MEM: the maps' arenas, held and used) */
+void css_style_maps_report(FILE *f)
+{
+    size_t cc = 0, cb = 0, oc = 0;
+    for (int i = 0; i < g_cp_n; i++) { cc += g_cp_cur[i].cap; cb += g_cp_cur[i].bytes; oc += g_cp_old[i].cap; }
+    fprintf(f, "[mem style] maps: cache arena %.1f/%.1f MB, retired %.1f MB; threads' %.1f/%.1f MB, previous %.1f MB; live at last flip %.1f MB\n",
+            g_sc.arena.bytes / 1048576.0, g_sc.arena.cap / 1048576.0, g_sc.retired.cap / 1048576.0, cb / 1048576.0, cc / 1048576.0,
+            oc / 1048576.0, g_sc_maps_live / 1048576.0);
+}
+
 static bool style_maps_full(void)
 {
     size_t lim = (size_t)32 << 20;
@@ -18724,9 +18739,11 @@ static StyleThread *style_thread(StylePass *P)
         T->maps = P->maps_kept ? &g_cp_cur[i] : NULL;
         T->scratch = css_style_scratch_new(P->set);
         size_t words = (size_t)(P->reval_words ? P->reval_words : 1);
-        T->bits = (uint64_t *)frame_arena_calloc(&T->arena, words * sizeof(uint64_t));
+        /* (the pass's scratch: malloc'd, not in the arena, whose blocks the context keeps after the pass) */
+        T->bits = (uint64_t *)calloc(words * (1 + STYLE_SHARE_SLOTS), sizeof(uint64_t));
+        if (!T->bits) abort();
         for (int k = 0; k < STYLE_SHARE_SLOTS; k++)
-            T->share[k].bits = (uint64_t *)frame_arena_calloc(&T->arena, words * sizeof(uint64_t));
+            T->share[k].bits = T->bits + words * (size_t)(k + 1);
     }
     return T;
 }
@@ -22279,6 +22296,7 @@ bool css_layout_style_unchanged(LayoutContext *ctx, int idx, int dom_now)
     }
     free(T->gen);
     if (T->scratch) css_style_scratch_free(T->scratch);
+    free(T->bits);
     frame_arena_reset(&T->arena);
     free(P.threads);
     free(P.cls);
@@ -27278,7 +27296,14 @@ static void layout_apply_stylesheet(LayoutContext *ctx, CssStylesheet *sheet)
         free(T->gen);
         shared += T->shared;
         share_misses += T->share_misses;
+        /* (each thread's blocks shrunk to what it used first: a pass that restyled a few elements left a mostly
+         * empty 256 KB block per thread, kept until the context's arena reached 64 MB; YouTube's watch page held
+         * ~80 MB of them) */
+        frame_arena_shrink(&T->arena);
+        atomic_fetch_add(&g_ctx_arena_cap, T->arena.cap);
         frame_arena_absorb(&ctx->arena, &T->arena);
+        free(T->bits);
+        T->bits = NULL;
         if (T->scratch) {
             const CssMatchStats *ts = css_style_scratch_stats(T->scratch);
             st.nodes += ts->nodes; st.candidates += ts->candidates;
@@ -56927,6 +56952,7 @@ static void layout_restyle_all(LayoutContext *ctx)
 {
     for (int i = 0; i < ctx->tree.count; i++) ctx->boxes[i].s = ctx->slot[i];
     memset((void *)ctx->custom_props, 0, ((size_t)ctx->tree.count + 1) * sizeof(*ctx->custom_props));
+    atomic_fetch_sub(&g_ctx_arena_cap, ctx->arena.cap);
     frame_arena_reset(&ctx->arena);
     if (ctx->slot_ver) memset(ctx->slot_ver, 0, (size_t)ctx->tree.count * sizeof(uint32_t));
 }
@@ -58611,7 +58637,7 @@ bool css_layout_box_map(const LayoutContext *ctx, int idx, int stop, double m[6]
         if (s->op_kind == 2 && s->op_path) {
             /* offset-path path(): the point offset-distance along it, from the
              * anchor's place; turned along it by offset-rotate */
-            static __thread double pts[2 * 4096];
+            TLS_LAZY(double, pts, 2 * 4096);
             bool closed = false;
             int np = op_flatten(s->op_path, pts, 4096, &closed);
             double total = 0.0;
@@ -58650,7 +58676,7 @@ bool css_layout_box_map(const LayoutContext *ctx, int idx, int stop, double m[6]
 bool css_layout_motion_point(const LayoutStyle *s, double *px_out, double *py_out, double *rot_out)
 {
     if (!s || s->op_kind != 2 || !s->op_path) return false;
-    static __thread double pts[2 * 4096];
+    TLS_LAZY(double, pts, 2 * 4096);
     bool closed = false;
     int np = op_flatten(s->op_path, pts, 4096, &closed);
     if (np <= 0) return false;

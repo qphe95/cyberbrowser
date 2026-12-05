@@ -1,5 +1,6 @@
 /* code_cache.c - the bytecode cache (code_cache.h). */
 #include "code_cache.h"
+#include "quickjs/js_struct_index.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -61,8 +62,94 @@ typedef struct Pending {
 static Pending g_pending[CC_MAX_PENDING];
 static int g_npending;
 
+/* The keys the site's cache had at the process's start (the "index" entry, sorted 16-byte prefixes, read-only
+ * after code_cache_set_store), and those this process saved or found since (the next index's).  A fetched script
+ * whose key is there is not scanned or compiled ahead on the fetch worker: its bytecode will come from the cache.
+ * (YouTube's watch page compiled ~34,000 function bodies ahead and dropped them on the cache hits: ~90 MB at the
+ * load's peak, ~0.5 s of worker time.)  CYBER_CC_INDEX=0: every script compiled ahead, as before. */
+#define CC_INDEX_MAX 4096
+static uint8_t (*g_known)[16];
+static size_t g_nknown;
+static uint8_t (*g_seen)[16];
+static size_t g_nseen, g_seen_cap;
+static bool g_seen_dirty;
+
+static int key16_cmp(const void *a, const void *b) { return memcmp(a, b, 16); }
+
+static bool known_has(const uint8_t sha[32]) {
+    return g_nknown && bsearch(sha, g_known, g_nknown, 16, key16_cmp) != NULL;
+}
+
+static void seen_add(const uint8_t sha[32]) {
+    for (size_t i = 0; i < g_nseen; i++)
+        if (!memcmp(g_seen[i], sha, 16)) return;
+    if (g_nseen == g_seen_cap) {
+        size_t cap = g_seen_cap ? g_seen_cap * 2 : 64;
+        uint8_t (*n)[16] = (uint8_t (*)[16])realloc(g_seen, cap * 16);
+        if (!n) return;
+        g_seen = n;
+        g_seen_cap = cap;
+    }
+    memcpy(g_seen[g_nseen++], sha, 16);
+    if (!known_has(sha)) g_seen_dirty = true;
+}
+
+/* Fetch worker: is this fetched script's entry (a classic script's, or a module's from url) in the index? */
+static int src_sha256(const unsigned char *in, size_t n, unsigned char out[32]);
+static int cc_known(const char *url, const char *data, size_t len) {
+    uint8_t sha[32];
+    if (!g_nknown || len < CC_MIN_SOURCE || len > CC_MAX_SOURCE || src_sha256((const unsigned char *)data, len, sha) != 0) return 0;
+    if (known_has(sha)) return 1;
+    if (!url) return 0;
+    size_t ul = strlen(url);
+    unsigned char *m = ul <= 4000 ? (unsigned char *)malloc(ul + 40) : NULL;
+    if (!m) return 0;
+    memcpy(m, "module|", 7);
+    memcpy(m + 7, sha, 32);
+    memcpy(m + 39, url, ul);
+    int r = mbedtls_sha256(m, ul + 39, sha, 0);
+    free(m);
+    return r == 0 && known_has(sha);
+}
+
 void code_cache_set_store(const CodeCacheStore *store) {
     g_store = store;
+    const char *e = getenv("CYBER_CC_INDEX");
+    if (!store || (e && e[0] == '0')) return;
+    uint8_t *data = NULL;
+    size_t len = 0;
+    /* (the engine build, NUL-terminated, then the keys: another build's entries are all stale) */
+    const char *build = JS_GetBuildId();
+    size_t blen = strlen(build) + 1;
+    if (store->load("index", &data, &len) && len >= blen + 16 && (len - blen) % 16 == 0 && !memcmp(data, build, blen) &&
+        (g_known = (uint8_t (*)[16])malloc(len - blen))) {
+        memcpy(g_known, data + blen, len - blen);
+        g_nknown = (len - blen) / 16;
+        qsort(g_known, g_nknown, 16, key16_cmp);
+    }
+    free(data);
+    js_struct_index_set_known(cc_known);
+}
+
+/* (with the store's: the index, the keys seen this time first, then the old ones, up to CC_INDEX_MAX) */
+static void index_save(void) {
+    if (!g_seen_dirty) return;
+    size_t cap = CC_INDEX_MAX, n = 0;
+    const char *build = JS_GetBuildId();
+    size_t blen = strlen(build) + 1;
+    uint8_t *buf = (uint8_t *)malloc(blen + cap * 16);
+    if (!buf) return;
+    memcpy(buf, build, blen);
+    uint8_t (*out)[16] = (uint8_t (*)[16])(buf + blen);
+    for (size_t i = 0; i < g_nseen && n < cap; i++) memcpy(out[n++], g_seen[i], 16);
+    for (size_t i = 0; i < g_nknown && n < cap; i++) {
+        bool dup = false;
+        for (size_t j = 0; j < g_nseen && !dup; j++) dup = !memcmp(g_known[i], g_seen[j], 16);
+        if (!dup) memcpy(out[n++], g_known[i], 16);
+    }
+    g_store->save("index", buf, blen + n * 16);
+    free(buf);
+    g_seen_dirty = false;
 }
 
 void code_cache_stats(CodeCacheStats *out) {
@@ -179,6 +266,8 @@ static GCValue lookup_as(JSContextHandle ctx, const char *src, size_t len, const
         note_url(sha, key, src, len, url);      /* (written anew: a stale or foreign entry) */
     } else {
         g_stats.hits++;
+        seen_add(sha);
+        JS_DiscardScriptStencil(src, len);   /* (compiled ahead from its fetch: not needed now) */
     }
     return fn;
 }
@@ -355,9 +444,11 @@ bool code_cache_flush(JSContextHandle ctx, int max) {
             memcpy(entry + head, bc, bclen);
             g_store->save(p.key, entry, head + bclen);
             g_stats.saved++;
+            seen_add(p.sha);
             free(entry);
         }
         free(bc);
     }
+    if (g_store && !g_npending && max > 0) index_save();
     return g_store && (g_npending > 0 || g_pack_dirty);
 }

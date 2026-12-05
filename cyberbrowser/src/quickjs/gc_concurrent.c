@@ -773,7 +773,8 @@ static void trigger(uint32_t what) {
 
 /* While the first document loads (until gc_load_done, its load event): major cycles at 4x the allocation, the
  * load's scripts building what they keep.  github.com's text reveal ~40 ms sooner, its slowest loads no longer
- * 1.0 s from the first byte (2026-12-03).  QJS_GC_LOAD_HOLD=0: not */
+ * 1.0 s from the first byte (2026-12-03).  Off since 2026-12-04 (memory: with the trigger at 32 MB, YouTube's
+ * watch page ~50 MB less without it); QJS_GC_LOAD_HOLD=1: held */
 static int g_load_shift = -1;
 void gc_load_done(void) { g_load_shift = 0; }
 
@@ -787,7 +788,7 @@ void gc_core_note_allocation(size_t bytes, bool young) {
         g_conc.old_bytes += bytes;
         if (__builtin_expect(g_load_shift < 0, 0)) {
             const char *e = getenv("QJS_GC_LOAD_HOLD");
-            g_load_shift = e && e[0] == '0' ? 0 : 2;
+            g_load_shift = e && e[0] == '1' ? 2 : 0;   /* (held: QJS_GC_LOAD_HOLD=1, ~50 MB more on YouTube) */
         }
         size_t major = g_core.config.major_trigger << g_load_shift;
         if (g_conc.old_bytes >= major) trigger(TRIG_MAJOR);

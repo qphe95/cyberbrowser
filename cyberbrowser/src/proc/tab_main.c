@@ -27,6 +27,8 @@
 #include <windows.h>
 #include <timeapi.h>
 #include <psapi.h>
+#include <malloc.h>
+#include "cyber_env.h"
 
 #include "chan.h"
 #include "bigmsg.h"
@@ -37,6 +39,7 @@
 
 #include "platform.h"
 #include "quickjs.h"
+#include "quickjs_gc_unified.h"
 #include "js_quickjs.h"
 #include "det_clock.h"
 #include "page_engine.h"
@@ -98,6 +101,130 @@ static void trace(const char *what, unsigned v) {
     fprintf(stderr, "[trace] %.1f %s %u\n", (double)(t.QuadPart % 1000000000ull) / 1e4, what, v);
 }
 
+/* CYBER_MEM=1: where the private bytes are: the JS heap, the C heaps, and
+ * the rest of the committed private memory by region size (VirtualAlloc'd
+ * buffers, stacks, ...).  CYBER_MEM=2: also the C heaps' blocks by size class
+ * and the JS heap's objects by type. */
+static void mem_type_cb(GCHandle h, void *d) {
+    unsigned long long *tc = (unsigned long long *)d;
+    tc[0]++;
+    tc[1] += gc_header_total_size(gc_header_from_handle(h));
+}
+static void memory_breakdown(void) {
+    GCStats gs;
+    gc_get_stats(&gs);
+    HANDLE heaps[64];
+    unsigned long long hc = 0, ha = 0;
+    DWORD nh = GetProcessHeaps(64, heaps);
+    for (DWORD i = 0; i < nh && i < 64; i++) {
+        HEAP_SUMMARY hs;
+        memset(&hs, 0, sizeof(hs));
+        hs.cb = sizeof(hs);
+        if (HeapSummary(heaps[i], 0, &hs)) {
+            hc += hs.cbCommitted; ha += hs.cbAllocated;
+            fprintf(stderr, "[tab %u] memory heap %p%s%s: %.1f MB committed, %.1f MB allocated\n", g_tab, (void *)heaps[i],
+                    heaps[i] == GetProcessHeap() ? " (process)" : "", heaps[i] == (HANDLE)_get_heap_handle() ? " (crt)" : "",
+                    hs.cbCommitted / 1048576.0, hs.cbAllocated / 1048576.0);
+        }
+    }
+    /* committed private regions, grouped by allocation */
+    unsigned long long priv = 0, by_cls[40] = { 0 }, n_cls[40] = { 0 }, img = 0, mapped = 0;
+    unsigned char *p = 0;
+    MEMORY_BASIC_INFORMATION mb;
+    void *cur_base = NULL;
+    unsigned long long cur_sz = 0;
+    #define FLUSH_ALLOC() do { if (cur_sz) { int c = 0; while (c < 39 && (1ull << (c + 1)) <= cur_sz) c++; by_cls[c] += cur_sz; n_cls[c]++; } cur_sz = 0; } while (0)
+    while (VirtualQuery(p, &mb, sizeof(mb)) == sizeof(mb)) {
+        if (mb.State == MEM_COMMIT) {
+            if (mb.Type == MEM_PRIVATE) {
+                if (mb.AllocationBase != cur_base) { FLUSH_ALLOC(); cur_base = mb.AllocationBase; }
+                cur_sz += mb.RegionSize;
+                priv += mb.RegionSize;
+            } else if (mb.Type == MEM_IMAGE) img += mb.RegionSize;
+            else mapped += mb.RegionSize;
+        }
+        unsigned char *np = (unsigned char *)mb.BaseAddress + mb.RegionSize;
+        if (np <= p) break;
+        p = np;
+    }
+    FLUSH_ALLOC();
+    #undef FLUSH_ALLOC
+    fprintf(stderr, "[tab %u] memory parts: committed private %.1f MB: JS heap %.1f MB committed (%.1f used, %u regions), "
+            "C heaps %.1f MB committed (%.1f allocated, %lu heaps); images %.1f MB, mapped %.1f MB\n", g_tab,
+            priv / 1048576.0, gs.heap_committed / 1048576.0, gs.heap_used / 1048576.0, gs.regions_in_use,
+            hc / 1048576.0, ha / 1048576.0, (unsigned long)nh, img / 1048576.0, mapped / 1048576.0);
+    for (int c = 16; c < 40; c++)
+        if (n_cls[c])
+            fprintf(stderr, "[tab %u] memory private allocations %8llu KB..: %5llu, %8.1f MB\n", g_tab, (1ull << c) >> 10, n_cls[c], by_cls[c] / 1048576.0);
+    { extern void js_lazy_queue_report(void); if (gs.regions_in_use) js_lazy_queue_report(); }
+    { extern size_t frame_arena_pool_blocks(void);
+      extern size_t job_arenas_cap(void); extern _Atomic size_t g_ctx_arena_cap;
+      fprintf(stderr, "[tab %u] memory frame arena pool: %zu free blocks (%.1f MB); job arenas %.1f MB, layout contexts' %.1f MB\n", g_tab,
+              frame_arena_pool_blocks(), frame_arena_pool_blocks() * 0.25, job_arenas_cap() / 1048576.0, g_ctx_arena_cap / 1048576.0);
+      extern void css_style_maps_report(FILE *f); css_style_maps_report(stderr); }
+    { extern void js_mem_details(void); if (gs.regions_in_use && atoi(cyber_getenv("CYBER_MEM")) >= 3) js_mem_details(); }
+    if (atoi(cyber_getenv("CYBER_MEM")) >= 2 && gs.regions_in_use) {
+        HANDLE walk[2] = { GetProcessHeap(), (HANDLE)_get_heap_handle() };
+        for (DWORD i = 0; i < 2; i++) { if (i == 1 && walk[1] == walk[0]) break; HANDLE hh = walk[i];
+            unsigned long long cls_n[40] = { 0 }, cls_b[40] = { 0 };
+            static unsigned char sample[40][3][48];
+            int ns[40] = { 0 };
+            PROCESS_HEAP_ENTRY e;
+            memset(&e, 0, sizeof(e));
+            if (!HeapLock(hh)) continue;
+            while (HeapWalk(hh, &e)) {
+                if (!(e.wFlags & PROCESS_HEAP_ENTRY_BUSY)) continue;
+                unsigned long long sz = e.cbData;
+                int c = 0;
+                while (c < 39 && (1ull << (c + 1)) <= sz) c++;
+                cls_n[c]++;
+                cls_b[c] += sz;
+                /* (a few blocks' first bytes: every 997th) */
+                if (ns[c] < 3 && cls_n[c] % 997 == 1 && sz >= 48) memcpy(sample[c][ns[c]++], e.lpData, 48);
+                if (i == 0 && sz >= (2u << 20) && cls_n[c] <= 2) {
+                    const unsigned char *b = (const unsigned char *)e.lpData;
+                    fprintf(stderr, "[tab %u]     big block %llu bytes at %p:", g_tab, sz, e.lpData);
+                    for (size_t off = 0; off < sz; off += sz / 8) {
+                        fprintf(stderr, " @%zu ", off);
+                        for (int j = 0; j < 16; j++) fprintf(stderr, "%02x", b[off + j]);
+                    }
+                    fprintf(stderr, "\n");
+                }
+            }
+            HeapUnlock(hh);
+            for (int c = 0; c < 40; c++) {
+                if (!cls_n[c]) continue;
+                fprintf(stderr, "[tab %u] memory %s blocks %10llu..: %9llu blocks %8.1f MB\n", g_tab, i ? "crt" : "process",
+                        1ull << c, cls_n[c], cls_b[c] / 1048576.0);
+                if (i == 0 && cls_b[c] > (4u << 20))
+                    for (int k = 0; k < ns[c]; k++) {
+                        char t[49];
+                        for (int j = 0; j < 48; j++) t[j] = sample[c][k][j] >= 32 && sample[c][k][j] < 127 ? sample[c][k][j] : '.';
+                        t[48] = 0;
+                        fprintf(stderr, "[tab %u]     %s |", g_tab, t);
+                        for (int j = 0; j < 24; j++) fprintf(stderr, "%02x", sample[c][k][j]);
+                        fprintf(stderr, "\n");
+                    }
+            }
+        }
+        for (int t = 0; t < 24; t++) {
+            unsigned long long tc[2] = { 0, 0 };
+            gc_for_each_object_of_type((JSGCObjectTypeEnum)t, mem_type_cb, tc);
+            if (tc[0]) fprintf(stderr, "[tab %u] memory JS type %2d: %9llu objects %8.1f MB\n", g_tab, t, tc[0], tc[1] / 1048576.0);
+        }
+    }
+}
+
+/* Give the C heaps' free pages back to the system (what was freed stays
+ * committed otherwise, in the process's private bytes). */
+static void heaps_release(void) {
+    struct { ULONG Version, Flags; } oi = { 1, 0 };   /* HEAP_OPTIMIZE_RESOURCES_INFORMATION (Windows 8.1) */
+    HeapSetInformation(NULL, (HEAP_INFORMATION_CLASS)3 /* HeapOptimizeResources */, &oi, sizeof(oi));
+    HeapCompact(GetProcessHeap(), 0);
+    HANDLE crt = (HANDLE)_get_heap_handle();
+    if (crt != GetProcessHeap()) HeapCompact(crt, 0);
+}
+
 static void memory_report(const char *what) {
     PROCESS_MEMORY_COUNTERS_EX pm;
     memset(&pm, 0, sizeof(pm));
@@ -111,10 +238,22 @@ static void memory_report(const char *what) {
                    ni = { .LowPart = now.dwLowDateTime, .HighPart = now.dwHighDateTime },
                    ki = { .LowPart = k.dwLowDateTime, .HighPart = k.dwHighDateTime },
                    ui = { .LowPart = u.dwLowDateTime, .HighPart = u.dwHighDateTime };
-    fprintf(stderr, "[tab %u] memory %s: private %.1f MB, working set %.1f MB (%.0f ms after the process was created "
-            "at %.1f, %.0f ms cpu)\n", g_tab, what, pm.PrivateUsage / 1048576.0, pm.WorkingSetSize / 1048576.0,
+    fprintf(stderr, "[tab %u] memory %s: private %.1f MB (peak %.1f), working set %.1f MB (%.0f ms after the process was created "
+            "at %.1f, %.0f ms cpu)\n", g_tab, what, pm.PrivateUsage / 1048576.0, pm.PeakPagefileUsage / 1048576.0,
+            pm.WorkingSetSize / 1048576.0,
             (ni.QuadPart - ci.QuadPart) / 1e4, (double)(ci.QuadPart % 1000000000ull) / 1e4,
             (ki.QuadPart + ui.QuadPart) / 1e4);
+    if (cyber_getenv("CYBER_MEM")) memory_breakdown();
+    /* CYBER_MEM_GC=1: and again after a full collection (the live set) */
+    if (cyber_getenv("CYBER_MEM_GC") && strcmp(what, "8 s after load") == 0) {
+        gc_run();
+        GCStats gs;
+        gc_get_stats(&gs);
+        fprintf(stderr, "[tab %u] memory after a full collection: JS heap %.1f MB committed, %.1f MB used\n", g_tab,
+                gs.heap_committed / 1048576.0, gs.heap_used / 1048576.0);
+        memory_breakdown();
+    }
+    { extern void mem_sites_report(FILE *f, int top); mem_sites_report(stderr, 5000); }
     fflush(stderr);
 }
 
@@ -2605,6 +2744,20 @@ static bool store_call(uint16_t type, const char *path, const void *data, uint32
         memcpy(&res, g_store_rx.buf, sizeof(res));
         if (res.id != r.id) continue;
         if (res.data_len != g_store_rx.total - sizeof(res)) return false;
+        if (out && res.ok && g_store_rx.cap > (1u << 20) && g_store_rx.cap > res.data_len) {
+            /* A big result takes the receive buffer itself: kept, YouTube's 16 MB code cache read stayed
+             * allocated for the life of the tab, next to its copy. */
+            memmove(g_store_rx.buf, g_store_rx.buf + sizeof(res), res.data_len);
+            /* (its capacity doubled as parts came: down to the data) */
+            uint8_t *fit = (uint8_t *)realloc(g_store_rx.buf, (size_t)res.data_len + 1);
+            if (fit) g_store_rx.buf = fit;
+            *out = (char *)g_store_rx.buf;
+            *out_len = res.data_len;
+            g_store_rx.buf = NULL;
+            g_store_rx.cap = 0;
+            g_store_rx.busy = false;
+            return true;
+        }
         if (out && res.ok) {
             *out = (char *)malloc((size_t)res.data_len + 1);
             if (!*out) return false;
@@ -3039,6 +3192,30 @@ load:
                     g_tab, content_at - g_start_tick, rebuilds, frames, frames_wall, frames_cpu, content_cpu);
             settled = true;
             sampler_report(url);   /* (a page loaded in a process of its own reports here: no next page) */
+        }
+        /* The function bodies compiled ahead and not called by now: dropped,
+         * 2 s after the load event and every 10 s after (CYBER_LQ_TRIM=0: kept). */
+        {
+            static unsigned long long next_trim;
+            static int trim_on = -1;
+            if (trim_on < 0) { const char *e = cyber_getenv("CYBER_LQ_TRIM"); trim_on = !(e && e[0] == '0'); }
+            unsigned long long now_t = GetTickCount64();
+            if (trim_on && now_t - loaded_at > 2000 && now_t >= next_trim) {
+                extern int js_lazy_units_trim(void);
+                int n = js_lazy_units_trim();
+                heaps_release();
+                if (n && cyber_getenv("CYBER_LOAD_TRACE"))
+                    fprintf(stderr, "[tab %u] dropped %d unused precompiled function bodies and stale script stencils (%.1f ms)\n", g_tab, n,
+                            (double)(GetTickCount64() - now_t));
+                next_trim = now_t + 10000;
+            }
+        }
+        {
+            static bool reported8;
+            if (!reported8 && GetTickCount64() - loaded_at > 8000) {
+                reported8 = true;
+                memory_report("8 s after load");
+            }
         }
         if (!reported && GetTickCount64() - loaded_at > 3000) {
             memory_report("3 s after load");

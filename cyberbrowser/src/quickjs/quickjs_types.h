@@ -1440,13 +1440,17 @@ struct JSFunctionBytecode {
     
     /* === Lazy function parsing fields === */
     uint8_t func_parse_state;  /* JSFunctionParseState: 0=PARSED, 1=LAZY, 2=PARSING */
+    uint8_t has_resume_parse_state;  /* TRUE if resume_parse_state is valid */
+    uint8_t is_expr_body;      /* TRUE for arrow function with expression body (no braces) */
+    /* The lazy tail, from lazy_source on: only a lazy stub's allocation has it (JS_BC_LAZY_TAIL); a compiled
+     * function's ends before it (YouTube: 112,000 functions, ~200 bytes each).  Read only where
+     * func_parse_state is JS_FUNC_LAZY or has_resume_parse_state is set. */
     /* Source location for lazy parsing (valid when func_parse_state == JS_FUNC_LAZY) */
     const char *lazy_source;   /* Pointer to source code (in parent script memory) */
     uint32_t lazy_source_len;  /* Length of source code */
     uint32_t lazy_source_line; /* Starting line number */
     uint32_t lazy_source_col;  /* Starting column */
     GCHandle lazy_parent_scope; /* Handle to parent function definition for scope chain */
-    uint8_t is_expr_body;      /* TRUE for arrow function with expression body (no braces) */
     /* Stored parameter names for lazy function reconstruction */
     GCHandle lazy_arg_names_handle; /* Handle to array of JSAtom (parameter names) */
     uint16_t lazy_arg_count;   /* Number of stored parameter names */
@@ -1454,8 +1458,9 @@ struct JSFunctionBytecode {
     /* === Resume parser state (Phase 1 implementation) === */
     /* Complete parser state for resuming parsing instead of source reconstruction */
     JSLazyParseState resume_parse_state;
-    uint8_t has_resume_parse_state;  /* TRUE if resume_parse_state is valid */
 };
+/* A compiled function's header size (with debug information): without the lazy tail. */
+#define JS_BC_LAZY_TAIL offsetof(JSFunctionBytecode, lazy_source)
 
 /* ============================================================================
  * C++ Handle Class Wrappers

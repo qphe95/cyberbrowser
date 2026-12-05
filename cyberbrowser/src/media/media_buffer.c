@@ -765,7 +765,13 @@ static bool decoder_open(MediaBuffer *mb)
     if (!mb->dec) return false;
     if (avcodec_parameters_to_context(mb->dec, mb->par) < 0) { decoder_free(mb); return false; }
     mb->dec->pkt_timebase = (AVRational){ 1, 1000000 };
-    mb->dec->thread_count = 0;
+    /* Up to 4 decode threads (CYBER_VIDEO_THREADS): with one per core (0, ffmpeg's own pick) each frame thread
+     * held its frames and their references, a 720p YouTube video's decoder ~140 MB of buffers on 12 cores. */
+    {
+        static int vt = -1;
+        if (vt < 0) { const char *e = getenv("CYBER_VIDEO_THREADS"); vt = e ? atoi(e) : 4; }
+        mb->dec->thread_count = vt;
+    }
     mb->dec->opaque = mb;
     mb->dec->get_buffer2 = frame_get_buffer;
     if (avcodec_open2(mb->dec, codec, NULL) < 0) { decoder_free(mb); return false; }
@@ -1042,6 +1048,15 @@ static void *worker_main(void *arg)
         if (r == 0) {
             int64_t fp = frame_pts(tmp);
             mb->last_out_pts = fp;
+            {
+                static int logged;
+                if (!logged && getenv("CYBER_MEDIA_LOG")) {
+                    logged = 1;
+                    fprintf(stderr, "[media] decoder %s: %dx%d format %d (%s), %d threads, buffers %s\n", mb->dec->codec->name,
+                            tmp->width, tmp->height, tmp->format, yuv_kept(tmp->format) ? "kept as YUV" : "converted",
+                            mb->dec->thread_count, tmp->buf[0] && tmp->buf[0]->size ? "" : "?");
+                }
+            }
             if (fp < want - 1000) {
                 /* before the frame asked for: kept (by reference) in case
                    the data ends before it, when it is what shows */

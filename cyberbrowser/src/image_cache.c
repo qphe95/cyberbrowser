@@ -22,6 +22,7 @@
  * never freed while the (main-thread) rasterizer may be reading it.
  */
 #include "image_cache.h"
+#include "tls_lazy.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -1112,7 +1113,7 @@ static ImagePixels *pixels_filter_gpu(ImageCache *c, ImagePixels *px, const char
     ImagePixels *out = NULL;
     if (svg_filter_compile(&env, list, box, 16.0f, tw, th, P) && P->nops + 1 <= TG_FX_MAX_OPS) {
         /* (op 0 the source at the size; the list's ops after it, their source that) */
-        static __thread TgFxOp ops[TG_FX_MAX_OPS];
+        TLS_LAZY(TgFxOp, ops, TG_FX_MAX_OPS);
         memset(&ops[0], 0, sizeof ops[0]);
         ops[0].op = TG_FX_IMAGE;
         ops[0].in1 = TG_FX_IN_IMAGE | (uint32_t)sh;

@@ -14,6 +14,7 @@
  * Freed rows go on a free list (through next) and are taken again.
  */
 #include "css_anim.h"
+#include "tls_lazy.h"
 #include "dom_store.h"
 #include "css_parser.h"
 
@@ -424,7 +425,9 @@ static const char *tf_mix_text(const char *a, const char *b, double t)
     static __thread char sa[1024], sb[1024];
     if (!strncasecmp(a, "path(", 5) && !strncasecmp(b, "shape(", 6)) { if (!path_as_shape(a, sa, sizeof sa)) return NULL; a = sa; }
     if (!strncasecmp(b, "path(", 5) && !strncasecmp(a, "shape(", 6)) { if (!path_as_shape(b, sb, sizeof sb)) return NULL; b = sb; }
-    static __thread TfFn A[12], B[12], I[12];
+    TLS_LAZY(TfFn, A, 12);
+    TLS_LAZY(TfFn, B, 12);
+    TLS_LAZY(TfFn, I, 12);
     int na = tf_fns(a, A, 12), nb = tf_fns(b, B, 12);
     if (na < 0 || nb < 0) return NULL;
     for (int i = 0; i < na; i++) if (tf_singular(&A[i])) return NULL;

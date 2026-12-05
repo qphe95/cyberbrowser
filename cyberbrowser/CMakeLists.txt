@@ -605,7 +605,7 @@ if(BE_PLATFORM_WINDOWS)
     target_compile_options(cb_ui PRIVATE -Wall -Wextra)
 
     # A tab: the page engine, with no network or files of its own.
-    add_executable(cb_tab src/proc/tab_main.c src/proc/site.c src/proc/gpu_client.c)
+    add_executable(cb_tab src/proc/tab_main.c src/proc/site.c src/proc/gpu_client.c src/proc/mem_sites.c)
     target_include_directories(cb_tab PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
         ${CMAKE_CURRENT_SOURCE_DIR}/src/quickjs
@@ -613,7 +613,18 @@ if(BE_PLATFORM_WINDOWS)
     target_include_directories(cb_tab BEFORE PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/win32)
     target_link_libraries(cb_tab PRIVATE cyberbrowser_lib cb_ipc)
     if(MINGW)
-        target_link_options(cb_tab PRIVATE "-Wl,--stack,67108864")
+        target_link_options(cb_tab PRIVATE "-Wl,--stack,67108864"
+            # (mem_sites.c: the C heap's live blocks by call stack, CYBER_MEM_SITES=1)
+            "-Wl,--wrap=malloc,--wrap=free,--wrap=calloc,--wrap=realloc,--wrap=strdup,--wrap=_strdup")
+        # Its manifest (src/proc/tab.manifest): the segment heap, which returns freed memory.
+        find_program(CB_WINDRES NAMES windres x86_64-w64-mingw32-windres)
+        if(CB_WINDRES)
+            add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/tab_manifest.o
+                COMMAND ${CB_WINDRES} -I ${CMAKE_CURRENT_SOURCE_DIR}/src/proc
+                        ${CMAKE_CURRENT_SOURCE_DIR}/src/proc/tab.rc -O coff -o ${CMAKE_CURRENT_BINARY_DIR}/tab_manifest.o
+                DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/proc/tab.rc ${CMAKE_CURRENT_SOURCE_DIR}/src/proc/tab.manifest)
+            target_sources(cb_tab PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/tab_manifest.o)
+        endif()
     endif()
 
     # The network process: HTTP and TLS from the engine library, no JS.

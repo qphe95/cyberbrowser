@@ -27,6 +27,7 @@
 #define JS_NEG_INFINITY_VAL (-(double)INFINITY)
 
 #include "cyber_env.h"
+#include "../tls_lazy.h"
 #include <stdlib.h>
 #include <stdio.h>
 #include <stdarg.h>
@@ -3650,7 +3651,8 @@ JSAtom JS_NewAtomLen(JSContextHandle ctx, const char *str, size_t len)
      * atom has left the table since: natives' JS_GetPropertyStr("name") each hashed and looked it up,
      * ~20 ms of github.com's load.  The per-context cache (js_atom_cache.c) is off: it kept pointers) */
     enum { NAC_N = 512, NAC_MAX = 40 };
-    static __thread struct { const char *p; JSRuntimeHandle rt; uint32_t len, gen; JSAtom atom; char s[NAC_MAX]; } t_nac[NAC_N];
+    typedef struct { const char *p; JSRuntimeHandle rt; uint32_t len, gen; JSAtom atom; char s[NAC_MAX]; } NacEnt;
+    TLS_LAZY(NacEnt, t_nac, NAC_N);
     uint32_t nac_gen = 0, nac_i = 0;
     bool nac_ok = len > 0 && len <= NAC_MAX;
     if (nac_ok) {
@@ -7863,7 +7865,8 @@ size_t JS_GCBytecodeRefEnd(GCHandle b)
 {
     JSFunctionBytecode *p = (JSFunctionBytecode *)gc_deref(b);
     if (!p) return 0;
-    if (!p->cpool_count) return sizeof(JSFunctionBytecode);
+    if (!p->cpool_count) return p->func_parse_state == JS_FUNC_LAZY || p->has_resume_parse_state ? sizeof(JSFunctionBytecode) :
+                                p->has_debug ? JS_BC_LAZY_TAIL : offsetof(JSFunctionBytecode, debug);
     return (size_t)p->cpool_offset + (size_t)p->cpool_count * sizeof(GCValue);
 }
 
@@ -46327,10 +46330,12 @@ static GCValue js_instantiate_function(JSContextHandle ctx, JSFunctionDef *fd)
         }
     }
 
-    if (fd->strip_debug) {
+    if (fd->func_parse_state == JS_FUNC_LAZY || fd->has_resume_parse_state) {
+        function_size = sizeof(JSFunctionBytecode);   /* (a stub: the lazy tail too) */
+    } else if (fd->strip_debug) {
         function_size = offsetof(JSFunctionBytecode, debug);
     } else {
-        function_size = sizeof(JSFunctionBytecode);
+        function_size = JS_BC_LAZY_TAIL;
     }
     cpool_offset = function_size;
     function_size += fd->cpool_count * sizeof(GCValue);
@@ -46788,8 +46793,7 @@ static GCValue js_trigger_lazy_function(JSContextHandle ctx, GCValue lazy_func,
              * Mark it as fully parsed and clear lazy data.
              */
             SAFE_SET(new_b, JSFunctionBytecodeHandle, func_parse_state, JS_FUNC_PARSED);
-            SAFE_SET(new_b, JSFunctionBytecodeHandle, lazy_source, NULL);
-            SAFE_SET(new_b, JSFunctionBytecodeHandle, lazy_source_len, 0);
+            /* (compiled: its allocation has no lazy tail to clear) */
             
             /* Replace bytecode in original function object */
             SAFE_SET_HANDLE(p, JSObjectHandle, u.func.function_bytecode_handle, SAFE_HANDLE(new_b));
@@ -49037,10 +49041,16 @@ static void lq_worker(void *arg)
     }
 }
 
+void js_lazy_queue_report(void);
 static void lq_report(void)
 {
     if (!parse_stats_enabled())
         return;
+    js_lazy_queue_report();
+}
+/* (CYBER_MEM in a tab: at its memory reports) */
+void js_lazy_queue_report(void)
+{
     fprintf(stderr, "[parse-stats] compile workers %d: units %llu (%.1f ms to make on the JS thread), "
             "compiled %llu (%.1f ms of worker time), failed %llu; on call: instantiated %llu (%.1f ms), "
             "taken over %llu, waited %llu (%.1f ms; their compiles %.1f ms, %.1f ms of it done when called), "
@@ -49286,6 +49296,53 @@ static GCHandle lazy_unit_take(JSContextHandle ctx, LazyUnit *u, JSFunctionBytec
     return r;
 }
 
+/* Drop what the workers compiled for bodies not called yet (JS thread):
+ * a page's scripts precompile every function body (ss_make_units), and most
+ * are never called, each finished body a function definition tree of a few
+ * KB (YouTube: ~50,000 of them, ~140 MB).  A unit dropped goes back to IDLE
+ * with its inputs; called later, it is compiled then on the JS thread
+ * (lazy_unit_take).  A precompiled unit whose stub is not made yet (its
+ * script has not run) is kept.  Returns the units dropped. */
+static void ss_reap(void);
+static int ss_drop_stale(uint64_t age_ns);
+int js_lazy_units_trim(void)
+{
+    enum { CHUNK = 4096 };
+    LazyUnit *pick[CHUNK];
+    int n, total = 0, i;
+    lazy_units_reap();
+    ss_reap();
+    ss_drop_stale(2000000000ull);
+    lazy_units_reap();
+    uint64_t now = gc_os_now_ns();
+    for (;;) {
+        LazyUnit *u;
+        n = 0;
+        pthread_mutex_lock(&g_lu_mu);
+        for (u = g_lu_all; u && n < CHUNK; u = u->all_next) {
+            /* (one whose stub is not made after 2 s: its script ran some other way, or its parent's body was
+             * compiled again; YouTube after a code-cache miss, ~16,000 bodies, ~70 MB, kept for good) */
+            if (!u->out || (u->precompiled && !u->attached && now - u->t_start < 2000000000ull))
+                continue;
+            uint32_t expected = LU_DONE;
+            if (!atomic_compare_exchange_strong_explicit(&u->state, &expected, LU_IDLE,
+                                                         memory_order_acq_rel, memory_order_acquire))
+                continue;
+            atomic_fetch_add_explicit(&u->refs, 1, memory_order_relaxed);
+            pick[n++] = u;
+        }
+        pthread_mutex_unlock(&g_lu_mu);
+        for (i = 0; i < n; i++) {
+            lazy_unit_out_free(pick[i]);
+            lazy_unit_unref(pick[i], TRUE);
+        }
+        total += n;
+        if (n < CHUNK)
+            break;
+    }
+    return total;
+}
+
 /* ---- Script stencils: page scripts compiled before they run ----
  * A fetched script is announced on its fetch thread before the buffer is
  * handed on (so the JS thread can never miss it), and once its structure
@@ -49310,6 +49367,7 @@ typedef struct ScriptStencil {
     JSFunctionDef *fd;              /* finished, until instantiated */
     JSAtom filename;                /* the env's placeholder */
     uint64_t compile_ns;
+    uint64_t t_announced;           /* (js_lazy_units_trim: one nobody claimed for a while is dropped) */
 } ScriptStencil;
 
 #define SS_FLAGS JS_EVAL_TYPE_GLOBAL      /* what page scripts are evaluated with */
@@ -49378,6 +49436,7 @@ static void *ss_announce(const char *data, size_t len)
         return NULL;
     ss->data = data;
     ss->len = len;
+    ss->t_announced = gc_os_now_ns();
     atomic_init(&ss->state, LU_IDLE);
     atomic_init(&ss->refs, 1);
     pthread_mutex_lock(&g_ss_mu);
@@ -49394,6 +49453,13 @@ static void ss_start(void *ticket, uint8_t *copy, size_t len, JSStructIndex *ix)
 {
     ScriptStencil *ss = (ScriptStencil *)ticket;
     uint32_t expected = LU_IDLE;
+    if (!copy) {
+        /* nothing to compile (no index, or its bytecode cached): the JS thread evaluates it as before.  (Was
+         * queued with no copy, and the worker read it.) */
+        atomic_compare_exchange_strong_explicit(&ss->state, &expected, LU_FAILED,
+                                                memory_order_acq_rel, memory_order_acquire);
+        return;
+    }
     ss->copy = copy;
     ss->ix = ix;
     (void)len;
@@ -49677,6 +49743,39 @@ static GCValue ss_instantiate(JSContextHandle ctx, ScriptStencil *ss, const char
     return fun_obj;
 }
 
+/* Stencils announced over age_ns ago and not claimed: dropped with their units (JS thread).  A buffer evaluated
+ * some other way (a module, a worker, a copy of it fetched again) never claims its own, which with its units
+ * stayed until the runtime went: YouTube's watch page ~70 MB.  One still to be evaluated compiles serially.
+ * Returns the number dropped. */
+static int ss_drop_stale(uint64_t age_ns)
+{
+    enum { MAXN = 256 };
+    ScriptStencil *pick[MAXN], **p;
+    int n = 0, i;
+    uint64_t now = gc_os_now_ns();
+    if (!g_ss_ctx)
+        return 0;
+    pthread_mutex_lock(&g_ss_mu);
+    for (p = &g_ss_list; *p && n < MAXN;) {
+        ScriptStencil *ss = *p;
+        if (now - ss->t_announced > age_ns) {
+            *p = ss->next;
+            pick[n++] = ss;
+        } else {
+            p = &ss->next;
+        }
+    }
+    pthread_mutex_unlock(&g_ss_mu);
+    for (i = 0; i < n; i++) {
+        uint32_t st = atomic_load_explicit(&pick[i]->state, memory_order_acquire);
+        if (st == LU_IDLE || st == LU_QUEUED)
+            atomic_compare_exchange_strong_explicit(&pick[i]->state, &st, LU_TAKEN,
+                                                    memory_order_acq_rel, memory_order_acquire);
+        ss_unref(pick[i], TRUE);
+    }
+    return n;
+}
+
 static void ss_report(void)
 {
     if (!parse_stats_enabled())
@@ -49723,10 +49822,41 @@ static void lazy_unit_attach(JSContextHandle ctx, LazyUnit *u, JSFunctionBytecod
     g_lazy_units_alive++;
 }
 
-/* A definition holding a unit is freed without being instantiated. */
+/* A definition holding a unit is freed without being instantiated.  (One
+ * still queued is not compiled: the worker that pops it skips it.) */
 static void lazy_unit_drop(LazyUnit *u)
 {
+    uint32_t expected = LU_QUEUED;
+    atomic_compare_exchange_strong_explicit(&u->state, &expected, LU_FAILED,
+                                            memory_order_acq_rel, memory_order_acquire);
     lazy_unit_unref(u, TRUE);
+}
+
+/* The buffer data/len will not be evaluated from source (its bytecode came
+ * from the code cache): its stencil, compiled or not, and the units of its
+ * functions are dropped (JS thread).  Was kept until the runtime went: on
+ * YouTube ~30,000 function bodies compiled for nothing, ~140 MB. */
+void JS_DiscardScriptStencil(const char *data, size_t len)
+{
+    ScriptStencil **p, *ss;
+    uint32_t st;
+    if (!g_ss_ctx)
+        return;
+    ss_reap();
+    pthread_mutex_lock(&g_ss_mu);
+    for (p = &g_ss_list; *p && !((*p)->data == data && (*p)->len == len); p = &(*p)->next)
+        ;
+    ss = *p;
+    if (ss)
+        *p = ss->next;
+    pthread_mutex_unlock(&g_ss_mu);
+    if (!ss)
+        return;
+    st = atomic_load_explicit(&ss->state, memory_order_acquire);
+    if (st == LU_IDLE || st == LU_QUEUED)
+        atomic_compare_exchange_strong_explicit(&ss->state, &st, LU_TAKEN,
+                                                memory_order_acq_rel, memory_order_acquire);
+    ss_unref(ss, TRUE);
 }
 
 static int lazy_stencil_enabled(void)
@@ -51642,8 +51772,9 @@ static GCValue JS_ReadFunctionTag(BCReaderState *s)
     if (bc_get_leb128_int(s, &local_count))
         goto fail;
 
+    /* (compiled: no lazy tail) */
     if (bc.has_debug) {
-        function_size = sizeof(JSFunctionBytecode);
+        function_size = JS_BC_LAZY_TAIL;
     } else {
         function_size = offsetof(JSFunctionBytecode, debug);
     }
@@ -74601,4 +74732,82 @@ GCValue JS_UnwrapBoundFunction(JSContextHandle ctx, GCValue v)
 int JS_SetUsingHelpers(JSContextHandle ctx, GCValue helpers)
 {
     return JS_DefinePropertyValue(ctx, SAFE_GET_OR(ctx, JSContextHandle, global_obj, GC_UNDEFINED), JS_ATOM_Private_using, helpers, 0);
+}
+
+/* CYBER_MEM=3 in a tab: what the JS heap's largest types hold. */
+static void md_bc_cb(GCHandle h, void *d)
+{
+    uint64_t *a = (uint64_t *)d;
+    JSFunctionBytecode *b = (JSFunctionBytecode *)gc_deref(h);
+    uint64_t sz = gc_header_total_size(gc_header_from_handle(h));
+    int lazy = b->func_parse_state == JS_FUNC_LAZY;
+    a[lazy * 2]++;
+    a[lazy * 2 + 1] += sz;
+    if (!lazy) {
+        a[4] += b->byte_code_len;
+        a[5] += b->has_debug ? b->debug.pc2line_len : 0;
+        if (b->jit_code) a[6]++;
+    }
+}
+static void md_obj_cb(GCHandle h, void *d)
+{
+    uint64_t *a = (uint64_t *)d;
+    JSObject *o = (JSObject *)gc_deref(h);
+    unsigned c = o->class_id < 255 ? o->class_id : 255;
+    a[c * 2]++;
+    a[c * 2 + 1] += gc_header_total_size(gc_header_from_handle(h));
+    /* (data it holds: [512+c] its property array's bytes, [768+c] its other array's (values, var refs)) */
+    if (o->prop_handle) {
+        GCHeader *ph = gc_header_from_handle(o->prop_handle);
+        if (ph && gc_header_type(ph) == JS_GC_OBJ_TYPE_DATA) a[512 + c] += gc_header_total_size(ph);
+    }
+    GCHandle other = c == JS_CLASS_BYTECODE_FUNCTION ? o->u.func.var_refs_handle :
+                     (c == JS_CLASS_ARRAY || c == JS_CLASS_ARGUMENTS) ? o->u.array.u.values_handle : GC_HANDLE_NULL;
+    if (other) {
+        GCHeader *vh = gc_header_from_handle(other);
+        if (vh && gc_header_type(vh) == JS_GC_OBJ_TYPE_DATA) a[768 + c] += gc_header_total_size(vh);
+    }
+}
+static void md_size_cb(GCHandle h, void *d)
+{
+    uint64_t *a = (uint64_t *)d;
+    uint64_t sz = gc_header_total_size(gc_header_from_handle(h));
+    int c = 0;
+    while (c < 39 && (1ull << (c + 1)) <= sz) c++;
+    a[c * 2]++;
+    a[c * 2 + 1] += sz;
+}
+void js_mem_details(void)
+{
+    static uint64_t a[1024];
+    int i;
+    fprintf(stderr, "[mem js] sizeof JSFunctionBytecode %u (of it JSLazyParseState %u), JSObject %u, JSShape %u\n",
+            (unsigned)sizeof(JSFunctionBytecode), (unsigned)sizeof(JSLazyParseState), (unsigned)sizeof(JSObject),
+            (unsigned)sizeof(JSShape));
+    memset(a, 0, sizeof(a));
+    gc_for_each_object_of_type(JS_GC_OBJ_TYPE_FUNCTION_BYTECODE, md_bc_cb, a);
+    fprintf(stderr, "[mem js] bytecode: %llu compiled %.1f MB (code %.1f MB, pc2line %.1f MB, %llu jitted), %llu lazy stubs %.1f MB\n",
+            (unsigned long long)a[0], a[1] / 1048576.0, a[4] / 1048576.0, a[5] / 1048576.0, (unsigned long long)a[6],
+            (unsigned long long)a[2], a[3] / 1048576.0);
+    memset(a, 0, sizeof(a));
+    gc_for_each_object_of_type(JS_GC_OBJ_TYPE_JS_OBJECT, md_obj_cb, a);
+    for (int k = 0; k < 14; k++) {
+        int best = -1;
+        for (i = 0; i < 256; i++) if (a[i * 2 + 1] && (best < 0 || a[i * 2 + 1] > a[best * 2 + 1])) best = i;
+        if (best < 0) break;
+        fprintf(stderr, "[mem js] objects of class %3d: %8llu, %6.1f MB; their property arrays %.1f MB, values/var refs %.1f MB\n", best,
+                (unsigned long long)a[best * 2], a[best * 2 + 1] / 1048576.0, a[512 + best] / 1048576.0, a[768 + best] / 1048576.0);
+        a[best * 2 + 1] = 0;
+    }
+    { extern void gc_data_sites_report(int type, int top);
+      gc_data_sites_report(JS_GC_OBJ_TYPE_DATA, 30); gc_data_sites_report(JS_GC_OBJ_TYPE_JS_OBJECT, 12); }
+    static const int types[] = { JS_GC_OBJ_TYPE_DATA, JS_GC_OBJ_TYPE_JS_STRING, JS_GC_OBJ_TYPE_BYTES, JS_GC_OBJ_TYPE_SHAPE };
+    static const char *names[] = { "data", "strings", "bytes", "shapes" };
+    for (int t = 0; t < 4; t++) {
+        memset(a, 0, sizeof(a));
+        gc_for_each_object_of_type((JSGCObjectTypeEnum)types[t], md_size_cb, a);
+        for (i = 0; i < 40; i++)
+            if (a[i * 2] && a[i * 2 + 1] > (1 << 20))
+                fprintf(stderr, "[mem js] %s %8llu..: %8llu, %6.1f MB\n", names[t], 1ull << i, (unsigned long long)a[i * 2], a[i * 2 + 1] / 1048576.0);
+    }
 }

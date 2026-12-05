@@ -4,6 +4,9 @@
 #include "frame_arena.h"
 
 #include <stdatomic.h>
+#ifdef _WIN32
+#include <malloc.h>
+#endif
 #include <stdlib.h>
 #include <string.h>
 
@@ -136,6 +139,23 @@ void frame_arena_absorb(FrameArena *dst, FrameArena *src)
     src->head = NULL;
     src->bytes = 0;
     src->cap = 0;
+}
+
+void frame_arena_shrink(FrameArena *a)
+{
+#ifdef _WIN32
+    for (FrameArenaBlock *b = a->head; b; b = b->next) {
+        if (b->used >= b->cap - b->cap / 4) continue;
+        /* _expand resizes in place or fails; a shrunk block is freed, not pooled (the pool's are full size). */
+        size_t keep = b->used ? b->used : 16;
+        if (!_expand(b, sizeof(FrameArenaBlock) + keep)) continue;
+        a->cap -= b->cap - keep;
+        b->cap = keep;
+        b->pooled = 0;
+    }
+#else
+    (void)a;
+#endif
 }
 
 void frame_arena_reset(FrameArena *a)

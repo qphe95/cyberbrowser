@@ -14,6 +14,7 @@
  * The property and type tables are in css_props_table.h.
  */
 #include "css_props.h"
+#include "tls_lazy.h"
 
 #include <ctype.h>
 #include <math.h>
@@ -8714,7 +8715,8 @@ char *css_shape_computed(const char *n, const char *v)
 static char *canon_grid_areas(const char *v)
 {
     enum { MAX_CELLS = 400, MAX_NAME = 48 };
-    static __thread char cells[MAX_CELLS][MAX_NAME];
+    typedef char CgaName[MAX_NAME];
+    TLS_LAZY(CgaName, cells, MAX_CELLS);
     int rows = 0, cols = -1, nc = 0;
     Buf b = { 0 };
     for (const char *q = v; *q; ) {

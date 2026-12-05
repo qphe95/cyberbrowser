@@ -1470,6 +1470,8 @@ JS_BOOL JS_DetectModule(const char *input, size_t input_len);
 /* Compile fetched page scripts of ctx on compile workers before they run
  * (CYBER_COMPILE_THREADS=<n>). */
 void JS_EnableScriptPrecompile(JSContextHandle ctx);
+/* The buffer will not be evaluated from source: drop its stencil (JS thread). */
+void JS_DiscardScriptStencil(const char *data, size_t len);
 /* A number no other context made in this process has: a key for data
  * cached per context (atoms of fixed names, ...). */
 uint32_t JS_GetContextSerial(JSContextHandle ctx);

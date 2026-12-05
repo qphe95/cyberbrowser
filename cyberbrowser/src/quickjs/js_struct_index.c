@@ -1013,6 +1013,12 @@ void js_struct_index_set_precompile(void *(*announce)(const char *data, size_t l
     g_pc_announce = announce;
 }
 
+static int (*g_known)(const char *url, const char *data, size_t len);
+void js_struct_index_set_known(int (*known)(const char *url, const char *data, size_t len))
+{
+    g_known = known;
+}
+
 void js_struct_index_scan_fetched(const char *url, const char *data, size_t len,
                                   void (*release)(void *arg), void *arg)
 {
@@ -1052,6 +1058,14 @@ void js_struct_index_scan_fetched(const char *url, const char *data, size_t len,
     void *t = js_struct_index_announce(data, len);
     void *pc = g_pc_announce ? g_pc_announce(data, len) : NULL;
     release(arg);
+    /* (its bytecode cached: nothing ahead; hashed here, on the copy, the buffer handed on meanwhile) */
+    if (g_known && g_known(url, (const char *)copy, len)) {
+        js_struct_index_publish(t, NULL);
+        if (pc)
+            g_pc_start(pc, NULL, 0, NULL);
+        free(copy);
+        return;
+    }
     JSStructIndex *ix = js_struct_index_build(copy, len);
     js_struct_index_publish(t, ix);
     if (pc && ix)
