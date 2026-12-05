@@ -262,6 +262,7 @@ typedef struct LayoutStyle {    /* Parsed CSS width/height values before box-siz
     unsigned char overflow_clip;
     unsigned char ovf_clip_axes;   /* (overflow clip on its own: bit 1 the x axis, 2 the y; 0 both) */
     unsigned char ovf_cs_axes;     /* (clip beside a scrolling axis: bit 1 x, 2 y; that axis doesn't scroll) */
+    unsigned char ovf_axv;         /* (each axis's own value as said, x low 4 bits, y high: 0 visible, 1 hidden, 2 auto, 3 scroll, 4 clip) */
     /* What makes it a containing block for absolute and fixed descendants without
      * being positioned: a bit per property (contain, transform, filter...). */
     unsigned short abs_cb;         /* (1024: will-change: position, for absolute descendants only) */

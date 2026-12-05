@@ -70,6 +70,7 @@
 /* (tls_client.h's address cache; that header needs mbedtls's) */
 void tls_dns_seed(const char *host, const char *ip);
 unsigned tls_dns_text(const char *domain, char *out, size_t out_len);
+unsigned tls_dns_host_line(const char *host, char *out, size_t out_len);
 
 _Static_assert(HTTP_MODE_NO_CORS == NET_MODE_NO_CORS && HTTP_MODE_CORS == NET_MODE_CORS &&
                HTTP_MODE_NAVIGATE == NET_MODE_NAVIGATE && HTTP_MODE_FRAME == NET_MODE_FRAME &&
@@ -125,12 +126,66 @@ static void site_dns_load(Site *s) {
     free(data);
 }
 
+/* The other sites' hosts a site's tabs fetched from, by how often (the workers count them): saved with its own,
+ * so its next visit's first connections to them start without a lookup too.  YouTube's thumbnails are on
+ * i.ytimg.com: a resolver that took 2 s or more for it (a timeout and a retry) held the home page's thumbnails
+ * that long on a cold start, its own www.youtube.com's address on disk all along. */
+#define XHOST_MAX 256
+#define XHOST_SAVED 16
+static struct { char site[PROTO_SITE_MAX]; char host[128]; unsigned n; } g_xh[XHOST_MAX];
+static int g_xh_n;
+static SRWLOCK g_xh_lock = SRWLOCK_INIT;
+
+static void site_note_host(const char *site, const char *url) {
+    const char *d = site_domain(site);
+    if (!d || _strnicmp(url, "https://", 8)) return;
+    const char *h = url + 8, *e = h + strcspn(h, "/:?#");
+    size_t hl = (size_t)(e - h), dl = strlen(d);
+    if (!hl || hl >= sizeof(g_xh[0].host) || memchr(h, '@', hl)) return;
+    if (hl == dl ? !_strnicmp(h, d, dl) : hl > dl && h[hl - dl - 1] == '.' && !_strnicmp(h + hl - dl, d, dl)) return;   /* (its own: saved anyway) */
+    AcquireSRWLockExclusive(&g_xh_lock);
+    int i = 0;
+    for (; i < g_xh_n; i++)
+        if (!strcmp(g_xh[i].site, site) && strlen(g_xh[i].host) == hl && !_strnicmp(g_xh[i].host, h, hl)) break;
+    if (i < g_xh_n) g_xh[i].n++;
+    else if (g_xh_n < XHOST_MAX) {
+        snprintf(g_xh[g_xh_n].site, sizeof(g_xh[0].site), "%s", site);
+        memcpy(g_xh[g_xh_n].host, h, hl);
+        g_xh[g_xh_n].host[hl] = 0;
+        g_xh[g_xh_n].n = 1;
+        g_xh_n++;
+    }
+    ReleaseSRWLockExclusive(&g_xh_lock);
+}
+
 static void site_dns_save(Site *s) {
     const char *d = site_domain(s->label);
     if (!d) return;
-    char text[2048];
+    char text[4096];
     int n = snprintf(text, sizeof(text), "t %lld\n", (long long)time(NULL));
     unsigned sum = tls_dns_text(d, text + n, sizeof(text) - (size_t)n);
+    {   /* (the others it used most) */
+        char hosts[XHOST_SAVED][128];
+        unsigned cnt[XHOST_SAVED];
+        int k = 0;
+        AcquireSRWLockShared(&g_xh_lock);
+        for (int i = 0; i < g_xh_n; i++) {
+            if (strcmp(g_xh[i].site, s->label)) continue;
+            int at = k < XHOST_SAVED ? k : -1;
+            if (at < 0) {   /* (full: in place of the least used, if this is used more) */
+                at = 0;
+                for (int j = 1; j < XHOST_SAVED; j++) if (cnt[j] < cnt[at]) at = j;
+                if (cnt[at] >= g_xh[i].n) continue;
+            } else k++;
+            snprintf(hosts[at], sizeof(hosts[0]), "%s", g_xh[i].host);
+            cnt[at] = g_xh[i].n;
+        }
+        ReleaseSRWLockShared(&g_xh_lock);
+        for (int i = 0; i < k; i++) {
+            size_t used = strlen(text);
+            sum += tls_dns_host_line(hosts[i], text + used, sizeof(text) - used) * 31u;
+        }
+    }
     if (sum == s->dns_saved || !text[n]) return;
     if (store_call(TS_WRITE, s->label, DNS_FILE, text, (uint32_t)strlen(text), NULL, NULL)) s->dns_saved = sum;
 }
@@ -785,6 +840,7 @@ static void run_request(Client *c, const uint8_t *m, uint32_t len) {
         if (!strcmp(method, "POST") || !strcmp(method, "PATCH")) net_cache_store_unsafe(c->site, url, headers, q.nheaders, status, &b);
     }
     net_cached_free(&cached);
+    if (ok && !from_cache && c->site[0]) site_note_host(c->site, final_url);
     if (!ok && rd.elsewhere[0]) {
         fprintf(stderr, "[net] tab %u: %s redirects to %s, another site's: elsewhere\n", c->tab, url, rd.elsewhere);
         reply(c, q.id, NET_ELSEWHERE, 0, rd.elsewhere, NULL, "redirected to another site");

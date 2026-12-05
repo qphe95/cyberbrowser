@@ -601,6 +601,21 @@ unsigned tls_dns_text(const char *domain, char *out, size_t out_len) {
     return sum;
 }
 
+/* One host's line as tls_dns_text writes them ("host ip\n"), if a lookup found it this run; its version, else 0. */
+unsigned tls_dns_host_line(const char *host, char *out, size_t out_len) {
+    unsigned v = 0;
+    if (out_len) out[0] = 0;
+    pthread_mutex_lock(&g_dns_mu);
+    DnsEntry *e = dns_find_locked(host);
+    if (e && e->ip[0] && e->got > 0) {
+        int w = snprintf(out, out_len, "%s %s\n", e->host, e->ip);
+        if (w > 0 && (size_t)w < out_len) v = e->version ? e->version : 1;
+        else if (out_len) out[0] = 0;
+    }
+    pthread_mutex_unlock(&g_dns_mu);
+    return v;
+}
+
 /* A numeric address's space, through the classifier; false if it does not parse. */
 static bool numeric_space(const char *ip, const char *port, int *space) {
     struct addrinfo hints, *res = NULL;

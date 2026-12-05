@@ -4438,6 +4438,38 @@ static int decl_key(const char *prop)
 }
 #define PK(k) (pk == (k))
 static void layout_ot_tags(LayoutStyle *s);
+/* (an overflow keyword as LayoutStyle.ovf_axv keeps it: 0 visible, 1 hidden, 2 auto, 3 scroll, 4 clip; -1 none) */
+static int ovf_axis_code(const char *w)
+{
+    if (!strcasecmp(w, "visible")) return 0;
+    if (!strcasecmp(w, "hidden")) return 1;
+    if (!strcasecmp(w, "auto")) return 2;
+    if (!strcasecmp(w, "scroll")) return 3;
+    if (!strcasecmp(w, "clip")) return 4;
+    return -1;
+}
+/* (the box's overflow from its two axes' values: the one that scrolls most, a clip
+ * beside it not scrolling; clip alone on the axes it is on; both visible none) */
+static void ovf_from_axes(LayoutStyle *s)
+{
+    int x = s->ovf_axv & 15, y = s->ovf_axv >> 4;
+    bool sx = x >= 1 && x <= 3, sy = y >= 1 && y <= 3;
+    if (sx || sy) {
+        s->overflow = (unsigned char)((sx ? x : 0) > (sy ? y : 0) ? x : y);
+        s->overflow_clip = 0;
+        s->ovf_cs_axes = (unsigned char)((x == 4 ? 1 : 0) | (y == 4 ? 2 : 0));
+    } else if (x == 4 || y == 4) {
+        s->overflow = 1;
+        s->overflow_clip = 1;
+        s->ovf_clip_axes = (unsigned char)((x == 4 ? 1 : 0) | (y == 4 ? 2 : 0));
+        s->ovf_cs_axes = 0;
+    } else {
+        s->overflow = 0;
+        s->overflow_clip = 0;
+        s->ovf_clip_axes = 0;
+        s->ovf_cs_axes = 0;
+    }
+}
 static uint32_t ot_lang_tag(const char *l);
 /* (whether s has w in it, ignoring case) */
 static bool strcasestr_simple_l(const char *s, const char *w)
@@ -8121,6 +8153,21 @@ static void layout_apply_declaration_in(LayoutBox *box, const CssDeclaration *de
             if (PK(73)) box->s->ovf_clip_axes = 3;
             box->s->overflow = 1;
             box->s->overflow_clip = 1;
+        }
+        /* (each axis's value kept, so a longhand sets the box's from both: overflow-y: visible
+         * after an overflow-y: auto undoes it, as YouTube's #page-manager.ytd-app over
+         * ytd-page-manager's own, which else clipped what is above it, the player's glow) */
+        {
+            char w1[16] = "", w2[16] = "";
+            int nw = sscanf(value, "%15s %15s", w1, w2);
+            int c1 = ovf_axis_code(w1), c2 = nw > 1 ? ovf_axis_code(w2) : c1;
+            unsigned char ax = box->s->ovf_axv & 15, ay = (unsigned char)(box->s->ovf_axv >> 4);
+            if (PK(73)) { if (c1 >= 0 && c2 >= 0) box->s->ovf_axv = (unsigned char)(c1 | (c2 << 4)); }
+            else if (c1 >= 0 && nw == 1) {
+                if (PK(74)) ax = (unsigned char)c1; else ay = (unsigned char)c1;
+                box->s->ovf_axv = (unsigned char)(ax | (ay << 4));
+                ovf_from_axes(box->s);
+            }
         }
     } else if (prop[0] == 'a' && !strcasecmp(prop, "alignment-baseline")) {
         /* (alignment-baseline: the vertical-align alignment it names; the font's other baselines as the nearest of those) */
@@ -19593,7 +19640,21 @@ static bool layout_apply_wide_keyword(LayoutBox *box, const LayoutBox *parent,
             return true;
         }
         if (strcasecmp(prop, "box-sizing") == 0) { box->s->box_sizing = parent->s->box_sizing; return true; }
-        if (strcasecmp(prop, "overflow") == 0) { box->s->overflow = parent->s->overflow; return true; }
+        if (strcasecmp(prop, "overflow") == 0) {
+            box->s->overflow = parent->s->overflow; box->s->overflow_clip = parent->s->overflow_clip;
+            box->s->ovf_clip_axes = parent->s->ovf_clip_axes; box->s->ovf_cs_axes = parent->s->ovf_cs_axes; box->s->ovf_axv = parent->s->ovf_axv;
+            return true;
+        }
+        /* (one axis: the parent's value on it, the box's from both again) */
+        if (!strcasecmp(prop, "overflow-x") || !strcasecmp(prop, "overflow-y")) {
+            bool x_ = prop[9] == 'x' || prop[9] == 'X';
+            unsigned char pv = parent->s->ovf_axv;
+            if (!pv && parent->s->overflow) pv = (unsigned char)(parent->s->overflow_clip ? 4 | (4 << 4) : parent->s->overflow | (parent->s->overflow << 4));
+            unsigned char v_ = x_ ? (pv & 15) : (pv >> 4);
+            box->s->ovf_axv = x_ ? (unsigned char)((box->s->ovf_axv & 0xF0) | v_) : (unsigned char)((box->s->ovf_axv & 15) | (v_ << 4));
+            ovf_from_axes(box->s);
+            return true;
+        }
         if (strcasecmp(prop, "overflow-clip-margin") == 0) { box->s->overflow_clip_margin = parent->s->overflow_clip_margin; box->s->ocm_box = parent->s->ocm_box; return true; }
         if (strcasecmp(prop, "unicode-bidi") == 0) { box->s->unicode_bidi = parent->s->unicode_bidi; return true; }
         /* background longhands for placement and image */
@@ -50370,12 +50431,16 @@ static void layout_animate(LayoutContext *ctx, const CssStyleSet *set)
         static int skip_idle_ = -1;
         if (skip_idle_ < 0) { const char *e_ = cyber_getenv("CYBER_ANIM_SKIP_IDLE"); skip_idle_ = !(e_ && e_[0] == '0'); }
         bool left_ = ctx->style_left && ctx->style_left[i];   /* (a pseudo box parked and taken again too) */
-        if (rows && left_ && skip_idle_ && !anim_has_running(el, ps)) continue;
         if (!rows && (!box->s->anim_spec || left_)) continue;
         /* (under display: none nothing runs: what ran is cancelled, nothing starts) */
         bool unrendered = box->s->display == CSS_DISPLAY_NONE;
         for (int up = ctx->tree.nodes[i].parent_idx; up >= 0 && !unrendered; up = ctx->tree.nodes[up].parent_idx)
             unrendered = ctx->boxes[up].s->display == CSS_DISPLAY_NONE;
+        /* (its own style as it was, with nothing running, still rendered: as it was.  Under an
+         * ancestor made display: none its style stays as it was too, but the values it kept go:
+         * shown again it has no style before to transition from, else YouTube's navigation bar
+         * ran from its last full width back to 0, a red line across the top on each click) */
+        if (rows && left_ && skip_idle_ && !unrendered && !anim_has_running(el, ps)) continue;
         if (unrendered && !rows) continue;
         AnimVal was[ANIM_NPROP], cur[ANIM_NPROP];
         bool set_p[ANIM_NPROP];
