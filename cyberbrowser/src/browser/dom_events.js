@@ -3785,7 +3785,8 @@
             if (!t) return;
             var into = frameInput(t);
             if (into) { into.input.down(x - into.left, y - into.top, button); return; }
-            pointer.buttons |= 1 << button;
+            /* (buttons' bits: 1 the main, 2 the secondary (right), 4 the middle; button 1 is the middle) */
+            pointer.buttons |= button === 1 ? 4 : button === 2 ? 2 : 1 << button;
             pointer.pressed = t;
             /* (a press outside the viewport is on nothing of the page's) */
             if (x >= 0 && y >= 0 && x < global.innerWidth && y < global.innerHeight) pointer.lastDown = t;
@@ -3817,7 +3818,7 @@
             var into = frameInput(t);
             if (into) { into.input.up(x - into.left, y - into.top, button); return; }
             if (pointer.bar) { pointer.bar = null; global.__cyberScrollHold(false); }
-            pointer.buttons &= ~(1 << button);
+            pointer.buttons &= ~(button === 1 ? 4 : button === 2 ? 2 : 1 << button);
             if (pointer.over && pointer.over !== t && !pointer.over.isConnected) overTo(t, x, y);
             bothEvents(t, x, y, button, 'pointerup', 'mouseup');
             var on = pointer.pressed && commonAncestor(pointer.pressed, t);

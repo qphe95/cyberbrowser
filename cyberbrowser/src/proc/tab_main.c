@@ -1958,7 +1958,20 @@ static void flush_move(void) {
     g_move_pending = false;
     int n = g_mq_n;
     g_mq_n = 0;
-    for (int i = 0; i < n; i++) mouse_input(0, g_mq_x[i], g_mq_y[i], 0);
+    /* (as many as a frame's time holds, by what a move has cost the page lately, the last always: a page whose
+     * moves are slow sees the last alone, as Chrome gives one a frame.  Each given in turn, YouTube's scrubber
+     * at ~30 ms a move: the queue never emptied, 4-6 frames a second while dragging) */
+    static double cost_ms;   /* (a move's cost, smoothed) */
+    int from = 0;
+    if (n > 1 && cost_ms > 0.0) {
+        int fit = (int)(12.0 / cost_ms);
+        if (fit < 1) fit = 1;
+        if (fit < n) from = n - fit;
+    }
+    double t0 = qpc_ms();
+    for (int i = from; i < n; i++) mouse_input(0, g_mq_x[i], g_mq_y[i], 0);
+    double each = (qpc_ms() - t0) / (double)(n - from);
+    cost_ms = cost_ms > 0.0 ? cost_ms * 0.7 + each * 0.3 : each;
 }
 
 static void key_input(const UtKey *k) {
@@ -3269,6 +3282,7 @@ load:
         if (next != (unsigned long long)-1) ms = next > now ? (DWORD)(next - now < 50 ? next - now : 50) : 0;
         if (js_quickjs_network_pending() > 0 || image_cache_has_pending(page_image_cache())) ms = ms < 5 ? ms : 5;
         if (page_video_playing()) ms = ms < 8 ? ms : 8;         /* (its next frame) */
+        { extern bool media_video_frame_owed(void); if (media_video_frame_owed()) ms = ms < 8 ? ms : 8; }   /* (a paused seek's frame, decoding) */
         if (ms) {
             unsigned long long begun = page_clock_wait_begin();
             wait_input(ms);

@@ -1723,6 +1723,9 @@ static bool script_command(void) {
     if (sscanf(g_cmd, "click %d %d", &a, &b) == 2) { UtPoint p = { a, b }; send_active(w, UT_CLICK, &p, sizeof(p)); return true; }
     /* (the mouse moved to x,y of the page, no button: a script's pointer moves, a drag's trail) */
     if (sscanf(g_cmd, "move %d %d", &a, &b) == 2) { mouse_to_page(w, UT_MOUSE_MOVE, a, b + CONTENT_Y, 0); return true; }
+    /* (the left button pressed / released at x,y of the page: a drag is down, moves, up) */
+    if (sscanf(g_cmd, "down %d %d", &a, &b) == 2) { mouse_to_page(w, UT_MOUSE_DOWN, a, b + CONTENT_Y, 0); return true; }
+    if (sscanf(g_cmd, "up %d %d", &a, &b) == 2) { mouse_to_page(w, UT_MOUSE_UP, a, b + CONTENT_Y, 0); return true; }
     if (sscanf(g_cmd, "scroll %d", &a) == 1) { scroll(w, a); return true; }
     { int c_ = 0; if (sscanf(g_cmd, "smoothwheel %d %d %d", &a, &b, &c_) == 3) { smooth_scroll(w, c_, a, b); return true; } }
     { int c; if (sscanf(g_cmd, "wheel %d %d %d", &a, &b, &c) == 3) { scroll_at(w, c, a, b); return true; } }

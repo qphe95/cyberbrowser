@@ -708,6 +708,7 @@ typedef struct MediaPlayer {
     unsigned long long last_timeupdate_ms;
     unsigned long long last_paint_ms;
     uint64_t shown_frame;       /* the frame media_refresh_video_frames last put */
+    const void *frame_mb;       /* (the buffer a frame was last taken from for the page: media_video_last_frame_current) */
     int shown_w, shown_h;
     int seek_wait;              /* turns before a seek may finish */
     /* A plain resource (no MediaSource): */
@@ -1254,6 +1255,7 @@ void media_element_load(JSContextHandle ctx, GCValue video) {
     p->error = 0;
     p->source_next = 0;
     p->shown_frame = 0;
+    p->frame_mb = NULL;
     p->shown_w = p->shown_h = 0;
     free(p->url);
     p->url = NULL;
@@ -1778,8 +1780,13 @@ void media_video_thread_sync(void) {
     pthread_mutex_unlock(&g_vid_mu);
 }
 
+/* (a frame asked for and not decoded yet at the last refresh: the tab looks again soon, media_video_frame_owed) */
+static bool g_frame_owed;
+bool media_video_frame_owed(void) { return g_frame_owed; }
+
 bool media_refresh_video_frames(ImageCache *cache) {
     g_refreshing = true;
+    g_frame_owed = false;
     g_vid_cache = cache;
     bool any = false;
     for (int i = 0; i < g_nplayers; i++) {
@@ -1790,8 +1797,14 @@ bool media_refresh_video_frames(ImageCache *cache) {
         const uint8_t *px = NULL;
         int w = 0, h = 0;
         uint64_t id = 0;
-        if (!mb || !media_buffer_frame_at(mb, player_time(p), &px, &w, &h, &id) || id == p->shown_frame) continue;
+        /* (one decoded already: a paused player's seek is shown when its frame is, the last one until then,
+         * the main thread not waiting on the decoder; a turn comes back for it) */
+        if (!mb) continue;
+        if (!p->shown_frame) { if (!media_buffer_frame_at(mb, player_time(p), &px, &w, &h, &id)) continue; }
+        else if (!media_buffer_frame_ready(mb, player_time(p), &px, &w, &h, &id)) { g_frame_owed = true; continue; }
+        if (id == p->shown_frame) continue;
         p->shown_frame = id;
+        p->frame_mb = mb;
         if (w != p->shown_w || h != p->shown_h) {
             p->shown_w = w;
             p->shown_h = h;
@@ -1851,7 +1864,38 @@ bool media_video_frame_for_node(NodeId node, const uint8_t **rgba,
         pthread_mutex_lock(&g_vid_busy);
         bool got_ = mb && media_buffer_frame_at(mb, player_time(p), rgba, w, h, frame_id);
         pthread_mutex_unlock(&g_vid_busy);
+        if (got_) p->frame_mb = mb;
         return got_;
+    }
+    return false;
+}
+
+/* (as media_video_frame_for_node, but only a frame decoded already: false while the decoder is still on it,
+ * a seek's, its last frame then the caller's to keep showing.  A page frame waited for each seek's frame:
+ * scrubbing YouTube's paused player held the main thread ~3 ms a move, and a slow decode a whole frame) */
+bool media_video_frame_ready_for_node(NodeId node, const uint8_t **rgba,
+                                      int *w, int *h, uint64_t *frame_id) {
+    for (int i = 0; i < g_nplayers; i++) {
+        MediaPlayer *p = g_players[i];
+        if (p->node != node) continue;
+        MediaBuffer *mb = player_video_buffer(g_media_ctx, p);
+        pthread_mutex_lock(&g_vid_busy);
+        bool got_ = mb && media_buffer_frame_ready(mb, player_time(p), rgba, w, h, frame_id);
+        pthread_mutex_unlock(&g_vid_busy);
+        if (got_) p->frame_mb = mb;
+        return got_;
+    }
+    return false;
+}
+
+/* (whether the frame put last for node's video is of the media it plays now: not a source before, YouTube's
+ * one <video> for each video it shows, nor before a load()) */
+bool media_video_last_frame_current(NodeId node) {
+    for (int i = 0; i < g_nplayers; i++) {
+        MediaPlayer *p = g_players[i];
+        if (p->node != node) continue;
+        MediaBuffer *mb = player_video_buffer(g_media_ctx, p);
+        return mb && p->frame_mb == (const void *)mb;
     }
     return false;
 }

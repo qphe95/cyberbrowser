@@ -28,6 +28,8 @@ bool media_poster_shown(uint32_t node);
 bool media_video_frame_for_node(uint32_t node, const uint8_t **rgba, int *w, int *h,
                                 uint64_t *frame_id);
 bool media_video_thread_has(uint32_t node);   /* (its frames the video thread's: in the cache already) */
+bool media_video_frame_ready_for_node(uint32_t node, const uint8_t **rgba, int *w, int *h, uint64_t *frame_id);   /* (decoded already, no wait) */
+bool media_video_last_frame_current(uint32_t node);   /* (the frame put last: of the media playing now) */
 
 #include <stdlib.h>
 #define CB_STRTOD_MACRO
@@ -4071,9 +4073,13 @@ static bool svg_text_cacheable(LayoutContext *ctx, PreOrderCompactionArray *arr,
     }
     return ok;
 }
+/* (whether the subtree last walked has an image in it, an <image>, an <feImage> or a url(): what an image's size
+ * coming in can change; the rest's text doesn't depend on any) */
+static __thread bool t_svg_img;
 static bool svg_text_cacheable_in(LayoutContext *ctx, PreOrderCompactionArray *arr, int idx, uint64_t *attrs, int *why)
 {
     LayoutContext *comp_ = css_layout_comp_target_get();
+    t_svg_img = false;
     extern bool anim_has_running(NodeId el, int ps);
     extern const char *anim_api_web_style(uint32_t el);
     uint64_t h = 1469598103934665603ull;
@@ -4088,6 +4094,7 @@ static bool svg_text_cacheable_in(LayoutContext *ctx, PreOrderCompactionArray *a
             if (!strcasecmp(t, "use") || !strcasecmp(t, "animate") || !strcasecmp(t, "set") || !strcasecmp(t, "animateTransform") ||
                 !strcasecmp(t, "animateMotion") || !strcasecmp(t, "animateColor") || !strcasecmp(t, "foreignObject"))
                 { *why = 1; return false; }
+            if (!strcasecmp(t, "image") || !strcasecmp(t, "feImage")) t_svg_img = true;
             int sk_ = n->store_id ? css_layout_slot_of_el(comp_, n->store_id) : 0;
             /* (one still now: in its delay, held at its end: its values the same each frame, in its style's hash.
              * CYBER_SVG_CACHE_STILL=0: any refuses) */
@@ -4113,6 +4120,7 @@ static bool svg_text_cacheable_in(LayoutContext *ctx, PreOrderCompactionArray *a
             }   /* (a slot's: painted at rest) */
             for (HtmlAttribute *a = n->attributes; a; a = a->next) {
                 if (svg_ext_url(a->value)) { *why = 3; return false; }   /* (another document's: not kept) */
+                if (a->value && strstr(a->value, "url(")) t_svg_img = true;
                 for (const char *v = a->name ? a->name : "";; v++) { h = (h ^ (unsigned char)*v) * 1099511628211ull; if (!*v) break; }
                 for (const char *v = a->value ? a->value : "";; v++) { h = (h ^ (unsigned char)*v) * 1099511628211ull; if (!*v) break; }
             }
@@ -4168,7 +4176,9 @@ static SvgTextEntry *svg_serialize_kept(LayoutContext *ctx, const LayoutBox *box
          * change this one's is in its subtree's hash) */
         (void)g_html_match_epoch;
         k.style_gen = ctx->style_gen;
-        k.img_gen = image_cache_size_generation(); k.cq_gen = css_layout_cq_gen(); k.font_gen = font_registry_face_generation();
+        /* (an image's size come in: only for one with an image in it.  Any image sized anywhere made every icon's
+         * text again: YouTube's scrubber thumbnails, ~23 player icons serialized each frame of a drag) */
+        k.img_gen = t_svg_img ? image_cache_size_generation() : 0; k.cq_gen = css_layout_cq_gen(); k.font_gen = font_registry_face_generation();
         k.slots = 0;   /* (its own slots: in the subtree's hash) */
         for (const char *p = root_style ? root_style : ""; *p; p++) k.root_style = (k.root_style ^ (unsigned char)*p) * 1099511628211ull;
         if (!t_svg_text) t_svg_text = (SvgTextEntry *)calloc(SVG_TEXT_N, sizeof(SvgTextEntry));
@@ -9905,9 +9915,15 @@ bool display_list_patch(LayoutContext *ctx, DisplayList *dl, const int *bx, int 
     for (int v = 0; v < t_dlp.nvid; v++) {
         int w_ = 0, h_ = 0;
         vid_[v] = 0;
-        if (!media_video_frame_for_node(t_dlp.vid[v], &vpx[v], &w_, &h_, &vid_[v]) || w_ != t_dlp.vw[v] || h_ != t_dlp.vh[v] ||
-            media_poster_shown(t_dlp.vid[v]))
-            DLP_FAIL("video");
+        vpx[v] = NULL;
+        /* (one still decoding, a paused player's seek: the frame put last kept, not waited for) */
+        if (media_poster_shown(t_dlp.vid[v])) DLP_FAIL("video");
+        if (!media_video_frame_ready_for_node(t_dlp.vid[v], &vpx[v], &w_, &h_, &vid_[v])) {
+            if (!media_video_last_frame_current(t_dlp.vid[v])) DLP_FAIL("video");
+            vpx[v] = NULL;
+            continue;
+        }
+        if (w_ != t_dlp.vw[v] || h_ != t_dlp.vh[v]) DLP_FAIL("video");
     }
     int nw = 0;
     if (nb > 0) {
@@ -9954,7 +9970,7 @@ bool display_list_patch(LayoutContext *ctx, DisplayList *dl, const int *bx, int 
         }
     }
     /* (nothing refused: written) */
-    for (int v = 0; v < t_dlp.nvid; v++) dl_video_put(ctx, t_dlp.vid[v], vpx[v], t_dlp.vw[v], t_dlp.vh[v], vid_[v]);
+    for (int v = 0; v < t_dlp.nvid; v++) if (vpx[v]) dl_video_put(ctx, t_dlp.vid[v], vpx[v], t_dlp.vw[v], t_dlp.vh[v], vid_[v]);
     for (int w = 0; w < nw; w++) {
         DlpEnt *e = &t_dlp.e[wr[w]];
         memcpy(dl->cmds[e->xfc].u.xf, nf[wr[w]], sizeof e->f);
@@ -13299,16 +13315,26 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
                     emit_image_async(dl, &vbox, key, op);
                 }
             } else
-            if (!box->s->cv_hidden && media_video_frame_for_node(node->store_id, &px, &vw, &vh, &frame_id)) {
+            if (!box->s->cv_hidden) {
                 char key[48];
                 snprintf(key, sizeof(key), "cyber-video-frame:%u", node->store_id);
-                dl_video_put(ctx, node->store_id, px, vw, vh, frame_id);
-                dlp_note_video(node->store_id, vw, vh);
-                LayoutBox vbox = *box;
-                LayoutStyle vstyle = *box->s;
-                vbox.s = &vstyle;
-                if (vstyle.object_fit == 0) vstyle.object_fit = 1;
-                emit_image_async(dl, &vbox, key, op);
+                /* (the frame decoded for now; one still decoding, a paused player's seek, not waited for: the
+                 * last one put stays, its pixels replaced when it comes (media_refresh_video_frames).  Only the
+                 * first waits, with nothing to show before it) */
+                bool shown_ = image_cache_status(g_image_cache, key) == 1 && media_video_last_frame_current(node->store_id);
+                if (media_video_frame_ready_for_node(node->store_id, &px, &vw, &vh, &frame_id) ||
+                    (!shown_ && media_video_frame_for_node(node->store_id, &px, &vw, &vh, &frame_id))) {
+                    dl_video_put(ctx, node->store_id, px, vw, vh, frame_id);
+                    dlp_note_video(node->store_id, vw, vh);
+                    shown_ = true;
+                }
+                if (shown_) {
+                    LayoutBox vbox = *box;
+                    LayoutStyle vstyle = *box->s;
+                    vbox.s = &vstyle;
+                    if (vstyle.object_fit == 0) vstyle.object_fit = 1;
+                    emit_image_async(dl, &vbox, key, op);
+                }
             }
             /* (its border, as an image's) */
             goto replaced_border;

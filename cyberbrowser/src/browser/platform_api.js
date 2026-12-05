@@ -4834,6 +4834,11 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
              * state) are most of the cost: YouTube's watch page starts two while loading, ~400 ms of its load) */
             var od = doc || (root && root.ownerDocument);
             if (od && (od.visibilityState === 'hidden' || od.readyState !== 'complete')) vt.skipTransition();
+            /* (and over a large tree: the old and new states cloned into the overlay are a second page to style and
+             * lay out, and the frames in between show that overlay, not the page: YouTube's home to a video, ~5000
+             * elements, held the watch page behind a black player and a blurred backdrop for ~4 s; skipped, it
+             * shows as its update builds it, only the crossfade lost) */
+            else if (root && root.getElementsByTagName && root.getElementsByTagName('*').length > 1500) vt.skipTransition();
             return vt;
         };
         Object.defineProperty(global.Document.prototype, 'startViewTransition', { configurable: true, enumerable: true, writable: true,
