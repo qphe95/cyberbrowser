@@ -1863,7 +1863,7 @@ static void keep_fine_timer(void) {
 
 /* ---- main --------------------------------------------------------------------- */
 
-int main(int argc, char **argv) {
+int cb_ui_main(int argc, char **argv) {
     SetProcessDPIAware();
     if (argc < 5 || strcmp(argv[1], "--chan")) { fprintf(stderr, "cb_ui: bad arguments\n"); return 1; }
     if (!chan_attach(&g_coord, spawn_handle_from_arg(argv[2]), spawn_handle_from_arg(argv[3]),

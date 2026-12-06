@@ -3,14 +3,14 @@
 #
 #   tests/sandbox/escape_test.sh <build dir> [port=38517]
 #
-# Starts the test server (server.js) and the browser (cb_coord.exe) with a
+# Starts the test server (server.js) and the browser (cyberbrowser.exe) with a
 # UI script that opens a page of each of two sites, then a hostile tab
-# (cb_escape.exe, run in a tab's sandbox in place of cb_tab.exe), then a page
+# (cb_escape.exe, run in a tab's sandbox in place of a tab), then a page
 # of each site again.  The coordinator picks the hostile tab from its own
 # environment alone: CYBER_TAB_EXE names the executable, CYBER_TAB_EXE_URL
 # the one URL whose first tab runs it (its "#escape" is only a name; a URL
 # a tab asks for chooses nothing).  The tabs before and after it stay
-# cb_tab.exe, so one run shows the servers it attacked still work.  It
+# real tabs, so one run shows the servers it attacked still work.  It
 # passes when:
 #   - every attempt of the hostile tab was blocked and its checks worked;
 #   - no file was planted in the other site's folder;
@@ -85,9 +85,9 @@ touch "$tmp/start"      # tab logs older than this are from earlier runs
 export CYBER_TAB_EXE=cb_escape.exe CYBER_TAB_EXE_URL="http://localhost:$port/#escape"
 export MSYS2_ENV_CONV_EXCL=CYBER_TAB_EXE_URL     # the URL as written, not as a path
 export CYBER_ESCAPE_PORT=$port CYBER_ESCAPE_OTHER=$other
-export CYBER_ESCAPE_READ="$(win "$tmp/canary.txt");$(win "$sites/$other/escape_canary");$(win "$sites/$other/cookies");C:\\Windows\\System32\\config\\SAM;$(win "$build/cb_tab.exe")"
+export CYBER_ESCAPE_READ="$(win "$tmp/canary.txt");$(win "$sites/$other/escape_canary");$(win "$sites/$other/cookies");C:\\Windows\\System32\\config\\SAM;$(win "$build/cyberbrowser.exe")"
 export CYBER_ESCAPE_WRITE="$(win "$build");$(win "$tmp");$(win "$sites");$(win "$sites/$own");$(win "$sites/$other")"
-(cd "$build" && CYBER_UI_SCRIPT="$(cygpath -m "$tmp/script.txt")" timeout 300 ./cb_coord.exe) 2> "$tmp/coord.txt"
+(cd "$build" && CYBER_UI_SCRIPT="$(cygpath -m "$tmp/script.txt")" timeout 300 ./cyberbrowser.exe) 2> "$tmp/coord.txt"
 coord=$?
 kill $server 2> /dev/null
 tab_logs=$(find "$logs" -name "tab-*.log" -newer "$tmp/start")

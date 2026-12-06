@@ -26,6 +26,10 @@ typedef struct SpawnSandbox {
     HANDLE job;                         /* the child's own job, nested in `job` */
 } SpawnSandbox;
 
+/* This process's executable's file name (cyberbrowser.exe: every process
+ * is it, started with --type=<role>; cb_main.c). */
+const wchar_t *spawn_self_name(void);
+
 /* Start <exe dir>\exe_name with the command line `args` (UTF-8, after the
  * program name).  `inherit` handles are made inheritable for the call only.
  * std_out (may be NULL) becomes the child's stdout and stderr.  The child is

@@ -71,10 +71,10 @@ if [ -n "$need" ]; then
         opts=$(sed -n 's/^\(CYBER_[A-Z_]*\):[A-Z]*=\(.*\)/-D\1=\2/p; s/^\(CMAKE_BUILD_TYPE\):[A-Z]*=\(.*\)/-D\1=\2/p' "$new/CMakeCache.txt")
         cmake -S "$TREE/cyberbrowser" -B "$bdir" -G "$gen" $opts > /dev/null || exit 1
     fi
-    cmake --build "$bdir" -j "$(nproc)" --target cb_tab cb_ui cb_gpu cb_net cb_coord cb_store cb_loop cb_escape > "$ROOT/baseline-build.log" 2>&1 ||
+    cmake --build "$bdir" -j "$(nproc)" --target cyberbrowser cb_escape > "$ROOT/baseline-build.log" 2>&1 ||
         { echo "baseline build failed: $ROOT/baseline-build.log"; exit 1; }
     mkdir -p "$BASE_RUN" "$cache"
-    cp -p "$bdir"/cb_*.exe "$BASE_RUN/"
+    cp -p "$bdir"/cyberbrowser.exe "$bdir"/cb_escape.exe "$BASE_RUN/"
     echo "$base" > "$BASE_RUN/.commit"
     if [ -n "$REF" ] && [ ! -f "$refb" ]; then
         echo -n "baseline reftests: "; run "$BASE_RUN" "$R/base-$base-ref" 1 $REF
@@ -102,15 +102,15 @@ for kind in ref th; do
     n=$(wc -l < "$R/$NAME-$kind.differ")
     echo "$kind: $n pages differ from the baseline"
     [ "$n" -eq 0 ] && continue
-    if [ ! -x "$BASE_RUN/cb_tab.exe" ] || [ "$(cat "$BASE_RUN/.commit" 2>/dev/null)" != "$base" ]; then
+    if [ ! -x "$BASE_RUN/cyberbrowser.exe" ] || [ "$(cat "$BASE_RUN/.commit" 2>/dev/null)" != "$base" ]; then
         # (the baseline's exes, for the second look: built if this commit's aren't there)
         bdir=$TREE/cyberbrowser/build
         if [ "$(git -C "$TREE" rev-parse --short=7 HEAD 2>/dev/null)" != "$base" ]; then
             git -C "$TREE" checkout -q --detach "$base" &&
-            cmake --build "$bdir" -j "$(nproc)" --target cb_tab cb_ui cb_gpu cb_net cb_coord cb_store cb_loop cb_escape > "$ROOT/baseline-build.log" 2>&1 ||
+            cmake --build "$bdir" -j "$(nproc)" --target cyberbrowser cb_escape > "$ROOT/baseline-build.log" 2>&1 ||
                 { echo "baseline build failed: $ROOT/baseline-build.log"; exit 1; }
         fi
-        mkdir -p "$BASE_RUN"; cp -p "$bdir"/cb_*.exe "$BASE_RUN/"
+        mkdir -p "$BASE_RUN"; cp -p "$bdir"/cyberbrowser.exe "$bdir"/cb_escape.exe "$BASE_RUN/"
     fi
     echo "$base" > "$BASE_RUN/.commit"
     mapfile -t pages < <(node "$dir/wpt_compare_diff.js" paths "$R/$NAME-$kind.differ")

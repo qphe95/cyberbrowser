@@ -495,7 +495,7 @@ static void revoke(uint32_t id) {
         if (g_clients[i] && g_clients[i]->kind == GRANT_TAB && g_clients[i]->id == id) drop(i);
 }
 
-int main(int argc, char **argv) {
+int cb_store_main(int argc, char **argv) {
     if (argc < 5 || strcmp(argv[1], "--chan") ||
         !chan_attach(&g_ctl, spawn_handle_from_arg(argv[2]), spawn_handle_from_arg(argv[3]),
                      spawn_handle_from_arg(argv[4]), 1)) {

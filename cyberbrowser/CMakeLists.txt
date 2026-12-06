@@ -552,9 +552,9 @@ if(BE_PLATFORM_WINDOWS)
 endif()
 
 # =============================================================================
-# The multi-process browser (SANDBOX_DESIGN.md): cb_coord.exe starts the UI
-# (cb_ui.exe) and a process per tab (cb_tab.exe).  cyberbrowser.exe starts
-# cb_coord.exe beside it, with no console: the browser you open.
+# The multi-process browser (SANDBOX_DESIGN.md): cyberbrowser.exe, the
+# coordinator, starts the UI and a process per tab, each as itself again
+# (--type=ui, --type=tab, ...).
 # =============================================================================
 if(BE_PLATFORM_WINDOWS)
     # libchan and starting child processes: no engine, so the coordinator and
@@ -575,79 +575,7 @@ if(BE_PLATFORM_WINDOWS)
     add_executable(chan_bench src/proc/chan_bench.c)
     target_link_libraries(chan_bench PRIVATE cb_ipc)
 
-    # The coordinator: its core (coord_core.c) and its plans (coord_plan.c)
-    # are pure C with no Win32 calls.
-    add_executable(cb_coord src/proc/coordinator.c src/proc/coord_core.c src/proc/coord_plan.c src/proc/site.c
-                   src/proc/sandbox.c)
-    target_link_libraries(cb_coord PRIVATE cb_ipc userenv bcrypt)
-    target_compile_options(cb_coord PRIVATE -Wall -Wextra)
-
-    # cyberbrowser.exe: what a user opens.  It starts cb_coord.exe from its
-    # own folder with no console window and waits for it.
-    add_executable(cyberbrowser WIN32 src/proc/launcher_main.c)
-    target_compile_options(cyberbrowser PRIVATE -Wall -Wextra -municode)
-    target_link_options(cyberbrowser PRIVATE -municode)    # (wWinMain)
-
-    # Tests of the pure parts: sites, the storage rules, the coordinator's core
-    # and plans, the relay's core, the GPU process's decoder and uploads, the
-    # UI's reading of tabs, the network policy and decoder, the web-GPU
-    # process's decoders.
-    add_executable(proc_tests src/proc/proc_tests.c src/proc/coord_core.c src/proc/coord_plan.c src/proc/site.c
-                   src/proc/store_core.c src/proc/loop_core.c src/proc/gpu_decode.c src/proc/gpu_input.c
-                   src/proc/ui_core.c src/proc/net_policy.c src/proc/net_decode.c src/proc/webgl_decode.c
-                   src/proc/webgpu_decode.c)
-    target_link_libraries(proc_tests PRIVATE cb_ipc)
-    target_compile_options(proc_tests PRIVATE -Wall -Wextra)
-
-    # The UI: windows and input, no engine.
-    add_executable(cb_ui WIN32 src/proc/ui_main.c src/proc/ui_core.c src/proc/site.c)
-    target_link_libraries(cb_ui PRIVATE cb_ipc user32 gdi32 winmm)
-    target_compile_options(cb_ui PRIVATE -Wall -Wextra)
-
-    # A tab: the page engine, with no network or files of its own.
-    add_executable(cb_tab src/proc/tab_main.c src/proc/site.c src/proc/gpu_client.c src/proc/mem_sites.c)
-    target_include_directories(cb_tab PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/src
-        ${CMAKE_CURRENT_SOURCE_DIR}/src/quickjs
-    )
-    target_include_directories(cb_tab BEFORE PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/win32)
-    target_link_libraries(cb_tab PRIVATE cyberbrowser_lib cb_ipc)
-    if(MINGW)
-        target_link_options(cb_tab PRIVATE "-Wl,--stack,67108864"
-            # (mem_sites.c: the C heap's live blocks by call stack, CYBER_MEM_SITES=1)
-            "-Wl,--wrap=malloc,--wrap=free,--wrap=calloc,--wrap=realloc,--wrap=strdup,--wrap=_strdup")
-        # Its manifest (src/proc/tab.manifest): the segment heap, which returns freed memory.
-        find_program(CB_WINDRES NAMES windres x86_64-w64-mingw32-windres)
-        if(CB_WINDRES)
-            add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/tab_manifest.o
-                COMMAND ${CB_WINDRES} -I ${CMAKE_CURRENT_SOURCE_DIR}/src/proc
-                        ${CMAKE_CURRENT_SOURCE_DIR}/src/proc/tab.rc -O coff -o ${CMAKE_CURRENT_BINARY_DIR}/tab_manifest.o
-                DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/proc/tab.rc ${CMAKE_CURRENT_SOURCE_DIR}/src/proc/tab.manifest)
-            target_sources(cb_tab PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/tab_manifest.o)
-        endif()
-    endif()
-
-    # The network process: HTTP and TLS from the engine library, no JS.
-    # (Its policy core, net_policy.c, is in the library: tls_client.c applies PNA with it.)
-    add_executable(cb_net src/proc/net_main.c src/proc/loop_client.c src/proc/net_decode.c src/proc/net_cache.c src/proc/site.c)
-    target_include_directories(cb_net PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-    target_include_directories(cb_net BEFORE PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/win32)
-    target_link_libraries(cb_net PRIVATE cyberbrowser_lib cb_ipc)
-
-    # The storage service: no engine.
-    add_executable(cb_store src/proc/store_main.c src/proc/store_core.c src/proc/site.c)
-    target_link_libraries(cb_store PRIVATE cb_ipc)
-    target_compile_options(cb_store PRIVATE -Wall -Wextra)
-
-    # The loopback relay: connections to 127.0.0.1 and ::1 for the network
-    # process, which can't reach loopback from its AppContainer.
-    add_executable(cb_loop src/proc/loop_main.c src/proc/loop_core.c)
-    target_link_libraries(cb_loop PRIVATE cb_ipc ws2_32)
-    target_compile_options(cb_loop PRIVATE -Wall -Wextra)
-
-    # The GPU process: the verified decoder, then Vulkan (loaded at run time
-    # from System32); no page engine, no CPU rasterizer.
-    # Its shaders, compiled to SPIR-V and embedded (glslc, from MSYS2's
+    # The GPU process's shaders, compiled to SPIR-V and embedded (glslc, from MSYS2's
     # shaderc or the Vulkan SDK).
     find_program(GLSLC glslc REQUIRED)
     set(GPU_SHADER_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/proc/shaders)
@@ -662,43 +590,144 @@ if(BE_PLATFORM_WINDOWS)
             VERBATIM)
         list(APPEND GPU_SHADER_INCS ${GPU_SHADER_OUT}/${s}.inc)
     endforeach()
-    add_executable(cb_gpu src/proc/gpu_main.c src/proc/gpu_decode.c src/proc/gpu_input.c src/proc/gpu_vk.c
-                   ${GPU_SHADER_INCS})
-    target_include_directories(cb_gpu PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/src
-        ${CMAKE_CURRENT_SOURCE_DIR}/src/quickjs
-        ${GPU_SHADER_OUT}
-    )
-    target_include_directories(cb_gpu BEFORE PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/win32)
-    target_link_libraries(cb_gpu PRIVATE cb_ipc gdi32 user32)
     # (the harness's screenshots: the same backend in its own process, page_gpu.c)
     target_sources(cb_harness PRIVATE src/proc/gpu_vk.c src/page_gpu.c ${GPU_SHADER_INCS})
     target_include_directories(cb_harness PRIVATE ${GPU_SHADER_OUT} ${CMAKE_CURRENT_SOURCE_DIR}/src/proc ${CMAKE_CURRENT_SOURCE_DIR}/src/ipc)
     target_link_libraries(cb_harness PRIVATE gdi32 user32)
-    target_compile_options(cb_gpu PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
 
-    # A site's web-GPU process (SANDBOX_DESIGN.md section 5.7): WebGL on ANGLE
-    # and WebGPU on wgpu-native, loaded at run time from webgpu\ next to the
-    # executables.  tools/fetch_prebuilt.sh fetches and checks them into
-    # third_party/prebuilt/files; the build copies them there.
+    # cyberbrowser.exe: the whole browser, one executable (src/proc/cb_main.c).
+    # With no --type it is the coordinator (coordinator.c: what a user opens);
+    # it starts itself again as each of the other processes, each in its own
+    # sandbox: --type=ui (windows and input), tab (the page engine, with no
+    # network or files of its own), net (HTTP and TLS, no JS), store (the
+    # storage service), loop (the loopback relay: connections to 127.0.0.1
+    # and ::1 for the network process, which can't reach loopback from its
+    # AppContainer), gpu (the verified decoder, then Vulkan, loaded at run
+    # time from System32) or webgpu (a site's web-GPU process, section 5.7).
+    # One image: the engine the tab and the network process both run, the C
+    # runtime and the IPC library are in it once.
+    # Its parts, each with its own includes.  Those with no engine:
+    add_library(cbp_plain OBJECT src/proc/cb_main.c src/proc/coordinator.c src/proc/coord_core.c
+                src/proc/coord_plan.c src/proc/sandbox.c src/proc/site.c src/proc/ui_main.c src/proc/ui_core.c
+                src/proc/store_main.c src/proc/store_core.c src/proc/loop_main.c src/proc/loop_core.c)
+    target_link_libraries(cbp_plain PRIVATE cb_ipc)
+    target_compile_options(cbp_plain PRIVATE -Wall -Wextra)
+    # The engine's: the tab and the network process (its policy core,
+    # net_policy.c, is in the library: tls_client.c applies PNA with it).
+    add_library(cbp_engine OBJECT src/proc/tab_main.c src/proc/gpu_client.c src/proc/mem_sites.c
+                src/proc/net_main.c src/proc/loop_client.c src/proc/net_decode.c src/proc/net_cache.c)
+    target_include_directories(cbp_engine PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/quickjs
+    )
+    target_include_directories(cbp_engine BEFORE PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/win32)
+    target_link_libraries(cbp_engine PRIVATE cyberbrowser_lib cb_ipc)
+    # The GPU process's: no page engine, no CPU rasterizer.
+    add_library(cbp_gpu OBJECT src/proc/gpu_main.c src/proc/gpu_decode.c src/proc/gpu_input.c src/proc/gpu_vk.c
+                ${GPU_SHADER_INCS})
+    target_include_directories(cbp_gpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/quickjs
+        ${GPU_SHADER_OUT}
+    )
+    target_include_directories(cbp_gpu BEFORE PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/win32)
+    target_link_libraries(cbp_gpu PRIVATE cb_ipc)
+    target_compile_options(cbp_gpu PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
+    # The web-GPU process's: WebGL on ANGLE and WebGPU on wgpu-native, loaded
+    # at run time from webgpu\ next to the executable.  tools/fetch_prebuilt.sh
+    # fetches and checks them into third_party/prebuilt/files; the build
+    # copies them there.
     set(PREBUILT_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/prebuilt/files)
-    add_executable(cb_webgpu src/proc/webgpu_main.c src/proc/webgl_backend.c src/proc/webgl_gen.c
-                   src/proc/webgl_decode.c src/proc/webgpu_wgpu.c src/proc/webgpu_decode.c src/proc/gpu_blocklist.c
-                   src/proc/site.c)
-    target_include_directories(cb_webgpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${PREBUILT_DIR})
-    target_link_libraries(cb_webgpu PRIVATE cb_ipc)
-    target_compile_options(cb_webgpu PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
+    add_library(cbp_webgpu OBJECT src/proc/webgpu_main.c src/proc/webgl_backend.c src/proc/webgl_gen.c
+                src/proc/webgl_decode.c src/proc/webgpu_wgpu.c src/proc/webgpu_decode.c src/proc/gpu_blocklist.c)
+    target_include_directories(cbp_webgpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${PREBUILT_DIR})
+    target_link_libraries(cbp_webgpu PRIVATE cb_ipc)
+    target_compile_options(cbp_webgpu PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
+
+    add_executable(cyberbrowser WIN32 $<TARGET_OBJECTS:cbp_plain> $<TARGET_OBJECTS:cbp_engine>
+                   $<TARGET_OBJECTS:cbp_gpu> $<TARGET_OBJECTS:cbp_webgpu>)
+    if(MINGW)
+        # The DLLs of windows and drawing (USER32, GDI32, WINMM) and USERENV,
+        # delay-loaded: read in by the first call into them, in the processes
+        # that make one (the UI, the GPU process, the coordinator).  The tab,
+        # the network process, the storage service and the relay run with
+        # win32k system calls disabled (sandbox.c), where those DLLs fail
+        # their initialization (STATUS_DLL_INIT_FAILED, "the application was
+        # unable to start correctly") when the executable imports them.
+        # Their delay-load import libraries are made here from the toolchain's
+        # import libraries (every name each one exports).
+        find_program(CB_DLLTOOL NAMES dlltool x86_64-w64-mingw32-dlltool REQUIRED)
+        set(CB_DELAY_DIR ${CMAKE_CURRENT_BINARY_DIR}/delayload)
+        file(MAKE_DIRECTORY ${CB_DELAY_DIR})
+        set(CB_DELAY_LIBS)
+        foreach(d user32 gdi32 winmm userenv)
+            find_library(CB_IMPLIB_${d} NAMES ${d} REQUIRED)
+            if(NOT EXISTS ${CB_DELAY_DIR}/lib${d}_delay.a OR ${CB_IMPLIB_${d}} IS_NEWER_THAN ${CB_DELAY_DIR}/lib${d}_delay.a)
+                execute_process(COMMAND ${CMAKE_NM} ${CB_IMPLIB_${d}} OUTPUT_VARIABLE syms RESULT_VARIABLE rc)
+                string(REGEX MATCHALL "__imp_[A-Za-z0-9_]+" imps "${syms}")
+                list(REMOVE_DUPLICATES imps)
+                list(LENGTH imps nimps)
+                if(NOT rc EQUAL 0 OR nimps LESS 10)
+                    message(FATAL_ERROR "No exports read from ${CB_IMPLIB_${d}} for its delay-load library")
+                endif()
+                list(TRANSFORM imps REPLACE "^__imp_" "")
+                string(REPLACE ";" "\n" body "${imps}")
+                file(WRITE ${CB_DELAY_DIR}/${d}.def "LIBRARY ${d}.dll\nEXPORTS\n${body}\n")
+                execute_process(COMMAND ${CB_DLLTOOL} --input-def ${CB_DELAY_DIR}/${d}.def
+                                        --output-delaylib ${CB_DELAY_DIR}/lib${d}_delay.a RESULT_VARIABLE rc)
+                if(NOT rc EQUAL 0)
+                    message(FATAL_ERROR "dlltool could not make ${d}'s delay-load library")
+                endif()
+            endif()
+            list(APPEND CB_DELAY_LIBS ${CB_DELAY_DIR}/lib${d}_delay.a)
+        endforeach()
+        # (before the toolchain's own user32 and the rest, which come last)
+        target_link_libraries(cyberbrowser PRIVATE cyberbrowser_lib cb_ipc bcrypt ws2_32 ${CB_DELAY_LIBS} delayimp)
+        # Sandboxed processes can't read DLLs outside System32 (the MinGW
+        # runtime in C:\msys64 included), so it links everything else statically.
+        target_link_options(cyberbrowser PRIVATE -static "-Wl,--stack,67108864" "-Wl,-Map=cyberbrowser.map"
+            # (mem_sites.c: the C heap's live blocks by call stack, CYBER_MEM_SITES=1)
+            "-Wl,--wrap=malloc,--wrap=free,--wrap=calloc,--wrap=realloc,--wrap=strdup,--wrap=_strdup")
+        # Its manifest (src/proc/tab.manifest): the segment heap, which returns freed memory.
+        find_program(CB_WINDRES NAMES windres x86_64-w64-mingw32-windres)
+        if(CB_WINDRES)
+            add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/tab_manifest.o
+                COMMAND ${CB_WINDRES} -I ${CMAKE_CURRENT_SOURCE_DIR}/src/proc
+                        ${CMAKE_CURRENT_SOURCE_DIR}/src/proc/tab.rc -O coff -o ${CMAKE_CURRENT_BINARY_DIR}/tab_manifest.o
+                DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/proc/tab.rc ${CMAKE_CURRENT_SOURCE_DIR}/src/proc/tab.manifest)
+            target_sources(cyberbrowser PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/tab_manifest.o)
+        endif()
+        # Shipped without its symbols; cyberbrowser.dbg beside it is the same
+        # image with them (addr2line -e cyberbrowser.dbg, base 0x140000000).
+        add_custom_command(TARGET cyberbrowser POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:cyberbrowser> $<TARGET_FILE_DIR:cyberbrowser>/cyberbrowser.dbg
+            COMMAND ${CMAKE_STRIP} --strip-all $<TARGET_FILE:cyberbrowser>)
+    else()
+        target_link_libraries(cyberbrowser PRIVATE cyberbrowser_lib cb_ipc userenv bcrypt user32 gdi32 winmm ws2_32)
+    endif()
     if(EXISTS ${PREBUILT_DIR}/wgpu_native.dll)
         foreach(f wgpu_native.dll libEGL.dll libGLESv2.dll libgcc_s_seh-1.dll libstdc++-6.dll libwinpthread-1.dll zlib1.dll)
-            add_custom_command(TARGET cb_webgpu POST_BUILD
-                COMMAND ${CMAKE_COMMAND} -E make_directory $<TARGET_FILE_DIR:cb_webgpu>/webgpu
-                COMMAND ${CMAKE_COMMAND} -E copy_if_different ${PREBUILT_DIR}/${f} $<TARGET_FILE_DIR:cb_webgpu>/webgpu/${f})
+            add_custom_command(TARGET cyberbrowser POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E make_directory $<TARGET_FILE_DIR:cyberbrowser>/webgpu
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different ${PREBUILT_DIR}/${f} $<TARGET_FILE_DIR:cyberbrowser>/webgpu/${f})
         endforeach()
     else()
         message(WARNING "No prebuilt web-GPU libraries: run tools/fetch_prebuilt.sh (WebGL and WebGPU stay unavailable)")
     endif()
+
+    # Tests of the pure parts: sites, the storage rules, the coordinator's core
+    # and plans, the relay's core, the GPU process's decoder and uploads, the
+    # UI's reading of tabs, the network policy and decoder, the web-GPU
+    # process's decoders.
+    add_executable(proc_tests src/proc/proc_tests.c src/proc/coord_core.c src/proc/coord_plan.c src/proc/site.c
+                   src/proc/store_core.c src/proc/loop_core.c src/proc/gpu_decode.c src/proc/gpu_input.c
+                   src/proc/ui_core.c src/proc/net_policy.c src/proc/net_decode.c src/proc/webgl_decode.c
+                   src/proc/webgpu_decode.c)
+    target_link_libraries(proc_tests PRIVATE cb_ipc)
+    target_compile_options(proc_tests PRIVATE -Wall -Wextra)
+
     # Its record decoders under random records (tests/webgpu/webgpu_fuzz.c),
-    # unsandboxed, next to cb_webgpu so it finds the same libraries.
+    # unsandboxed, next to cyberbrowser.exe so it finds the same libraries.
     add_executable(cb_webgpu_fuzz tests/webgpu/webgpu_fuzz.c src/proc/webgl_backend.c src/proc/webgl_gen.c
                    src/proc/webgl_decode.c src/proc/webgpu_wgpu.c src/proc/webgpu_decode.c src/proc/gpu_blocklist.c)
     target_include_directories(cb_webgpu_fuzz PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${PREBUILT_DIR})
@@ -712,12 +741,8 @@ if(BE_PLATFORM_WINDOWS)
     target_include_directories(cb_escape PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_compile_options(cb_escape PRIVATE -Wall -Wextra)
 
-    # Sandboxed processes can't read DLLs outside System32 (the MinGW runtime
-    # in C:\msys64 included), so they link everything else statically.
     if(MINGW)
-        foreach(t cb_coord cb_ui cb_tab cb_net cb_store cb_loop cb_gpu cb_webgpu cb_escape)
-            target_link_options(${t} PRIVATE -static)
-        endforeach()
+        target_link_options(cb_escape PRIVATE -static)
     endif()
 endif()
 

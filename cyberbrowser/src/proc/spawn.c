@@ -19,6 +19,18 @@ const wchar_t *spawn_exe_dir(void) {
     return dir;
 }
 
+const wchar_t *spawn_self_name(void) {
+    static wchar_t name[MAX_PATH];
+    if (!name[0]) {
+        wchar_t full[MAX_PATH];
+        DWORD n = GetModuleFileNameW(NULL, full, MAX_PATH);
+        if (n == 0 || n >= MAX_PATH) return L"cyberbrowser.exe";
+        while (n > 0 && full[n - 1] != L'\\' && full[n - 1] != L'/') n--;
+        wcsncpy(name, full + n, MAX_PATH - 1);
+    }
+    return name;
+}
+
 unsigned long long spawn_handle_arg(HANDLE h) {
     return (unsigned long long)(uintptr_t)h;
 }

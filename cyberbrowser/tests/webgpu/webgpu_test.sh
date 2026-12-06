@@ -20,7 +20,7 @@ never() {       # never <name> <file> <pattern>
     if grep -qE -- "$3" "$2"; then echo "FAIL $1 ($(grep -m1 -E -- "$3" "$2"))"; fails=$((fails + 1)); else echo "ok   $1"; fi
 }
 run() {         # run <script> [env...]: the pages' lines, the web-GPU processes' logs, the coordinator's
-    (cd "$build" && rm -rf browser_data logs && env "${@:2}" CYBER_UI_SCRIPT="$(cygpath -m "$1")" timeout 300 ./cb_coord.exe) \
+    (cd "$build" && rm -rf browser_data logs && env "${@:2}" CYBER_UI_SCRIPT="$(cygpath -m "$1")" timeout 300 ./cyberbrowser.exe) \
         2> "$tmp/coord.txt"
     cat "$build"/logs/tab-*.log > "$tmp/tabs.txt"
     grep -h "\[gpu\]" "$tmp/tabs.txt" > "$tmp/pages.txt"

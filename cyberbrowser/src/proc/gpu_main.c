@@ -2487,7 +2487,7 @@ static void gpu_fine_timer(void) {
     if (set) set(5000, TRUE, &actual);   /* (100 ns units: 0.5 ms) */
 }
 
-int main(int argc, char **argv) {
+int cb_gpu_main(int argc, char **argv) {
     gpu_fine_timer();
     if (argc < 5 || strcmp(argv[1], "--chan") ||
         !chan_attach(&g_ctl, spawn_handle_from_arg(argv[2]), spawn_handle_from_arg(argv[3]),

@@ -19,7 +19,7 @@ never() {       # never <name> <file> <pattern>
     if grep -qE -- "$3" "$2"; then echo "FAIL $1 ($(grep -m1 -E -- "$3" "$2"))"; fails=$((fails + 1)); else echo "ok   $1"; fi
 }
 run() {         # run <script> [env...]: the pages' lines and the network process's log
-    (cd "$build" && rm -rf browser_data logs && env "${@:2}" CYBER_UI_SCRIPT="$(cygpath -m "$1")" timeout 300 ./cb_coord.exe) \
+    (cd "$build" && rm -rf browser_data logs && env "${@:2}" CYBER_UI_SCRIPT="$(cygpath -m "$1")" timeout 300 ./cyberbrowser.exe) \
         2> "$tmp/coord.txt"
     cat "$build"/logs/tab-*.log | grep "\[sites\]" > "$tmp/pages.txt"
     cp "$build/logs/net.log" "$tmp/net.txt"

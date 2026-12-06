@@ -213,7 +213,7 @@ static void grant(const CsGrant *g) {
     fprintf(stderr, "[loop] serving the network process\n");
 }
 
-int main(int argc, char **argv) {
+int cb_loop_main(int argc, char **argv) {
     if (argc < 5 || strcmp(argv[1], "--chan") ||
         !chan_attach(&g_ctl, spawn_handle_from_arg(argv[2]), spawn_handle_from_arg(argv[3]),
                      spawn_handle_from_arg(argv[4]), 1)) {

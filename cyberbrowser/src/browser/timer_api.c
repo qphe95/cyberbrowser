@@ -93,10 +93,9 @@ typedef struct {
     int free_slots[MAX_TIMERS * (MAX_TIMER_ARGS + 1)];
     int free_count;
 } TimerState;
-#define TIMER_STATE_INIT { .callbacks = { [0 ... MAX_TIMERS * (MAX_TIMER_ARGS + 1) - 1] = GC_UNDEFINED_INIT } }
-
-// Static timer state - will be properly initialized at runtime
-static TimerState g_timer_state = TIMER_STATE_INIT;
+// Static timer state - set up at runtime (timer_state_ensure_initialized, before any use): zero
+// here, not in the executable (an initializer of its 1.5 MB of slots put them all in its file)
+static TimerState g_timer_state;
 static int g_timer_state_initialized = 0;
 static int g_timer_hw;   /* (one past the highest slot ever used: the loops go no further) */
 

@@ -1,23 +1,23 @@
-/* coordinator.c - cb_coord.exe: the coordinator's Win32 shim
- * (SANDBOX_DESIGN.md section 2.1).
+/* coordinator.c - cyberbrowser.exe with no --type (cb_main.c): the
+ * coordinator's Win32 shim (SANDBOX_DESIGN.md section 2.1).
  *
- *   cb_coord.exe [url ...]      open a window with a tab for each url
+ *   cyberbrowser.exe [url ...]      open a window with a tab for each url
  *
- * It starts the network process (cb_net.exe), the storage service
- * (cb_store.exe), the loopback relay (cb_loop.exe), the GPU process
- * (cb_gpu.exe) and the UI (cb_ui.exe), and connects the network process to
+ * It starts the network process, the storage service, the loopback relay,
+ * the GPU process and the UI -- each this same executable again, with
+ * --type=net, store, loop, gpu or ui -- and connects the network process to
  * the storage service and to the relay, and the UI to the GPU process.  It
  * turns the UI's messages and its children's exits into events for the core
  * (coord_core.c), and performs the core's actions: starting a tab process with
  * its channels (to the UI, to the network process, to the GPU process and,
  * unless its site is opaque, to the storage service, badged with the site the
  * core gave it); revoking them when the tab ends; messaging the UI; starting
- * a site's web-GPU process (cb_webgpu.exe, section 5.7) and giving its tabs
+ * a site's web-GPU process (--type=webgpu, section 5.7) and giving its tabs
  * channels to it, badged with the site.  Every child runs in a job that ends with the
  * coordinator, and in the sandbox for its kind (sandbox.c).  Each child's
  * output goes to logs\<name>.log next to the executables.
  *
- *   cb_coord.exe --remove-profiles   delete the sandbox's AppContainer profiles
+ *   cyberbrowser.exe --remove-profiles   delete the sandbox's AppContainer profiles
  *
  * CYBER_NO_SANDBOX=1 starts the children unconfined.  CYBER_UI_SCRIPT (tests
  * drive the UI and save screenshots) gives the UI's AppContainer access to the
@@ -141,25 +141,26 @@ static void unwatch(HANDLE *w) {
     *w = NULL;
 }
 
-/* Start <exe> with a control channel (and extra arguments). */
-static bool start_child_in(Child *c, const wchar_t *exe, const char *log_name, const char *extra, DWORD flags,
+/* Start this executable as process type `role` (--type=role, cb_main.c) with a control
+ * channel (and extra arguments). */
+static bool start_child_in(Child *c, const char *role, const char *log_name, const char *extra, DWORD flags,
                            int kind, int slot);
-static bool start_child(Child *c, const wchar_t *exe, const char *log_name, const char *extra, DWORD flags,
+static bool start_child(Child *c, const char *role, const char *log_name, const char *extra, DWORD flags,
                         int kind) {
-    return start_child_in(c, exe, log_name, extra, flags, kind, 0);
+    return start_child_in(c, role, log_name, extra, flags, kind, 0);
 }
 
-static bool start_child_in(Child *c, const wchar_t *exe, const char *log_name, const char *extra, DWORD flags,
+static bool start_child_in(Child *c, const char *role, const char *log_name, const char *extra, DWORD flags,
                            int kind, int slot) {
     if (!chan_create(&c->ctl, 1u << 18)) return false;
     static char args[16384];
-    snprintf(args, sizeof(args), "--chan %llu %llu %llu%s%s", spawn_handle_arg(c->ctl.section),
+    snprintf(args, sizeof(args), "--type=%s --chan %llu %llu %llu%s%s", role, spawn_handle_arg(c->ctl.section),
              spawn_handle_arg(c->ctl.ev[0]), spawn_handle_arg(c->ctl.ev[1]), extra ? " " : "", extra ? extra : "");
     HANDLE log = open_log(log_name);
     HANDLE inh[3] = { c->ctl.section, c->ctl.ev[0], c->ctl.ev[1] };
     SpawnSandbox sb;
     bool confined = kind < 0 || sandbox_for((SandboxKind)kind, slot, &sb);
-    c->proc = confined ? spawn_child(exe, args, inh, 3, log != INVALID_HANDLE_VALUE ? log : NULL, g_job, flags,
+    c->proc = confined ? spawn_child(spawn_self_name(), args, inh, 3, log != INVALID_HANDLE_VALUE ? log : NULL, g_job, flags,
                                      kind < 0 ? NULL : &sb)
                        : NULL;
     if (confined && kind >= 0) sandbox_release(&sb);
@@ -246,10 +247,11 @@ static bool spawn_tab(const CoordAction *a, int slot) {
     if (have_store)
         snprintf(store_arg, sizeof(store_arg), " --store %llu %llu %llu", spawn_handle_arg(store->section),
                  spawn_handle_arg(store->ev[0]), spawn_handle_arg(store->ev[1]));
+    bool hostile = g_tab_exe[0] && strlen(g_tab_exe_url) == a->len && !memcmp(g_tab_exe_url, a->data, a->len);
     snprintf(args, sizeof(args),
-             "--chan %llu %llu %llu --ctl %llu %llu %llu --net %llu %llu %llu%s --gpu %llu %llu %llu "
+             "%s--chan %llu %llu %llu --ctl %llu %llu %llu --net %llu %llu %llu%s --gpu %llu %llu %llu "
              "--size %u %u --tab %u --url %s%s",
-             spawn_handle_arg(ui->section), spawn_handle_arg(ui->ev[0]), spawn_handle_arg(ui->ev[1]),
+             hostile ? "" : "--type=tab ", spawn_handle_arg(ui->section), spawn_handle_arg(ui->ev[0]), spawn_handle_arg(ui->ev[1]),
              spawn_handle_arg(ctl->section), spawn_handle_arg(ctl->ev[0]), spawn_handle_arg(ctl->ev[1]),
              spawn_handle_arg(net->section), spawn_handle_arg(net->ev[0]), spawn_handle_arg(net->ev[1]),
              store_arg, spawn_handle_arg(draw->section), spawn_handle_arg(draw->ev[0]),
@@ -264,9 +266,9 @@ static bool spawn_tab(const CoordAction *a, int slot) {
     }
     /* The escape tests' hostile tab, for the one tab opened on the URL the
      * coordinator was configured with. */
-    static wchar_t exe[64];
-    bool hostile = g_tab_exe[0] && strlen(g_tab_exe_url) == a->len && !memcmp(g_tab_exe_url, a->data, a->len);
-    _snwprintf(exe, 64, L"%hs", hostile ? g_tab_exe : "cb_tab.exe");
+    static wchar_t exe[MAX_PATH];
+    if (hostile) _snwprintf(exe, 64, L"%hs", g_tab_exe);
+    else _snwprintf(exe, MAX_PATH, L"%ls", spawn_self_name());
     if (hostile) g_tab_exe[0] = 0;
     SpawnSandbox sb;
     HANDLE proc = NULL;
@@ -405,7 +407,7 @@ static void restart_gpu(void) {
     }
     memmove(g_gpu_starts, g_gpu_starts + 1, sizeof(g_gpu_starts) - sizeof(DWORD));
     g_gpu_starts[2] = now;
-    if (!start_child(&g_gpu, L"cb_gpu.exe", "gpu", NULL, DETACHED_PROCESS, SB_GPU) || !connect_ui_gpu())
+    if (!start_child(&g_gpu, "gpu", "gpu", NULL, DETACHED_PROCESS, SB_GPU) || !connect_ui_gpu())
         fprintf(stderr, "cb_coord: could not start the GPU process again\n");
 }
 
@@ -428,7 +430,7 @@ static bool start_webgpu(int w, const char *site) {
     snprintf(name, sizeof(name), "webgpu-%d", w);
     strcpy(extra, "--site ");
     hex(extra + 7, (const uint8_t *)site, (uint32_t)strnlen(site, SITE_MAX - 1));
-    if (!start_child_in(&g_webgpu[w], L"cb_webgpu.exe", name, extra, DETACHED_PROCESS, SB_WEBGPU, w)) {
+    if (!start_child_in(&g_webgpu[w], "webgpu", name, extra, DETACHED_PROCESS, SB_WEBGPU, w)) {
         chan_close(&g_webgpu[w].ctl);
         memset(&g_webgpu[w], 0, sizeof(g_webgpu[w]));
         sandbox_webgpu_ended(w);
@@ -721,7 +723,7 @@ static bool make_root(void) {
     return false;
 }
 
-int main(int argc, char **argv) {
+int cb_coord_main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "--remove-profiles")) {
         printf("removed %d sandbox profiles\n", sandbox_remove_profiles());
         return 0;
@@ -750,10 +752,10 @@ int main(int argc, char **argv) {
     strcpy(root_arg, "--root ");
     hex(root_arg + 7, (const uint8_t *)root_utf8, (uint32_t)strlen(root_utf8));
     grant_replays();
-    if (!start_child(&g_store, L"cb_store.exe", "store", root_arg, DETACHED_PROCESS, SB_STORE) ||
-        !start_child(&g_net, L"cb_net.exe", "net", NULL, DETACHED_PROCESS, SB_NET) ||
-        !start_child(&g_loop, L"cb_loop.exe", "loop", NULL, DETACHED_PROCESS, SB_LOOP)) {
-        fprintf(stderr, "cb_coord: could not start cb_store.exe, cb_net.exe or cb_loop.exe\n");
+    if (!start_child(&g_store, "store", "store", root_arg, DETACHED_PROCESS, SB_STORE) ||
+        !start_child(&g_net, "net", "net", NULL, DETACHED_PROCESS, SB_NET) ||
+        !start_child(&g_loop, "loop", "loop", NULL, DETACHED_PROCESS, SB_LOOP)) {
+        fprintf(stderr, "cb_coord: could not start the storage service, the network process or the loopback relay\n");
         return 1;
     }
     Chan net_store;
@@ -762,7 +764,7 @@ int main(int argc, char **argv) {
         DWORD err = GetLastError(), sc = 0, nc = 0;
         GetExitCodeProcess(g_store.proc, &sc);
         GetExitCodeProcess(g_net.proc, &nc);
-        fprintf(stderr, "cb_coord: could not connect cb_net.exe to cb_store.exe (%lu; exit codes %lx %lx)\n", err,
+        fprintf(stderr, "cb_coord: could not connect the network process to the storage service (%lu; exit codes %lx %lx)\n", err,
                 sc, nc);
         return 1;
     }
@@ -771,7 +773,7 @@ int main(int argc, char **argv) {
     Chan net_loop;
     if (!chan_create(&net_loop, 1u << 20) || !grant(&g_loop, &net_loop, 0, GRANT_NET, NULL) ||
         !grant(&g_net, &net_loop, 0, GRANT_LOOP, NULL)) {
-        fprintf(stderr, "cb_coord: could not connect cb_net.exe to cb_loop.exe\n");
+        fprintf(stderr, "cb_coord: could not connect the network process to the loopback relay\n");
         return 1;
     }
     chan_close(&net_loop);
@@ -787,15 +789,15 @@ int main(int argc, char **argv) {
         used += 2 * n;
     }
     /* The GPU process, then the UI it presents into. */
-    if (!start_child(&g_gpu, L"cb_gpu.exe", "gpu", NULL, DETACHED_PROCESS, SB_GPU)) {
-        fprintf(stderr, "cb_coord: could not start cb_gpu.exe\n");
+    if (!start_child(&g_gpu, "gpu", "gpu", NULL, DETACHED_PROCESS, SB_GPU)) {
+        fprintf(stderr, "cb_coord: could not start the GPU process\n");
         return 1;
     }
     script_folder();
     webgpu_folder();
     g_exited = CreateEventW(NULL, FALSE, FALSE, NULL);
-    if (!start_child(&g_ui, L"cb_ui.exe", "ui", used ? urls : NULL, 0, SB_UI) || !connect_ui_gpu()) {
-        fprintf(stderr, "cb_coord: could not start cb_ui.exe\n");
+    if (!start_child(&g_ui, "ui", "ui", used ? urls : NULL, 0, SB_UI) || !connect_ui_gpu()) {
+        fprintf(stderr, "cb_coord: could not start the UI\n");
         return 1;
     }
     coord_init(&g_state);

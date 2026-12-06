@@ -20,7 +20,7 @@ check() {   # check <name> <value> <op> <limit>
     if awk "BEGIN { exit !($2 $3 $4) }"; then echo "ok   $1 ($2)"; else echo "FAIL $1 ($2, wants $3 $4)"; fails=$((fails + 1)); fi
 }
 run() {     # run <script> [env...]: the browser on it; the UI's log after
-    (cd "$build" && rm -rf browser_data && env "${@:2}" CYBER_UI_SCRIPT="$(cygpath -m "$1")" timeout 300 ./cb_coord.exe) \
+    (cd "$build" && rm -rf browser_data && env "${@:2}" CYBER_UI_SCRIPT="$(cygpath -m "$1")" timeout 300 ./cyberbrowser.exe) \
         2> "$tmp/coord.txt"
     cp "$build/logs/ui.log" "$tmp/ui.log"
 }

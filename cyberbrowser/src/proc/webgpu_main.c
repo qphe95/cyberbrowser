@@ -256,7 +256,7 @@ static void revoke(uint32_t tab) {
     }
 }
 
-int main(int argc, char **argv) {
+int cb_webgpu_main(int argc, char **argv) {
     if (argc < 7 || strcmp(argv[1], "--chan") || strcmp(argv[5], "--site") ||
         !chan_attach(&g_ctl, spawn_handle_from_arg(argv[2]), spawn_handle_from_arg(argv[3]),
                      spawn_handle_from_arg(argv[4]), 1)) {

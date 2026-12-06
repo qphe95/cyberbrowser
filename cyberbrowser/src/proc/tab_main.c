@@ -2933,7 +2933,7 @@ static LONG WINAPI tab_crash_filter(EXCEPTION_POINTERS *ep) {
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
-int main(int argc, char **argv) {
+int cb_tab_main(int argc, char **argv) {
     g_tab_navigate_hook = tab_navigate;
     SetUnhandledExceptionFilter(tab_crash_filter);
     /* (stderr buffered: unbuffered, each piece of a formatted line was its own write; flushed at each wait for input and on a crash) */

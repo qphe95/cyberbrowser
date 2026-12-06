@@ -45,11 +45,11 @@ W=$(cygpath -m "$out")
 } > "$out/script.txt"
 # (its browser_data starts over: not while a browser runs from that folder, whose profile it is)
 bwin=$(cd "$build" && pwd -W 2> /dev/null || pwd)
-if powershell -NoProfile -Command "if (Get-Process cb_* -ErrorAction SilentlyContinue | Where-Object { \$_.Path -and \$_.Path.StartsWith('$bwin'.Replace('/', '\\'), 'OrdinalIgnoreCase') }) { exit 1 } else { exit 0 }"; then :; else
+if powershell -NoProfile -Command "if (Get-Process cyberbrowser,cb_* -ErrorAction SilentlyContinue | Where-Object { \$_.Path -and \$_.Path.StartsWith('$bwin'.Replace('/', '\\'), 'OrdinalIgnoreCase') }) { exit 1 } else { exit 0 }"; then :; else
     echo "a browser is running from $build: its browser_data would be wiped; run from a copy" >&2
     exit 1
 fi
-(cd "$build" && rm -rf browser_data logs/* && CYBER_UI_SCRIPT="$W/script.txt" ./cb_coord.exe) 2> "$out/coord.txt"
+(cd "$build" && rm -rf browser_data logs/* && CYBER_UI_SCRIPT="$W/script.txt" ./cyberbrowser.exe) 2> "$out/coord.txt"
 mkdir -p "$out/logs"
 cp "$build"/logs/*.log "$out/logs/" 2> /dev/null
 kill $server 2> /dev/null
