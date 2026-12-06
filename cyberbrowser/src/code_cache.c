@@ -272,6 +272,66 @@ static GCValue lookup_as(JSContextHandle ctx, const char *src, size_t len, const
     return fn;
 }
 
+/* ---- blobs: magic, the engine build (NUL-terminated), the key's SHA-256, the value's length, the value ---- */
+static const char k_blob_magic[8] = "CBBLOB1";
+
+static bool blob_sha(const char *tag, const void *data, size_t n, uint8_t sha[32]) {
+    uint8_t d[32];
+    if (src_sha256((const unsigned char *)data, n, d) != 0) return false;
+    size_t tl = strlen(tag);
+    unsigned char *m = (unsigned char *)malloc(tl + 38);
+    if (!m) return false;
+    memcpy(m, "blob|", 5);
+    memcpy(m + 5, tag, tl);
+    m[5 + tl] = '|';
+    memcpy(m + 6 + tl, d, 32);
+    int r = mbedtls_sha256(m, tl + 38, sha, 0);
+    free(m);
+    return r == 0;
+}
+
+bool code_cache_blob_get(const char *tag, const void *data, size_t n, uint8_t **out, size_t *out_len) {
+    if (!g_store || !tag || !data) return false;
+    uint8_t sha[32];
+    if (!blob_sha(tag, data, n, sha)) return false;
+    char key[33];
+    key_of(sha, key);
+    uint8_t *e = NULL;
+    size_t el = 0;
+    if (!g_store->load(key, &e, &el)) return false;
+    const char *build = JS_GetBuildId();
+    size_t blen = strlen(build) + 1, head = sizeof(k_blob_magic) + blen + 32 + 4;
+    uint32_t vl = 0;
+    if (el >= head) memcpy(&vl, e + head - 4, 4);
+    bool ok = el >= head && !memcmp(e, k_blob_magic, sizeof(k_blob_magic)) && !memcmp(e + sizeof(k_blob_magic), build, blen) &&
+              !memcmp(e + sizeof(k_blob_magic) + blen, sha, 32) && vl == el - head;
+    if (!ok) { free(e); return false; }
+    memmove(e, e + head, vl);
+    *out = e;
+    *out_len = vl;
+    return true;
+}
+
+void code_cache_blob_put(const char *tag, const void *data, size_t n, const void *val, size_t val_len) {
+    if (!g_store || !tag || !data || !val || val_len > 0xffffffffu) return;
+    uint8_t sha[32];
+    if (!blob_sha(tag, data, n, sha)) return;
+    char key[33];
+    key_of(sha, key);
+    const char *build = JS_GetBuildId();
+    size_t blen = strlen(build) + 1, head = sizeof(k_blob_magic) + blen + 32 + 4;
+    uint8_t *e = (uint8_t *)malloc(head + val_len);
+    if (!e) return;
+    uint32_t vl = (uint32_t)val_len;
+    memcpy(e, k_blob_magic, sizeof(k_blob_magic));
+    memcpy(e + sizeof(k_blob_magic), build, blen);
+    memcpy(e + sizeof(k_blob_magic) + blen, sha, 32);
+    memcpy(e + head - 4, &vl, 4);
+    memcpy(e + head, val, val_len);
+    g_store->save(key, e, head + val_len);
+    free(e);
+}
+
 /* (a built-in script's key: its name, length and FNV-1a hash, through SHA-256 for the entry's 32 bytes) */
 static void builtin_sha(const char *src, size_t len, const char *name, uint8_t sha[32]) {
     uint64_t h = 1469598103934665603ull;

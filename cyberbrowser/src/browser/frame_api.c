@@ -2857,7 +2857,10 @@ int frame_api_resize_tick(void) {
         if (f->dead || f->popup || !f->ctx || f->state != FRAME_LOADED) continue;
         /* (the page's frames lay out only the main document: a change in a
          * frame's own is seen here, and a transition it starts with it) */
-        if (f->doc && dom_valid(f->doc) && (g_dom.flags[dom_slot(f->doc)] & DOMF_DOC_CHANGED)) {
+        /* (not while its element isn't rendered, as Chrome leaves a display:none frame unrendered: the change stays
+         *  marked for when it is. The query layout holds one document, so each such run cost the page's next query a
+         *  layout from nothing: Gemini's hidden account widget changed on every turn, ~30 of them, 0.4 s of its load) */
+        if (f->doc && dom_valid(f->doc) && !f->hidden && (g_dom.flags[dom_slot(f->doc)] & DOMF_DOC_CHANGED)) {
             g_dom.flags[dom_slot(f->doc)] &= (uint16_t)~DOMF_DOC_CHANGED;
             layout_api_run(f->ctx);
         }

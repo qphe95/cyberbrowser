@@ -56,5 +56,9 @@ typedef struct CodeCacheStats {
     double read_ms, hash_ms;
 } CodeCacheStats;
 void code_cache_stats(CodeCacheStats *out);
+/* A blob kept for this build under tag and data's SHA-256 (the wasm compiler's output for a module's bytes): into
+ * *out (malloc'd); false if none, or no store. */
+bool code_cache_blob_get(const char *tag, const void *data, size_t n, uint8_t **out, size_t *out_len);
+void code_cache_blob_put(const char *tag, const void *data, size_t n, const void *val, size_t val_len);
 
 #endif

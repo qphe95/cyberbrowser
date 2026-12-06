@@ -1197,7 +1197,10 @@ static bool lq_container_holds_change(void)
 
 static bool lq_who_affected(void)
 {
-    if (g_lq_run_anyway) return true;
+    /* (a frame's document marked changed: laid out whatever moved, but not when its snapshot shows nothing changed at
+     *  all, no region, no anchor: Gemini's account widget frame was marked so on every turn, 4,400 layouts of nothing,
+     *  0.9 s of its load) */
+    if (g_lq_run_anyway && (g_lq_ndirty || g_lq_nanchor)) return true;
     if (!g_lq_ndirty && !g_lq_nanchor) return false;
     /* (a container's size may be what styles below it read) */
     {

@@ -65,6 +65,56 @@ static const char *streams_js =
 #include "streams_js.inc"
 ;
 
+/* ---- the wasm compiler's caches (wasm/10_module.js, 50_api.js): a module's compiled functions kept for its bytes,
+ * in the site's code cache; its instance factory through the bytecode cache. Gemini's LiteRT module took ~1.5 s
+ * of its load to compile, every load ---- */
+static const uint8_t *wasm_bytes_of(JSContextHandle ctx, GCValue v, size_t *n) {
+    size_t off = 0, len = 0, bpe = 0, bl = 0;
+    GCValue buf = JS_GetTypedArrayBuffer(ctx, v, &off, &len, &bpe);
+    if (JS_IsException(buf)) { JS_GetException(ctx); return NULL; }
+    uint8_t *d = JS_GetArrayBuffer(ctx, &bl, buf);
+    if (!d || off + len > bl) return NULL;
+    *n = len;
+    return d + off;
+}
+
+static GCValue js_wasm_codes(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    (void)this_val;
+    size_t n = 0;
+    const uint8_t *b = argc > 0 ? wasm_bytes_of(ctx, argv[0], &n) : NULL;
+    if (!b || n < 4096) return JS_UNDEFINED;
+    uint8_t *v = NULL;
+    size_t vl = 0;
+    if (!code_cache_blob_get("wasm-codes", b, n, &v, &vl)) return JS_UNDEFINED;
+    GCValue s = JS_NewStringLen(ctx, (const char *)v, vl);
+    free(v);
+    return s;
+}
+
+static GCValue js_wasm_codes_put(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    (void)this_val;
+    size_t n = 0, sl = 0;
+    const uint8_t *b = argc > 1 ? wasm_bytes_of(ctx, argv[0], &n) : NULL;
+    if (!b || n < 4096) return JS_UNDEFINED;
+    const char *s = JS_ToCStringLen(ctx, &sl, argv[1]);
+    if (!s) { JS_GetException(ctx); return JS_UNDEFINED; }
+    code_cache_blob_put("wasm-codes", b, n, s, sl);
+    JS_FreeCString(ctx, s);
+    return JS_UNDEFINED;
+}
+
+/* (src: "(function (R, I) {...})", the factory as a script's value; its bytecode cached as a page script's is) */
+static GCValue js_wasm_factory(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    (void)this_val;
+    size_t sl = 0;
+    const char *s = argc > 0 ? JS_ToCStringLen(ctx, &sl, argv[0]) : NULL;
+    if (!s) return JS_EXCEPTION;
+    GCValue fn = code_cache_lookup(ctx, s, sl);
+    GCValue r = JS_IsUndefined(fn) ? JS_Eval(ctx, s, sl, "<wasm-module>", JS_EVAL_TYPE_GLOBAL) : JS_EvalFunction(ctx, fn);
+    JS_FreeCString(ctx, s);
+    return r;
+}
+
 static const char *wasm_js =
 #include "wasm_js.inc"
 ;
@@ -708,6 +758,9 @@ void platform_api_install(JSContextHandle ctx, GCValue global, GCValue window)
     platform_api_run(ctx, dom_events_js, "<dom_events>", global, window);
     platform_api_run(ctx, form_controls_js, "<form_controls>", global, window);
     platform_api_run(ctx, editing_js, "<editing>", global, window);
+    JS_DefinePropertyValueStr(ctx, global, "__cyberWasmCodes", JS_NewCFunction(ctx, js_wasm_codes, "__cyberWasmCodes", 1), JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, global, "__cyberWasmCodesPut", JS_NewCFunction(ctx, js_wasm_codes_put, "__cyberWasmCodesPut", 2), JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, global, "__cyberWasmFactory", JS_NewCFunction(ctx, js_wasm_factory, "__cyberWasmFactory", 1), JS_PROP_CONFIGURABLE);
     platform_api_run(ctx, wasm_js, "<wasm>", global, window);
     webcrypto_install(ctx, global);
     platform_api_run(ctx, csp_js, "<csp>", global, window);   /* (before webcrypto.js takes __cyberWC: its digests) */

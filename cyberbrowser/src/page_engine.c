@@ -2744,10 +2744,33 @@ void page_wheel(double x, double y, int dy) {
     if (JS_IsException(JS_Call(g_ctx, fn, input, 4, args))) JS_GetException(g_ctx);
 }
 
+/* (a box's overflow down: 0 visible, 1 hidden, 2 auto, 3 scroll, 4 clip) */
+static int box_overflow_y(const LayoutBox *b) {
+    if (!b->s) return 0;
+    if (b->s->ovf_axv) return b->s->ovf_axv >> 4;
+    return b->s->overflow_clip ? 4 : b->s->overflow;
+}
+
 uint32_t page_wheel_boxes(int32_t (*out)[4], uint32_t max) {
     if (!g_frame.valid) return 0;
     const LayoutContext *l = &g_frame.layout;
     uint32_t n = 0;
+    /* (a viewport the user can't scroll, its overflow hidden or clip down (the root's, or the body's when the root's is
+     *  visible): all of it the page's to judge, so the GPU process never scrolls it by itself (Gemini's root is
+     *  overflow hidden, its content taller)) */
+    int root = l->tree.root_idx;
+    if (root >= 0 && max > 0) {
+        int oy = box_overflow_y(&l->boxes[root]);
+        if (oy == 0) {
+            int c = l->tree.nodes[root].first_child_idx;
+            if (c >= 0) oy = box_overflow_y(&l->boxes[c]);
+        }
+        if (oy == 1 || oy == 4) {
+            out[0][0] = out[0][1] = 0;
+            out[0][2] = out[0][3] = INT32_MAX;
+            return 1;
+        }
+    }
     for (int i = 0; i < l->tree.count; i++) {
         const LayoutBox *b = &l->boxes[i];
         if (b->s->overflow < 2 || !css_layout_box_scrolls(l, i)) continue;

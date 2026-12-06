@@ -207,19 +207,34 @@ function listGetDecodeSplit(list, name) {
     var v = listGet(list, name);
     return v === null ? null : decodeSplit(v);
 }
+/* (one pass grouping the values by name, not a walk of the list for each name: Gemini iterates headers of responses
+ *  by the hundred) */
 function sortAndCombine(list) {
-    var names = [], seen = {}, out = [], i;
+    var names = [], groups = Object.create(null), out = [], i;
     for (i = 0; i < list.length; i++) {
-        var l = list[i][0].toLowerCase();
-        if (!seen[l]) { seen[l] = 1; names.push(l); }
+        var l = list[i][0].toLowerCase(), g = groups[l];
+        if (!g) { groups[l] = g = []; names.push(l); }
+        g.push(list[i][1]);
     }
     names.sort(function (a, b) { return a < b ? -1 : a > b ? 1 : 0; });
     for (i = 0; i < names.length; i++) {
-        if (names[i] === 'set-cookie') {
-            for (var j = 0; j < list.length; j++) if (list[j][0].toLowerCase() === 'set-cookie') out.push(['set-cookie', list[j][1]]);
-        } else out.push([names[i], listGet(list, names[i])]);
+        var vs = groups[names[i]];
+        if (names[i] === 'set-cookie') for (var j = 0; j < vs.length; j++) out.push(['set-cookie', vs[j]]);
+        else out.push([names[i], vs.join(', ')]);
     }
     return out;
+}
+/* (the pairs as an iteration step sees them: computed afresh only when the list changed since the last step) */
+function pairsNow(c, list) {
+    var ok = c.pairs && c.snap.length === list.length;
+    for (var i = 0; ok && i < list.length; i++) ok = c.snap[i] === list[i] && c.vals[i] === list[i][1] && c.keys[i] === list[i][0];
+    if (!ok) {
+        c.pairs = sortAndCombine(list);
+        c.snap = list.slice();
+        c.vals = list.map(function (e) { return e[1]; });
+        c.keys = list.map(function (e) { return e[0]; });
+    }
+    return c.pairs;
 }
 /* (extract a MIME type, Fetch 3.1.7) */
 function extractMime(list) {
@@ -433,8 +448,9 @@ methods(Headers.prototype, {
     forEach: [function (callback, thisArg) {
         var st = hs(this); need(1, arguments, 'forEach');
         if (typeof callback !== 'function') throw TE("Failed to execute 'forEach' on 'Headers': The callback provided as parameter 1 is not a function.");
+        var pc = {};
         for (var i = 0; ; i++) {
-            var pairs = sortAndCombine(st.list);
+            var pairs = pairsNow(pc, st.list);
             if (i >= pairs.length) break;
             callback.call(thisArg, pairs[i][1], pairs[i][0], this);
         }
@@ -447,7 +463,7 @@ var HI = new WeakMap();
 methods(HeadersIteratorProto, { next: [function () {
     var s = HI.get(this);
     if (!s) throw TE('Illegal invocation');
-    var pairs = sortAndCombine(s.st.list);
+    var pairs = pairsNow(s.pc || (s.pc = {}), s.st.list);
     if (s.i >= pairs.length) return { value: undefined, done: true };
     var p = pairs[s.i++];
     return { value: s.kind === 'key' ? p[0] : s.kind === 'value' ? p[1] : [p[0], p[1]], done: false };

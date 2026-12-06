@@ -16,6 +16,253 @@ bool dom_store_on_owner_thread(void);   /* (dom_store.c) */
 #include <string.h>
 #include <math.h>
 
+static const char *sheet_memmem(const char *h, size_t hn, const char *nd, size_t nn)
+{
+    if (nn == 0 || hn < nn) return NULL;
+    for (size_t i = 0; i + nn <= hn; i++) if (h[i] == nd[0] && !memcmp(h + i, nd, nn)) return h + i;
+    return NULL;
+}
+
+/* ---- an image's own <style> sheets (PlutoSVG has none): their simple rules (a tag, .classes, #id, *, in lists)
+ * written into each element's style attribute, before what it says itself, by specificity then order. Gemini's
+ * sparkle ends in a path whose fill:none comes from a class rule: without it, black over the whole logo. ---- */
+#define SHEET_RULES_MAX 512
+typedef struct SheetSel {
+    const char *tag; size_t tag_n;           /* (NULL any) */
+    const char *id; size_t id_n;
+    const char *cls[6]; size_t cls_n[6]; int ncls;
+    int spec, order;
+    const char *decl; size_t decl_n;
+} SheetSel;
+
+static bool sheet_name_ch(char c) { return isalnum((unsigned char)c) || c == '-' || c == '_' || (unsigned char)c >= 0x80; }
+
+/* (one compound selector, [a, e): false for anything it can't match simply) */
+static bool sheet_parse_sel(const char *a, const char *e, SheetSel *s)
+{
+    while (a < e && isspace((unsigned char)*a)) a++;
+    while (e > a && isspace((unsigned char)e[-1])) e--;
+    if (a >= e) return false;
+    memset(s, 0, sizeof *s);
+    const char *p = a;
+    if (*p == '*') p++;
+    else if (sheet_name_ch(*p)) {
+        const char *t = p;
+        while (p < e && sheet_name_ch(*p)) p++;
+        s->tag = t; s->tag_n = (size_t)(p - t); s->spec += 1;
+    }
+    while (p < e) {
+        char k = *p++;
+        const char *t = p;
+        while (p < e && sheet_name_ch(*p)) p++;
+        if (p == t) return false;
+        if (k == '.') {
+            if (s->ncls == 6) return false;
+            s->cls[s->ncls] = t; s->cls_n[s->ncls++] = (size_t)(p - t); s->spec += 10;
+        } else if (k == '#') {
+            s->id = t; s->id_n = (size_t)(p - t); s->spec += 100;
+        } else return false;   /* (combinators, attributes, pseudo-classes: not matched) */
+    }
+    return true;
+}
+
+/* (the rules of every <style> in the document; their count) */
+static int sheet_collect(const char *data, size_t len, SheetSel *R, int max)
+{
+    const char *end = data + len;
+    int n = 0, order = 0;
+    for (const char *p = data; p + 6 < end && n < max; p++) {
+        if (p[0] != '<' || strncmp(p + 1, "style", 5) || !(isspace((unsigned char)p[6]) || p[6] == '>' || p[6] == '/')) continue;
+        const char *gt = memchr(p, '>', (size_t)(end - p));
+        if (!gt || gt[-1] == '/') { if (!gt) break; p = gt; continue; }
+        const char *se = gt + 1;
+        while (se + 7 < end && !(se[0] == '<' && se[1] == '/' && !strncmp(se + 2, "style", 5))) se++;
+        const char *r = gt + 1;
+        while (r < se && n < max) {
+            /* (white space, comments and CDATA's brackets) */
+            if (isspace((unsigned char)*r)) { r++; continue; }
+            if (se - r >= 2 && r[0] == '/' && r[1] == '*') {
+                const char *c = r + 2;
+                while (c + 1 < se && !(c[0] == '*' && c[1] == '/')) c++;
+                r = c + 2 <= se ? c + 2 : se;
+                continue;
+            }
+            if (se - r >= 9 && !strncmp(r, "<![CDATA[", 9)) { r += 9; continue; }
+            if (se - r >= 3 && !strncmp(r, "]]>", 3)) { r += 3; continue; }
+            const char *ob = r;
+            while (ob < se && *ob != '{' && *ob != ';') ob++;
+            if (ob >= se) break;
+            if (*ob == ';') { r = ob + 1; continue; }   /* (an @-statement) */
+            /* (its block, nested ones skipped whole) */
+            int depth = 0;
+            const char *cb = ob;
+            for (; cb < se; cb++) { if (*cb == '{') depth++; else if (*cb == '}' && --depth == 0) break; }
+            if (cb >= se) break;
+            if (*r != '@') {
+                const char *a = r;
+                while (a < ob && n < max) {
+                    const char *ae = a;
+                    while (ae < ob && *ae != ',') ae++;
+                    if (sheet_parse_sel(a, ae, &R[n])) {
+                        R[n].order = order;
+                        R[n].decl = ob + 1;
+                        R[n].decl_n = (size_t)(cb - ob - 1);
+                        n++;
+                    }
+                    a = ae < ob ? ae + 1 : ae;
+                }
+            }
+            order++;
+            r = cb + 1;
+        }
+        p = se;
+    }
+    return n;
+}
+
+/* (an attribute's value in the start tag [p, gt): its span, or false) */
+static bool sheet_attr(const char *p, const char *gt, const char *name, const char **v, size_t *vn, const char **at, const char **after)
+{
+    size_t nl = strlen(name);
+    const char *q = p + 1;
+    while (q < gt && sheet_name_ch(*q)) q++;   /* (past the tag's name) */
+    while (q < gt) {
+        while (q < gt && (isspace((unsigned char)*q) || *q == '/')) q++;
+        const char *an = q;
+        while (q < gt && *q != '=' && !isspace((unsigned char)*q) && *q != '>' && *q != '/') q++;
+        size_t anl = (size_t)(q - an);
+        while (q < gt && isspace((unsigned char)*q)) q++;
+        const char *val = NULL, *ve = NULL;
+        if (q < gt && *q == '=') {
+            q++;
+            while (q < gt && isspace((unsigned char)*q)) q++;
+            if (q < gt && (*q == '"' || *q == '\'')) {
+                char qc = *q++;
+                val = q;
+                while (q < gt && *q != qc) q++;
+                ve = q;
+                if (q < gt) q++;
+            } else {
+                val = q;
+                while (q < gt && !isspace((unsigned char)*q)) q++;
+                ve = q;
+            }
+        }
+        if (anl == nl && !strncmp(an, name, nl) && val) {
+            *v = val; *vn = (size_t)(ve - val);
+            if (at) *at = an;
+            if (after) *after = q;
+            return true;
+        }
+        if (anl == 0) q++;
+    }
+    return false;
+}
+
+static bool sheet_has_word(const char *v, size_t vn, const char *w, size_t wn)
+{
+    const char *e = v + vn;
+    while (v < e) {
+        while (v < e && isspace((unsigned char)*v)) v++;
+        const char *s = v;
+        while (v < e && !isspace((unsigned char)*v)) v++;
+        if ((size_t)(v - s) == wn && !strncmp(s, w, wn)) return true;
+    }
+    return false;
+}
+
+static int sheet_cmp(const void *a, const void *b)
+{
+    const SheetSel *x = *(const SheetSel *const *)a, *y = *(const SheetSel *const *)b;
+    if (x->spec != y->spec) return x->spec - y->spec;
+    return x->order - y->order;
+}
+
+/* (the document with its sheets' rules written into style attributes; NULL: nothing to write) */
+static char *sheet_inline(const char *data, size_t len, size_t *out_len)
+{
+    if (!sheet_memmem(data, len, "<style", 6)) return NULL;
+    SheetSel *R = (SheetSel *)malloc(sizeof(SheetSel) * SHEET_RULES_MAX);
+    if (!R) return NULL;
+    int nr = sheet_collect(data, len, R, SHEET_RULES_MAX);
+    if (!nr) { free(R); return NULL; }
+    size_t cap = len + len / 4 + 4096, o = 0;
+    char *out = (char *)malloc(cap);
+    const SheetSel **hit = (const SheetSel **)malloc(sizeof(*hit) * (size_t)nr);
+    if (!out || !hit) { free(out); free(hit); free(R); return NULL; }
+#define SHEET_PUT(src_, n_) do { size_t n__ = (n_); if (o + n__ + 1 > cap) { size_t c2 = (o + n__ + 1) * 2; char *t2 = (char *)realloc(out, c2); if (!t2) goto fail; out = t2; cap = c2; } memcpy(out + o, (src_), n__); o += n__; } while (0)
+    const char *end = data + len, *copied = data;
+    bool in_style = false;
+    for (const char *p = data; p < end; p++) {
+        if (*p != '<') continue;
+        if (in_style) { if (end - p >= 8 && !strncmp(p, "</style", 7)) in_style = false; continue; }
+        if (p + 1 >= end || !sheet_name_ch(p[1])) {
+            /* (comments and CDATA skipped whole) */
+            if (end - p >= 4 && !strncmp(p, "<!--", 4)) { const char *c = sheet_memmem(p + 4, (size_t)(end - p - 4), "-->", 3); if (!c) break; p = c + 2; }
+            else if (end - p >= 9 && !strncmp(p, "<![CDATA[", 9)) { const char *c = sheet_memmem(p + 9, (size_t)(end - p - 9), "]]>", 3); if (!c) break; p = c + 2; }
+            continue;
+        }
+        /* (the start tag's end, quotes minded) */
+        const char *gt = p + 1;
+        char qc = 0;
+        for (; gt < end; gt++) { if (qc) { if (*gt == qc) qc = 0; } else if (*gt == '"' || *gt == '\'') qc = *gt; else if (*gt == '>') break; }
+        if (gt >= end) break;
+        const char *nm = p + 1, *ne = nm;
+        while (ne < gt && sheet_name_ch(*ne)) ne++;
+        size_t nml = (size_t)(ne - nm);
+        if (nml == 5 && !strncmp(nm, "style", 5) && gt[-1] != '/') in_style = true;
+        const char *cv = NULL, *iv = NULL, *sv = NULL, *s_at = NULL, *s_after = NULL;
+        size_t cvn = 0, ivn = 0, svn = 0;
+        sheet_attr(p, gt, "class", &cv, &cvn, NULL, NULL);
+        sheet_attr(p, gt, "id", &iv, &ivn, NULL, NULL);
+        bool has_style = sheet_attr(p, gt, "style", &sv, &svn, &s_at, &s_after);
+        int nh = 0;
+        for (int i = 0; i < nr; i++) {
+            const SheetSel *s = &R[i];
+            if (s->tag && (s->tag_n != nml || strncmp(s->tag, nm, nml))) continue;
+            if (s->id && (!iv || s->id_n != ivn || strncmp(s->id, iv, ivn))) continue;
+            bool ok = true;
+            for (int c = 0; c < s->ncls && ok; c++) ok = cv && sheet_has_word(cv, cvn, s->cls[c], s->cls_n[c]);
+            if (ok) hit[nh++] = s;
+        }
+        if (!nh) { p = gt; continue; }
+        qsort(hit, (size_t)nh, sizeof(*hit), sheet_cmp);
+        /* (the rules' declarations, then its own; double quotes as single ones, the value written in double) */
+        if (has_style) { SHEET_PUT(copied, (size_t)(s_at - copied)); }
+        else { SHEET_PUT(copied, (size_t)(ne - copied)); }
+        SHEET_PUT(has_style ? "style=\"" : " style=\"", has_style ? 7 : 8);
+        for (int i = 0; i < nh; i++) {
+            for (size_t k = 0; k < hit[i]->decl_n; k++) {
+                char c = hit[i]->decl[k];
+                if (c == '"') c = '\'';
+                if (c == '\n' || c == '\r' || c == '\t') c = ' ';
+                SHEET_PUT(&c, 1);
+            }
+            SHEET_PUT(";", 1);
+        }
+        if (has_style) {
+            for (size_t k = 0; k < svn; k++) { char c = sv[k]; if (c == '"') c = '\''; SHEET_PUT(&c, 1); }
+            SHEET_PUT("\"", 1);
+            copied = s_after;
+        } else {
+            SHEET_PUT("\"", 1);
+            copied = ne;
+        }
+        p = gt;
+    }
+    SHEET_PUT(copied, (size_t)(end - copied));
+#undef SHEET_PUT
+    free(hit);
+    free(R);
+    *out_len = o;
+    return out;
+fail:
+    free(out);
+    free(hit);
+    free(R);
+    return NULL;
+}
+
 /* PlutoSVG keeps pointers into the source, so documents parse a copy.  The
  * document owns it from here: a failed parse destroys the document, which
  * frees the copy. */
@@ -25,9 +272,15 @@ static plutosvg_document_t *load(const char *data, size_t len) { return load_in(
 static plutosvg_document_t *load_in(const char *data, size_t len, float cw, float ch)
 {
     if (!data || !len || len > 0x7fffffff) return NULL;
-    char *copy = (char *)malloc(len);
-    if (!copy) return NULL;
-    memcpy(copy, data, len);
+    size_t il = 0;
+    char *copy = sheet_inline(data, len, &il);   /* (its <style> rules written in, if it has any) */
+    if (copy && il <= 0x7fffffff) len = il;
+    else {
+        free(copy);
+        copy = (char *)malloc(len);
+        if (!copy) return NULL;
+        memcpy(copy, data, len);
+    }
     return plutosvg_document_load_from_data(copy, (int)len, cw, ch, free, copy);
 }
 

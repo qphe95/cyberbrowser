@@ -3195,6 +3195,13 @@
             }
         }
         if (!dx && !dy) return;
+        /* (the viewport's overflow, the root's or else the body's: hidden or clip on an axis, the user doesn't scroll it
+         *  there, though a script may) */
+        var de_ = global.document.documentElement, vo = de_ ? overflowOf(de_) : null;
+        if (vo && vo.y === 'visible' && vo.x === 'visible' && global.document.body) vo = overflowOf(global.document.body);
+        if (vo && /hidden|clip/.test(vo.x)) dx = 0;
+        if (vo && /hidden|clip/.test(vo.y)) dy = 0;
+        if (!dx && !dy) return;
         var was = [global.scrollX, global.scrollY];
         if (global.document.documentElement) aim(global.document.documentElement);
         userScroll(global, dx, dy);

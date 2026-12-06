@@ -45145,6 +45145,17 @@ static void grid_size_tracks(GridSize *t, int n, double avail, double gap, const
             double e_ = !ib_ ? 0.0 : rows ? layout_vertical_border_padding(ib_) + ib_->margin_top + ib_->margin_bottom : layout_horizontal_border_padding(ib_) + ib_->margin_left + ib_->margin_right;
             amin = g->limit > e_ ? g->limit : (e_ < cmin_a ? e_ : cmin_a);
         }
+        /* (a scroll container's automatic minimum is zero, CSS Grid 6.6: its edges and margins alone. Gemini's sidebar,
+         *  overflow hidden in a 1fr row of a 100% high grid, grew the row to its whole chat list, and the page scrolled
+         *  instead of the list) */
+        if (mode == 0 && g->kmin == GT_AUTO && (rows ? it[k].auto_r : it[k].auto_c) && g_layout_ctx) {
+            const LayoutBox *sb_ = &g_layout_ctx->boxes[it[k].idx];
+            if (sb_->s && sb_->s->overflow != 0 && !sb_->s->overflow_clip) {
+                double e_ = rows ? layout_vertical_border_padding(sb_) + sb_->margin_top + sb_->margin_bottom
+                                 : layout_horizontal_border_padding(sb_) + sb_->margin_left + sb_->margin_right;
+                if (e_ < amin) amin = e_;
+            }
+        }
         if (g->kmin == GT_AUTO) { if (amin > g->base) g->base = amin; }
         else if (g->kmin == GT_MINC) { if (cmin > g->base) g->base = cmin; }
         else if (g->kmin == GT_MAXC) { if (tmax > g->base) g->base = tmax; }
@@ -47982,9 +47993,18 @@ static void layout_grid_body(LayoutContext *ctx, int idx, LayoutBox *ct, double 
             double h = room;
             if (child->max_height >= 0.0 && h > child->max_height) h = child->max_height;
             /* (no row with an automatic minimum and no min-height: the automatic minimum is none, so it shrinks too) */
-            bool fixed = !(child->min_height > 0.0) && !(child->s->min_size_set & 2);
-            for (int k = it->r; k < it->r + it->rs && fixed; k++) fixed = G.rows[k].kmin != GT_AUTO || G.rows[k].kmax == GT_LEN;
+            /* (a min-height of its own: that is its minimum, in place of the automatic one; it shrinks to its area, not
+             *  below that (Gemini's chat list, min-height 0 in a 1fr row: as high as the row, its list scrolling)) */
+            bool own_min = child->min_height > 0.0 || (child->s->min_size_set & 2);
+            /* (a scroll container: no automatic minimum of its content either (CSS Grid 6.6), so it shrinks to its area too) */
+            bool scroller_ = child->s->overflow != 0 && !child->s->overflow_clip;
+            bool fixed = true;
+            for (int k = it->r; k < it->r + it->rs && fixed && !scroller_ && !own_min; k++) fixed = G.rows[k].kmin != GT_AUTO || G.rows[k].kmax == GT_LEN;
             { double vbp_ = layout_vertical_border_padding(child); if (h < vbp_) h = vbp_; }   /* (its padding and border at least) */
+            if (own_min) {
+                double mn_ = child->min_height + (child->s->box_sizing != CSS_BOX_SIZING_BORDER_BOX ? layout_vertical_border_padding(child) : 0.0);
+                if (h < mn_) h = mn_;
+            }
             if (h > child->height + 0.01 || (fixed && h < child->height - 0.01)) {
                 child->height = h < 0.0 ? 0.0 : h;
                 /* (a replaced item: the width through its ratio when it wasn't stretched too) */
