@@ -619,7 +619,7 @@ static int doc_verdict(const Client *c, int mode, const char *url) {
  * first one out is kept, to send the tab there. */
 typedef struct Redirects {
     const Client *c;
-    char elsewhere[2048];
+    char elsewhere[PROTO_URL_MAX + 1];
 } Redirects;
 
 static bool same_site_only(const char *next, void *user) {

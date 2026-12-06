@@ -257,7 +257,7 @@ static bool cookie_path_match(const char *request_path, const char *cookie_path)
 
 /* (RFC 6265bis 5.1.4 default-path: up to, not including, the path's last "/"; "/" when that is its first) */
 static void cookie_default_path(const char *request_path, char *out, size_t out_len) {
-    char pb[2048];
+    char pb[16384];
     snprintf(pb, sizeof pb, "%s", request_path);
     pb[strcspn(pb, "?#")] = 0;
     request_path = pb;
@@ -357,7 +357,7 @@ static void cookie_remove_expired(void) {
 
 static __thread int t_set_ss;   /* (the request's context, for its response's Set-Cookie: cross-site ones set only SameSite=None) */
 static void cookie_set_internal_unlocked(const char *url, const char *header, bool from_document) {
-    char host[256] = {0}, path[2048] = {0}, port[8] = {0};
+    char host[256] = {0}, path[16384] = {0}, port[8] = {0};
     if (!parse_url(url, host, sizeof(host), path, sizeof(path), port, sizeof(port))) return;
 
     char header_copy[12288];
@@ -754,7 +754,7 @@ static const char* cookie_build_string_unlocked(const char *url, bool for_http) 
      * 0x1e, fields by 0x1f: name value domain path expires secure host-only samesite) */
     bool detail = !strncmp(url, "cyber-detail:", 13);
     if (detail) url += 13;
-    char host[256] = {0}, path[2048] = {0}, port[8] = {0};
+    char host[256] = {0}, path[16384] = {0}, port[8] = {0};
     if (!parse_url(url, host, sizeof(host), path, sizeof(path), port, sizeof(port))) return NULL;
     bool is_https = (strncasecmp(url, "https://", 8) == 0);
     time_t now = time(NULL);
@@ -1347,7 +1347,7 @@ static bool http_dict_headers(const char *url, const char *dest, char *out, size
     char origin[300];
     url_origin_of(url, origin, sizeof origin);
     const char *ps = strstr(url, "://"), *pp = ps ? strchr(ps + 3, '/') : NULL;
-    char pq[2048];
+    char pq[16384];
     snprintf(pq, sizeof pq, "%.*s", pp ? (int)strcspn(pp, "#") : 1, pp ? pp : "/");
     pthread_mutex_lock(&g_dict_mu);
     int best = -1;
@@ -1917,7 +1917,7 @@ static bool http_request_net(const char *url, const char *method,
                              DownloadState *state,
                              FILE *bodyStream, size_t *outTotalSize) {
     char host[256] = {0};
-    char path[2048] = {0};
+    char path[16384] = {0};
     char port[8] = {0};
     char host_hdr[300] = {0};
     bool is_tls = true;
@@ -1954,7 +1954,7 @@ static bool http_request_net(const char *url, const char *method,
         if (!http_dict_headers(url, dd_, dict_hdrs_, sizeof dict_hdrs_)) dict_hdrs_[0] = 0;
     }
     /* Build HTTP request */
-    char request[16384];
+    char request[65536];
     int req_len = snprintf(request, sizeof(request),
              "%s %s HTTP/1.1\r\n"
              "Host: %s\r\n"
