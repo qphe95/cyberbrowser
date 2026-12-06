@@ -939,11 +939,116 @@ static void ts_metric(const TextShaper *s, uint32_t cp, int *glyph_index, float 
 }
 
 /* Kerning between two glyphs in font units, cached.  Safe from any thread. */
+/* (glyph g's class in a ClassDef table: 0 when it lists it not) */
+static uint32_t ot_classdef(const uint8_t *d, size_t sz, size_t cd, uint32_t g)
+{
+    uint32_t fmt = ot_rd16(d, sz, cd);
+    if (fmt == 1) {
+        uint32_t start = ot_rd16(d, sz, cd + 2), n = ot_rd16(d, sz, cd + 4);
+        return g >= start && g - start < n ? ot_rd16(d, sz, cd + 6 + 2 * (size_t)(g - start)) : 0;
+    }
+    if (fmt == 2) {
+        int lo = 0, hi = (int)ot_rd16(d, sz, cd + 2) - 1;
+        while (lo <= hi) {
+            int mid = (lo + hi) / 2;
+            size_t r = cd + 4 + 6 * (size_t)mid;
+            uint32_t a = ot_rd16(d, sz, r), b = ot_rd16(d, sz, r + 2);
+            if (g < a) hi = mid - 1;
+            else if (g > b) lo = mid + 1;
+            else return ot_rd16(d, sz, r + 4);
+        }
+    }
+    return 0;
+}
+
+/* The kerning of glyph g1 then g2 from the font's GPOS pair adjustments, as other engines apply
+ * them by default: the lookups of its kern and dist features, in order, each adding the first
+ * glyph's x advance change of its first subtable that has the pair -- extension lookups and every
+ * value record layout read (stb_truetype reads neither, and stops at a class subtable that
+ * covers the first glyph with nothing for the pair: Google Sans had no kerning at all).  False
+ * when the font has no such lookups (its kern table then). */
+static bool ts_gpos_kern(const TextShaper *s, int g1, int g2, int *out)
+{
+    const uint8_t *d = s->font.data;
+    size_t sz = s->ttf_size;
+    size_t gpos = (size_t)s->font.gpos;
+    if (!d || !gpos || gpos + 10 > sz || ot_rd16(d, sz, gpos) != 1) return false;
+    size_t fl = gpos + ot_rd16(d, sz, gpos + 6), ll = gpos + ot_rd16(d, sz, gpos + 8);
+    uint32_t nl = ot_rd16(d, sz, ll), nf = ot_rd16(d, sz, fl);
+    if (nl > 4096) nl = 4096;
+    uint64_t use[64] = { 0 };
+    bool any = false;
+    for (uint32_t i = 0; i < nf && i < 4096; i++) {
+        size_t fr = fl + 2 + 6 * (size_t)i;
+        uint32_t tag = ot_rd32(d, sz, fr);
+        if (tag != 0x6B65726Eu /* kern */ && tag != 0x64697374u /* dist */) continue;
+        size_t ft = fl + ot_rd16(d, sz, fr + 4);
+        uint32_t cnt = ot_rd16(d, sz, ft + 2);
+        for (uint32_t k = 0; k < cnt && k < 1024; k++) {
+            uint32_t li = ot_rd16(d, sz, ft + 4 + 2 * (size_t)k);
+            if (li < nl) { use[li >> 6] |= 1ull << (li & 63); any = true; }
+        }
+    }
+    if (!any) return false;
+    int total = 0;
+    for (uint32_t li = 0; li < nl; li++) {
+        if (!(use[li >> 6] >> (li & 63) & 1)) continue;
+        size_t lk = ll + ot_rd16(d, sz, ll + 2 + 2 * (size_t)li);
+        uint32_t type = ot_rd16(d, sz, lk), nsub = ot_rd16(d, sz, lk + 4);
+        for (uint32_t k = 0; k < nsub && k < 256; k++) {
+            size_t st = lk + ot_rd16(d, sz, lk + 6 + 2 * (size_t)k);
+            uint32_t t = type;
+            if (t == 9) { t = ot_rd16(d, sz, st + 2); st += ot_rd32(d, sz, st + 4); }
+            if (t != 2 || st >= sz) continue;
+            uint32_t fmt = ot_rd16(d, sz, st), vf1 = ot_rd16(d, sz, st + 4), vf2 = ot_rd16(d, sz, st + 6);
+            int c = ot_coverage(d, sz, st + ot_rd16(d, sz, st + 2), (uint32_t)g1);
+            if (c < 0) continue;
+            size_t s1 = 2 * (size_t)__builtin_popcount(vf1 & 0xFF), s2 = 2 * (size_t)__builtin_popcount(vf2 & 0xFF);
+            size_t xa = 2 * (size_t)__builtin_popcount(vf1 & 3);   /* (the x advance's place in the first record) */
+            size_t rec = 0;
+            if (fmt == 1) {
+                if ((uint32_t)c >= ot_rd16(d, sz, st + 8)) continue;
+                size_t ps = st + ot_rd16(d, sz, st + 10 + 2 * (size_t)c), rs = 2 + s1 + s2;
+                int lo = 0, hi = (int)ot_rd16(d, sz, ps) - 1;
+                while (lo <= hi && !rec) {
+                    int mid = (lo + hi) / 2;
+                    size_t r = ps + 2 + rs * (size_t)mid;
+                    uint32_t sg = ot_rd16(d, sz, r);
+                    if ((uint32_t)g2 < sg) hi = mid - 1;
+                    else if ((uint32_t)g2 > sg) lo = mid + 1;
+                    else rec = r + 2;
+                }
+                if (!rec) continue;   /* (not this subtable's pair: the next one's, maybe) */
+            } else if (fmt == 2) {
+                size_t cd1 = st + ot_rd16(d, sz, st + 8), cd2 = st + ot_rd16(d, sz, st + 10);
+                uint32_t n1 = ot_rd16(d, sz, st + 12), n2 = ot_rd16(d, sz, st + 14);
+                uint32_t c1 = ot_classdef(d, sz, cd1, (uint32_t)g1), c2 = ot_classdef(d, sz, cd2, (uint32_t)g2);
+                if (c1 >= n1 || c2 >= n2) continue;
+                rec = st + 16 + ((size_t)c1 * n2 + c2) * (s1 + s2);
+            } else {
+                continue;
+            }
+            if ((vf1 & 4) && rec + xa + 2 <= sz) total += (int16_t)ot_rd16(d, sz, rec + xa);
+            break;   /* (a lookup applies its first subtable that has the pair) */
+        }
+    }
+    *out = total;
+    return true;
+}
+
+/* (the kerning of the pair in font units: GPOS's, else the kern table's) */
+static int ts_pair_kern(const TextShaper *s, int g1, int g2)
+{
+    int k;
+    if (ts_gpos_kern(s, g1, g2, &k)) return k;
+    return stbtt_GetGlyphKernAdvance(&s->font, g1, g2);
+}
+
 static int ts_kern(const TextShaper *s, int g1, int g2)
 {
     if (t_no_kern) return 0;   /* (font-kerning: none) */
     if (g1 < 0 || g2 < 0 || g1 > 0xFFFF || g2 > 0xFFFF)
-        return stbtt_GetGlyphKernAdvance(&s->font, g1, g2);
+        return ts_pair_kern(s, g1, g2);
     uint32_t key = (((uint32_t)g1 << 16) | (uint32_t)g2) + 1u;
     uint32_t h = (key * 0x9E3779B1u) >> 17;   /* 15 bits */
     for (uint32_t i = 0; i < TS_KERN_PROBES; i++) {
@@ -951,7 +1056,7 @@ static int ts_kern(const TextShaper *s, int g1, int g2)
         uint64_t v = atomic_load_explicit(slot, memory_order_relaxed);
         if (v && (uint32_t)(v >> 32) == key) return (int)(int32_t)(uint32_t)v;
         if (!v) {
-            int k = stbtt_GetGlyphKernAdvance(&s->font, g1, g2);
+            int k = ts_pair_kern(s, g1, g2);
             uint64_t nv = ((uint64_t)key << 32) | (uint32_t)(int32_t)k;
             uint64_t expected = 0;
             if (atomic_compare_exchange_strong_explicit(slot, &expected, nv, memory_order_relaxed,
@@ -961,7 +1066,7 @@ static int ts_kern(const TextShaper *s, int g1, int g2)
             /* Lost the slot to another pair: keep probing. */
         }
     }
-    return stbtt_GetGlyphKernAdvance(&s->font, g1, g2);   /* neighbourhood full */
+    return ts_pair_kern(s, g1, g2);   /* neighbourhood full */
 }
 
 /* (where the font's COLR and CPAL tables are, when it has both in a form we read) */

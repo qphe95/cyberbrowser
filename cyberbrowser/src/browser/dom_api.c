@@ -6544,11 +6544,22 @@ GCValue js_document_import_node(JSContextHandle ctx, GCValue this_val, int argc,
 /* (where the test began, and the viewport's scroll: a fixed box is on the viewport) */
 static double g_hit_x, g_hit_y;
 static float g_hit_vx, g_hit_vy;
+/* (per box: the highest z-index over zero of a flex or grid item in it that
+ * stacks in the same context -- 0: none, -1: not yet known) */
+static int *g_hit_dz;
+static int g_hit_dz_n;
 
 static void hit_test_begin(LayoutContext *layout, double x, double y) {
     g_hit_x = x;
     g_hit_y = y;
     g_hit_vx = g_hit_vy = 0.0f;
+    if (g_hit_dz_n < layout->tree.count) {
+        free(g_hit_dz);
+        g_hit_dz_n = layout->tree.count + 256;
+        g_hit_dz = malloc(sizeof(int) * (size_t)g_hit_dz_n);
+        if (!g_hit_dz) g_hit_dz_n = 0;
+    }
+    if (g_hit_dz) memset(g_hit_dz, 0xff, sizeof(int) * (size_t)layout->tree.count);
     HtmlNode *rn = g_dom_scrolls.n ? css_layout_box_node(layout, layout->tree.root_idx) : NULL;
     if (rn) dom_scroll_get(dom_owner(rn->store_id), &g_hit_vx, &g_hit_vy);
 }
@@ -6564,6 +6575,45 @@ static GCValue hit_child(JSContextHandle ctx, LayoutContext *layout, const Layou
     return hit_test_layout_node(ctx, layout, child, cx, cy);
 }
 
+/* A child that stacks by z-index: positioned, or a flex or grid item with
+ * one set (CSS Flexbox §4.3, Grid §9: z-index applies to those though static). */
+static bool hit_stacks(const LayoutStyle *ps, const LayoutStyle *cs) {
+    return cs->position != CSS_POSITION_STATIC ||
+           (cs->z_index_set && (ps->display == CSS_DISPLAY_FLEX || ps->display == CSS_DISPLAY_GRID));
+}
+
+/* The highest z-index over zero among the static flex or grid items in a
+ * box that set one, through boxes that make no stacking context of their own
+ * (an input over its field's outline: Google's sign-in). */
+static int hit_desc_z(const LayoutContext *layout, int idx) {
+    if (g_hit_dz && g_hit_dz[idx] >= 0) return g_hit_dz[idx];
+    const LayoutStyle *ps = layout->boxes[idx].s;
+    int best = 0;
+    for (int c = layout->tree.nodes[idx].first_child_idx; c >= 0; c = layout->tree.nodes[c].next_sibling_idx) {
+        const LayoutStyle *cs = layout->boxes[c].s;
+        if (cs->z_index_set && hit_stacks(ps, cs)) {
+            if (cs->position == CSS_POSITION_STATIC && cs->z_index > best) best = cs->z_index;
+            continue;   /* (a stacking context: what is in it stacks there) */
+        }
+        int d = hit_desc_z(layout, c);
+        if (d > best) best = d;
+    }
+    if (g_hit_dz) g_hit_dz[idx] = best;
+    return best;
+}
+
+/* Where a child stacks among its siblings: false when with the static ones,
+ * in flow; else its z-index (a box without one at that of the highest flex
+ * or grid item in it). */
+static bool hit_level(const LayoutContext *layout, const LayoutBox *box, int c, int *z) {
+    const LayoutStyle *cs = layout->boxes[c].s;
+    bool stacks = hit_stacks(box->s, cs);
+    if (stacks && cs->z_index_set) { *z = cs->z_index; return true; }
+    int d = hit_desc_z(layout, c);
+    *z = d;
+    return stacks || d > 0;
+}
+
 /* The positioned children with z-index at or over zero (or under it), highest first. */
 static GCValue hit_positioned(JSContextHandle ctx, LayoutContext *layout, const LayoutBox *box, int last_child, double x,
                               double y, float sx, float sy, bool under) {
@@ -6572,16 +6622,15 @@ static GCValue hit_positioned(JSContextHandle ctx, LayoutContext *layout, const 
         bool any = false;
         int z = 0;
         for (int c = last_child; c >= 0; c = layout->tree.nodes[c].prev_sibling_idx) {
-            const LayoutStyle *cs = layout->boxes[c].s;
-            if (cs->position == CSS_POSITION_STATIC) continue;
-            int cz = cs->z_index_set ? cs->z_index : 0;
+            int cz;
+            if (!hit_level(layout, box, c, &cz)) continue;
             if ((cz < 0) != under || cz >= limit) continue;
             if (!any || cz > z) { any = true; z = cz; }
         }
         if (!any) return JS_NULL;
         for (int c = last_child; c >= 0; c = layout->tree.nodes[c].prev_sibling_idx) {
-            const LayoutStyle *cs = layout->boxes[c].s;
-            if (cs->position == CSS_POSITION_STATIC || (cs->z_index_set ? cs->z_index : 0) != z) continue;
+            int cz;
+            if (!hit_level(layout, box, c, &cz) || cz != z) continue;
             GCValue hit = hit_child(ctx, layout, box, c, x, y, sx, sy);
             if (!JS_IsNull(hit)) return hit;
         }
@@ -6625,7 +6674,8 @@ static GCValue hit_test_layout_node(JSContextHandle ctx, LayoutContext *layout, 
     GCValue over = hit_positioned(ctx, layout, box, last_child, x, y, sx, sy, false);
     if (!JS_IsNull(over)) return over;
     for (int child = last_child; child >= 0; child = layout->tree.nodes[child].prev_sibling_idx) {
-        if (layout->boxes[child].s->position != CSS_POSITION_STATIC) continue;
+        int cz;
+        if (hit_level(layout, box, child, &cz)) continue;
         GCValue child_hit = hit_child(ctx, layout, box, child, x, y, sx, sy);
         if (!JS_IsNull(child_hit)) return child_hit;
     }

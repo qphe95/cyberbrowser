@@ -28717,6 +28717,9 @@ static void layout_ot_tags(LayoutStyle *s)
     /* (font-language-override: the language system to take them from, last) */
     uint32_t lg_ = s->ot_lang ? s->ot_lang : s->ot_clang;   /* (normal: the content's language) */
     if (lg_ && s->ot_n <= 16) { s->ot_tags[s->ot_n++] = 0x02000000u; s->ot_tags[s->ot_n++] = lg_; }
+    /* (none at all -- kerning turned off, nothing else asked: a marker that matches no feature, the
+     * shaper taking an empty list for its defaults, kerning on) */
+    if (s->ot_n == 0) s->ot_tags[s->ot_n++] = 0x03000000u;
 #undef OT_ADD
 #undef OT_TAG
 }

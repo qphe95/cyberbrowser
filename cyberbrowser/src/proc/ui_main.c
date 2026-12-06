@@ -1720,6 +1720,24 @@ static bool script_command(void) {
         if (timed_out) { ui_log("[script] waitload timed out"); return true; }
         return done;
     }
+    if (!strncmp(g_cmd, "type ", 5)) { for (const char *c = g_cmd + 5; *c; c++) char_typed(w, (WPARAM)(unsigned char)*c); return true; }
+    /* (as the keyboard would: key down and up posted to the window, the message loop
+     * translating the down into its WM_CHAR; \b Backspace, \d Delete, \l and \r the
+     * arrows left and right, \h Home, \e End, \s a space) */
+    if (!strncmp(g_cmd, "keys ", 5)) {
+        for (const char *c = g_cmd + 5; *c; c++) {
+            WPARAM vk = 0;
+            if (c[0] == '\\' && c[1]) {
+                const char *esc = "bdlrhes", *at = strchr(esc, c[1]);
+                static const WPARAM vks[] = { VK_BACK, VK_DELETE, VK_LEFT, VK_RIGHT, VK_HOME, VK_END, VK_SPACE };
+                if (at) { vk = vks[at - esc]; c++; }
+            }
+            if (!vk) vk = (WPARAM)(VkKeyScanA(*c) & 0xff);
+            PostMessageW(w->wnd, WM_KEYDOWN, vk, 1);
+            PostMessageW(w->wnd, WM_KEYUP, vk, 0xC0000001);
+        }
+        return true;
+    }
     if (sscanf(g_cmd, "click %d %d", &a, &b) == 2) { UtPoint p = { a, b }; send_active(w, UT_CLICK, &p, sizeof(p)); return true; }
     /* (the mouse moved to x,y of the page, no button: a script's pointer moves, a drag's trail) */
     if (sscanf(g_cmd, "move %d %d", &a, &b) == 2) { mouse_to_page(w, UT_MOUSE_MOVE, a, b + CONTENT_Y, 0); return true; }

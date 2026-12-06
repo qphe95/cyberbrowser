@@ -3534,6 +3534,81 @@
         if (to >= 0 && to < items.length && items[to] !== el) { global.__cyberLastInput = 'key'; items[to].focus(); }
         return true;
     }
+    /* A control text is typed into: a textarea, or an input of a type that takes text. */
+    function textEntry(el) {
+        if (el.disabled || el.readOnly) return false;
+        if (el.localName === 'textarea') return true;
+        if (el.localName !== 'input') return false;
+        return /^(text|search|email|url|tel|password|number)$/.test(String(el.type || 'text').toLowerCase());
+    }
+    /* (where its caret or selection is: an email or number input has none it
+     * says, so its end) */
+    function textRange(el) {
+        var v = el.value, s = null, e = null;
+        try { s = el.selectionStart; e = el.selectionEnd; } catch (x) { }
+        if (typeof s !== 'number' || typeof e !== 'number') s = e = v.length;
+        if (s > e) { var t_ = s; s = e; e = t_; }
+        return [Math.max(0, Math.min(s, v.length)), Math.max(0, Math.min(e, v.length))];
+    }
+    function isLow(v, i) { var c = v.charCodeAt(i); return c >= 0xDC00 && c <= 0xDFFF; }
+    /* A key in a text control: a character typed (or a space, or a textarea's
+     * Enter) in place of the selection or at the caret, Backspace and Delete
+     * (with Control a word), Home and End.  Whether it was one. */
+    function textKey(key, el) {
+        var v = el.value, r = textRange(el), s = r[0], e = r[1], data = null, type;
+        var area = el.localName === 'textarea';
+        if (key === 'Enter' && area) { data = '\n'; type = 'insertLineBreak'; }
+        else if (key.length === 1 || (key.length === 2 && isLow(key, 1))) { data = key; type = 'insertText'; }
+        else if (key === 'Backspace' || key === 'Delete') {
+            var back = key === 'Backspace';
+            type = back ? 'deleteContentBackward' : 'deleteContentForward';
+            if (s === e) {
+                if (held.Control) {
+                    type = back ? 'deleteWordBackward' : 'deleteWordForward';
+                    if (back) { while (s > 0 && /\s/.test(v[s - 1])) s--; while (s > 0 && !/\s/.test(v[s - 1])) s--; }
+                    else { while (e < v.length && /\s/.test(v[e])) e++; while (e < v.length && !/\s/.test(v[e])) e++; }
+                } else if (back) s = s > 1 && isLow(v, s - 1) ? s - 2 : s - 1;
+                else e = e + 1 < v.length && isLow(v, e + 1) ? e + 2 : e + 1;
+                if (s < 0 || e > v.length || s === e) return true;
+            }
+        } else if (key === 'Home' || key === 'End') {
+            /* (a textarea's: of the line the caret is on) */
+            var nl = key === 'Home' ? (area ? v.lastIndexOf('\n', s - 1) + 1 : 0) : (area ? v.indexOf('\n', e) : -1);
+            var at = key === 'Home' ? nl : nl < 0 ? v.length : nl;
+            try { el.setSelectionRange(at, at); } catch (x) { }
+            return true;
+        } else return false;
+        /* (no more than maxlength: what does not fit is not typed) */
+        if (data !== null) {
+            var ml = el.maxLength;
+            if (typeof ml === 'number' && ml >= 0 && v.length - (e - s) + data.length > ml) return true;
+        }
+        /* (beforeinput first, which can stop it; then the edit and input; change when it loses focus) */
+        if (!trusted(el, global.InputEvent || Event, 'beforeinput', { cancelable: true, data: data, inputType: type })) return true;
+        /* (the legacy textInput, between beforeinput and the edit, UI Events 'textInput' draft) */
+        if (data !== null && global.TextEvent && !trusted(el, global.TextEvent, 'textInput', { bubbles: true, cancelable: true, view: global, data: data })) return true;
+        /* (a listener may have changed it: the edit is of what is there now) */
+        if (el.value !== v) {
+            v = el.value;
+            r = textRange(el);
+            if (data !== null) { s = r[0]; e = r[1]; }
+            else { s = Math.min(s, v.length); e = Math.min(e, v.length); }
+        }
+        var caret = s + (data ? data.length : 0);
+        el.value = v.slice(0, s) + (data || '') + v.slice(e);
+        try { el.setSelectionRange(caret, caret); } catch (x) { }
+        trusted(el, global.InputEvent || Event, 'input', { cancelable: false, data: data, inputType: type });
+        if (!el.__cyberTypedChange) {
+            Object.defineProperty(el, '__cyberTypedChange', { value: true, configurable: true, writable: true });
+            var onBlur = function () {
+                el.removeEventListener('blur', onBlur, true);
+                el.__cyberTypedChange = false;
+                trusted(el, Event, 'change', { cancelable: false, composed: false });
+            };
+            el.addEventListener('blur', onBlur, true);
+        }
+        return true;
+    }
     function keyDefault(key, el) {
         var d = global.document, h = global.innerHeight, dx = 0, dy = 0;
         /* (in editable content: the edit the key makes there, editing.js) */
@@ -3541,6 +3616,8 @@
             && global.__cyberEditKey(key, !!held.Shift, el, !!held.Control)) return;
         /* (in a focusgroup: its navigation, not scrolling) */
         if (/^(Arrow(Up|Down|Left|Right)|Home|End)$/.test(key) && focusgroupMove(key, el)) return;
+        /* (in a text control: the edit at its caret, or of its selection) */
+        if (el && textEntry(el) && textKey(key, el)) return;
         switch (key) {
         case 'Tab': global.__cyberLastInput = 'key'; focusNext(held.Shift); return;
         case 'ArrowDown': dy = 40; break;
@@ -3552,24 +3629,6 @@
         case 'End': dy = 1e8; break;
         case 'Home': dy = -1e8; break;
         default:
-            /* (typed into a text control) */
-            if (key.length === 1 && el && /^(input|textarea)$/.test(el.localName) && !el.disabled && !el.readOnly) {
-                /* (beforeinput first, which can stop it; then the edit and input; change when it loses focus) */
-                if (!trusted(el, global.InputEvent || Event, 'beforeinput', { cancelable: true, data: key, inputType: 'insertText' })) return;
-                /* (the legacy textInput, between beforeinput and the edit, UI Events 'textInput' draft) */
-                if (global.TextEvent && !trusted(el, global.TextEvent, 'textInput', { bubbles: true, cancelable: true, view: global, data: key })) return;
-                el.value += key;
-                trusted(el, global.InputEvent || Event, 'input', { cancelable: false, data: key, inputType: 'insertText' });
-                if (!el.__cyberTypedChange) {
-                    Object.defineProperty(el, '__cyberTypedChange', { value: true, configurable: true, writable: true });
-                    var onBlur = function () {
-                        el.removeEventListener('blur', onBlur, true);
-                        el.__cyberTypedChange = false;
-                        trusted(el, Event, 'change', { cancelable: false, composed: false });
-                    };
-                    el.addEventListener('blur', onBlur, true);
-                }
-            }
             return;
         }
         if (el && /^(input|textarea)$/.test(el.localName)) {
