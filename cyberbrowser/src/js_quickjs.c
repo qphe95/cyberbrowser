@@ -2345,10 +2345,12 @@ int js_quickjs_net_poll(JSContextHandle ctx)
         NetReq *n = rev->next;
         /* (one of a document gone: its promise and callbacks went with its heap) */
         if (rev->gen == g_net_gen) net_req_settle(ctx, rev);
+        /* (read before it is freed: the segment heap may have handed its page back) */
         bool counted = !rev->background;
+        unsigned gen = rev->gen;
         net_req_free(rev);
         pthread_mutex_lock(&g_net_mutex);
-        if (counted && rev->gen == g_net_gen) g_net_inflight--;
+        if (counted && gen == g_net_gen) g_net_inflight--;
         pthread_mutex_unlock(&g_net_mutex);
         count++;
         rev = n;
