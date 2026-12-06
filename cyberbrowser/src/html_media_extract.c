@@ -298,7 +298,9 @@ static char* clean_json_content(const char *input, size_t input_len) {
 #define LOG_WARN(...) platform_log(LOG_LEVEL_WARN, LOG_TAG, __VA_ARGS__)
 
 #define MAX_SCRIPT_URLS 32
-#define SCRIPT_URL_MAX_LEN 512
+/* (a script's URL up to this: Gemini's main bundle, 581 characters, was skipped without a word at 512,
+ * and the page never started) */
+#define SCRIPT_URL_MAX_LEN 4096
 #define MAX_SCRIPTS 64  // Total scripts (external + inline)
 #define MAX_HTML_SIZE (20 * 1024 * 1024)  // 20MB max for large pages with big JSON payloads
 
@@ -2727,7 +2729,7 @@ bool html_execute_page_scripts(const char *html, JsExecResult *out_result) {
     if (!html || !out_result) return false;
     memset(out_result, 0, sizeof(JsExecResult));
     
-    ScriptInfo scripts[MAX_SCRIPTS];
+    static ScriptInfo scripts[MAX_SCRIPTS];   /* (64 of them with their URLs: too much for the stack) */
     memset(scripts, 0, sizeof(scripts));
     int script_count = 0;
     {

@@ -3447,7 +3447,7 @@ bool http_get_to_memory(const char *url, HttpBuffer *outBuffer,
     int n_cors = 0;
     bool noted = false;
     char n_origin[300] = "", n_integ[600] = "", h_origin[320], h_ref[2200];
-    const char *hs[4];
+    const char *hs[6];
     size_t hn = 0;
     res_lock();
     for (size_t i = 0; i < g_cors_n && i < HTTP_CORS_MAX && !cors; i++) cors = !strcmp(g_cors_urls[i], url);
@@ -3467,8 +3467,20 @@ bool http_get_to_memory(const char *url, HttpBuffer *outBuffer,
     if (cors_mode) hs[hn++] = "Sec-Fetch-Mode: cors";
     if (n_cors) { snprintf(h_origin, sizeof h_origin, "Origin: %s", n_origin); hs[hn++] = h_origin; }
     if (acc_) hs[hn++] = acc_;
+    /* (a cors-mode fetch is one to the network process too, which then asks the response for CORS, not ORB: a font
+     *  Google serves as text/html with nosniff (Gemini's icons) is a CORS response there, as in Chrome. Another
+     *  origin's goes without cookies (a font's credentials mode, same-origin) unless its note asks for them) */
+    bool ctx_swap = cors_mode && t_req_ctx.mode == HTTP_MODE_NO_CORS;
+    HttpRequestContext ctx_was = t_req_ctx;
+    if (ctx_swap) {
+        size_t olen = strlen(g_http_page_origin);
+        bool same = olen && !strncmp(url, g_http_page_origin, olen) && (url[olen] == '/' || !url[olen]);
+        if (!same && n_cors != 2) hs[hn++] = "Cookie:";
+        t_req_ctx.mode = HTTP_MODE_CORS;
+    }
     bool ok = hn ? http_get_to_memory_with_headers(url, hs, hn, outBuffer, err, errLen)
                  : http_request(url, outBuffer, err, errLen, NULL, NULL);
+    if (ctx_swap) t_req_ctx = ctx_was;
     if (ok && noted) {
         const char *why = NULL;
         char acao[320] = "", acac[16] = "";

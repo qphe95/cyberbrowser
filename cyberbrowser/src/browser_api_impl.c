@@ -1435,21 +1435,9 @@ void init_browser_api_impl(JSContextHandle ctx, GCValue global) {
     JS_SetPropertyStr(ctx, global, "top", window);
     JS_SetPropertyStr(ctx, global, "parent", window);
 
-    // Stub AsyncContext for browsers that load it from a separate bundle that
-    // we skip. Some bundlers' Promise .then wrappers use AsyncContext.Snapshot.wrap.
-    {
-        const char *async_ctx_stub =
-            "if (typeof AsyncContext === 'undefined') {"
-            "  window.AsyncContext = {"
-            "    Snapshot: { wrap: function(fn) { return fn; } },"
-            "    wrap: function(fn) { return fn; }"
-            "  };"
-            "}"
-            "if (typeof globalThis !== 'undefined' && typeof globalThis.AsyncContext === 'undefined') {"
-            "  globalThis.AsyncContext = window.AsyncContext;"
-            "}";
-        JS_Eval(ctx, async_ctx_stub, strlen(async_ctx_stub), "<async_ctx_stub>", JS_EVAL_TYPE_GLOBAL);
-    }
+    /* (no AsyncContext global: Chrome has none. A stub here once stood in for a bundle that was skipped
+     *  (its URL over 512 characters); with one, Gemini's own polyfill stood aside and `new
+     *  AsyncContext.Snapshot` threw "not a constructor", and its app never started) */
 
     // Native DOM mutation helpers for fallback scripts.
     JS_SetPropertyStr(ctx, global, "__cyber_appendChild",
