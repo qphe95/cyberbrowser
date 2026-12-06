@@ -180,6 +180,8 @@ typedef struct DomStore {
 } DomStore;
 
 extern DomStore g_dom;
+/* The calling thread is the store's own (or there's no store yet). */
+bool dom_store_on_owner_thread(void);
 
 /* ---- ids ---- */
 /* Scroll offsets (CSSOM View), flat: the rows of an element's scrolling box, or

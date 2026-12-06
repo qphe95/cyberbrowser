@@ -5,6 +5,7 @@
 
 #include <plutosvg.h>
 #include "html_dom.h"
+bool dom_store_on_owner_thread(void);   /* (dom_store.c) */
 #include "svg_filter.h"
 #include "css_layout.h"
 #include "image_cache.h"
@@ -223,10 +224,16 @@ static bool img_flt_color(void *ud, const char *text, double *rgba) { (void)ud; 
  * element's layer gets; none when whoever records has its own, an inline SVG's) */
 __thread svg_vec_filter_fn svg_vec_filter_hook;
 __thread svg_vec_mask_fn svg_vec_mask_hook;
+/* (an SVG image that flt_begin parses into the DOM for its filters: decoded on the DOM's thread) */
+bool svg_render_needs_dom(const char *data, size_t len)
+{
+    return data && len < (4u << 20) && svg_has(data, len, "<filter");
+}
 static void flt_begin(const char *data, size_t len, HtmlDocument **fdoc_out)
 {
     HtmlDocument *fdoc = NULL;
-    if (!svg_vec_filter_hook && len < (4u << 20) && svg_has(data, len, "<filter")) fdoc = html_parse(data, len);
+    if (!svg_vec_filter_hook && len < (4u << 20) && svg_has(data, len, "<filter") && dom_store_on_owner_thread())
+        fdoc = html_parse(data, len);
     if (fdoc) {
         t_img_doc = fdoc;
         plutosvg_filter_margin = 128;   /* (an image: what is drawn past its edges can blur in, as browsers draw it) */

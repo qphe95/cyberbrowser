@@ -535,6 +535,12 @@
         dir = dir === 'forward' || dir === 'backward' ? dir : 'none';
         var changed = s.selStart !== start || s.selEnd !== end || s.selDir !== dir;
         s.selStart = start; s.selEnd = end; s.selDir = dir;
+        /* (the selection painted: what's selected in a focused field shows, or its caret -- against what was
+         * painted last, as a new value moves the selection without coming here) */
+        if ((s.paintStart !== start || s.paintEnd !== end) && global.__cyberLiveSel) {
+            s.paintStart = start; s.paintEnd = end;
+            global.__cyberLiveSel(el, start, end);
+        }
         if (changed) queueSelect(el);
     }
     function textSelection(P, textFn) {

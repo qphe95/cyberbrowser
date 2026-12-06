@@ -67,9 +67,9 @@ button{font:inherit;color:inherit;background:none;border:0;cursor:default}
   border:1px solid currentColor;color:var(--cyan)}
 #sec.open{color:var(--mag)}
 #sec.sys{color:var(--yel)}
-#uw{position:relative;flex:1 1 0;height:24px;min-width:80px;background:#000;border:1px solid rgba(0,240,255,.3);
-  transition:border-color .15s}
-#uw.f{border-color:var(--cyan)}
+#uw{position:relative;flex:1 1 0;height:24px;min-width:80px;background:#000;border:1px solid rgba(0,240,255,.3)}
+/* (the box stays as it is when focused; the text selected in it is what shows) */
+#url::selection{background:var(--cyan);color:#000}
 #uw .pr{position:absolute;left:8px;top:0;line-height:22px;color:var(--mag);font-family:"Cascadia Mono","Consolas",monospace;font-size:13px}
 #url{position:absolute;left:24px;right:8px;top:1px;height:20px;border:0;outline:0;background:transparent;color:#bdf6ff;
   font-family:"Cascadia Mono","Consolas",monospace;font-size:13px;caret-color:var(--cyan)}

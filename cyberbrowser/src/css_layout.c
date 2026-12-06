@@ -15096,6 +15096,7 @@ typedef struct StyleCacheEntry {
     uint64_t ctx_struct;
     const struct StyleCtxItem *ctx_items;  /* in the cache arena */
     uint32_t ctx_n;
+    uint32_t ctx_gen;           /* (g_sc_arena_gen when they were written: the arena they're in) */
     const CssCustomProps *props;
     uint64_t match_hash;        /* what its cascade read (StylePass.match_hash), 0 = unknown */
     /* Key and context features are current but box, props and after are
@@ -18588,6 +18589,7 @@ static void style_cache_set_ctx(StyleCacheEntry *e, StylePass *P, int idx, const
     }
     e->ctx_items = dst;
     e->ctx_n = cnt;
+    e->ctx_gen = g_sc_arena_gen;
 }
 
 static uint32_t style_cache_next_ver(void)
@@ -18615,6 +18617,10 @@ static void style_cache_set(StyleCacheEntry *e, StylePass *P, int idx, const cha
     LayoutContext *ctx = P->ctx;
     e->key = P->entry_key ? P->entry_key[idx] : 0;
     if (P->cx_cnt && P->cx_cnt[idx] >= 0) style_cache_set_ctx(e, P, idx, NULL);
+    /* (not computed this pass: its features carry over -- into this arena when a new generation
+     * began, as kept entries' do; left in the retired one, the next flip freed them while the
+     * entry still named them, and the next pass read them: Google Docs' home page crashed so) */
+    else if (e->ctx_n && e->ctx_gen != g_sc_arena_gen) style_cache_set_ctx(e, P, idx, e);
     e->props = style_cache_own(ctx->custom_props[idx], tab, cap);
     e->match_hash = P->match_hash ? P->match_hash[idx] : 0;
     e->stale = 0;

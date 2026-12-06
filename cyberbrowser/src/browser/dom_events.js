@@ -3557,6 +3557,32 @@
     function textKey(key, el) {
         var v = el.value, r = textRange(el), s = r[0], e = r[1], data = null, type;
         var area = el.localName === 'textarea';
+        /* (Control+A: all of it selected; another Control+letter types nothing) */
+        if (held.Control && !held.Alt && key.length === 1) {
+            if (key === 'a' || key === 'A') { try { el.setSelectionRange(0, v.length, 'none'); } catch (x) { } return true; }
+            return false;
+        }
+        /* (the arrows move the caret -- with Control a word, with Shift the selection's moving end; Shift+Home
+         * and Shift+End select to the line's start and end) */
+        if (key === 'ArrowLeft' || key === 'ArrowRight' || ((key === 'Home' || key === 'End') && held.Shift)) {
+            var dir0 = 'none';
+            try { dir0 = el.selectionDirection; } catch (x) { }
+            var anchor = dir0 === 'backward' ? e : s, focus = dir0 === 'backward' ? s : e, left = key === 'ArrowLeft';
+            if (key === 'Home') focus = area ? v.lastIndexOf('\n', focus - 1) + 1 : 0;
+            else if (key === 'End') { var nl_ = area ? v.indexOf('\n', focus) : -1; focus = nl_ < 0 ? v.length : nl_; }
+            else if (!held.Shift && s !== e) { var c_ = left ? s : e; try { el.setSelectionRange(c_, c_); } catch (x) { } return true; }
+            else if (held.Control) {
+                if (left) { while (focus > 0 && /\s/.test(v[focus - 1])) focus--; while (focus > 0 && !/\s/.test(v[focus - 1])) focus--; }
+                else { while (focus < v.length && /\s/.test(v[focus])) focus++; while (focus < v.length && !/\s/.test(v[focus])) focus++; }
+            } else if (left) focus = focus > 1 && isLow(v, focus - 1) ? focus - 2 : Math.max(0, focus - 1);
+            else focus = focus + 1 < v.length && isLow(v, focus + 1) ? focus + 2 : Math.min(v.length, focus + 1);
+            if (!held.Shift) anchor = focus;
+            try {
+                if (focus < anchor) el.setSelectionRange(focus, anchor, 'backward');
+                else el.setSelectionRange(anchor, focus, anchor === focus ? 'none' : 'forward');
+            } catch (x) { }
+            return true;
+        }
         if (key === 'Enter' && area) { data = '\n'; type = 'insertLineBreak'; }
         else if (key.length === 1 || (key.length === 2 && isLow(key, 1))) { data = key; type = 'insertText'; }
         else if (key === 'Backspace' || key === 'Delete') {

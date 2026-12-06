@@ -1892,6 +1892,12 @@ static bool script_command(void) {
     if (!strncmp(g_cmd, "keys ", 5)) {
         for (const char *c = g_cmd + 5; *c; c++) {
             WPARAM vk = 0;
+            /* (\+ and \-: Shift held down and let go, around what it selects) */
+            if (c[0] == '\\' && (c[1] == '+' || c[1] == '-')) {
+                PostMessageW(w->wnd, c[1] == '+' ? WM_KEYDOWN : WM_KEYUP, VK_SHIFT, c[1] == '+' ? 1 : 0xC0000001);
+                c++;
+                continue;
+            }
             if (c[0] == '\\' && c[1]) {
                 const char *esc = "bdlrhesnt", *at = strchr(esc, c[1]);
                 static const WPARAM vks[] = { VK_BACK, VK_DELETE, VK_LEFT, VK_RIGHT, VK_HOME, VK_END, VK_SPACE, VK_RETURN, VK_ESCAPE };

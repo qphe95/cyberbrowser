@@ -31,6 +31,9 @@ int svg_render_put_fx(const struct SvgFxProg *P, int src, int w, int h);
  * its table, layer 0 the image, w x h (*out_w, *out_h).  Images it draws
  * from go to put_image (straight RGBA, w x h): their handles.  False when
  * it can't be recorded (too big, nothing to draw). */
+/* The SVG has filters of its own: svg_render_vec parses it into the DOM for them, which only the
+ * DOM's thread may do (elsewhere it's drawn without them). */
+bool svg_render_needs_dom(const char *data, size_t len);
 bool svg_render_vec(const char *data, size_t len, int w, int h, uint32_t current_color,
                     int (*put_image)(void *ud, const uint8_t *rgba, int w, int h), void *ud,
                     uint8_t **out, size_t *out_len, int *out_w, int *out_h);

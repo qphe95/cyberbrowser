@@ -22,6 +22,7 @@
 #include <math.h>
 #include "css_anim.h"
 #include <stdio.h>
+#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 #include <windows.h>
@@ -2975,6 +2976,11 @@ static LONG WINAPI tab_crash_filter(EXCEPTION_POINTERS *ep) {
     fprintf(stderr, "[tab %u] crashed: exception 0x%08lX at %p (module base %p)\n", g_tab,
             (unsigned long)ep->ExceptionRecord->ExceptionCode, ep->ExceptionRecord->ExceptionAddress,
             (void *)GetModuleHandleA(NULL));
+    /* (an access violation: what it read or wrote, and where) */
+    if (ep->ExceptionRecord->ExceptionCode == 0xC0000005 && ep->ExceptionRecord->NumberParameters >= 2)
+        fprintf(stderr, "[tab %u] %s %p\n", g_tab, ep->ExceptionRecord->ExceptionInformation[0] == 1 ? "writing" :
+                ep->ExceptionRecord->ExceptionInformation[0] == 8 ? "executing" : "reading",
+                (void *)ep->ExceptionRecord->ExceptionInformation[1]);
     void *frames[32];
     USHORT n = RtlCaptureStackBackTrace(0, 32, frames, NULL);
     for (USHORT i = 0; i < n; i++) fprintf(stderr, "  #%2d %p\n", (int)i, frames[i]);
@@ -2982,9 +2988,27 @@ static LONG WINAPI tab_crash_filter(EXCEPTION_POINTERS *ep) {
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
+/* An abort (an assert, a smashed stack's check, heap damage the heap manager found): the log's
+ * buffered lines and the stack, which a fast fail ends the process before the filter above sees --
+ * Google Docs' home page ended its tab so with nothing in the log */
+static void tab_abort_report(const char *what) {
+    fprintf(stderr, "[tab %u] %s (module base %p)\n", g_tab, what, (void *)GetModuleHandleA(NULL));
+    void *frames[48];
+    USHORT n = RtlCaptureStackBackTrace(1, 48, frames, NULL);
+    for (USHORT i = 0; i < n; i++) fprintf(stderr, "  #%2d %p\n", (int)i, frames[i]);
+    fflush(stderr);
+}
+static void tab_on_abort(int sig) { (void)sig; tab_abort_report("aborted"); }
+static LONG CALLBACK tab_heap_veh(EXCEPTION_POINTERS *ep) {
+    if (ep->ExceptionRecord->ExceptionCode == 0xC0000374) tab_abort_report("heap corruption");
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
 int cb_tab_main(int argc, char **argv) {
     g_tab_navigate_hook = tab_navigate;
     SetUnhandledExceptionFilter(tab_crash_filter);
+    signal(SIGABRT, tab_on_abort);
+    AddVectoredExceptionHandler(0, tab_heap_veh);
     /* (stderr buffered: unbuffered, each piece of a formatted line was its own write; flushed at each wait for input and on a crash) */
     setvbuf(stderr, NULL, _IOFBF, 1 << 16);
     g_start_tick = GetTickCount64();

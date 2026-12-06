@@ -557,6 +557,23 @@ static GCValue js_live_value(JSContextHandle ctx, GCValue this_val, int argc, GC
     dom_request_layout();
     return JS_UNDEFINED;
 }
+/* (__cyberLiveSel(el, start, end): a text field's selection, to paint while it's focused; start == end: its caret) */
+void dom_live_sel_set(NodeId id, unsigned start, unsigned end);
+static GCValue js_live_sel(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv)
+{
+    (void)this_val;
+    NodeId el = argc > 0 ? dom_node_of(argv[0]) : 0;
+    if (!el) return JS_UNDEFINED;
+    double a = 0.0, b = 0.0;
+    if (argc > 1) JS_ToFloat64(ctx, &a, argv[1]);
+    if (argc > 2) JS_ToFloat64(ctx, &b, argv[2]);
+    if (!(a >= 0.0)) a = 0.0;
+    if (!(b >= 0.0)) b = 0.0;
+    dom_live_sel_set(el, (unsigned)a, (unsigned)b);
+    dom_mark_dirty(el, DOMF_DIRTY_ATTR);
+    dom_request_layout();
+    return JS_UNDEFINED;
+}
 /* (__cyberValidityDirty(): script changed what validity depends on outside the DOM, a custom validity message) */
 static GCValue js_validity_dirty(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv)
 {
@@ -677,6 +694,7 @@ void html_element_api_install(JSContextHandle ctx, GCValue element_proto)
                               JS_NewCFunction(ctx, js_inner_text, "__cyberInnerText", 1), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, JS_GetGlobalObject(ctx), "__cyberElState", JS_NewCFunction(ctx, js_el_state, "__cyberElState", 3), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, JS_GetGlobalObject(ctx), "__cyberLiveValue", JS_NewCFunction(ctx, js_live_value, "__cyberLiveValue", 2), JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, JS_GetGlobalObject(ctx), "__cyberLiveSel", JS_NewCFunction(ctx, js_live_sel, "__cyberLiveSel", 3), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, JS_GetGlobalObject(ctx), "__cyberValidityDirty", JS_NewCFunction(ctx, js_validity_dirty, "__cyberValidityDirty", 0), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, JS_GetGlobalObject(ctx), "__cyberCanvasRect", JS_NewCFunction(ctx, js_canvas_rect, "__cyberCanvasRect", 10), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, JS_GetGlobalObject(ctx), "__cyberCanvasImage", JS_NewCFunction(ctx, js_canvas_image, "__cyberCanvasImage", 6), JS_PROP_CONFIGURABLE);

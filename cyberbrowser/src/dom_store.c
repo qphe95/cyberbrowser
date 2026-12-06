@@ -230,8 +230,34 @@ void dom_str_release(DomStr *str) {
  * Slots
  * ============================================================================ */
 
+/* CYBER_DOM_GUARD=1: each slot array ends against a page nothing may touch, and the one a grow
+ * leaves is made untouchable too -- a write past an array's end, or through a pointer kept
+ * across a grow, faults where it happens (the tab's crash filter prints the stack) */
+#ifdef _WIN32
+#include <windows.h>
+static int g_dom_guard = -1;
+static void *dom_guard_realloc(void *old, size_t old_n, size_t n) {
+    size_t pg = 4096, body = (n + pg - 1) / pg * pg;
+    char *base = (char *)VirtualAlloc(NULL, body + pg, MEM_RESERVE, PAGE_NOACCESS);
+    if (!base || !VirtualAlloc(base, body, MEM_COMMIT, PAGE_READWRITE)) return NULL;
+    char *p = base + body - n;
+    if (old) {
+        memcpy(p, old, old_n < n ? old_n : n);
+        DWORD was;
+        size_t ob = (old_n + pg - 1) / pg * pg;
+        VirtualProtect((char *)((uintptr_t)old & ~(uintptr_t)(pg - 1)), ob, PAGE_NOACCESS, &was);
+    }
+    return p;
+}
+#define DOM_REALLOC(old, old_n, n) \
+    (g_dom_guard < 0 ? (g_dom_guard = getenv("CYBER_DOM_GUARD") && getenv("CYBER_DOM_GUARD")[0] == '1') : 0, \
+     g_dom_guard ? dom_guard_realloc((old), (old_n), (n)) : realloc((old), (n)))
+#else
+#define DOM_REALLOC(old, old_n, n) realloc((old), (n))
+#endif
+
 #define GROW(field, type) do { \
-    void *np = realloc(g_dom.field, (size_t)cap * sizeof(type)); \
+    void *np = DOM_REALLOC(g_dom.field, (size_t)old * sizeof(type), (size_t)cap * sizeof(type)); \
     if (!np) { fprintf(stderr, "dom_store: out of memory\n"); abort(); } \
     g_dom.field = np; \
     memset((type *)g_dom.field + old, 0, (size_t)(cap - old) * sizeof(type)); \
@@ -275,8 +301,15 @@ static void store_grow(uint32_t need) {
     g_dom.cap = cap;
 }
 
+/* (the thread that set the store up: the only one that may make or free nodes, or read them
+ * while that one runs -- an image worker that parsed an SVG into it grew its arrays under the
+ * page's script and style jobs) */
+static __thread bool t_dom_owner;
+bool dom_store_on_owner_thread(void) { return t_dom_owner || !g_dom.cap; }
+
 void dom_store_init(void) {
     if (g_dom.cap) return;
+    t_dom_owner = true;
     store_grow(1024);
     g_dom.count = 1;               /* slot 0 = none */
     g_dom.trees_cap = 64;

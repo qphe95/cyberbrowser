@@ -43,6 +43,7 @@
 #include "stb_image.h"
 
 #include "svg_render.h"
+bool dom_store_on_owner_thread(void);   /* (dom_store.c) */
 
 #include "turbojpeg.h"
 #include "webp/decode.h"
@@ -149,6 +150,7 @@ typedef struct ImageEntry {
     bool loaded_once;                   /* (its first fetch and decode done, or failed: image_cache_has_pending_load) */
     bool queued;                        /* in the work queue */
     bool working;                       /* (taken from it by a worker, not done yet) */
+    bool main_decode;                   /* (waiting for the main thread to decode it: mq) */
     struct ImageEntry *qnext;
 } ImageEntry;
 
@@ -163,6 +165,8 @@ struct ImageCache {
     int slot_mask;
 
     ImageEntry *qhead, *qtail;
+    ImageEntry **mq;                    /* SVGs with filters, decoded by the main thread (the DOM's) */
+    int nmq, capmq;
     int busy;                           /* entries queued or being worked on */
     pthread_t threads[32];
     int nthreads;
@@ -1280,6 +1284,23 @@ static void work_entry(ImageCache *c, ImageEntry *e)
     }
     if (atomic_load(&e->state) == ST_ERROR) return;
 
+    /* (an SVG with filters of its own: parsed into the DOM for them, which only the DOM's thread
+     * may touch -- a worker's parse grew the node store under the page's script and style jobs,
+     * Google Docs' heap corruption: handed to the main thread, image_cache_process_pending) */
+    if (e->fmt == FMT_SVG && !dom_store_on_owner_thread() && svg_render_needs_dom((const char *)e->bytes, e->nbytes)) {
+        pthread_mutex_lock(&c->mu);
+        if (!e->main_decode) {
+            if (c->nmq == c->capmq) {
+                c->capmq = c->capmq ? c->capmq * 2 : 16;
+                c->mq = (ImageEntry **)realloc(c->mq, (size_t)c->capmq * sizeof(*c->mq));
+            }
+            e->main_decode = true;
+            c->mq[c->nmq++] = e;
+        }
+        notify_locked(c, e);   /* (wakes the main thread's wait) */
+        pthread_mutex_unlock(&c->mu);
+        return;
+    }
     int ww = atomic_load(&e->want_w), wh = atomic_load(&e->want_h);
     int rw = ww, rh = wh;   /* (the request as taken) */
     if (e->fmt == FMT_SVG && !(atomic_load(&e->dims) & 4u) && ww >= (1 << 20) && atomic_load(&e->svg_w) > 0) {
@@ -1533,6 +1554,7 @@ void image_cache_destroy(ImageCache *c)
     }
     for (int i = 0; i < c->nretired; i++) pixels_free(c->retired[i]);
     free(c->retired);
+    free(c->mq);
     free(c->entries);
     free(c->slots);
     pthread_cond_destroy(&c->work);
@@ -1790,6 +1812,18 @@ int image_cache_load(ImageCache *c, const char *url_or_path)
 bool image_cache_process_pending(ImageCache *c)
 {
     if (!c) return false;
+    /* (SVGs with filters the workers handed over: decoded here, on the DOM's thread) */
+    if (dom_store_on_owner_thread()) {
+        pthread_mutex_lock(&c->mu);
+        ImageEntry **mq = c->mq;
+        int nmq = c->nmq;
+        c->mq = NULL;
+        c->nmq = c->capmq = 0;
+        for (int i = 0; i < nmq; i++) mq[i]->main_decode = false;
+        pthread_mutex_unlock(&c->mu);
+        for (int i = 0; i < nmq; i++) work_entry(c, mq[i]);
+        free(mq);
+    }
     /* Collect notifications under the lock, run callbacks outside it. */
     typedef struct { ImageLoadCallback cb; void *ud; char *url; } Note;
     Note *notes = NULL;

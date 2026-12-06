@@ -2638,6 +2638,35 @@ void dom_live_value_set(NodeId id, const char *v)
     free(g_live_val[at].v);
     g_live_val[at].v = strdup(v);
 }
+/* (a text field's selection as script holds it, by node, "start,end" in UTF-16 units: painted while
+ * it's focused -- collapsed, its caret) */
+static struct { NodeId id; char v[24]; } *g_live_sel;
+static int g_live_sel_n, g_live_sel_cap;
+const char *dom_live_sel(NodeId id)
+{
+    for (int i = 0; i < g_live_sel_n; i++) if (g_live_sel[i].id == id) return g_live_sel[i].v;
+    return NULL;
+}
+void dom_live_sel_set(NodeId id, unsigned start, unsigned end)
+{
+    int at = -1;
+    for (int i = 0; i < g_live_sel_n; i++) if (g_live_sel[i].id == id) at = i;
+    if (end < start) {
+        if (at >= 0) g_live_sel[at] = g_live_sel[--g_live_sel_n];
+        return;
+    }
+    if (at < 0) {
+        if (g_live_sel_n == g_live_sel_cap) {
+            int nc = g_live_sel_cap ? g_live_sel_cap * 2 : 8;
+            void *nv = realloc(g_live_sel, (size_t)nc * sizeof *g_live_sel);
+            if (!nv) return;
+            g_live_sel = nv; g_live_sel_cap = nc;
+        }
+        at = g_live_sel_n++;
+        g_live_sel[at].id = id;
+    }
+    snprintf(g_live_sel[at].v, sizeof g_live_sel[at].v, "%u,%u", start, end);
+}
 /* (a textarea showing its placeholder: no value, a placeholder; that, else NULL) */
 static const char *mir_ta_placeholder(NodeId s) {
     if (dom_kind(s) != DOM_K_ELEMENT || dom_ns(s) != DOM_NS_HTML || strcmp(css_atom_str(g_dom.tag[dom_slot(s)]), "textarea")) return NULL;
@@ -2675,6 +2704,8 @@ static void mir_store_attrs(NodeId s, MirStoreAttrs *a) {
     {
         const char *lv_ = g_live_val_n ? dom_live_value(s) : NULL;
         if (lv_) { a->names[a->n] = "-cb-value"; a->values[a->n] = lv_; a->lens[a->n] = (uint32_t)strlen(lv_); a->n++; }
+        const char *ls_ = g_live_sel_n ? dom_live_sel(s) : NULL;
+        if (ls_) { a->names[a->n] = "-cb-sel"; a->values[a->n] = ls_; a->lens[a->n] = (uint32_t)strlen(ls_); a->n++; }
         if (mir_ta_placeholder(s)) { a->names[a->n] = "-cb-ph"; a->values[a->n] = "1"; a->lens[a->n] = 1; a->n++; }
         const char *fm_ = mir_frame_margins(s);
         if (fm_) { a->names[a->n] = "-cb-fm"; a->values[a->n] = fm_; a->lens[a->n] = (uint32_t)strlen(fm_); a->n++; }
@@ -2761,6 +2792,7 @@ static bool mir_read_attrs(NodeId s, int idx, const char *tag_lower, bool in_svg
     } else {
         LooseAttrs loose = {0};
         ser_element_attrs(g_mir.ctx, ser_of_node(s), tag_lower, &loose, mir_attr_sink, &a);
+        { const char *ls_ = g_live_sel_n ? dom_live_sel(s) : NULL; if (ls_) mir_attr_sink(&a, "-cb-sel", ls_); }   /* (its selection: painted) */
         { const char *lv_ = g_live_val_n ? dom_live_value(s) : NULL; if (lv_) mir_attr_sink(&a, "-cb-value", lv_); if (mir_ta_placeholder(s)) mir_attr_sink(&a, "-cb-ph", "1"); const char *fm_ = mir_frame_margins(s); if (fm_) mir_attr_sink(&a, "-cb-fm", fm_); }   /* (as script set it: painted) */
         names = a.names;
         values = (const char *const *)a.values;

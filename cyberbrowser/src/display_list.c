@@ -10841,6 +10841,70 @@ static void paint_input_text(LayoutContext *ctx, DisplayList *dl, int i, HtmlNod
     (void)lh;
     x -= sx_;   /* (scrolled: as far as its scrollLeft) */
     int from = dl->count;
+    /* (focused, with text selected: the selection's background behind it and its color on it -- the
+     * field's ::selection, else the system's Highlight -- from script's selectionStart/End, -cb-sel) */
+    size_t sb_ = 0, se_ = 0;
+    DlHlStyle sst_;
+    const char *sel_ = foc_ && !btn && !ell_ && v != node_attribute_value(node, "placeholder") ? node_attribute_value(node, "-cb-sel") : NULL;
+    unsigned s16_ = 0, e16_ = 0;
+    bool caret_ = false;
+    if (sel_ && sscanf(sel_, "%u,%u", &s16_, &e16_) == 2 && e16_ >= s16_) {
+        caret_ = e16_ == s16_;
+        /* (UTF-16 offsets to bytes of buf, walked as buf was made: line breaks dropped, a password's bullets) */
+        unsigned u16 = 0;
+        size_t bi = 0;
+        bool got_s = false;
+        for (const unsigned char *p = (const unsigned char *)v; *p && bi < n;) {
+            if (!got_s && u16 >= s16_) { sb_ = bi; got_s = true; }
+            if (u16 >= e16_) break;
+            size_t cl = (*p & 0x80) == 0 ? 1 : (*p & 0xE0) == 0xC0 ? 2 : (*p & 0xF0) == 0xE0 ? 3 : 4;
+            unsigned units = cl == 4 ? 2 : 1;
+            bool br = *p == '\n' || *p == '\r';
+            for (size_t q = 1; q < cl; q++) if (!p[q]) { cl = 1; break; }
+            p += cl;
+            u16 += br ? 1 : units;
+            if (!br) bi += pw ? 3 : cl;
+        }
+        if (!got_s) sb_ = bi;
+        se_ = bi > n ? n : bi;
+        if (sb_ > n) sb_ = n;
+    }
+    /* (collapsed: the caret there, steady, in caret-color -- else the text's) */
+    if (caret_) {
+        double cr[4] = { rgba[0], rgba[1], rgba[2], rgba[3] };
+        if (s->caret_color && strcasecmp(s->caret_color, "auto") && strcasecmp(s->caret_color, "transparent")) css_layout_parse_color_text(s->caret_color, cr);
+        double cx_ = x + text_shaper_span_width(font, buf, 0, sb_, scale);
+        double lhc = s->line_height > 0.0 ? s->line_height : lh;
+        if (lhc > ch) lhc = ch;
+        if (s->caret_color == NULL || strcasecmp(s->caret_color, "transparent"))
+            display_list_add_rect(dl, (float)floor(cx_), (float)(cy + (ch - lhc) / 2.0), 1.0f, (float)lhc, (float)cr[0], (float)cr[1], (float)cr[2], (float)cr[3] * op);
+        se_ = sb_ = 0;
+    }
+    if (se_ > sb_) {
+        memset(&sst_, 0, sizeof sst_);
+        sst_.ctx = ctx;
+        sst_.el = i;
+        css_hl_marks = true;
+        css_layout_highlight_cascade(ctx, ctx->tree.nodes[i].dom_node_idx, "selection", dl_hl_decl, &sst_);
+        css_hl_marks = false;
+        dl_hl_finish(&sst_, fs);
+        if (!sst_.set_bg && !sst_.set_c) {
+            sst_.set_bg = sst_.set_c = 1;
+            sst_.bg[0] = 181; sst_.bg[1] = 213; sst_.bg[2] = 255; sst_.bg[3] = 1;
+            sst_.c[0] = sst_.c[1] = sst_.c[2] = 0; sst_.c[3] = 1;
+        }
+        double x0 = x + text_shaper_span_width(font, buf, 0, sb_, scale), x1 = x + text_shaper_span_width(font, buf, 0, se_, scale);
+        double lhs = s->line_height > 0.0 ? s->line_height : lh;
+        if (lhs > ch) lhs = ch;
+        if (sst_.set_bg)
+            display_list_add_rect(dl, (float)x0, (float)(cy + (ch - lhs) / 2.0), (float)(x1 - x0), (float)lhs,
+                                  (float)(sst_.bg[0] / 255.0), (float)(sst_.bg[1] / 255.0), (float)(sst_.bg[2] / 255.0), (float)sst_.bg[3] * op);
+        float tc_[4] = { (float)rgba[0], (float)rgba[1], (float)rgba[2], (float)rgba[3] };
+        if (sst_.set_c) { tc_[0] = (float)(sst_.c[0] / 255.0); tc_[1] = (float)(sst_.c[1] / 255.0); tc_[2] = (float)(sst_.c[2] / 255.0); tc_[3] = (float)sst_.c[3]; }
+        if (sb_ > 0) text_shaper_shape_span(font, buf, 0, sb_, (float)x, (float)y, scale, false, (float)rgba[0], (float)rgba[1], (float)rgba[2], (float)rgba[3] * op, dl);
+        text_shaper_shape_span(font, buf, sb_, se_, (float)x0, (float)y, scale, false, tc_[0], tc_[1], tc_[2], tc_[3] * op, dl);
+        if (se_ < n) text_shaper_shape_span(font, buf, se_, n, (float)x1, (float)y, scale, false, (float)rgba[0], (float)rgba[1], (float)rgba[2], (float)rgba[3] * op, dl);
+    } else
     text_shaper_shape_span(font, buf, 0, n, (float)x, (float)y, scale, false, (float)rgba[0], (float)rgba[1], (float)rgba[2], (float)rgba[3] * op, dl);
     /* (given display: inline, a control the line's decorations reach into: theirs over its text too) */
     if (s->inl_ctl && w > 0.0) {
