@@ -38480,7 +38480,11 @@ static void ifc_ellipsis_cut(LayoutContext *ctx, IfcItems *I, int a, int b, doub
             return;
         }
     }
-    if (fb < 0 || (!force && end <= limit + 0.01)) return;
+    /* (the last word's letter-spacing after it not counted: none at a line's end, as its max-content has it) */
+    double fit_end = end;
+    for (int q = a; q < b; q++)
+        if (!I->t[q].drop && I->t[q].kind == IFC_WORD && I->t[q].tls > 0.0f && I->t[q].x + I->t[q].w >= end - 0.01) { fit_end = end - I->t[q].tls; break; }
+    if (fb < 0 || (!force && fit_end <= limit + 0.01)) return;
     const char *E = force ? css_layout_block_ellipsis(ctx, fb) : "\xE2\x80\xA6";
     /* (text-overflow: <string> on the block: that) */
     for (int p = fb; !force && p >= 0; p = ctx->tree.nodes[p].parent_idx) {

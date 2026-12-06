@@ -2565,20 +2565,6 @@ h2_received:
                 return false;
             }
 
-            if (strstr(redirect_url, "accounts.google.com") ||
-                strstr(redirect_url, "ServiceLogin") ||
-                strstr(redirect_url, "/signin") ||
-                strstr(redirect_url, "/login")) {
-                LOGE("Blocking redirect to authentication page: %s", redirect_url);
-                snprintf(err, errLen, "Redirect to login page blocked");
-                free(outBuffer->data);
-        free(outBuffer->headers);
-        outBuffer->headers = NULL;
-        outBuffer->headers_size = 0;
-                outBuffer->data = NULL;
-                return false;
-            }
-            
             free(outBuffer->data);
         free(outBuffer->headers);
         outBuffer->headers = NULL;

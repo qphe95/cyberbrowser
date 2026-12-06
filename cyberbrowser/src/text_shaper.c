@@ -994,6 +994,9 @@ static bool ts_add_glyph(DisplayList *dl, float x, float y, float w, float h, co
         u1 = (float)(r->x + r->w) / size;
         v1 = (float)(r->y + r->h) / size;
     }
+    /* (its rows where Skia puts a glyph's, the baseline rounded half down the page: floor(y + 0.5); the
+     * nearest-texel sampling would otherwise take a half-pixel baseline -- a .5 half-leading -- a row up) */
+    y = floorf(y + 0.5f);
     if (!display_list_add_glyph(dl, x, y, w, h, u0, v0, u1, v1, (uint32_t)gi, cr, cg, cb, ca)) return false;
     dl->cmds[dl->count - 1].u.glyph.font_slot = (uint8_t)(r ? r->page : 0);
     return true;
