@@ -3417,14 +3417,30 @@ static bool vk_present(HWND hwnd, uint32_t w, uint32_t h, GpuTarget *t, int32_t 
     static int ptr_ = -1;
     if (ptr_ < 0) ptr_ = getenv("CYBER_TRACE_STEPS") ? 1 : 0;
     double pt0_ = ptr_ ? rt_now() : 0.0;
+    /* (a window whose images the desktop compositor holds on to -- the display asleep or the screen locked: no
+     * image comes back, and an acquire waited its whole timeout each frame, the process deaf to the rest the while
+     * (the browser's animated UI presents all the time).  Such a window is left a second before it is tried again.) */
+    enum { STALL_N = 16 };
+    static struct { HWND h; double until; } stall_[STALL_N];
+    double now_ = rt_now();
+    for (int k = 0; k < STALL_N; k++)
+        if (stall_[k].h == hwnd && now_ < stall_[k].until) return false;
     fence_settle();
     double pt1_ = ptr_ ? rt_now() : 0.0;
     for (int attempt = 0; attempt < 2; attempt++) {
         Chain *c = chain_make(hwnd);
         if (!c) return false;
         uint32_t idx = 0;
-        VkResult r = vkAcquireNextImageKHR(g_dev, c->chain, 2000000000ull, g_acquired, VK_NULL_HANDLE, &idx);
+        double aq0_ = rt_now();
+        VkResult r = vkAcquireNextImageKHR(g_dev, c->chain, 100000000ull, g_acquired, VK_NULL_HANDLE, &idx);
         double pt2_ = ptr_ ? rt_now() : 0.0;
+        if (r == VK_TIMEOUT || r == VK_NOT_READY || rt_now() - aq0_ > 90.0) {
+            int k_ = 0;
+            for (int k = 0; k < STALL_N; k++) { if (stall_[k].h == hwnd) { k_ = k; break; } if (stall_[k].until < stall_[k_].until) k_ = k; }
+            stall_[k_].h = hwnd;
+            stall_[k_].until = rt_now() + 1000.0;
+            if (r == VK_TIMEOUT || r == VK_NOT_READY) return false;
+        }
         if (r == VK_ERROR_OUT_OF_DATE_KHR) { chain_free(c); continue; }
         if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) return ok(r, "vkAcquireNextImageKHR");
         if (!begin()) return false;

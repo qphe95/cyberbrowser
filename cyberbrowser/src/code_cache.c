@@ -416,9 +416,12 @@ bool code_cache_flush(JSContextHandle ctx, int max) {
     while (g_store && g_npending > 0 && max-- > 0) {
         Pending p = g_pending[--g_npending];
         /* (a module: compiled under its URL, its name in the bytecode, then
-         *  out of the module map, where the page's own is) */
+         *  out of the module map, where the page's own is; its imports not
+         *  resolved: resolving loads them, in this realm (the page's) -- a
+         *  frame's, by the page's import map, fetched as URLs that 404) */
         GCValue fn = JS_Eval(ctx, p.src, p.len, p.url ? p.url : "<cached>",
-                             (p.url ? JS_EVAL_TYPE_MODULE : JS_EVAL_TYPE_GLOBAL) | JS_EVAL_FLAG_COMPILE_ONLY | JS_EVAL_FLAG_NO_LAZY);
+                             (p.url ? JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_NO_RESOLVE : JS_EVAL_TYPE_GLOBAL) |
+                             JS_EVAL_FLAG_COMPILE_ONLY | JS_EVAL_FLAG_NO_LAZY);
         free(p.src);
         free(p.url);
         if (JS_IsException(fn)) {

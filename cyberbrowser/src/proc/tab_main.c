@@ -78,6 +78,7 @@ static char g_title[PROTO_TITLE_MAX];
 /* The next document (UT_NAVIGATE): loaded in this process when the turn is
  * over, in place of this one.  Empty: none. */
 static char g_next_url[PROTO_URL_MAX + 1];
+static char g_site[SITE_MAX];   /* (the page's site: below) */
 static void navigate_request(const uint8_t *url, uint32_t len);
 
 /* CYBER_REFTEST_HOOKS=1 (a reftest run's): __cyberFramePending(), true while
@@ -493,6 +494,7 @@ static void shift_frame(Shifted *o, const DisplayList *dl, float dx, float dy, u
  * layer that draws something under them.  Whether any goes to the fixed one. */
 static bool g_fixed_layers;
 static bool g_comp_layers;      /* (animations the compositor runs: layers of their own, 4 << (k - 1)) */
+static bool g_ui_page;          /* (the browser's own UI page: below) */
 /* Which layers the list has commands for (bits past the page's, 1). */
 /* (what the builder adds to an element's painting past the ranges it marks,
  * its text among them: the unmarked records right after a layer's own and
@@ -798,7 +800,9 @@ static void paint(void) {
     if (g_comp_layers) {
         extern void timer_set_display_ms(double ms);
         TgProps *pp_ = gpu_client_props();
-        if (pp_) timer_set_display_ms(pp_->period);
+        /* (the UI page's at 60 a second, as the GPU process draws it: at the display's 2 ms its loading bar
+         * and busy marks laid it out 1,500 times a second while another tab loaded) */
+        if (pp_) timer_set_display_ms(g_ui_page ? 1000.0 / 60.0 : pp_->period);
     }
     if (!layered) g_fixed_sent.ok = false;
     if (keep) {
@@ -1569,7 +1573,7 @@ static void prepare_anim_layers(const DisplayList *dl, unsigned char *layers) {
             if (!grew) break;
         }
         if (!ok) {
-            css_layout_comp_block(a->el);
+            css_layout_layer_block(a->el);
             page_request_layout();
             trace("anim layer refused", (unsigned)k);
             continue;
@@ -1616,7 +1620,7 @@ static void prepare_anim_layers(const DisplayList *dl, unsigned char *layers) {
         for (int k = 1; k < ABOVE_LAYER && k <= nca + nstk; k++)
             if (g_al[k].ok) {
                 if (k > nca) { sticky_back(dl, k, layers); continue; }
-                css_layout_comp_block(ca[k - 1].el); g_al[k].ok = false; page_request_layout();
+                css_layout_layer_block(ca[k - 1].el); g_al[k].ok = false; page_request_layout();
             }
     }
 }
@@ -1974,6 +1978,37 @@ static void flush_move(void) {
     cost_ms = cost_ms > 0.0 ? cost_ms * 0.7 + each * 0.3 : each;
 }
 
+/* ---- the browser's own UI page (PROTO_UI_PAGE_URL) ------------------------------- */
+
+/* A window's UI (tabs, address bar, window buttons) is this built-in page,
+ * drawn by the engine like any other: an opaque tab started at
+ * PROTO_UI_PAGE_URL loads it as its about:blank (as its first page: a second
+ * engine setup in one process broke the page's script).  Its script talks to the UI process through
+ * __cyberUi(command) (TU_UI_CMD) and hears the window's state through
+ * __cyberUiState(json) (UT_UI_STATE). */
+#include "ui_page_html.inc"
+static bool g_ui_page;
+
+static GCValue js_ui_cmd(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    (void)this_val;
+    if (!g_ui_page || argc < 1) return JS_UNDEFINED;
+    size_t n = 0;
+    const char *s = JS_ToCStringLen(ctx, &n, argv[0]);
+    if (s && n > 0 && n <= 4096) chan_send(&g_chan, TU_UI_CMD, s, (uint32_t)n, 1000);
+    /* (the string is the collector's: nothing to free) */
+    return JS_UNDEFINED;
+}
+
+static void ui_state_input(const uint8_t *json, uint32_t len) {
+    if (!g_ui_page) return;
+    JSContextHandle ctx = page_engine_context();
+    GCValue fn = JS_GetPropertyStr(ctx, JS_GetGlobalObject(ctx), "__cyberUiState");
+    if (!JS_IsFunction(ctx, fn)) return;
+    GCValue arg = JS_NewStringLen(ctx, (const char *)json, len);
+    input_result(ctx, JS_Call(ctx, fn, JS_UNDEFINED, 1, &arg));
+    g_need_paint = true;
+}
+
 static void key_input(const UtKey *k) {
     JSContextHandle ctx = page_engine_context();
     GCValue fn = JS_GetPropertyStr(ctx, JS_GetGlobalObject(ctx), "__cyber_tab_key");
@@ -2110,6 +2145,9 @@ static void handle(const ChanMsg *m) {
         key_input(&k);
         return;
     }
+    case UT_UI_STATE:
+        if (m->len > 0) ui_state_input(m->data, m->len);
+        return;
     }
 }
 
@@ -2540,6 +2578,12 @@ static uint8_t *net_call(uint16_t type, uint32_t id, const void *a, uint32_t ale
              *  not the document's body: the observer set aside meanwhile) */
             void *ofn, *ous;
             http_body_observer_pause(&ofn, &ous);
+            /* (and what they fetch is a subresource's: inside the document's own request this thread's
+             *  context says navigate, which made a style sheet of another site's (Google Fonts', on
+             *  electrek.co) "another site's document", refused) */
+            HttpRequestContext rcw_;
+            http_request_context_get(&rcw_);
+            if (rcw_.mode == HTTP_MODE_NAVIGATE) http_request_context_set(HTTP_MODE_NO_CORS, "");
             /* (the document's own wait: its sheets that came made ready for its first layout) */
             if (doc_stream) {
                 extern void css_layout_warm_sheets(void);
@@ -2553,6 +2597,7 @@ static uint8_t *net_call(uint16_t type, uint32_t id, const void *a, uint32_t ale
                 }
             }
             load_progress();
+            http_request_context_set(rcw_.mode, rcw_.initiator);
             http_body_observer_resume(ofn, ous);
             g_doc_more = more_was;
             EnterCriticalSection(&g_net_lock);
@@ -2583,7 +2628,11 @@ static uint8_t *net_call(uint16_t type, uint32_t id, const void *a, uint32_t ale
         g_doc_more = false;
         void *ofn, *ous;
         http_body_observer_pause(&ofn, &ous);
+        HttpRequestContext rcw_;   /* (a subresource's, as in the wait above) */
+        http_request_context_get(&rcw_);
+        if (rcw_.mode == HTTP_MODE_NAVIGATE) http_request_context_set(HTTP_MODE_NO_CORS, "");
         load_progress();
+        http_request_context_set(rcw_.mode, rcw_.initiator);
         http_body_observer_resume(ofn, ous);
         g_doc_more = more_was;
     }
@@ -3069,6 +3118,26 @@ int cb_tab_main(int argc, char **argv) {
         }
         send_state(TAB_LOADING);
     }
+    if (!strcmp(url, PROTO_UI_PAGE_URL) && !g_site[0]) {
+        extern void page_set_builtin_page(const char *html);
+        g_ui_page = true;
+        /* (CYBER_UI_PAGE_FILE: the page from a file, to try changes to it without a build; with
+         * CYBER_NO_SANDBOX=1, the tab being let read it) */
+        const char *uf_ = getenv("CYBER_UI_PAGE_FILE");
+        char *ub_ = NULL;
+        FILE *fp_ = uf_ ? fopen(uf_, "rb") : NULL;
+        if (fp_) {
+            fseek(fp_, 0, SEEK_END);
+            long n_ = ftell(fp_);
+            fseek(fp_, 0, SEEK_SET);
+            ub_ = n_ > 0 ? malloc((size_t)n_ + 1) : NULL;
+            if (ub_) { ub_[fread(ub_, 1, (size_t)n_, fp_)] = 0; }
+            fclose(fp_);
+        }
+        page_set_builtin_page(ub_ ? ub_ : UI_PAGE_HTML);
+        url = "about:blank";
+        fprintf(stderr, "[tab %u] the window's UI\n", g_tab);
+    }
 load:
     if (reused) fprintf(stderr, "[tab %u] %s, in the same process\n", g_tab, url);
     page_prepare(url);
@@ -3078,7 +3147,10 @@ load:
     if (getenv("CYBER_REFTEST_HOOKS"))
         JS_DefinePropertyValueStr(ctx, JS_GetGlobalObject(ctx), "__cyberFramePending",
                                   JS_NewCFunction(ctx, js_frame_pending, "__cyberFramePending", 0), JS_PROP_CONFIGURABLE);
-    bool blank = strcmp(url, "about:blank") == 0;
+    if (g_ui_page)
+        JS_DefinePropertyValueStr(ctx, JS_GetGlobalObject(ctx), "__cyberUi", JS_NewCFunction(ctx, js_ui_cmd, "__cyberUi", 1),
+                                  JS_PROP_CONFIGURABLE);
+    bool blank = strcmp(url, "about:blank") == 0 && !g_ui_page;
     g_main_thread = GetCurrentThreadId();
     page_set_load_progress(load_progress);
     g_loading = true;

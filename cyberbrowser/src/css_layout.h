@@ -1436,6 +1436,7 @@ int css_layout_comp_of_box(const LayoutContext *ctx, int idx);
 bool css_layout_comp_sample(LayoutContext *ctx, int k, double t, float out[7]);
 /* Not by the compositor again (what it would cover is painted over it). */
 void css_layout_comp_block(uint32_t el);
+void css_layout_layer_block(uint32_t el);   /* (no layer of its own for el's animation; a slot still) */
 /* The slots: other such animations (finite ones too, started) the GPU
  * process draws in the page's own list, each element painted at rest and
  * its commands marked (DisplayListCmd.slot), moved and faded by its samples

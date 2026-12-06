@@ -11,6 +11,9 @@
 
 #define PROTO_URL_MAX 16384
 #define PROTO_TITLE_MAX 512
+/* The start URL the UI gives a window's UI tab (an opaque tab's process, which then shows the
+ * built-in UI page as its about:blank).  The UI never starts another tab at it. */
+#define PROTO_UI_PAGE_URL "about:cyberui"
 
 /* ---- UI -> coordinator ------------------------------------------------- */
 enum {
@@ -66,6 +69,7 @@ enum {
     TU_STATE,           /* TuState */
     TU_WANT_WEBGPU,     /* (empty): it needs its site's web-GPU process (passed on as UC_WEBGPU) */
     TU_SCROLL_BOXES,    /* TuScrollBoxes: where a wheel isn't the viewport's to move at once */
+    TU_UI_CMD,          /* UTF-8 command from the browser's own UI page (PROTO_UI_PAGE_URL): heeded from a window's UI tab only */
 };
 
 #define PROTO_SCROLL_BOXES 16
@@ -112,6 +116,7 @@ enum {
     UT_NAVIGATE,        /* URL: load it in this process, in place of the page (its own site only) */
     UT_MOUSE,           /* UtMouse: the mouse moved, or a button went down or up, over the content */
     UT_KEY,             /* UtKey: a key went down or up, or a character was typed */
+    UT_UI_STATE,        /* UTF-8 JSON: the window's tabs and state, for the UI page's __cyberUiState */
 };
 
 enum { UT_MOUSE_MOVE = 0, UT_MOUSE_DOWN, UT_MOUSE_UP };
@@ -683,6 +688,7 @@ typedef struct UgWindow {
     uint64_t hwnd;              /* the UI's content window */
     uint32_t tab;
     uint32_t width, height;
+    uint32_t ui;                /* 1: a window's UI window (the UI page's): its compositor animations at 60 a second */
 } UgWindow;
 
 typedef struct UgShot {

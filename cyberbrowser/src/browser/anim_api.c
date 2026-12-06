@@ -678,6 +678,10 @@ int anim_api_tick(JSContextHandle ctx)
         /* (all of it the compositor's, in the GPU process: no layout for it at all) */
         if (g_page_anim_throttle && anim_live_composited_only()) { }
         else if (g_page_anim_throttle && anim_live_loops_only()) g_dom_anim_layout = true;
+        /* (the rest, in a browser's tab: a frame at the display's next, page_turn -- at every tick, a turn
+         * each, a small page laid itself out thousands of times a second: the UI page, 18,000 frames
+         * of its loading bar while another tab loaded) */
+        else if (g_page_anim_throttle) { extern bool g_dom_anim_frame_due; g_dom_anim_frame_due = true; }
         else { g_anim_frame++; dom_request_layout(); }
         /* (g_anim_frame: what layout queries take as their values having moved,
          * a layout again for each; not for the compositor's, nor for throttled

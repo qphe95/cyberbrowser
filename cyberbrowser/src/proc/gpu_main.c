@@ -176,6 +176,7 @@ typedef struct Window {
     uint32_t w, h;
     bool shown;                         /* the UI heard it shows tab (GU_SHOWN) */
     bool dirty;                         /* to present again */
+    bool ui;                            /* a window's UI page's (UgWindow.ui) */
 } Window;
 
 #define MAX_WINDOWS 16
@@ -1650,6 +1651,11 @@ static const DisplayList *slotted(Client *c, const DisplayList *wl, int32_t dy) 
 
 /* At a vsync: the table's new values drawn, only where the slots were and
  * are now; whether they will move again. */
+/* (this round of the loop: the soonest a tab's slots, held back by their cap, are to be drawn
+ * (0: none held), and whether any are drawn now) */
+static double g_slot_next;
+static bool g_slot_now;
+
 static bool slots_step(Client *c) {
     uint32_t sn = sl_n(c, c->at.frame);
     if (gpu_trace()) {
@@ -1666,7 +1672,18 @@ static bool slots_step(Client *c) {
     TgProps *p = props_of(c);
     /* (once a refresh, 120 a second at most: what is drawn shows at the next vsync, no sooner) */
     double now = stat_now(), gap = g_period < 1000.0 / 120.0 ? 1000.0 / 120.0 : g_period;
-    if (now - c->slot_drawn_at < gap - 2.5) return true;
+    /* (the browser's own UI page, in no window but its UI window: its neon pulses and sweeps at 60 a
+     * second, not the display's 144 or 240, which kept this process half a core busy for them) */
+    bool ui_only = false;
+    for (int k = 0; k < MAX_WINDOWS; k++)
+        if (g_windows[k].hwnd && g_windows[k].tab == c->tab) { if (!g_windows[k].ui) { ui_only = false; break; } ui_only = true; }
+    if (ui_only && gap < 1000.0 / 60.0) gap = 1000.0 / 60.0;
+    if (now - c->slot_drawn_at < gap - 2.5) {
+        double due = c->slot_drawn_at + gap - 2.5;
+        if (!g_slot_next || due < g_slot_next) g_slot_next = due;
+        return true;
+    }
+    g_slot_now = true;
     if (p) {
         p->show_at = g_show_at + 2.0 * g_period;   /* (what the next read draws shows then: the tab samples for it) */
         p->shown = c->at.frame;
@@ -1738,7 +1755,9 @@ static bool slots_step(Client *c) {
     g_be->set_damage(r);
     bool ok = g_be->render(&c->target, c->width, c->height, slotted(c, wl, c->ras_y), g_atlases, g_images);
     g_be->set_damage(NULL);
-    if (ok) mark_dirty(c->tab);
+    /* (its window presented: what the compositor animates in it shows then too, the two in one phase, not
+     * two presents a frame) */
+    if (ok) { mark_dirty(c->tab); c->anim_shown_at = now; }
     if (gpu_trace()) fprintf(stderr, "[gpu] %.1f slots drawn %d,%d-%d,%d: %.1f ms\n", t0, r[0], r[1], r[2], r[3], stat_now() - t0);
     return active != 0;
 }
@@ -2169,6 +2188,7 @@ static void ui_message(void) {
         if (!w) return;
         if (u.tab != w->tab) w->shown = false;
         w->tab = u.tab;
+        w->ui = u.ui != 0;
         w->w = u.width < GPU_MAX_W ? u.width : GPU_MAX_W;
         w->h = u.height < GPU_MAX_H ? u.height : GPU_MAX_H;
         w->dirty = true;
@@ -2226,7 +2246,9 @@ static void ui_message(void) {
         Client *c = w ? client_of(w->tab) : NULL;
         /* (the frames the tab sent first: it may have sent its last one
          * before what made the UI ask, on its own channel) */
-        while (c && big_recv(&c->chan, &c->rx) > 0) client_message(c);
+        /* (as many as were there, not all it sends: a tab animating on its main thread sends the next frame as soon as
+         * this one is taken, and the drain never ended -- the shot unanswered, the GPU process stuck) */
+        for (int k_ = 0; c && k_ < 256 && big_recv(&c->chan, &c->rx) > 0; k_++) client_message(c);
         /* (kept from shot to shot: fresh buffers were a thousand page faults each) */
         static uint8_t *out, *rle;
         static size_t out_have, rle_have;
@@ -2489,6 +2511,8 @@ static void gpu_fine_timer(void) {
 
 int cb_gpu_main(int argc, char **argv) {
     gpu_fine_timer();
+    /* (CYBER_SAMPLE_GPU=1 with CYBER_SAMPLE: this process sampled too, as tabs are) */
+    { extern void cyber_sampler_start(void); if (getenv("CYBER_SAMPLE_GPU")) cyber_sampler_start(); }
     if (argc < 5 || strcmp(argv[1], "--chan") ||
         !chan_attach(&g_ctl, spawn_handle_from_arg(argv[2]), spawn_handle_from_arg(argv[3]),
                      spawn_handle_from_arg(argv[4]), 1)) {
@@ -2555,7 +2579,13 @@ int cb_gpu_main(int argc, char **argv) {
          * vsync, the curve where it is then; a little past its end, so its
          * last place is shown) */
         bool animating = false, slots_moving = false;
+        /* (whether any window was marked to be shown again this round for its animations or a scroll
+         * runs, and when the soonest capped animation is next due) */
+        bool anim_now = false;
+        double anim_next = 0.0;
         double now = stat_now();
+        g_slot_next = 0.0;
+        g_slot_now = false;
         for (int i = 0; i < MAX_CLIENTS; i++) {
             Client *c = g_clients[i];
             /* (an animation the compositor runs: shown again at vsync, at 120
@@ -2590,12 +2620,15 @@ int cb_gpu_main(int argc, char **argv) {
                 for (int k = 0; k < MAX_WINDOWS; k++)
                     if (g_windows[k].hwnd && g_windows[k].tab == c->tab && g_windows[k].shown) {
                         animating = true;
-                        if (scrolling || now - c->anim_shown_at >= 1000.0 / 120.0 - 2.5) { g_windows[k].dirty = true; c->anim_shown_at = now; }
+                        double cap_ = (g_windows[k].ui ? 1000.0 / 60.0 : 1000.0 / 120.0) - 2.5;
+                        if (scrolling || now - c->anim_shown_at >= cap_) { g_windows[k].dirty = true; c->anim_shown_at = now; anim_now = true; }
+                        else if (!anim_next || c->anim_shown_at + cap_ < anim_next) anim_next = c->anim_shown_at + cap_;
                     }
             }
             if (!c || !c->has_curve) continue;
             if (now < c->curve.t0 + c->curve.dur + 50.0) {
                 animating = true;
+                anim_now = true;
                 mark_dirty(c->tab);
             } else {
                 c->has_curve = c->nsteps > 0;   /* (kept while the tab hasn't the last of it) */
@@ -2605,11 +2638,18 @@ int cb_gpu_main(int argc, char **argv) {
         for (int i = 0; i < MAX_CLIENTS; i++) {
             Client *c = g_clients[i];
             double pr_ = stat_now();
-            if (c && raster_ahead(c, now)) animating = true;
+            if (c && raster_ahead(c, now)) animating = anim_now = true;
             PH_("raster_ahead", pr_);
         }
+        /* (animations and slots held back by their caps alone, none to show this round: slept until the
+         * soonest is due, less half a refresh, not woken at each vblank in between -- at 500 Hz, 500 rounds
+         * a second for 60 or 120 frames, half a core) */
+        double due_ = anim_next;
+        if (g_slot_next && (!due_ || g_slot_next < due_)) due_ = g_slot_next;
+        bool cap_wait = (animating || slots_moving) && !anim_now && !g_slot_now && due_ > now;
         /* (the slots: paced at vsync, but no reason to break off a tab's messages for a present: theirs is drawn already) */
         g_moving = animating;
+        if (cap_wait) animating = slots_moving = false;
         if (animating || slots_moving) {
             double tw = stat_now();
             wait_vsync();
@@ -2634,7 +2674,7 @@ int cb_gpu_main(int argc, char **argv) {
         { double pp_ = stat_now(); present_dirty(); PH_("present_dirty", pp_); }
         { double pf_ = stat_now(); fflush(stderr); PH_("fflush", pf_); }
         fflush(stderr);
-        HANDLE waits[MAX_CLIENTS + 2];
+        HANDLE waits[MAX_CLIENTS + 3];
         int n = 0;
         bool ready = !chan_arm(&g_ctl);
         waits[n++] = chan_event(&g_ctl);
@@ -2650,7 +2690,21 @@ int cb_gpu_main(int argc, char **argv) {
         /* (redraws waiting on a copy: looked at again in a millisecond, not at the next message) */
         bool redraws_ = false;
         for (int i = 0; i < MAX_CLIENTS && !redraws_; i++) redraws_ = g_clients[i] && g_clients[i]->nredraw;
-        if (!ready && !animating && !slots_moving) WaitForMultipleObjects((DWORD)n, waits, FALSE, redraws_ ? 1 : INFINITE);   /* (slots: the table read again at the next vsync, no message comes) */
+        DWORD idle_ = INFINITE;
+        if (cap_wait) {
+            /* (on a high-resolution timer: a timeout's millisecond is the system tick's 15.6 ms, which at 60
+             * frames a second skipped some) */
+            static HANDLE cap_timer;
+            if (!cap_timer) cap_timer = CreateWaitableTimerExW(NULL, NULL, 0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
+            double ms_ = due_ - stat_now() - 0.5 * g_period;
+            if (ms_ < 0.1) ms_ = 0.1;
+            LARGE_INTEGER at_;
+            at_.QuadPart = -(LONGLONG)(ms_ * 10000.0);
+            if (cap_timer && SetWaitableTimer(cap_timer, &at_, 0, NULL, NULL, FALSE)) waits[n++] = cap_timer;
+            else idle_ = ms_ < 1.0 ? 1 : (DWORD)ms_;
+        }
+        if (redraws_) idle_ = 1;
+        if (!ready && !animating && !slots_moving) WaitForMultipleObjects((DWORD)n, waits, FALSE, idle_);   /* (slots: the table read again at the next vsync, no message comes) */
         chan_disarm(&g_ctl);
         if (g_have_ui) chan_disarm(&g_ui);
         for (int i = 0; i < MAX_CLIENTS; i++)

@@ -954,6 +954,9 @@ static Frame *frame_of_realm(JSContextHandle ctx) {
     return NULL;
 }
 
+/* (whether ctx is a frame's realm, not the page's: page_engine.c resolves its modules through its own import map) */
+bool frame_api_is_frame_realm(JSContextHandle ctx) { return frame_of_realm(ctx) != NULL; }
+
 static uint32_t window_id(JSContextHandle ctx) {
     if (ctx == g_js_context) return PAGE_WINDOW;
     Frame *f = frame_of_realm(ctx);

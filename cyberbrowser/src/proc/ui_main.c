@@ -30,7 +30,11 @@
  *   select I | close | resize W H | shot FILE.bmp | log TEXT | quit |
  *   detach (the active tab into a new window) | attach W (into window W) |
  *   dragout | dragto W (the same, dragged with the mouse handlers) |
- *   window W (later commands act on window W) */
+ *   window W (later commands act on window W) |
+ *   type TEXT (as WM_CHAR: where the keys go) | keys TEXT (key presses; \b \d \l \r \h \e \s \n \t: Backspace,
+ *   Delete, Left, Right, Home, End, Space, Enter, Escape) |
+ *   wclick X Y | wmove X Y | wdrag X1 Y1 X2 Y2 (the window's own mouse messages at its client x,y: the UI
+ *   page's strip as a mouse reaches it) | hit X Y (logs the window's hit test there) */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -54,7 +58,8 @@
 #define CONTENT_Y (STRIP_H + ADDR_H)
 #define TAB_MAX_W 220
 #define NEW_TAB_W 34
-#define DRAG_START 8            /* px the mouse moves before a press on a tab becomes a drag */
+#define CHAN_MSG_MAX_UI 16000   /* (the UI page's state: within a channel message) */
+#define RESIZE_EDGE 6           /* px of the frameless window's edge that resize it */
 
 enum { ST_STARTING, ST_LOADING, ST_LOADED, ST_FAILED, ST_CRASHED };
 
@@ -100,18 +105,30 @@ typedef struct Tab {
     double sc_step_at;
     struct { uint32_t seq; int64_t cum; } sc_ring[64];
     uint32_t sc_rn;
+    bool ui;      /* a window's UI tab (started at PROTO_UI_PAGE_URL): the built-in page that draws its tabs, address bar and buttons */
 } Tab;
 
+#define MAX_NODRAG 72
 typedef struct Win {
     bool used;
-    HWND wnd, addr, content;
+    HWND wnd, ui, content;      /* the window (no frame), its UI window (the UI page's surface) and content window */
     int cw, ch;                 /* client size */
     int order[MAX_TABS];        /* its tabs (indices into g_tabs), left to right */
     int n, active;              /* active: index into order, -1 none */
-    UgWindow told;              /* what the GPU process was last told */
-    uint64_t chrome;            /* what its strip, title and address bar last showed (chrome_key) */
+    UgWindow told, told_ui;     /* what the GPU process was last told, of each */
+    uint64_t chrome;            /* what its UI page was last told (chrome_key) */
     bool pressed;               /* a button went down on the content: its moves and release are the page's */
     int last_mx, last_my;       /* (the last move sent) */
+    /* The UI page: in its tab (g_tabs index, -1 none), over the window's top (CONTENT_Y), or the whole
+     * window while no page is shown (full: it shows the new tab, loading or failed screen there). */
+    int uitab;
+    bool full, ui_pressed, kb_ui;   /* kb_ui: the keys are the UI page's (its address bar has the focus) */
+    int fu;                     /* (counted up: the UI page puts the focus in its address bar) */
+    bool dc;                    /* (the UI page's tab drag cancelled: the drop was out of its strip) */
+    int drag_key;               /* a tab the UI page is dragging (g_tabs index), -1 none */
+    int nnodrag;                /* where the strip is the UI page's to press, not the window's to drag by */
+    RECT nodrag[MAX_NODRAG];
+    bool maxed;
 } Win;
 
 static Chan g_coord;            /* side 1: the UI */
@@ -122,8 +139,6 @@ static uint32_t g_next_id = 1;
 static Chan g_gpu;              /* side 0: the UI */
 static bool g_have_gpu, g_gpu_before;
 static BigRx g_gpu_rx;
-static WNDPROC g_addr_proc;
-static HFONT g_font;
 static bool g_quitting;
 
 static void ui_log(const char *fmt, ...) {
@@ -149,7 +164,7 @@ static wchar_t *wide(const char *s, wchar_t *buf, int cap) {
 
 static int win_of_hwnd(HWND h) {
     for (int i = 0; i < MAX_WINS; i++)
-        if (g_wins[i].used && (g_wins[i].wnd == h || g_wins[i].addr == h || g_wins[i].content == h)) return i;
+        if (g_wins[i].used && (g_wins[i].wnd == h || g_wins[i].ui == h || g_wins[i].content == h)) return i;
     return -1;
 }
 
@@ -157,13 +172,28 @@ static Tab *active_tab(const Win *w) {
     return w->active >= 0 && w->active < w->n ? &g_tabs[w->order[w->active]] : NULL;
 }
 
+static Tab *ui_tab(const Win *w) { return w->uitab >= 0 && g_tabs[w->uitab].used ? &g_tabs[w->uitab] : NULL; }
+
+/* The UI page's size: the window's top, or all of it (full). */
+static int ui_w(const Win *w) { int v = w->cw; return v < 1 ? 1 : v > SURFACE_MAX_W ? SURFACE_MAX_W : v; }
+/* (the whole window always, under the content window: going between a page and the new tab
+ * screen resizes nothing, where a UI window grown and shrunk made the GPU process a new swap chain
+ * each time -- a driver wait each, and with the display asleep one that never ended) */
+static int ui_h(const Win *w) {
+    int v = w->ch;
+    return v < 1 ? 1 : v > SURFACE_MAX_H ? SURFACE_MAX_H : v;
+}
+
+/* A page that is the new tab screen: about:blank, which the UI page shows in its place. */
+static bool blank_tab(const Tab *t) { return t && !strcmp(t->url, "about:blank"); }
+
 /* Each tab's process told whether it is shown (its window's active tab, the
  * window not minimized): a hidden one does not render. */
 static void tell_visibility(void) {
     for (int i = 0; i < MAX_TABS; i++) {
         Tab *t = &g_tabs[i];
         if (!t->used || !t->started || !g_wins[t->win].used) continue;
-        bool v = active_tab(&g_wins[t->win]) == t && !IsIconic(g_wins[t->win].wnd);
+        bool v = (t->ui || active_tab(&g_wins[t->win]) == t) && !IsIconic(g_wins[t->win].wnd);
         if (t->vis_told && t->visible == v) continue;
         UtVisible m = { v ? 1u : 0u };
         if (chan_send(&t->chan, UT_VISIBLE, &m, sizeof(m), 100)) { t->vis_told = true; t->visible = v; }
@@ -181,6 +211,7 @@ static void release(Tab *t) {
 
 /* Tell the GPU process what window w's content window shows (its active tab
  * once that has a frame), and show the content window once that's presented. */
+static void resize_tab(Tab *t);
 static void show_content(Win *w) {
     if (!w->used) return;
     Tab *t = active_tab(w);
@@ -194,8 +225,21 @@ static void show_content(Win *w) {
     if (g_have_gpu && memcmp(&u, &w->told, sizeof(u)) != 0 &&
         big_send(&g_gpu, UG_WINDOW, &u, sizeof(u), NULL, 0, NULL, 0, 1000))
         w->told = u;
-    bool visible = (u.tab && t->shown) || held;
-    if (visible != (IsWindowVisible(w->content) != 0)) ShowWindow(w->content, visible ? SW_SHOWNA : SW_HIDE);
+    /* (about:blank: the UI page's new tab screen in its place) */
+    bool visible = ((u.tab && t->shown) || held) && !(blank_tab(t) && !held);
+    /* The UI page over the whole window while no page shows: its new tab, loading or failed
+     * screen there.  The content shown before the UI shrinks back, so nothing black shows between. */
+    w->full = !visible;
+    if (visible && !IsWindowVisible(w->content)) ShowWindow(w->content, SW_SHOWNA);
+    Tab *ut = ui_tab(w);
+    UgWindow v = { (uint64_t)(uintptr_t)w->ui, ut && ut->started && ut->has_frame ? ut->id : 0,
+                   (uint32_t)ui_w(w), (uint32_t)ui_h(w), 1 };
+    if (g_have_gpu && w->ui && memcmp(&v, &w->told_ui, sizeof(v)) != 0 &&
+        big_send(&g_gpu, UG_WINDOW, &v, sizeof(v), NULL, 0, NULL, 0, 1000))
+        w->told_ui = v;
+    bool ui_vis = v.tab && ut->shown;
+    if (w->ui && ui_vis != (IsWindowVisible(w->ui) != 0)) ShowWindow(w->ui, ui_vis ? SW_SHOWNA : SW_HIDE);
+    if (!visible && IsWindowVisible(w->content)) ShowWindow(w->content, SW_HIDE);
 }
 
 /* Milliseconds on the performance counter (load timing). */
@@ -255,10 +299,13 @@ static void start_process_as(Tab *t, uint16_t kind) {
     if (!url_site(t->url, t->site)) t->site[0] = 0;
     tab_fresh(t);
     t->id = g_next_id++;
-    UcOpenTab o = { t->id, (uint32_t)content_w(w), (uint32_t)content_h(w) };
-    size_t n = strlen(t->url);
+    UcOpenTab o = { t->id, (uint32_t)(t->ui ? ui_w(w) : content_w(w)), (uint32_t)(t->ui ? ui_h(w) : content_h(w)) };
+    /* (the UI page's URL for the window's UI tab alone: any other tab asked to go there gets a blank page) */
+    if (!t->ui && !strcmp(t->url, PROTO_UI_PAGE_URL)) snprintf(t->url, sizeof(t->url), "about:blank");
+    const char *u = t->ui ? PROTO_UI_PAGE_URL : t->url;
+    size_t n = strlen(u);
     memcpy(msg, &o, sizeof(o));
-    memcpy(msg + sizeof(o), t->url, n);
+    memcpy(msg + sizeof(o), u, n);
     chan_send(&g_coord, kind, msg, (uint32_t)(sizeof(o) + n), 1000);
 }
 
@@ -307,18 +354,82 @@ static uint64_t chrome_key(const Win *w) {
     uint64_t h = 1469598103934665603ull;
     h = chrome_mix(h, &w->n, sizeof w->n);
     h = chrome_mix(h, &w->active, sizeof w->active);
-    h = chrome_mix(h, &w->cw, sizeof w->cw);
-    h = chrome_mix(h, &w->ch, sizeof w->ch);
-    bool typing = GetFocus() == w->addr;
-    h = chrome_mix(h, &typing, sizeof typing);
+    int ws[6] = { w->kb_ui, w->fu, w->maxed, w->full, w->dc, IsWindowVisible(w->content) != 0 };
+    h = chrome_mix(h, ws, sizeof ws);
     for (int i = 0; i < w->n; i++) {
         const Tab *t = &g_tabs[w->order[i]];
-        int st[3] = { t->state, t->started, t->shown };
+        int st[5] = { t->state, t->started, t->shown, t->has_frame, w->order[i] };
         h = chrome_mix(h, st, sizeof st);
+        h = chrome_mix(h, &t->start_ms, sizeof t->start_ms);
         h = chrome_mix(h, t->title, strlen(t->title) + 1);
         h = chrome_mix(h, t->url, strlen(t->url) + 1);
     }
     return h ? h : 1;
+}
+
+/* s as a JSON string's contents into out (at most cap - 1 bytes, cut at a character's start). */
+static size_t json_str(char *out, size_t cap, const char *s, size_t max) {
+    size_t o = 0;
+    for (size_t i = 0; s[i] && i < max && o + 8 < cap; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '"' || c == '\\') { out[o++] = '\\'; out[o++] = (char)c; }
+        else if (c < 0x20) o += (size_t)snprintf(out + o, cap - o, "\\u%04x", c);
+        else out[o++] = (char)c;
+    }
+    /* (not in the middle of a UTF-8 character) */
+    while (o > 0 && ((unsigned char)out[o - 1] & 0xC0) == 0x80) {
+        size_t k = o;
+        while (k > 0 && ((unsigned char)out[k - 1] & 0xC0) == 0x80) k--;
+        if (k == 0) { o = 0; break; }
+        unsigned char lead = (unsigned char)out[k - 1];
+        size_t need = lead >= 0xF0 ? 4 : lead >= 0xE0 ? 3 : 2;
+        if (o - (k - 1) >= need) break;
+        o = k - 1;
+    }
+    out[o] = 0;
+    return o;
+}
+
+static const char *tab_state_name(const Tab *t) {
+    switch (t->state) {
+    case ST_STARTING: return "starting";
+    case ST_LOADING: return "loading";
+    case ST_LOADED: return "loaded";
+    case ST_FAILED: return "failed";
+    default: return "crashed";
+    }
+}
+
+/* What the UI page shows, as JSON (__cyberUiState): the tabs (k: their key, the g_tabs index; t
+ * title; u URL; s state; f a frame shown; n which load), the active one, what the content area
+ * shows (c), maximized (m), whether the keys are its own (kf), the address bar to focus (fu), a tab
+ * drag to cancel (dc). */
+static void send_ui_state(Win *w) {
+    Tab *ut = ui_tab(w);
+    if (!ut || !ut->started) return;
+    static char js[CHAN_MSG_MAX_UI];
+    size_t o = 0, cap = sizeof js;
+    char buf[PROTO_URL_MAX * 2 + 64];
+    o += (size_t)snprintf(js + o, cap - o, "{\"tabs\":[");
+    for (int i = 0; i < w->n && o + 256 < cap; i++) {
+        const Tab *t = &g_tabs[w->order[i]];
+        /* (the active tab's URL whole, the others' enough to name them) */
+        size_t umax = i == w->active ? 6000 : 300;
+        if (cap - o < 900 + umax * 2) break;
+        o += (size_t)snprintf(js + o, cap - o, "%s{\"k\":%d,\"s\":\"%s\",\"f\":%d,\"n\":%u,\"t\":\"", i ? "," : "", w->order[i],
+                              tab_state_name(t), t->has_frame ? 1 : 0, (unsigned)((uint64_t)t->start_ms & 0x7fffffff));
+        json_str(buf, sizeof buf, t->title, 300);
+        o += (size_t)snprintf(js + o, cap - o, "%s\",\"u\":\"", buf);
+        json_str(buf, sizeof buf, t->url, umax);
+        o += (size_t)snprintf(js + o, cap - o, "%s\"}", buf);
+    }
+    Tab *t = active_tab(w);
+    const char *c = !t ? "none" : IsWindowVisible(w->content) ? "page" : blank_tab(t) ? "new" :
+                    t->state == ST_FAILED ? "failed" : t->state == ST_CRASHED ? "crashed" : "loading";
+    o += (size_t)snprintf(js + o, cap - o, "],\"a\":%d,\"c\":\"%s\",\"m\":%d,\"kf\":%d,\"fu\":%d,\"dc\":%d}", w->active, c,
+                          w->maxed ? 1 : 0, w->kb_ui ? 1 : 0, w->fu, w->dc ? 1 : 0);
+    if (o < cap) chan_send(&ut->chan, UT_UI_STATE, js, (uint32_t)o, 200);
+    w->dc = false;
 }
 
 /* CYBER_UI_QUIET: titles, the address and the strip stay as first painted (a
@@ -328,25 +439,26 @@ static bool g_quiet;
 
 static void update_chrome(Win *w) {
     if (!w->used) return;
-    /* (unchanged: nothing to set or paint again; a page's load sends several) */
+    show_content(w);
+    /* (unchanged: nothing to tell again; a page's load sends several) */
     uint64_t key = chrome_key(w);
-    if (key == w->chrome || (g_quiet && w->chrome)) { show_content(w); return; }
+    if (key == w->chrome || (g_quiet && w->chrome)) return;
+    Tab *ut = ui_tab(w);
+    if (!ut || !ut->started || ut->state != ST_LOADED) return;   /* (told once it has loaded: its "ready") */
     w->chrome = key;
-    wchar_t buf[PROTO_URL_MAX + 64];
+    send_ui_state(w);
+    /* (the window's title: the taskbar's, the window having no title bar of its own) */
+    wchar_t buf[PROTO_TITLE_MAX + 64];
     Tab *t = active_tab(w);
     if (t) {
-        if (GetFocus() != w->addr) SetWindowTextW(w->addr, wide(t->url, buf, PROTO_URL_MAX + 1));
         wchar_t title[PROTO_TITLE_MAX + 1];
         wide(t->title[0] ? t->title : t->url, title, PROTO_TITLE_MAX + 1);
-        _snwprintf(buf, PROTO_URL_MAX + 64, L"%ls - CyberBrowser", title);
-        buf[PROTO_URL_MAX + 63] = 0;
+        _snwprintf(buf, PROTO_TITLE_MAX + 64, L"%ls - CyberBrowser", title);
+        buf[PROTO_TITLE_MAX + 63] = 0;
         SetWindowTextW(w->wnd, buf);
     } else {
-        SetWindowTextW(w->addr, L"");
         SetWindowTextW(w->wnd, L"CyberBrowser");
     }
-    show_content(w);
-    InvalidateRect(w->wnd, NULL, FALSE);
 }
 
 static void update_tab(Tab *t) { update_chrome(&g_wins[t->win]); }
@@ -560,7 +672,7 @@ static Tab *tab_by_id(uint32_t id) {
 static void resize_tab(Tab *t) {
     if (!t->started) return;
     Win *w = &g_wins[t->win];
-    UtSize s = { (uint32_t)content_w(w), (uint32_t)content_h(w) };
+    UtSize s = { (uint32_t)(t->ui ? ui_w(w) : content_w(w)), (uint32_t)(t->ui ? ui_h(w) : content_h(w)) };
     chan_send(&t->chan, UT_RESIZE, &s, sizeof(s), 100);
 }
 
@@ -578,7 +690,6 @@ static void typed_url(const char *in, char *out, size_t cap) {
 /* ---- windows -------------------------------------------------------------- */
 
 static LRESULT CALLBACK wnd_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp);
-static LRESULT CALLBACK addr_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp);
 
 /* A window's content window (content_proc): hidden until a frame is presented. */
 static HWND make_content(Win *w) {
@@ -586,8 +697,38 @@ static HWND make_content(Win *w) {
                          content_h(w), w->wnd, NULL, GetModuleHandleW(NULL), NULL);
 }
 
+/* Its UI window: the GPU process presents the UI page there, as it does a tab's content. */
+static HWND make_ui(Win *w) {
+    HWND h = CreateWindowW(L"CyberContent", NULL, WS_CHILD | WS_CLIPSIBLINGS, 0, 0, ui_w(w), ui_h(w), w->wnd, NULL,
+                           GetModuleHandleW(NULL), NULL);
+    /* (below the content window, which covers all of it but the strip while a page shows) */
+    if (h) SetWindowPos(h, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    return h;
+}
+
+/* The window's UI page: an opaque tab's process, told to become it once it has started. */
+static void start_ui_tab(int wi) {
+    Win *w = &g_wins[wi];
+    int ti = w->uitab;
+    if (ti < 0) {
+        for (int i = 0; i < MAX_TABS && ti < 0; i++)
+            if (!g_tabs[i].used) ti = i;
+        if (ti < 0) return;
+        memset(&g_tabs[ti], 0, sizeof(Tab));
+        w->uitab = ti;
+    }
+    Tab *t = &g_tabs[ti];
+    t->used = true;
+    t->ui = true;
+    t->win = wi;
+    snprintf(t->url, sizeof(t->url), "about:blank");
+    w->chrome = 0;
+    start_process(t);
+}
+
 /* A new window, client size cw x ch, at (x, y) on the screen (CW_USEDEFAULT:
- * where Windows likes).  -1 if there are too many. */
+ * where Windows likes).  -1 if there are too many.  It has no frame or title
+ * bar of Windows': its UI page draws them, and says where it may be dragged by. */
 static int new_window(int x, int y, int cw, int ch) {
     int wi = -1;
     for (int i = 0; i < MAX_WINS && wi < 0; i++)
@@ -597,22 +738,23 @@ static int new_window(int x, int y, int cw, int ch) {
     memset(w, 0, sizeof(*w));
     w->used = true;
     w->active = -1;
+    w->uitab = -1;
+    w->drag_key = -1;
+    w->full = true;
     w->cw = cw;
     w->ch = ch;
-    RECT r = { 0, 0, cw, ch };
-    AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
     HINSTANCE hi = GetModuleHandleW(NULL);
     w->wnd = CreateWindowW(L"CyberBrowser", L"CyberBrowser", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, x, y,
-                           r.right - r.left, r.bottom - r.top, NULL, NULL, hi, NULL);
+                           cw, ch, NULL, NULL, hi, NULL);
     if (!w->wnd) {
         w->used = false;
         return -1;
     }
+    /* (the frame gone: WM_NCCALCSIZE gives the whole window to the client) */
+    SetWindowPos(w->wnd, NULL, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
     w->content = make_content(w);
-    w->addr = CreateWindowW(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL, 10, STRIP_H + 5,
-                            cw - 20, ADDR_H - 10, w->wnd, NULL, hi, NULL);
-    SendMessageW(w->addr, WM_SETFONT, (WPARAM)g_font, TRUE);
-    g_addr_proc = (WNDPROC)SetWindowLongPtrW(w->addr, GWLP_WNDPROC, (LONG_PTR)addr_proc);
+    w->ui = make_ui(w);
+    start_ui_tab(wi);
     /* Channels keep being read while Windows runs a move or resize loop. */
     SetTimer(w->wnd, 1, 15, NULL);
     ShowWindow(w->wnd, SW_SHOW);
@@ -630,8 +772,12 @@ static void close_window(int wi) {
         g_tabs[ti].used = false;
         w->n--;
     }
+    if (ui_tab(w)) { end_process(&g_tabs[w->uitab]); g_tabs[w->uitab].used = false; }
+    w->uitab = -1;
     UgWindow gone = { (uint64_t)(uintptr_t)w->content, 0, 0, 0 };
     if (g_have_gpu) big_send(&g_gpu, UG_WINDOW, &gone, sizeof(gone), NULL, 0, NULL, 0, 1000);
+    UgWindow gone_ui = { (uint64_t)(uintptr_t)w->ui, 0, 0, 0 };
+    if (g_have_gpu) big_send(&g_gpu, UG_WINDOW, &gone_ui, sizeof(gone_ui), NULL, 0, NULL, 0, 1000);
     w->used = false;
     HWND h = w->wnd;
     w->wnd = NULL;
@@ -703,7 +849,7 @@ static void from_coord(const ChanMsg *m) {
         }
         if (!chan_attach(&t->chan, hs, h0, h1, 0)) { t->state = ST_FAILED; return; }
         t->started = true;
-        ui_log("[ui] tab %u started", t->id);
+        ui_log("[ui] tab %u started%s", t->id, t->ui ? " (the window's UI)" : "");
         resize_tab(t);          /* in case its window changed size since it was asked for */
         return;
     }
@@ -717,6 +863,12 @@ static void from_coord(const ChanMsg *m) {
         hold_drop(t);
         release(t);
         t->id = 0;
+        if (t->ui) {
+            /* (the window's UI: another, unless it keeps ending) */
+            static int restarts;
+            if (++restarts < 20) start_ui_tab(t->win);
+            return;
+        }
         t->state = ST_CRASHED;
         snprintf(t->title, sizeof(t->title), "Crashed (%u)", x.exit_code);
         update_tab(t);
@@ -736,12 +888,15 @@ static void from_coord(const ChanMsg *m) {
             Win *w = &g_wins[i];
             if (!w->used) continue;
             memset(&w->told, 0, sizeof(w->told));
+            memset(&w->told_ui, 0, sizeof(w->told_ui));
             /* A new GPU process (not the first): new content windows too.
              * The old ones stay tied to the old process's swap chains, and
              * another can't be made on them (VK_ERROR_NATIVE_WINDOW_IN_USE_KHR). */
             if (g_gpu_before) {
                 DestroyWindow(w->content);
                 w->content = make_content(w);
+                DestroyWindow(w->ui);
+                w->ui = make_ui(w);
             }
         }
         g_gpu_before = true;
@@ -764,9 +919,21 @@ static void from_coord(const ChanMsg *m) {
     }
 }
 
+static void ui_command(int wi, const char *cmd);
+
 /* A tab's message, as ui_tab_message (proved) reads it. */
 static void from_tab(Tab *t, const ChanMsg *m) {
     static UiTabMsg u;
+    if (m->type == TU_UI_CMD) {
+        /* (the window's UI page's only: a page's own tab has no say over the browser) */
+        if (!t->ui || m->len == 0 || m->len > 4096) return;
+        char cmd[4097];
+        memcpy(cmd, m->data, m->len);
+        cmd[m->len] = 0;
+        ui_command(t->win, cmd);
+        return;
+    }
+    if (t->ui && m->type == TU_NAVIGATE) return;
     switch (ui_tab_message(m->type, m->data, m->len, &u)) {
     case TU_FRAME:
         if (t->nav_wait) return;   /* (the old page's) */
@@ -794,7 +961,7 @@ static void from_tab(Tab *t, const ChanMsg *m) {
         if (t->state == ST_LOADED && !t->loaded_ms) t->loaded_ms = ui_now_ms();
         if (t->state == ST_LOADED) spare_make(t);
         if (t->state == ST_FAILED && t->hold_id) { hold_drop(t); show_content(&g_wins[t->win]); }
-        if (!g_quiet) InvalidateRect(g_wins[t->win].wnd, NULL, FALSE);
+        update_chrome(&g_wins[t->win]);
         return;
     case TU_WANT_WEBGPU: {
         /* For this tab only: the id is the channel's, not the tab's word. */
@@ -828,11 +995,16 @@ static void from_gpu(void) {
         GuShown x;
         memcpy(&x, g_gpu_rx.buf, sizeof(x));
         Tab *t = tab_by_id(x.tab);
+        if (t && t->ui && g_wins[t->win].ui == (HWND)(uintptr_t)x.hwnd) {
+            t->shown = true;
+            update_chrome(&g_wins[t->win]);   /* (the UI page told: its screen gives way to the page) */
+            return;
+        }
         /* Shown in the window it is in now (not one it was dragged out of). */
         if (t && g_wins[t->win].content == (HWND)(uintptr_t)x.hwnd) {
             t->shown = true;
             hold_drop(t);       /* (paint holding: the new page is up) */
-            show_content(&g_wins[t->win]);
+            update_chrome(&g_wins[t->win]);   /* (the UI page told: its screen gives way to the page) */
         }
     }
 }
@@ -859,6 +1031,7 @@ static void drain_all(void) {
         if (t->used && t->started && r < 0) {
             ui_log("[ui] tab %u broke its channel", t->id);
             end_process(t);
+            if (t->ui) { start_ui_tab(t->win); continue; }
             t->state = ST_CRASHED;
             snprintf(t->title, sizeof(t->title), "Crashed");
             update_tab(t);
@@ -866,122 +1039,13 @@ static void drain_all(void) {
     }
 }
 
-/* ---- painting ----------------------------------------------------------------- */
-
-static RECT tab_rect(const Win *w, int i) {
-    int avail = w->cw - NEW_TAB_W - 8;
-    int tw = w->n ? avail / w->n : TAB_MAX_W;
-    if (tw > TAB_MAX_W) tw = TAB_MAX_W;
-    RECT r = { 4 + i * tw, 4, 4 + (i + 1) * tw - 2, STRIP_H };
-    return r;
-}
-
-static RECT close_rect(RECT tr) {
-    RECT r = { tr.right - 22, tr.top + 7, tr.right - 6, tr.top + 23 };
-    return r;
-}
-
-static RECT new_tab_rect(const Win *w) {
-    RECT last = w->n ? tab_rect(w, w->n - 1) : (RECT){ 0, 4, 2, STRIP_H };
-    RECT r = { last.right + 4, 6, last.right + 4 + NEW_TAB_W - 6, STRIP_H - 4 };
-    return r;
-}
-
-/* The strip position a tab dropped at client x would take. */
-static int drop_pos(const Win *w, int x) {
-    for (int i = 0; i < w->n; i++) {
-        RECT r = tab_rect(w, i);
-        if (x < (r.left + r.right) / 2) return i;
-    }
-    return w->n;
-}
-
-static void fill(HDC dc, RECT r, COLORREF c) {
-    HBRUSH b = CreateSolidBrush(c);
-    FillRect(dc, &r, b);
-    DeleteObject(b);
-}
-
-/* The loading bar under the address bar: how far tab t's page has come, as
- * Chrome's does without knowing the page's size: most of the way with time
- * until its first frame, more until it has loaded, then full for a moment.
- * 0: none to draw. */
-#define BAR_H 3
-static double bar_progress(Tab *t) {
-    if (!t || !t->used || t->spare) return 0.0;
-    double now = ui_now_ms(), p;
-    if (t->state == ST_FAILED || t->state == ST_CRASHED) return 0.0;
-    if (t->state == ST_LOADED) {
-        if (!t->loaded_ms || now - t->loaded_ms > 250.0) return 0.0;
-        p = 1.0;
-    } else if (t->state == ST_STARTING || t->state == ST_LOADING) {
-        double since = now - t->start_ms;
-        p = 0.1 + 0.6 * (1.0 - exp(-since / 1200.0));
-        if (t->frame_ms) p = 0.75 + 0.2 * (1.0 - exp(-(now - t->frame_ms) / 1200.0));
-    } else {
-        return 0.0;
-    }
-    if (p < t->bar) p = t->bar;
-    t->bar = p;
-    return p;
-}
-
-static void paint_to(const Win *w, HDC dc, int cw, int ch) {
-    fill(dc, (RECT){ 0, 0, cw, CONTENT_Y }, RGB(222, 225, 230));
-    SelectObject(dc, g_font);
-    SetBkMode(dc, TRANSPARENT);
-    for (int i = 0; i < w->n; i++) {
-        RECT r = tab_rect(w, i);
-        fill(dc, r, i == w->active ? RGB(255, 255, 255) : RGB(232, 234, 237));
-        RECT tr = { r.left + 10, r.top, r.right - 26, r.bottom };
-        const Tab *t = &g_tabs[w->order[i]];
-        wchar_t buf[PROTO_TITLE_MAX + 16];
-        const char *label = t->title[0] ? t->title : t->state <= ST_LOADING ? "Loading..." : t->url;
-        wide(label, buf, PROTO_TITLE_MAX + 1);
-        SetTextColor(dc, RGB(32, 33, 36));
-        DrawTextW(dc, buf, -1, &tr, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
-        DrawTextW(dc, L"\x00d7", -1, (RECT[]){ close_rect(r) }, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
-    }
-    RECT nt = new_tab_rect(w);
-    DrawTextW(dc, L"+", -1, &nt, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
-    {
-        const Tab *bt = active_tab(w);
-        double p = bt ? bar_progress((Tab *)bt) : 0.0;
-        if (p > 0.0) fill(dc, (RECT){ 0, CONTENT_Y - BAR_H, (int)(cw * p + 0.5), CONTENT_Y }, RGB(26, 115, 232));
-    }
-
-    /* Under the content window, when it is shown: what to show until then. */
-    RECT content = { 0, CONTENT_Y, cw, ch };
-    const Tab *t = active_tab(w);
-    fill(dc, content, RGB(255, 255, 255));
-    if (!(t && t->started && t->shown)) {
-        const wchar_t *msg = !t ? L"" : t->state == ST_FAILED ? L"This page could not be loaded."
-                           : t->state == ST_CRASHED ? L"This tab's process ended." : L"Loading...";
-        SetTextColor(dc, RGB(95, 99, 104));
-        DrawTextW(dc, msg, -1, &content, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
-    }
-}
-
-static void paint_window(Win *w) {
-    PAINTSTRUCT ps;
-    HDC dc = BeginPaint(w->wnd, &ps);
-    HDC mem = CreateCompatibleDC(dc);
-    HBITMAP bmp = CreateCompatibleBitmap(dc, w->cw, w->ch);
-    HGDIOBJ old = SelectObject(mem, bmp);
-    paint_to(w, mem, w->cw, w->ch);
-    BitBlt(dc, 0, 0, w->cw, w->ch, mem, 0, 0, SRCCOPY);
-    SelectObject(mem, old);
-    DeleteObject(bmp);
-    DeleteDC(mem);
-    EndPaint(w->wnd, &ps);
-}
 
 /* A content window's pixels, from the GPU process (BGRX, top-down, into a
  * malloc'd *px): false if it shows nothing. */
 /* (rle: *px is an .rle file's bytes, *len of them) */
-static bool content_pixels_then(const Win *w, uint8_t **px, uint32_t *pw, uint32_t *ph, void (*then)(void),
-                                bool rle, size_t *len) {
-    UgShot q = { (uint64_t)(uintptr_t)w->content, rle ? 1u : 0u, 0 };
+static bool window_pixels_then(HWND hwnd, uint8_t **px, uint32_t *pw, uint32_t *ph, void (*then)(void),
+                               bool rle, size_t *len) {
+    UgShot q = { (uint64_t)(uintptr_t)hwnd, rle ? 1u : 0u, 0 };
     if (!g_have_gpu || !big_send(&g_gpu, UG_SHOT, &q, sizeof(q), NULL, 0, NULL, 0, 1000)) return false;
     /* (while the GPU process reads them back) */
     if (then) then();
@@ -1015,8 +1079,9 @@ static bool content_pixels_then(const Win *w, uint8_t **px, uint32_t *pw, uint32
     return false;
 }
 
-static bool content_pixels(const Win *w, uint8_t **px, uint32_t *pw, uint32_t *ph) {
-    return content_pixels_then(w, px, pw, ph, NULL, false, NULL);
+static bool content_pixels_then(const Win *w, uint8_t **px, uint32_t *pw, uint32_t *ph, void (*then)(void),
+                                bool rle, size_t *len) {
+    return window_pixels_then(w->content, px, pw, ph, then, rle, len);
 }
 
 /* The content alone (the page as the GPU process drew it), saved as a
@@ -1075,64 +1140,52 @@ static bool save_content_shot_then(const Win *w, const char *path, void (*then)(
     return ok;
 }
 
-/* Window w as the user sees it, with the address bar, saved as a BMP. */
+/* Window w as the user sees it, saved as a BMP: the UI page as the GPU process drew it, the
+ * content (when shown) under its top. */
 static bool save_shot(const Win *w, const char *path) {
-    HDC wdc = GetDC(w->wnd);
-    HDC mem = CreateCompatibleDC(wdc);
-    BITMAPINFO bi;
-    memset(&bi, 0, sizeof(bi));
-    bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
-    bi.bmiHeader.biWidth = w->cw;
-    bi.bmiHeader.biHeight = w->ch;             /* bottom-up, as BMP files are */
-    bi.bmiHeader.biPlanes = 1;
-    bi.bmiHeader.biBitCount = 24;
-    bi.bmiHeader.biCompression = BI_RGB;
-    void *bits = NULL;
-    HBITMAP dib = CreateDIBSection(wdc, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
-    HGDIOBJ old = SelectObject(mem, dib);
-    paint_to(w, mem, w->cw, w->ch);
-    /* The content, as the GPU process drew it. */
-    uint8_t *px = NULL;
-    uint32_t pw = 0, ph = 0;
-    if (IsWindowVisible(w->content) && content_pixels(w, &px, &pw, &ph)) {
-        BITMAPINFO pi;
-        memset(&pi, 0, sizeof(pi));
-        pi.bmiHeader.biSize = sizeof(pi.bmiHeader);
-        pi.bmiHeader.biWidth = (LONG)pw;
-        pi.bmiHeader.biHeight = -(LONG)ph;
-        pi.bmiHeader.biPlanes = 1;
-        pi.bmiHeader.biBitCount = 32;
-        pi.bmiHeader.biCompression = BI_RGB;
-        SetDIBitsToDevice(mem, 0, CONTENT_Y, pw, ph, 0, 0, 0, ph, px, &pi, DIB_RGB_COLORS);
+    int W = w->cw, H = w->ch;
+    if (W < 1 || H < 1) return false;
+    uint8_t *img = (uint8_t *)calloc((size_t)W * H, 4);
+    if (!img) return false;
+    struct { HWND h; int y; bool on; } parts[2] = { { w->ui, 0, IsWindowVisible(w->ui) != 0 },
+                                                   { w->content, CONTENT_Y, IsWindowVisible(w->content) != 0 } };
+    for (int k = 0; k < 2; k++) {
+        uint8_t *px = NULL;
+        uint32_t pw = 0, ph = 0;
+        if (!parts[k].on || !window_pixels_then(parts[k].h, &px, &pw, &ph, NULL, false, NULL)) continue;
+        for (uint32_t y = 0; y < ph && parts[k].y + (int)y < H; y++)
+            memcpy(img + ((size_t)(parts[k].y + (int)y) * W) * 4, px + (size_t)y * pw * 4, (size_t)(pw < (uint32_t)W ? pw : (uint32_t)W) * 4);
         free(px);
     }
-    /* The address bar is a child window: draw it too. */
-    RECT ar;
-    GetWindowRect(w->addr, &ar);
-    MapWindowPoints(NULL, w->wnd, (POINT *)&ar, 2);
-    SetViewportOrgEx(mem, ar.left, ar.top, NULL);
-    SendMessageW(w->addr, WM_PRINT, (WPARAM)mem, PRF_CLIENT | PRF_NONCLIENT | PRF_ERASEBKGND);
-    SetViewportOrgEx(mem, 0, 0, NULL);
-    GdiFlush();
-    int stride = ((w->cw * 3) + 3) & ~3;
+    uint32_t stride = ((uint32_t)W * 3 + 3) & ~3u;
     BITMAPFILEHEADER fh;
+    BITMAPINFOHEADER bh;
     memset(&fh, 0, sizeof(fh));
+    memset(&bh, 0, sizeof(bh));
     fh.bfType = 0x4d42;
-    fh.bfOffBits = sizeof(fh) + sizeof(bi.bmiHeader);
-    fh.bfSize = fh.bfOffBits + (DWORD)stride * w->ch;
-    FILE *f = fopen(path, "wb");
+    fh.bfOffBits = sizeof(fh) + sizeof(bh);
+    fh.bfSize = fh.bfOffBits + stride * (uint32_t)H;
+    bh.biSize = sizeof(bh);
+    bh.biWidth = W;
+    bh.biHeight = H;
+    bh.biPlanes = 1;
+    bh.biBitCount = 24;
+    bh.biCompression = BI_RGB;
+    uint8_t *file = (uint8_t *)calloc(1, fh.bfSize);
     bool ok = false;
-    if (f) {
-        fwrite(&fh, sizeof(fh), 1, f);
-        fwrite(&bi.bmiHeader, sizeof(bi.bmiHeader), 1, f);
-        fwrite(bits, (size_t)stride, (size_t)w->ch, f);
-        fclose(f);
-        ok = true;
+    if (file) {
+        memcpy(file, &fh, sizeof(fh));
+        memcpy(file + sizeof(fh), &bh, sizeof(bh));
+        uint8_t *row = file + fh.bfOffBits;
+        for (int y = H; y-- > 0; row += stride)
+            for (int x = 0; x < W; x++) memcpy(row + x * 3, img + ((size_t)y * W + x) * 4, 3);
+        HANDLE h = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        DWORD wrote = 0;
+        ok = h != INVALID_HANDLE_VALUE && WriteFile(h, file, fh.bfSize, &wrote, NULL) && wrote == fh.bfSize;
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
     }
-    SelectObject(mem, old);
-    DeleteObject(dib);
-    DeleteDC(mem);
-    ReleaseDC(w->wnd, wdc);
+    free(file);
+    free(img);
     return ok;
 }
 
@@ -1393,151 +1446,261 @@ static LRESULT CALLBACK content_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(w, msg, wp, lp);
 }
 
-/* A press on a tab: it may become a drag (DRAG_START px away). */
-static struct {
-    bool down, dragging;
-    int tab;                    /* g_tabs index */
-    POINT at;                   /* where it began, client */
-} g_drag;
+/* ---- the UI page's input ------------------------------------------------------------- */
 
-static void mouse_down(int wi, int x, int y) {
-    Win *w = &g_wins[wi];
-    POINT p = { x, y };
-    if (y < STRIP_H) {
-        for (int i = 0; i < w->n; i++) {
-            RECT r = tab_rect(w, i);
-            if (!PtInRect(&r, p)) continue;
-            RECT c = close_rect(r);
-            if (PtInRect(&c, p)) {
-                close_tab(wi, i);
-                return;
-            }
-            select_tab(w, i);
-            g_drag.down = true;
-            g_drag.dragging = false;
-            g_drag.tab = w->order[i];
-            g_drag.at = p;
-            SetCapture(w->wnd);
-            return;
-        }
-        RECT nt = new_tab_rect(w);
-        if (PtInRect(&nt, p)) { open_tab_in(wi, "about:blank"); SetFocus(w->addr); }
-        return;
+/* Where the UI page is: the window's top, or all of it while no page shows. */
+static bool in_ui(const Win *w, int y) { return w->full || y < CONTENT_Y; }
+
+/* The mouse to the UI page, at x, y of its viewport (a held press's moves kept in it). */
+static void mouse_to_ui(Win *w, uint32_t kind, int x, int y, uint32_t button) {
+    Tab *ut = ui_tab(w);
+    if (!ut || !ut->started) return;
+    if (w->ui_pressed || kind != UT_MOUSE_MOVE) {
+        if (x < 0) x = 0;
+        if (x >= ui_w(w)) x = ui_w(w) - 1;
+        if (y < 0) y = 0;
+        if (y >= ui_h(w)) y = ui_h(w) - 1;
     }
-    if (y >= CONTENT_Y) {
-        SetFocus(w->wnd);
-        w->pressed = true;
-        SetCapture(w->wnd);
-        mouse_to_page(w, UT_MOUSE_DOWN, x, y, 0);
-    }
+    UtMouse m = { kind, x, y, button, ui_now_ms() };
+    chan_send(&ut->chan, UT_MOUSE, &m, sizeof(m), 100);
 }
 
-static void mouse_move(int wi, int x, int y) {
-    Win *mw = &g_wins[wi];
-    if (!g_drag.down && (mw->pressed || y >= CONTENT_Y)) mouse_to_page(mw, UT_MOUSE_MOVE, x, y, 0);
-    if (!g_drag.down) return;
-    (void)wi;
-    if (!g_drag.dragging && abs(x - g_drag.at.x) + abs(y - g_drag.at.y) >= DRAG_START) {
-        g_drag.dragging = true;
-        SetCursor(LoadCursor(NULL, IDC_SIZEALL));
-    }
+static void key_to_ui(Win *w, uint32_t kind, const char *key) {
+    Tab *ut = ui_tab(w);
+    if (!ut || !ut->started) return;
+    UtKey k;
+    memset(&k, 0, sizeof(k));
+    k.kind = kind;
+    snprintf(k.key, sizeof(k.key), "%s", key);
+    chan_send(&ut->chan, UT_KEY, &k, sizeof(k), 100);
 }
 
-/* The drag ends where the mouse is released: along a strip, onto another
- * window's strip, or anywhere else, into a window of its own. */
-static void mouse_up(int wi, int x, int y) {
-    Win *mw = &g_wins[wi];
-    if (mw->pressed) {
-        mw->pressed = false;
-        ReleaseCapture();
-        mouse_to_page(mw, UT_MOUSE_UP, x, y, 0);
-        return;
-    }
-    if (!g_drag.down) return;
-    bool dragging = g_drag.dragging;
-    int ti = g_drag.tab;
-    g_drag.down = g_drag.dragging = false;
-    ReleaseCapture();
-    if (!dragging || !g_tabs[ti].used) return;
-    POINT sp = { x, y };
-    ClientToScreen(g_wins[wi].wnd, &sp);
+/* The keys to the UI page's address bar, its text selected (Ctrl+L, a new tab). */
+static void focus_url(Win *w) {
+    w->fu++;
+    w->kb_ui = true;
+    update_chrome(w);
+}
+
+/* The keys back to the page (a click on it, a URL gone to). */
+static void keys_to_page(Win *w) {
+    if (!w->kb_ui) return;
+    w->kb_ui = false;
+    update_chrome(w);
+}
+
+/* A tab the UI page dragged out of its strip, let go at screen point sp: onto another window's
+ * strip (at its end), or anywhere else into a window of its own (a window it is alone in moves). */
+static void drop_out(int wi, int ti, POINT sp) {
+    if (ti < 0 || ti >= MAX_TABS || !g_tabs[ti].used || g_tabs[ti].ui || g_tabs[ti].win != wi) return;
     HWND under = WindowFromPoint(sp);
-    int target = under ? win_of_hwnd(GetAncestor(under, GA_ROOT)) : -1;    if (target >= 0) {
+    int target = under ? win_of_hwnd(GetAncestor(under, GA_ROOT)) : -1;
+    if (target >= 0 && target != wi) {
         POINT cp = sp;
         ScreenToClient(g_wins[target].wnd, &cp);
-        if (cp.y >= 0 && cp.y < STRIP_H) {
-            Win *tw = &g_wins[target];
-            int pos = drop_pos(tw, cp.x);
-            if (target == g_tabs[ti].win) {
-                /* Along its own strip. */
-                int cur = -1;
-                for (int i = 0; i < tw->n; i++)
-                    if (tw->order[i] == ti) cur = i;
-                if (cur >= 0 && pos > cur) pos--;
-                remove_tab(ti);
-                insert_tab(target, ti, pos);
-                update_chrome(tw);
-            } else {
-                move_tab(ti, target, pos);
-            }
+        if (cp.y >= 0 && cp.y < CONTENT_Y) {
+            move_tab(ti, target, g_wins[target].n);
+            g_focus = target;
             return;
         }
     }
-    /* Out of every strip: a window of its own (unless it is alone in one,
-     * which then just moves). */
-    Win *src = &g_wins[g_tabs[ti].win];
+    Win *src = &g_wins[wi];
     if (src->n == 1) {
-        SetWindowPos(src->wnd, NULL, sp.x - 40, sp.y - 10, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+        SetWindowPos(src->wnd, NULL, sp.x - 80, sp.y - 14, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
         return;
     }
-    detach_tab(ti, sp.x - 40, sp.y - 10);
+    detach_tab(ti, sp.x - 80, sp.y - 14);
+}
+
+static void mouse_down(int wi, int x, int y, uint32_t button) {
+    Win *w = &g_wins[wi];
+    if (in_ui(w, y)) {
+        w->ui_pressed = true;
+        SetCapture(w->wnd);
+        mouse_to_ui(w, UT_MOUSE_DOWN, x, y, button);
+        return;
+    }
+    keys_to_page(w);
+    w->pressed = true;
+    SetCapture(w->wnd);
+    mouse_to_page(w, UT_MOUSE_DOWN, x, y, button);
+}
+
+static bool g_ui_hover[MAX_WINS];   /* (the mouse was last over the UI page, not the content) */
+
+static void mouse_move(int wi, int x, int y) {
+    Win *w = &g_wins[wi];
+    if (w->ui_pressed) { mouse_to_ui(w, UT_MOUSE_MOVE, x, y, 0); return; }
+    if (w->pressed) { mouse_to_page(w, UT_MOUSE_MOVE, x, y, 0); return; }
+    if (in_ui(w, y)) {
+        g_ui_hover[wi] = true;
+        mouse_to_ui(w, UT_MOUSE_MOVE, x, y, 0);
+        return;
+    }
+    if (g_ui_hover[wi]) {
+        /* (off the UI page: its hover ends) */
+        g_ui_hover[wi] = false;
+        mouse_to_ui(w, UT_MOUSE_MOVE, -10000, -10000, 0);
+    }
+    mouse_to_page(w, UT_MOUSE_MOVE, x, y, 0);
+}
+
+static void mouse_up(int wi, int x, int y, uint32_t button) {
+    Win *w = &g_wins[wi];
+    if (w->ui_pressed) {
+        w->ui_pressed = false;
+        ReleaseCapture();
+        int ti = w->drag_key;
+        bool out = ti >= 0 && (y < -30 || y > CONTENT_Y + 30 || x < -30 || x > w->cw + 30);
+        if (out) {
+            /* (the UI page drops its drag; the tab goes where it was let go) */
+            w->drag_key = -1;
+            w->dc = true;
+            w->chrome = 0;
+            update_chrome(w);
+        }
+        mouse_to_ui(w, UT_MOUSE_UP, x, y, button);
+        if (out) {
+            POINT sp = { x, y };
+            ClientToScreen(w->wnd, &sp);
+            drop_out(wi, ti, sp);
+        }
+        return;
+    }
+    if (w->pressed) {
+        w->pressed = false;
+        ReleaseCapture();
+        mouse_to_page(w, UT_MOUSE_UP, x, y, button);
+    }
 }
 
 static bool shortcut(int wi, WPARAM key) {
     Win *w = &g_wins[wi];
     bool ctrl = GetKeyState(VK_CONTROL) < 0;
-    if (ctrl && key == 'T') { open_tab_in(wi, "about:blank"); SetFocus(w->addr); return true; }
+    if (ctrl && key == 'T') { open_tab_in(wi, "about:blank"); focus_url(w); return true; }
     if (ctrl && key == 'N') {
         int nw = new_window(CW_USEDEFAULT, CW_USEDEFAULT, w->cw, w->ch);
-        if (nw >= 0) { open_tab_in(nw, "about:blank"); SetFocus(g_wins[nw].addr); }
+        if (nw >= 0) { open_tab_in(nw, "about:blank"); focus_url(&g_wins[nw]); }
         return true;
     }
     if (ctrl && key == 'W') { close_tab(wi, w->active); return true; }
-    if (ctrl && key == 'L') { SetFocus(w->addr); SendMessageW(w->addr, EM_SETSEL, 0, -1); return true; }
+    if (ctrl && key == 'L') { focus_url(w); return true; }
     if (ctrl && key == VK_TAB && w->n) { select_tab(w, (w->active + 1) % w->n); return true; }
+    if ((ctrl && key == 'R') || key == VK_F5) { Tab *t = active_tab(w); if (t && !blank_tab(t)) navigate(t, t->url); return true; }
     return false;
 }
 
-static LRESULT CALLBACK addr_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
-    int wi = win_of_hwnd(GetParent(h));
-    if (wi >= 0 && msg == WM_KEYDOWN && shortcut(wi, wp)) return 0;
-    if (wi >= 0 && msg == WM_KEYDOWN && wp == VK_RETURN) {
-        Win *w = &g_wins[wi];
-        wchar_t wbuf[PROTO_URL_MAX];
-        char in[PROTO_URL_MAX], url[PROTO_URL_MAX + 16];
-        GetWindowTextW(h, wbuf, PROTO_URL_MAX);
-        WideCharToMultiByte(CP_UTF8, 0, wbuf, -1, in, sizeof(in), NULL, NULL);
-        typed_url(in, url, sizeof(url));
+/* What the UI page asks for (its __cyberUi): tabs selected, closed, opened, moved; a URL gone to;
+ * the window minimized, maximized, closed; where its strip may not be dragged by. */
+static void ui_command(int wi, const char *cmd) {
+    if (wi < 0 || wi >= MAX_WINS || !g_wins[wi].used) return;
+    Win *w = &g_wins[wi];
+    int k = -1, pos = -1;
+    /* (a tab key: a tab of this window's, its place in the strip) */
+    #define TAB_POS(key) ({ int p_ = -1; for (int i_ = 0; i_ < w->n; i_++) if (w->order[i_] == (key)) p_ = i_; p_; })
+    if (!strcmp(cmd, "ready")) { w->chrome = 0; update_chrome(w); return; }
+    if (sscanf(cmd, "sel %d", &k) == 1) { int p = TAB_POS(k); if (p >= 0 && p != w->active) select_tab(w, p); return; }
+    if (sscanf(cmd, "close %d", &k) == 1) { int p = TAB_POS(k); if (p >= 0) close_tab(wi, p); return; }
+    if (!strcmp(cmd, "new")) { open_tab_in(wi, "about:blank"); focus_url(w); return; }
+    if (!strncmp(cmd, "go ", 3)) {
+        char url[PROTO_URL_MAX + 16];
+        typed_url(cmd + 3, url, sizeof(url));
+        if (strlen(url) > PROTO_URL_MAX) return;
         Tab *t = active_tab(w);
+        w->kb_ui = false;
         if (!t) open_tab_in(wi, url);
         else navigate(t, url);
-        SetFocus(w->wnd);
-        return 0;
+        update_chrome(w);
+        return;
     }
-    if (msg == WM_CHAR && (wp == '\r' || wp == '\n')) return 0;
-    return CallWindowProcW(g_addr_proc, h, msg, wp, lp);
+    if (!strcmp(cmd, "reload")) { Tab *t = active_tab(w); if (t && !blank_tab(t)) navigate(t, t->url); return; }
+    if (!strcmp(cmd, "min")) { ShowWindow(w->wnd, SW_MINIMIZE); return; }
+    if (!strcmp(cmd, "max")) { ShowWindow(w->wnd, IsZoomed(w->wnd) ? SW_RESTORE : SW_MAXIMIZE); return; }
+    if (!strcmp(cmd, "quit")) { PostMessageW(w->wnd, WM_CLOSE, 0, 0); return; }
+    if (sscanf(cmd, "focus %d", &k) == 1) { if (w->kb_ui != (k != 0)) { w->kb_ui = k != 0; w->chrome = 0; update_chrome(w); } return; }
+    if (sscanf(cmd, "drag %d", &k) == 1) { if (TAB_POS(k) >= 0) w->drag_key = k; return; }
+    if (sscanf(cmd, "drop %d %d", &k, &pos) == 2) {
+        w->drag_key = -1;
+        int p = TAB_POS(k);
+        if (p < 0 || pos < 0 || pos == p) return;
+        remove_tab(k);
+        insert_tab(wi, k, pos);
+        update_chrome(w);
+        return;
+    }
+    if (!strncmp(cmd, "nodrag", 6)) {
+        const char *s = cmd + 6;
+        int n = 0;
+        while (*s && n < MAX_NODRAG) {
+            int x, y, rw, rh, used = 0;
+            while (*s == ' ' || *s == '|') s++;
+            if (sscanf(s, "%d %d %d %d%n", &x, &y, &rw, &rh, &used) != 4 || used <= 0) break;
+            w->nodrag[n++] = (RECT){ x, y, x + rw, y + rh };
+            s += used;
+        }
+        w->nnodrag = n;
+        return;
+    }
+    #undef TAB_POS
+    ui_log("[ui] the UI page asked for what isn't: %.80s", cmd);
+}
+
+/* Where the frameless window is a frame: its edges resize it, its strip (but where the UI page
+ * has something to press) drags it, as a title bar would. */
+static LRESULT hit_test(Win *w, int sx, int sy) {
+    POINT p = { sx, sy };
+    ScreenToClient(w->wnd, &p);
+    if (!IsZoomed(w->wnd)) {
+        bool l = p.x < RESIZE_EDGE, r = p.x >= w->cw - RESIZE_EDGE, t = p.y < RESIZE_EDGE, b = p.y >= w->ch - RESIZE_EDGE;
+        if (t && l) return HTTOPLEFT;
+        if (t && r) return HTTOPRIGHT;
+        if (b && l) return HTBOTTOMLEFT;
+        if (b && r) return HTBOTTOMRIGHT;
+        if (l) return HTLEFT;
+        if (r) return HTRIGHT;
+        if (t) return HTTOP;
+        if (b) return HTBOTTOM;
+    }
+    if (p.y >= 0 && p.y < CONTENT_Y) {
+        for (int i = 0; i < w->nnodrag; i++)
+            if (PtInRect(&w->nodrag[i], p)) return HTCLIENT;
+        return HTCAPTION;
+    }
+    return HTCLIENT;
 }
 
 static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     int wi = win_of_hwnd(h);
-    if (wi < 0) return DefWindowProcW(h, msg, wp, lp);
+    if (wi < 0) {
+        if (msg == WM_NCCALCSIZE && wp) return 0;
+        return DefWindowProcW(h, msg, wp, lp);
+    }
     Win *w = &g_wins[wi];
     switch (msg) {
+    case WM_NCCALCSIZE:
+        /* No frame: the whole window is the client, but for the part a maximized window has
+         * off the screen. */
+        if (wp) {
+            NCCALCSIZE_PARAMS *np = (NCCALCSIZE_PARAMS *)lp;
+            if (IsZoomed(h)) {
+                int fx = GetSystemMetrics(SM_CXFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER);
+                int fy = GetSystemMetrics(SM_CYFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER);
+                np->rgrc[0].left += fx;
+                np->rgrc[0].right -= fx;
+                np->rgrc[0].top += fy;
+                np->rgrc[0].bottom -= fy;
+            }
+            return 0;
+        }
+        break;
+    case WM_NCACTIVATE:
+        /* (no frame to draw active or not) */
+        return DefWindowProcW(h, msg, wp, -1);
+    case WM_NCHITTEST:
+        return hit_test(w, GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
     case WM_PAINT:
-        paint_window(w);
+        ValidateRect(h, NULL);
         return 0;
-    case WM_ERASEBKGND:
-        return 1;
     case WM_ACTIVATE:
         if (LOWORD(wp) != WA_INACTIVE) g_focus = wi;
         break;
@@ -1546,67 +1709,68 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         restart_hung_tabs();
         {
             Tab *at = active_tab(w);
-            /* (a hold given up after 10 s: the new page shows what it has, or "Loading...") */
+            /* (a hold given up after 10 s: the new page shows what it has, or the loading screen) */
             if (at && at->hold_id && ui_now_ms() - at->hold_ms > 10000.0) { hold_drop(at); show_content(w); }
-            /* (the loading bar moving, and gone once it has run out) */
-            static double drawn[MAX_WINS];
-            double p = at ? bar_progress(at) : 0.0;
-            if (!g_quiet && p != drawn[wi]) {
-                drawn[wi] = p;
-                RECT br = { 0, CONTENT_Y - BAR_H, w->cw, CONTENT_Y };
-                InvalidateRect(h, &br, FALSE);
-            }
         }
         return 0;
     case WM_SIZE:
         w->cw = LOWORD(lp);
         w->ch = HIWORD(lp);
-        if (w->addr) MoveWindow(w->addr, 10, STRIP_H + 5, w->cw - 20, ADDR_H - 10, TRUE);
+        w->maxed = wp == SIZE_MAXIMIZED;
+        if (w->ui) MoveWindow(w->ui, 0, 0, ui_w(w), ui_h(w), FALSE);
         if (w->content) MoveWindow(w->content, 0, CONTENT_Y, content_w(w), content_h(w), FALSE);
         for (int i = 0; i < w->n; i++) resize_tab(&g_tabs[w->order[i]]);
-        show_content(w);
-        InvalidateRect(h, NULL, FALSE);
+        if (ui_tab(w)) resize_tab(ui_tab(w));
+        update_chrome(w);
         return 0;
-    case WM_LBUTTONDOWN:
-        mouse_down(wi, GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+    case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: case WM_MBUTTONDOWN:
+        mouse_down(wi, GET_X_LPARAM(lp), GET_Y_LPARAM(lp), msg == WM_LBUTTONDOWN ? 0 : msg == WM_MBUTTONDOWN ? 1 : 2);
         return 0;
     case WM_MOUSEMOVE:
         mouse_move(wi, GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
         return 0;
-    case WM_LBUTTONUP:
-        mouse_up(wi, GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+    case WM_LBUTTONUP: case WM_RBUTTONUP: case WM_MBUTTONUP:
+        mouse_up(wi, GET_X_LPARAM(lp), GET_Y_LPARAM(lp), msg == WM_LBUTTONUP ? 0 : msg == WM_MBUTTONUP ? 1 : 2);
         return 0;
     case WM_CAPTURECHANGED:
-        g_drag.down = g_drag.dragging = false;
+        if (w->ui_pressed && (HWND)lp != w->wnd) {
+            w->ui_pressed = false;
+            w->drag_key = -1;
+            mouse_to_ui(w, UT_MOUSE_UP, w->last_mx, w->last_my, 0);
+        }
         if (w->pressed && (HWND)lp != w->wnd) {
             /* (the press taken from us: let go where the mouse was last) */
             w->pressed = false;
             mouse_to_page(w, UT_MOUSE_UP, w->last_mx, w->last_my, 0);
         }
         return 0;
-    case WM_RBUTTONDOWN: case WM_MBUTTONDOWN:
-        if (GET_Y_LPARAM(lp) >= CONTENT_Y) mouse_to_page(w, UT_MOUSE_DOWN, GET_X_LPARAM(lp), GET_Y_LPARAM(lp), msg == WM_RBUTTONDOWN ? 2 : 1);
-        return 0;
-    case WM_RBUTTONUP: case WM_MBUTTONUP:
-        if (GET_Y_LPARAM(lp) >= CONTENT_Y) mouse_to_page(w, UT_MOUSE_UP, GET_X_LPARAM(lp), GET_Y_LPARAM(lp), msg == WM_RBUTTONUP ? 2 : 1);
-        return 0;
     case WM_MOUSEWHEEL:
     {
         POINT at = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
         ScreenToClient(w->wnd, &at);
-        smooth_scroll(w, -GET_WHEEL_DELTA_WPARAM(wp) * 100 / WHEEL_DELTA, at.y >= CONTENT_Y ? at.x : -1, at.y - CONTENT_Y);
+        if (in_ui(w, at.y)) return 0;
+        smooth_scroll(w, -GET_WHEEL_DELTA_WPARAM(wp) * 100 / WHEEL_DELTA, at.x, at.y - CONTENT_Y);
         return 0;
     }
     case WM_KEYDOWN:
         if (shortcut(wi, wp)) return 0;
+        if (w->kb_ui) { const char *name = key_name(wp); if (name) key_to_ui(w, UT_KEY_DOWN, name); return 0; }
         key_down(w, wp);
         return 0;
     case WM_KEYUP: {
         const char *name = key_name(wp);
-        if (name) key_to_page(w, UT_KEY_UP, name, 0);
+        if (name && w->kb_ui) key_to_ui(w, UT_KEY_UP, name);
+        else if (name) key_to_page(w, UT_KEY_UP, name, 0);
         return 0;
     }
     case WM_CHAR:
+        if (w->kb_ui) {
+            if (wp < 0x20 || wp == 0x7f) return 0;
+            wchar_t wc[2] = { (wchar_t)wp, 0 };
+            char u8[8];
+            if (WideCharToMultiByte(CP_UTF8, 0, wc, -1, u8, sizeof(u8), NULL, NULL)) key_to_ui(w, UT_KEY_CHAR, u8);
+            return 0;
+        }
         char_typed(w, wp);
         return 0;
     case WM_CLOSE:
@@ -1720,7 +1884,8 @@ static bool script_command(void) {
         if (timed_out) { ui_log("[script] waitload timed out"); return true; }
         return done;
     }
-    if (!strncmp(g_cmd, "type ", 5)) { for (const char *c = g_cmd + 5; *c; c++) char_typed(w, (WPARAM)(unsigned char)*c); return true; }
+    /* (as WM_CHAR, so the text goes where the keys go: the address bar while it has the focus) */
+    if (!strncmp(g_cmd, "type ", 5)) { for (const char *c = g_cmd + 5; *c; c++) SendMessageW(w->wnd, WM_CHAR, (WPARAM)(unsigned char)*c, 1); return true; }
     /* (as the keyboard would: key down and up posted to the window, the message loop
      * translating the down into its WM_CHAR; \b Backspace, \d Delete, \l and \r the
      * arrows left and right, \h Home, \e End, \s a space) */
@@ -1728,8 +1893,8 @@ static bool script_command(void) {
         for (const char *c = g_cmd + 5; *c; c++) {
             WPARAM vk = 0;
             if (c[0] == '\\' && c[1]) {
-                const char *esc = "bdlrhes", *at = strchr(esc, c[1]);
-                static const WPARAM vks[] = { VK_BACK, VK_DELETE, VK_LEFT, VK_RIGHT, VK_HOME, VK_END, VK_SPACE };
+                const char *esc = "bdlrhesnt", *at = strchr(esc, c[1]);
+                static const WPARAM vks[] = { VK_BACK, VK_DELETE, VK_LEFT, VK_RIGHT, VK_HOME, VK_END, VK_SPACE, VK_RETURN, VK_ESCAPE };
                 if (at) { vk = vks[at - esc]; c++; }
             }
             if (!vk) vk = (WPARAM)(VkKeyScanA(*c) & 0xff);
@@ -1739,6 +1904,37 @@ static bool script_command(void) {
         return true;
     }
     if (sscanf(g_cmd, "click %d %d", &a, &b) == 2) { UtPoint p = { a, b }; send_active(w, UT_CLICK, &p, sizeof(p)); return true; }
+    /* (the window's own mouse messages at x,y of its client area: the UI page's strip as a mouse
+     * reaches it, through wnd_proc) */
+    if (sscanf(g_cmd, "wclick %d %d", &a, &b) == 2) {
+        SendMessageW(w->wnd, WM_MOUSEMOVE, 0, MAKELPARAM(a, b));
+        SendMessageW(w->wnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(a, b));
+        SendMessageW(w->wnd, WM_LBUTTONUP, 0, MAKELPARAM(a, b));
+        return true;
+    }
+    if (sscanf(g_cmd, "wmove %d %d", &a, &b) == 2) { SendMessageW(w->wnd, WM_MOUSEMOVE, 0, MAKELPARAM(a, b)); return true; }
+    {
+        int c_, d_;
+        if (sscanf(g_cmd, "wdrag %d %d %d %d", &a, &b, &c_, &d_) == 4) {
+            SendMessageW(w->wnd, WM_MOUSEMOVE, 0, MAKELPARAM(a, b));
+            SendMessageW(w->wnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(a, b));
+            for (int k = 1; k <= 12; k++) {
+                int x_ = a + (c_ - a) * k / 12, y_ = b + (d_ - b) * k / 12;
+                SendMessageW(w->wnd, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(x_, y_));
+                drain_all();
+                Sleep(16);
+            }
+            SendMessageW(w->wnd, WM_LBUTTONUP, 0, MAKELPARAM(c_, d_));
+            return true;
+        }
+    }
+    /* (what Windows would be told a press at x,y of the client area is: caption, a resize edge, client) */
+    if (sscanf(g_cmd, "hit %d %d", &a, &b) == 2) {
+        POINT pt_ = { a, b };
+        ClientToScreen(w->wnd, &pt_);
+        ui_log("[script] hit %d %d: %ld", a, b, (long)hit_test(w, pt_.x, pt_.y));
+        return true;
+    }
     /* (the mouse moved to x,y of the page, no button: a script's pointer moves, a drag's trail) */
     if (sscanf(g_cmd, "move %d %d", &a, &b) == 2) { mouse_to_page(w, UT_MOUSE_MOVE, a, b + CONTENT_Y, 0); return true; }
     /* (the left button pressed / released at x,y of the page: a drag is down, moves, up) */
@@ -1765,30 +1961,24 @@ static bool script_command(void) {
         return true;
     }
     if (!strncmp(g_cmd, "dragout", 7) || sscanf(g_cmd, "dragto %d", &a) == 1) {
-        /* The mouse's way: press on the active tab, move, release below the
-         * window (dragout) or at the end of window a's strip (dragto). */
+        /* The active tab dropped out of its strip, as the UI page's drag does: below the window
+         * (dragout: a window of its own) or on window a's strip (dragto). */
         if (!t || (g_cmd[4] == 't' && (a < 0 || a >= MAX_WINS || !g_wins[a].used))) return true;
-        int wi = g_focus;
-        RECT r = tab_rect(w, w->active);
-        POINT from = { (r.left + r.right) / 2, STRIP_H / 2 }, to;
+        POINT to;
         if (g_cmd[4] == 'o') {
-            to.x = from.x;
-            to.y = w->ch + 150;
+            RECT r;
+            GetWindowRect(w->wnd, &r);
+            to.x = r.left + 200;
+            to.y = r.bottom + 150;
         } else {
-            RECT nt = new_tab_rect(&g_wins[a]);
-            to.x = nt.right + 10;
+            to.x = g_wins[a].cw - 300;
             to.y = STRIP_H / 2;
             ClientToScreen(g_wins[a].wnd, &to);
-            ScreenToClient(w->wnd, &to);
         }
-        /* Where a user would drop it, the strip is in sight: on top of other
-         * programs' windows for the drop. */
         HWND above = g_cmd[4] == 't' ? g_wins[a].wnd : NULL;
         UINT keep = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
         if (above) SetWindowPos(above, HWND_TOPMOST, 0, 0, 0, 0, keep);
-        mouse_down(wi, from.x, from.y);
-        mouse_move(wi, to.x, to.y);
-        mouse_up(wi, to.x, to.y);
+        drop_out(g_focus, (int)(t - g_tabs), to);
         if (above) SetWindowPos(above, HWND_NOTOPMOST, 0, 0, 0, 0, keep);
         ui_log("[script] now in window %d", g_tabs[t - g_tabs].win);
         g_focus = g_tabs[t - g_tabs].win;
@@ -1804,16 +1994,12 @@ static bool script_command(void) {
         return true;
     }
     if (sscanf(g_cmd, "resize %d %d", &a, &b) == 2) {
-        RECT r = { 0, 0, a, b };
-        AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
-        SetWindowPos(w->wnd, NULL, 0, 0, r.right - r.left, r.bottom - r.top, SWP_NOMOVE | SWP_NOZORDER);
+        SetWindowPos(w->wnd, NULL, 0, 0, a, b, SWP_NOMOVE | SWP_NOZORDER);   /* (no frame: the window is its client) */
         return true;
     }
     /* viewport W H: the window sized for content of W x H pixels. */
     if (sscanf(g_cmd, "viewport %d %d", &a, &b) == 2) {
-        RECT r = { 0, 0, a, b + CONTENT_Y };
-        AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
-        SetWindowPos(w->wnd, NULL, 0, 0, r.right - r.left, r.bottom - r.top, SWP_NOMOVE | SWP_NOZORDER);
+        SetWindowPos(w->wnd, NULL, 0, 0, a, b + CONTENT_Y, SWP_NOMOVE | SWP_NOZORDER);
         return true;
     }
     /* shotc PATH: the content alone (shot: the window), once the tab has
@@ -1890,12 +2076,12 @@ int cb_ui_main(int argc, char **argv) {
         return 1;
     }
 
-    g_font = CreateFontW(-15, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
     WNDCLASSW wc;
     memset(&wc, 0, sizeof(wc));
     wc.lpfnWndProc = wnd_proc;
     wc.hInstance = GetModuleHandleW(NULL);
     wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+    wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
     wc.lpszClassName = L"CyberBrowser";
     RegisterClassW(&wc);
     WNDCLASSW cc;
@@ -1936,7 +2122,7 @@ int cb_ui_main(int argc, char **argv) {
         ui_log("[ui] cannot open script %s", script);
         return 1;
     }
-    if (g_wins[g_focus].n == 0 && !g_script) { open_tab_in(g_focus, "about:blank"); SetFocus(g_wins[g_focus].addr); }
+    if (g_wins[g_focus].n == 0 && !g_script) { open_tab_in(g_focus, "about:blank"); focus_url(&g_wins[g_focus]); }
 
     for (;;) {
         /* Sleep until a window message or a message on any channel. */

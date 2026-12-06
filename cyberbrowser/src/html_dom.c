@@ -583,7 +583,10 @@ static void stream_note_root_elements(HtmlDocStream *s) {
         GCValue e = dom_js(ctx, s->head);
         dom_node_set_owner_document(ctx, e, s->js_doc);
         html_transfer_element_properties(ctx, e, s->old_head);
-        JS_SetPropertyStr(ctx, s->js_doc, "head", e);
+        /* (a document whose head is Document.prototype's getter, with no setter, refuses this: the
+         * TypeError dropped, not left pending -- the next call into the page (the first key typed)
+         * came back with it and the key was lost) */
+        if (JS_SetPropertyStr(ctx, s->js_doc, "head", e) < 0) (void)JS_GetException(ctx);
         JS_SetPropertyStr(ctx, dom_js(ctx, s->de), "head", e);
     }
     if (!s->body && (s->body = first_child_tagged(s->de, "body"))) {

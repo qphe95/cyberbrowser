@@ -1121,6 +1121,7 @@ static unsigned long long raf_frame_ms(void) {
     }
     return ms != ~0ull ? ms : g_display_ms ? g_display_ms : 16ull;
 }
+unsigned long long timer_frame_ms(void) { return raf_frame_ms(); }
 /* The last frame's time (performance.now()'s timeline), and the time a frame's work sees: that frame's while its
  * interval lasts, the live time once it is over (no frame is running, as when nothing asks for one) */
 double g_frame_ts = -1;

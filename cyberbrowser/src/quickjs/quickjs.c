@@ -50119,7 +50119,7 @@ static GCValue __JS_EvalInternal(JSContextHandle ctx, GCValue this_obj,
     /* Could add a flag to avoid resolution if necessary */
     if (m != GC_HANDLE_NULL) {
         SAFE_SET_VALUE(m, JSModuleDefHandle, func_obj, fun_obj);
-        if (js_resolve_module(ctx, m) < 0)
+        if (!(flags & JS_EVAL_FLAG_NO_RESOLVE) && js_resolve_module(ctx, m) < 0)
             goto fail1;
         fun_obj = JS_NewModuleValue(ctx, m);
     }

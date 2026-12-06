@@ -143,6 +143,31 @@ static GCValue cyber_module_normalize(JSContextHandle ctx, const char *module_ba
                                       const char *module_name, void *opaque)
 {
     (void)opaque;
+    /* A frame's import: through the frame's own import map (importmap.js, the realm's), the
+     * C one (import_map.c) being the page's only -- a frame's <script type="importmap"> is
+     * not in it, and the newsletter form electrek.co frames (beehiiv's, Rails importmap)
+     * fetched "/application" for its import "application", a 404. */
+    extern bool frame_api_is_frame_realm(JSContextHandle ctx);
+    if (module_name && module_name[0] && frame_api_is_frame_realm(ctx)) {
+        GCValue g = JS_GetGlobalObject(ctx);
+        GCValue fn = JS_GetPropertyStr(ctx, g, "__cyberResolveModule");
+        if (JS_IsFunction(ctx, fn)) {
+            GCValue base = JS_UNDEFINED;
+            if (module_base_name && url_has_scheme(module_base_name) && strncasecmp(module_base_name, "data:", 5))
+                base = JS_NewString(ctx, module_base_name);
+            else {
+                GCValue doc = JS_GetPropertyStr(ctx, g, "document");
+                if (JS_IsObject(doc)) base = JS_GetPropertyStr(ctx, doc, "baseURI");
+                if (JS_IsException(base)) { JS_GetException(ctx); base = JS_UNDEFINED; }
+            }
+            if (JS_IsString(base)) {
+                GCValue args[2] = { JS_NewString(ctx, module_name), base };
+                GCValue r = JS_Call(ctx, fn, JS_UNDEFINED, 2, args);
+                if (JS_IsString(r)) return r;
+                if (JS_IsException(r)) JS_GetException(ctx);   /* (no mapping it knows: resolved as before) */
+            }
+        }
+    }
     char *resolved = cyber_module_resolve(module_base_name, module_name);
     if (!resolved) {
         JS_ThrowTypeError(ctx, "could not normalize module '%s'", module_name);
@@ -799,7 +824,24 @@ static void page_observe(void *user, const char *data, size_t len) {
     http_request_context_set(nav.mode, nav.initiator);
 }
 
+/* The browser's own UI page (tab_main.c, PROTO_UI_PAGE_URL): its document, in place of about:blank's. */
+static const char *g_builtin_page;
+void page_set_builtin_page(const char *html) { g_builtin_page = html; }
+
 static char *fetch_start_page(const char *url, size_t *out_size, HtmlPageStream *page) {
+    if (g_builtin_page && !strcmp(url, "about:blank")) {
+        size_t n = strlen(g_builtin_page);
+        char *html = (char *)malloc(n + 1);
+        if (!html) return NULL;
+        memcpy(html, g_builtin_page, n + 1);
+        set_document_url(url);
+        if (page) {
+            html_page_stream_set_bytes(page, "utf-8", NULL);
+            html_page_stream_feed(page, html, n);
+        }
+        if (out_size) *out_size = n;
+        return html;
+    }
     if (!page_quiet()) printf("Fetching %s ...\n", url);
 
     HttpBuffer buffer = {0};
@@ -2523,8 +2565,9 @@ static void page_scroll_clamp(void) {
  * (TG_DAMAGE). */
 bool g_page_anim_throttle;
 bool g_dom_anim_layout;                 /* (such a frame wanted: anim_api_tick) */
+bool g_dom_anim_frame_due;              /* (an animation's frame wanted, at the frame interval: anim_api_tick) */
 static double g_last_layout_ms;
-static unsigned long long g_anim_layout_at, g_input_at;
+static unsigned long long g_anim_layout_at, g_input_at, g_anim_due_at;
 void page_set_anim_throttle(bool on) { g_page_anim_throttle = on; }
 void page_note_input(void) { g_input_at = gc_os_now_ns() / 1000000ull; }
 
@@ -2555,6 +2598,18 @@ void page_turn(bool run_timers, bool wait, int width, int height, PageTurn *out)
         if (now - g_input_at >= 500 && (double)(now - g_anim_layout_at) >= gap) {
             g_dom_needs_layout = 1;
             g_anim_layout_at = now;
+            { extern uint64_t g_anim_frame; g_anim_frame++; }
+        }
+    }
+    /* (an animation that isn't only loops nor only the compositor's: laid out once a frame, the
+     * display's (requestAnimationFrame's) -- the values it samples are that frame's, as a browser's) */
+    if (g_dom_anim_frame_due && g_rendering) {
+        extern unsigned long long timer_frame_ms(void);
+        unsigned long long now = gc_os_now_ns() / 1000000ull;
+        if (g_dom_needs_layout || now - g_anim_due_at + 1 >= timer_frame_ms()) {
+            g_dom_needs_layout = 1;
+            g_anim_due_at = now;
+            g_dom_anim_frame_due = false;
             { extern uint64_t g_anim_frame; g_anim_frame++; }
         }
     }

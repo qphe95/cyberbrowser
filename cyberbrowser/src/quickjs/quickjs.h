@@ -995,6 +995,8 @@ static inline GCValue __JS_NewShortBigInt(JSContextHandle ctx, int64_t val)
 #define JS_EVAL_FLAG_ASYNC (1 << 7)
 /* disable lazy function parsing - parse all functions immediately */
 #define JS_EVAL_FLAG_NO_LAZY (1 << 8)
+/* (a module compiled only for its bytecode, code_cache.c: its imports neither resolved nor loaded) */
+#define JS_EVAL_FLAG_NO_RESOLVE (1 << 9)
 
 /* JSCFunction typedefs are defined in quickjs_types.h */
 

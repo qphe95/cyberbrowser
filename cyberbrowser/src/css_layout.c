@@ -43138,6 +43138,22 @@ static void layout_flex_container(LayoutContext *ctx, int idx)
                 ratio_main = basis;
             }
         }
+        /* (and down a column: an svg of a viewBox and a width, no height: its height through the
+         * viewBox's ratio -- electrek.co's "+" over each EXPAND, an svg 30px wide and height auto,
+         * was 0 tall in its column of a link) */
+        if (basis < 0.0 && !is_row && dom && dom->type == HTML_NODE_ELEMENT && dom->tag_name && !strcasecmp(dom->tag_name, "svg") && !child->s->aspect_ratio_prop &&
+            child->s->width_set && child->s->width_percent <= 0.0 && !child->s->width_keyword && !child->s->height_set && child->s->height_percent <= 0.0 && !child->s->h_kw &&
+            !layout_node_attribute(dom, "height") && child->s->writing_mode == ct->s->writing_mode && (!child->s->fb_kw || child->s->fb_kw == 4) && child->s->flex_basis < 0.0 && child->s->flex_basis_percent <= 0.0) {
+            const char *vbs_ = layout_node_attribute(dom, "viewBox");
+            double vb_[4];
+            if (vbs_ && sscanf(vbs_, " %lf%*[ ,]%lf%*[ ,]%lf%*[ ,]%lf", &vb_[0], &vb_[1], &vb_[2], &vb_[3]) == 4 && vb_[2] > 0.0 && vb_[3] > 0.0) {
+                double vbp = layout_vertical_border_padding(child), hbp = layout_horizontal_border_padding(child);
+                double w_ = child->s->box_sizing == CSS_BOX_SIZING_BORDER_BOX ? child->s->css_width - hbp : child->s->css_width;
+                if (w_ < 0.0) w_ = 0.0;
+                basis = w_ * vb_[3] / vb_[2] + vbp;
+                ratio_main = basis;
+            }
+        }
         /* (an image or a canvas stretched across such a line: its width through its own ratio) */
         if ((basis < 0.0 || child->s->fb_kw == 4) && is_row && !it->cross_def && cross_def && !do_wrap && it->align == CSS_ALIGN_STRETCH && !it->auto_cs && !it->auto_ce &&
             !child->s->aspect_ratio_prop && !it->is_text && dom && dom->tag_name && (!child->s->fb_kw || child->s->fb_kw == 4) && child->s->flex_basis_percent <= 0.0 &&
@@ -50232,6 +50248,10 @@ static unsigned char *g_comp_marks;     /* (by box: its layer, k + 1) */
 static int g_comp_marks_n;
 static NodeId g_comp_blocked[32];
 static int g_comp_blocked_n;
+/* (refused a layer of their own (what paints over them can't go in a layer above): drawn by the GPU process in
+ * the page's list as a slot still -- not, as before, animated by the main thread, a layout every frame) */
+static NodeId g_layer_blocked[32];
+static int g_layer_blocked_n;
 
 /* (the slots: animations the GPU process draws in the page's own list, tab_main.c) */
 static LayoutSlot g_slot[LAYOUT_SLOT_MAX];
@@ -50246,6 +50266,10 @@ LayoutContext *css_layout_comp_target_get(void) { return g_comp_ctx; }
 void css_layout_comp_block(uint32_t el) {
     for (int k = 0; k < g_comp_blocked_n; k++) if (g_comp_blocked[k] == el) return;
     if (g_comp_blocked_n < 32) g_comp_blocked[g_comp_blocked_n++] = el;
+}
+void css_layout_layer_block(uint32_t el) {
+    for (int k = 0; k < g_layer_blocked_n; k++) if (g_layer_blocked[k] == el) return;
+    if (g_layer_blocked_n < 32) g_layer_blocked[g_layer_blocked_n++] = el;
 }
 int css_layout_comp_anims(const LayoutContext *ctx, const LayoutCompAnim **out) {
     *out = g_comp;
@@ -50557,6 +50581,15 @@ static void layout_animate(LayoutContext *ctx, const CssStyleSet *set)
         g_comp_n = 0;
         g_slot_n = 0;
         anim_comp_clear();
+        /* (what was refused a layer or a slot, tried again once the animations running change: a refusal
+         * holds for what was over or around it then (a tab's entry animation over a pulse beside it), not for
+         * the page's life, its animations on the main thread, laid out every frame, after) */
+        {
+            extern uint64_t anim_rows_gen(void);
+            static uint64_t blocked_gen_;
+            uint64_t g_ = anim_rows_gen();
+            if (g_ != blocked_gen_) { blocked_gen_ = g_; g_comp_blocked_n = 0; g_layer_blocked_n = 0; }
+        }
         if (g_slot_marks_n < ctx->tree.count) {
             unsigned char *m = (unsigned char *)realloc(g_slot_marks, (size_t)ctx->tree.count + 1);
             if (m) { g_slot_marks = m; g_slot_marks_n = ctx->tree.count; }
@@ -50761,6 +50794,7 @@ static void layout_animate(LayoutContext *ctx, const CssStyleSet *set)
             double cyc = 0.0;
             bool blocked = false;
             for (int k = 0; k < g_comp_blocked_n; k++) blocked = blocked || g_comp_blocked[k] == el;
+            for (int k = 0; k < g_layer_blocked_n; k++) blocked = blocked || g_layer_blocked[k] == el;
             /* (not inside an <svg>: that paints as one image, which has no layer of the element to move; a slot marks
              * its ops instead (CYBER_COMP_IN_SVG=1 old: the whole SVG serialized again every frame)) */
             static int in_svg_env_ = -1;

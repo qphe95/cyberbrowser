@@ -167,6 +167,7 @@ bool coord_url_ok(const uint8_t *url, uint32_t len) {
     for (uint32_t i = 0; i < len; i++)
         if (url[i] <= 0x20 || url[i] >= 0x7f) return false;
     if (len == 11 && prefix(url, len, "about:blank", 11)) return true;
+    if (len == 13 && prefix(url, len, "about:cyberui", 13)) return true;   /* (PROTO_UI_PAGE_URL) */
     return (len > 7 && prefix(url, len, "http://", 7)) || (len > 8 && prefix(url, len, "https://", 8));
 }
 
@@ -375,7 +376,7 @@ static void exit_all(CoordState *s, CoordActions *out) {
 }
 
 /* A URL's site: the label of the process that loads it, the badge of its
- * channels.  about:blank is opaque (""): no site, no storage. */
+ * channels.  about:blank (and the UI page, PROTO_UI_PAGE_URL) is opaque (""): no site, no storage. */
 /*@ requires \valid_read(url + (0 .. len - 1)) && \valid(site + (0 .. SITE_MAX - 1));
     requires \separated(url + (0 .. len - 1), site + (0 .. SITE_MAX - 1));
     assigns site[0 .. SITE_MAX - 1];
@@ -384,6 +385,7 @@ static void exit_all(CoordState *s, CoordActions *out) {
 static bool tab_site(const uint8_t *url, uint32_t len, char *site) {
     site[0] = 0;
     if (len == 11 && prefix(url, len, "about:blank", 11)) return true;
+    if (len == 13 && prefix(url, len, "about:cyberui", 13)) return true;   /* (a window's UI page: opaque too) */
     char scheme[8], host[SITE_HOST_MAX + 1];
     return site_url_host(url, len, scheme, sizeof(scheme), host, sizeof(host)) && site_of(scheme, host, site);
 }
