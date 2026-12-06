@@ -601,6 +601,7 @@ static void lq_ck_build(const HtmlMirrorChange *c, int idx, bool inside)
     /* (what it holds now, and what its box held when laid out: added and removed both) */
     int seen = 0;
     NodeId root = c->id;
+    lq_ck_node(root);   /* (the parent too: its children's positions moved, css_layout's has_arg_keys) */
     for (NodeId x = dom_first_child(root); x && !g_lq_ck_all;) {
         if (++seen > 4000) { g_lq_ck_all = true; break; }
         lq_ck_node(x);

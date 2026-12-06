@@ -15378,6 +15378,14 @@ typedef struct HasSubjects {
      * those elements are recomputed after any change (universal_deep, the
      * whole document, when a compound names nothing). */
     HasKeySet deep_targets;
+    /* What the arguments of those rules naming nothing (universal) name: a change carrying none of them flips
+     * none of those rules, whatever element is their subject (uargs_any: one names nothing it needs, or too
+     * many). Gemini's ":not(response-element):has(response-element>code-block) ..." made every change below
+     * <html> restyle the page */
+#define HAS_UARGS_MAX 128
+    uint64_t uargs[HAS_UARGS_MAX];
+    int nuargs;
+    bool uargs_any;
 } HasSubjects;
 
 static uint64_t has_key(char kind, const char *s, size_t n)
@@ -15401,7 +15409,7 @@ static void has_add(HasSubjects *hs, HasKeySet *ks, uint64_t k, bool deep)
         if (nk) ks->keys = nk;
         unsigned char *nd = (unsigned char *)realloc(ks->deep, (size_t)nc);
         if (nd) ks->deep = nd;
-        if (!nk || !nd) { hs->universal = hs->universal_deep = hs->universal_self = true; return; }
+        if (!nk || !nd) { hs->universal = hs->universal_deep = hs->universal_self = hs->uargs_any = true; return; }
         ks->cap = nc;
     }
     ks->keys[ks->n] = k;
@@ -15576,7 +15584,7 @@ static bool has_compound_keys(HasSubjects *hs, HasKeySet *ks, const char *st, co
     if (rl->n == rl->cap) {
         int nc = rl->cap ? rl->cap * 2 : 16;
         HasReq *nv = (HasReq *)realloc(rl->v, (size_t)nc * sizeof(HasReq));
-        if (!nv) { hs->universal = hs->universal_self = true; return true; }   /* cannot record: assume anything */
+        if (!nv) { hs->universal = hs->universal_self = hs->uargs_any = true; return true; }   /* cannot record: assume anything */
         rl->v = nv;
         rl->cap = nc;
     }
@@ -15691,20 +15699,32 @@ static bool has_arg_keys(const char *a, uint64_t *out, int cap, int *n)
 {
     *n = 0;
     bool any = false, keyed = false, in_compound = false;
+    /* (a compound's position among its siblings (:nth-child() and the like) flips when a sibling comes or goes,
+     *  a change of its parent's children that carries the parent's keys (rs_ck_build, lq_ck_build): named
+     *  enough when the compound before it, its parent through '>', is named) */
+    bool pos = false, last_keyed = false;
+    char comb = 0;   /* (the combinator before this compound: 0 the subject's, ' ', '>' or '~') */
     int d = 0;
     const char *q = a;
 #define HAK_ADD(k_) do { uint64_t kk_ = (k_); int j_ = 0; \
         while (j_ < *n && out[j_] != kk_) j_++; \
         if (j_ == *n) { if (*n < cap) out[(*n)++] = kk_; else any = true; } \
         keyed = true; } while (0)
-#define HAK_END() do { if (in_compound && !keyed) any = true; in_compound = keyed = false; } while (0)
+#define HAK_END() do { if (in_compound) { \
+            if (pos ? !(comb == '>' && last_keyed) : !keyed) any = true; \
+            last_keyed = keyed; comb = ' '; } \
+        in_compound = keyed = pos = false; } while (0)
     while (*q && !any) {
         char c = *q;
         if (c == ')') { if (d == 0) break; d--; q++; continue; }
         /* (adjacency: a keyless element removed or added between flips it) */
         if (c == '+') { any = true; break; }
         if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '>' || c == '~' || c == ',') {
-            if (d == 0) HAK_END();
+            if (d == 0) {
+                HAK_END();
+                if (c == '>' || c == '~') comb = c;
+                else if (c == ',') { comb = 0; last_keyed = false; }
+            }
             q++;
             continue;
         }
@@ -15737,8 +15757,33 @@ static bool has_arg_keys(const char *a, uint64_t *out, int cap, int *n)
             const char *s = q;
             while (*q && (isalnum((unsigned char)*q) || *q == '-')) q++;
             size_t l = (size_t)(q - s);
+#define HAK_IS(lit) (l == sizeof(lit) - 1 && !strncasecmp(s, lit, l))
             /* (:is() and :where() as their contents; anything else can match without a name) */
-            if (*q == '(' && ((l == 2 && !strncasecmp(s, "is", 2)) || (l == 5 && !strncasecmp(s, "where", 5)))) { d++; q++; continue; }
+            if (*q == '(' && (HAK_IS("is") || HAK_IS("where"))) { d++; q++; continue; }
+            /* (:not() of classes, ids and attributes alone: a change to them carries the element's other keys,
+             *  so it names nothing itself; of anything more, as before) */
+            if (*q == '(' && HAK_IS("not")) {
+                const char *r = q + 1;
+                bool simple = true;
+                while (*r && *r != ')' && simple) {
+                    if (*r == '[') { while (*r && *r != ']') { if (*r == '"' || *r == '\'') { char qc = *r++; while (*r && *r != qc) r++; } if (*r) r++; } if (*r) r++; continue; }
+                    if (*r == ',') { r++; while (*r == ' ') r++; continue; }
+                    if (isalnum((unsigned char)*r) || *r == '-' || *r == '_' || *r == '.' || *r == '#') { r++; continue; }
+                    simple = false;
+                }
+                if (simple && *r == ')') { q = r + 1; continue; }
+            }
+            if (*q == '(' && (HAK_IS("nth-child") || HAK_IS("nth-last-child") || HAK_IS("nth-of-type") || HAK_IS("nth-last-of-type"))) {
+                /* (An+B alone: "of S" names elements of its own) */
+                const char *r = q + 1;
+                bool plain = true;
+                for (; *r && *r != ')'; r++) if (!(isdigit((unsigned char)*r) || *r == 'n' || *r == 'N' || *r == '+' || *r == '-' || *r == ' ' || isalpha((unsigned char)*r) && strchr("oddevenODDEVEN", *r))) plain = false;
+                for (const char *o = q + 1; plain && o + 2 < r; o++) if ((o[0] == ' ') && (o[1] | 32) == 'o' && (o[2] | 32) == 'f') plain = false;
+                if (plain && *r == ')') { pos = true; q = r + 1; continue; }
+            }
+            if (*q != '(' && (HAK_IS("first-child") || HAK_IS("last-child") || HAK_IS("only-child") ||
+                              HAK_IS("first-of-type") || HAK_IS("last-of-type") || HAK_IS("only-of-type"))) { pos = true; continue; }
+#undef HAK_IS
             any = true;
             break;
         }
@@ -15866,6 +15911,17 @@ static void has_scan_selector(HasSubjects *hs, const char *sel)
             if (!deep) hs->universal_self = true;
             else if (targeted) has_add(hs, &hs->deep_targets, target, false);
             else hs->universal_deep = true;
+            /* (what its argument names, for has_flip_keys) */
+            uint64_t uk[8];
+            int nu = 0;
+            if (has_arg_keys(p + 5, uk, 8, &nu) || nu == 0) hs->uargs_any = true;
+            for (int i = 0; i < nu && !hs->uargs_any; i++) {
+                int j = 0;
+                while (j < hs->nuargs && hs->uargs[j] != uk[i]) j++;
+                if (j < hs->nuargs) continue;
+                if (hs->nuargs == HAS_UARGS_MAX) hs->uargs_any = true;
+                else hs->uargs[hs->nuargs++] = uk[i];
+            }
         }
         /* (the compounds just recorded: what their argument names) */
         {
@@ -16177,8 +16233,10 @@ static void rs_ck_build(const LayoutContext *ctx, const HtmlMirrorChange *ch, si
             continue;
         }
         if (c->kind != HTML_MIRROR_CHILDREN || !c->id || !ctx->ids) { g_rs_ck_all = true; break; }
-        /* (what it holds now, and what its box held when laid out: added and removed both) */
+        /* (what it holds now, and what its box held when laid out: added and removed both; and the parent,
+         *  whose children's positions moved: has_arg_keys's :nth-child()) */
         NodeId root = c->id;
+        rs_ck_node(root);
         for (NodeId x = dom_first_child(root); x && !g_rs_ck_all;) {
             if (++seen > 4000) { g_rs_ck_all = true; break; }
             rs_ck_node(x);
@@ -16294,8 +16352,13 @@ int css_layout_has_flip_keys(LayoutContext *ctx, int idx, uint64_t *out, int cap
     static int env = -1;
     if (env < 0) { const char *e = cyber_getenv("CYBER_HAS_ARG_KEYS"); env = !(e && e[0] == '0'); }
     const HasSubjects *hs = &g_has;
-    if (!env || !hs->any || hs->universal_self || hs->universal_deep || idx < 0 || idx >= ctx->tree.count) return -1;
+    if (!env || !hs->any || idx < 0 || idx >= ctx->tree.count) return -1;
     int n = 0;
+    /* (rules naming no subject: any element may be one, and what their arguments name flips them) */
+    if (hs->universal_self || hs->universal_deep) {
+        if (hs->uargs_any || hs->nuargs > cap) return -1;
+        for (; n < hs->nuargs; n++) out[n] = hs->uargs[n];
+    }
     HtmlNode *hn = layout_node_dom(ctx, ctx->tree.nodes[idx].dom_node_idx);
     if (!hn || hn->type != HTML_NODE_ELEMENT) return -1;
     if (hs->self_req.n && !has_reqs_args(&hs->self_req, hn, out, cap, &n)) return -1;
@@ -17476,6 +17539,16 @@ static void ctx_scan_compound(StyleCtxFeatures *f, const char *s, const char *e,
                 if (lg_) { f->nested++; ctx_add(f, '[', "lang", 4); ctx_add(f, '[', "-cb-xmllang", 11); f->nested--; }
                 /* (a dir anywhere above restyles its subtree: what :dir() inherits) */
                 if (dr_) { f->nested++; ctx_add(f, '[', "dir", 3); f->nested--; f->dir_any = true; }
+                continue;
+            }
+            /* :host-context(S): S tested on the host or any ancestor of it: its features restyle the subtree of
+             * whatever they change on, as an ancestor's lang does :lang()'s. Unknown, it left every attribute
+             * change restyling the subtree below it: Gemini's markdown rules, every forced layout ~550 elements */
+            if (PN("host-context")) {
+                if (!as) { f->all = true; continue; }
+                f->nested++;
+                ctx_scan_list(f, as, ae, true);
+                f->nested--;
                 continue;
             }
             if (PN("nth-child") || PN("nth-last-child")) {
