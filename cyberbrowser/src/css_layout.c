@@ -15386,6 +15386,14 @@ typedef struct HasSubjects {
     uint64_t uargs[HAS_UARGS_MAX];
     int nuargs;
     bool uargs_any;
+    /* (of those, the rules universal_deep stands for (more selector after the subject, its rightmost compound
+     *  naming nothing): what their arguments name.  A change carrying none of them flips none of them, and the
+     *  elements :has() may be about need no more than the other rules' forcing: Gemini's
+     *  ":not(response-element):has(response-element>rich-list-card)+:where(*)" forced <html>'s whole subtree
+     *  at a change of its .chat-app, which other universal rules name) */
+    uint64_t udeep[HAS_UARGS_MAX];
+    int nudeep;
+    bool udeep_any;
 } HasSubjects;
 
 static uint64_t has_key(char kind, const char *s, size_t n)
@@ -15409,7 +15417,7 @@ static void has_add(HasSubjects *hs, HasKeySet *ks, uint64_t k, bool deep)
         if (nk) ks->keys = nk;
         unsigned char *nd = (unsigned char *)realloc(ks->deep, (size_t)nc);
         if (nd) ks->deep = nd;
-        if (!nk || !nd) { hs->universal = hs->universal_deep = hs->universal_self = hs->uargs_any = true; return; }
+        if (!nk || !nd) { hs->universal = hs->universal_deep = hs->universal_self = hs->uargs_any = hs->udeep_any = true; return; }
         ks->cap = nc;
     }
     ks->keys[ks->n] = k;
@@ -15914,13 +15922,24 @@ static void has_scan_selector(HasSubjects *hs, const char *sel)
             /* (what its argument names, for has_flip_keys) */
             uint64_t uk[8];
             int nu = 0;
-            if (has_arg_keys(p + 5, uk, 8, &nu) || nu == 0) hs->uargs_any = true;
+            bool uany = has_arg_keys(p + 5, uk, 8, &nu) || nu == 0;
+            if (uany) hs->uargs_any = true;
             for (int i = 0; i < nu && !hs->uargs_any; i++) {
                 int j = 0;
                 while (j < hs->nuargs && hs->uargs[j] != uk[i]) j++;
                 if (j < hs->nuargs) continue;
                 if (hs->nuargs == HAS_UARGS_MAX) hs->uargs_any = true;
                 else hs->uargs[hs->nuargs++] = uk[i];
+            }
+            if (deep && !targeted) {
+                if (uany) hs->udeep_any = true;
+                for (int i = 0; i < nu && !hs->udeep_any; i++) {
+                    int j = 0;
+                    while (j < hs->nudeep && hs->udeep[j] != uk[i]) j++;
+                    if (j < hs->nudeep) continue;
+                    if (hs->nudeep == HAS_UARGS_MAX) hs->udeep_any = true;
+                    else hs->udeep[hs->nudeep++] = uk[i];
+                }
             }
         }
         /* (the compounds just recorded: what their argument names) */
@@ -16229,9 +16248,15 @@ static void rs_ck_build(const LayoutContext *ctx, const HtmlMirrorChange *ch, si
             rs_ck_attrs(c->old_attrs);
             rs_ck_attrs(c->new_attrs);
             if (c->id && dom_valid(c->id) && dom_tag_name(c->id)) rs_ck_add(has_key('t', dom_tag_name(c->id), strlen(dom_tag_name(c->id))));
-            if (c->state_changed) g_rs_ck_all = true;   /* (a state: no key names it) */
+            /* (a state change (:hover, :focus): only a rule whose argument tests a state sees it, and has_arg_keys
+             *  names no state, so that rule's flip keys are -1 (it flips on anything) already; as layout_api's
+             *  lq_ck_build) */
             continue;
         }
+        /* (a style sheet added or changed flips no rule's match, the elements only: its own new rules are the
+         *  extended set's (new_rule_targets), and a set that is not an extension restyles everything anyway.
+         *  Gemini's <style> appends made every :has() subject a candidate, <html> restyled whole) */
+        if (c->kind == HTML_MIRROR_SHEETS) continue;
         if (c->kind != HTML_MIRROR_CHILDREN || !c->id || !ctx->ids) { g_rs_ck_all = true; break; }
         /* (what it holds now, and what its box held when laid out: added and removed both; and the parent,
          *  whose children's positions moved: has_arg_keys's :nth-child()) */
@@ -16258,6 +16283,16 @@ static void rs_ck_build(const LayoutContext *ctx, const HtmlMirrorChange *ch, si
         }
     }
     g_rs_ck_ctx = ctx;
+}
+/* (whether the changes rs_ck_build noted can flip one of universal_deep's rules (HasSubjects.udeep)) */
+static bool rs_ck_deep_flips(LayoutContext *ctx)
+{
+    static int env = -1;
+    if (env < 0) { const char *e = cyber_getenv("CYBER_HAS_ARG_KEYS"); env = !(e && e[0] == '0'); }
+    if (!env || g_rs_ck_ctx != ctx || g_rs_ck_all || g_has.udeep_any) return true;
+    for (int i = 0; i < g_has.nudeep; i++)
+        for (int j = 0; j < g_rs_ckn; j++) if (g_has.udeep[i] == g_rs_ck[j]) return true;
+    return false;
 }
 /* (whether the changes rs_ck_build noted can flip a :has() rule with box idx its subject) */
 static bool rs_ck_flips(LayoutContext *ctx, int idx)
@@ -16365,9 +16400,12 @@ int css_layout_has_flip_keys(LayoutContext *ctx, int idx, uint64_t *out, int cap
     return has_anc_keys(ctx, hs, ctx->tree.nodes[idx].parent_idx, out, cap, n);
 }
 
-static int has_may_match(const HasSubjects *hs, LayoutContext *ctx, int idx)
+static int has_may_match_as(const HasSubjects *hs, LayoutContext *ctx, int idx, bool deep);
+static int has_may_match(const HasSubjects *hs, LayoutContext *ctx, int idx) { return has_may_match_as(hs, ctx, idx, true); }
+/* (deep false: as if no rule were universal_deep's, its rules known not to flip) */
+static int has_may_match_as(const HasSubjects *hs, LayoutContext *ctx, int idx, bool deep)
 {
-    if (hs->universal_deep) return 2;
+    if (deep && hs->universal_deep) return 2;
     if (ctx->tree.nodes[idx].dom_node_idx < 0) return 0;
     /* (A universal :has() compound with more selector after it changes the
      * elements the rightmost compound names, not itself: deep_targets.) */
@@ -17683,7 +17721,7 @@ static void ctx_scan_complex_as(StyleCtxFeatures *f, const char *s, const char *
  * elements restyled), or, when that compound has none (`.x > *`), the
  * key of the nearest compound before it into sub (those elements'
  * subtrees restyled) if only descendant or child combinators follow it.
- * False if a selector may match anything, or uses :has(). */
+ * False if a selector may match anything. */
 static uint64_t ctx_host_target(const char *s, const char *e);
 static bool new_rule_targets(const CssStyleSet *set, int first, StyleKeySet *t, StyleKeySet *sub)
 {
@@ -17695,7 +17733,9 @@ static bool new_rule_targets(const CssStyleSet *set, int first, StyleKeySet *t, 
          * statement or a @position-try still says something of the others) */
         if (!rule->selector_text[0] && !rule->layer_name && !rule->try_name) continue;
         const char *s = rule->selector_text, *e = s + strlen(s);
-        if (strstr(s, ":has(")) return false;
+        /* (:has() as any other: its subject carries the rightmost compound's key, ctx_compound_target skipping the
+         *  argument; the :has() subjects the new rules add are scanned anew (g_has, its flags and memo per pass).
+         *  Gemini's late sheets with a :has() rule restyled the page whole, up to ~950 elements a time) */
         const char *cs = s, *q = s;
         for (;;) {
             bool end = q >= e;
@@ -18326,8 +18366,7 @@ static void style_cache_prepare(StylePass *P, uint64_t global, const HasSubjects
             const StyleInval *v = ctx_inval_find(cf, k);
             if (v && v->sn && !v->sibling) any_spart = true;
             if (!v || v->whole) bit_set(whole, idx);
-            if (!v || v->sibling) bit_set(sibch, idx);
-            if (v && v->n) any_part = true;
+            if (!v || v->sibling) bit_set(sibch, idx);            if (v && v->n) any_part = true;
         }
         if (any_part && !bit_get(whole, idx)) { part[idx] = nparts++; }
         if (any_spart && !bit_get(sibch, idx) && spart) { bit_set(spart, idx); nsparts++; }
@@ -18485,6 +18524,7 @@ static void style_cache_prepare(StylePass *P, uint64_t global, const HasSubjects
             }
             /* Only elements some :has() rule could be about. */
             bool any_change = false;
+            bool deep_flips = !has->universal_deep || rs_ck_deep_flips(ctx);
             for (int idx = 0; idx < n; idx++) {
                 if (CHANGED_HAS(idx) && key[idx]) any_change = true;
                 if (!bit_get(below, idx) || P->force[idx] == 2 || !key[idx]) continue;
@@ -18492,7 +18532,7 @@ static void style_cache_prepare(StylePass *P, uint64_t global, const HasSubjects
                 if (m && !rs_ck_flips(ctx, idx)) {
                     if (g_css_log > 2) fprintf(stderr, "[has-force] below %d: none of the changes' keys in its arguments\n", idx);
                     m = 0;
-                }
+                } else if (m == 2 && !deep_flips) m = has_may_match_as(has, ctx, idx, false);
                 if (m > P->force[idx]) P->force[idx] = (unsigned char)m;
                 if (m && g_css_log > 2) {
                     HtmlNode *hn_ = layout_node_dom(ctx, ctx->tree.nodes[idx].dom_node_idx);

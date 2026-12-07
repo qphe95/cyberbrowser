@@ -61,4 +61,11 @@ void code_cache_stats(CodeCacheStats *out);
 bool code_cache_blob_get(const char *tag, const void *data, size_t n, uint8_t **out, size_t *out_len);
 void code_cache_blob_put(const char *tag, const void *data, size_t n, const void *val, size_t val_len);
 
+/* A wasm module's instance factory (wasm/50_api.js), by the module's bytes: the compiled script, its source and
+ * bytecode in one entry (one read; no factory text built, hashed or read back as JSON), or JS_UNDEFINED.  The
+ * caller runs it with JS_EvalFunction. */
+GCValue code_cache_lookup_wasm(JSContextHandle ctx, const void *bytes, size_t n);
+/* The factory's source for those bytes, compiled and saved by code_cache_flush. */
+void code_cache_note_wasm(const void *bytes, size_t n, const char *src, size_t len);
+
 #endif

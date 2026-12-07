@@ -520,12 +520,15 @@ function decodeModule(bytes) {
             if (codeCount > sr.e - sr.p) throw CE('unexpected end');
             /* (these very bytes compiled before, in this build: their functions as they came out then, not validated
              *  and compiled again) */
-            var cachedCodes = wasmCachedCodes(bytes);
-            var useCached = cachedCodes && cachedCodes.length === codeCount;
+            /* (or its instance factory itself, compiled: no functions' text to build it from) */
+            var cachedFactory = wasmCachedFactory(bytes);
+            var cachedCodes = cachedFactory ? null : wasmCachedCodes(bytes);
+            var useCached = !!cachedFactory || (cachedCodes && cachedCodes.length === codeCount);
+            if (cachedFactory) M.factory = cachedFactory;
             for (var k = 0; k < codeCount; k++) {
                 var sz = sr.u32();
                 if (sz > sr.e - sr.p) throw CE('unexpected end');
-                if (useCached) { sr.p += sz; M.codes.push(cachedCodes[k]); continue; }
+                if (useCached) { sr.p += sz; if (cachedCodes) M.codes.push(cachedCodes[k]); continue; }
                 var cr = new Reader(bytes, sr.p, sr.p + sz);
                 sr.p += sz;
                 M.codes.push(compileFunction(M, M.nFuncImports + k, cr));
@@ -540,12 +543,23 @@ function decodeModule(bytes) {
     if (funcDecls && funcDecls.length && codeCount === undefined) throw CE('function and code section have inconsistent lengths');
     if (M.dataCount !== undefined && M.dataCount !== M.datas.length) throw CE('data count and data section have inconsistent lengths');
     if (M.mems.length > 1 && false) throw CE('multiple memories');
-    M.js = buildFactory(M);
+    M.js = M.factory ? '' : buildFactory(M);
+    /* (the bytes the factory is kept under, until it is made: 50_api.js) */
+    if (!M.factory) M.bytes = bytes;
     /* (a module compiled afresh and valid: its functions kept for the next load of the same bytes) */
     if (M.codesFresh && typeof global.__cyberWasmCodesPut === 'function') {
         try { global.__cyberWasmCodesPut(bytes, JSON.stringify(M.codes)); } catch (e) { /* (not kept) */ }
     }
     return M;
+}
+
+/* (the instance factory compiled for these bytes on an earlier load, or null) */
+function wasmCachedFactory(bytes) {
+    if (typeof global.__cyberWasmCachedFactory !== 'function') return null;
+    try {
+        var f = global.__cyberWasmCachedFactory(bytes);
+        return typeof f === 'function' ? f : null;
+    } catch (e) { return null; }
 }
 
 /* (the functions compiled for these bytes on an earlier load, or null) */
@@ -2811,9 +2825,10 @@ function instantiateModule(M, importObject) {
     /* (the module's own: functions, then globals by their initializers, tables, memories, tags) */
     /* (the module's code, compiled: allowed by cspWasm already, so no eval check of its own) */
     /* (a large module's factory compiled as a script's value: its bytecode cached for the next load, as a page script's) */
-    var factory = M.factory || (M.factory = M.js.length > 65536 && typeof global.__cyberWasmFactory === 'function' ? global.__cyberWasmFactory('(function (R, I) {' + M.js + '\n})') :
+    var factory = M.factory || (M.factory = M.js.length > 65536 && typeof global.__cyberWasmFactory === 'function' ? global.__cyberWasmFactory('(function (R, I) {' + M.js + '\n})', M.bytes) :
         typeof global.__cyberFunction === 'function' ? global.__cyberFunction('R', 'I', M.js) :
         new Function('R', 'I', M.js));
+    M.js = M.bytes = null;   /* (megabytes of text, not needed again) */
     var made = factory(R, I);
     for (var fi = 0; fi < made.funcs.length; fi++) {
         var fx = new FuncInst(M.funcs[M.nFuncImports + fi], made.funcs[fi]);

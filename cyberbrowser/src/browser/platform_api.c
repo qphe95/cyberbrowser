@@ -103,12 +103,30 @@ static GCValue js_wasm_codes_put(JSContextHandle ctx, GCValue this_val, int argc
     return JS_UNDEFINED;
 }
 
-/* (src: "(function (R, I) {...})", the factory as a script's value; its bytecode cached as a page script's is) */
+/* (the factory a module's bytes made on an earlier load, compiled: code_cache_lookup_wasm) */
+static GCValue js_wasm_cached_factory(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    (void)this_val;
+    size_t n = 0;
+    const uint8_t *b = argc > 0 ? wasm_bytes_of(ctx, argv[0], &n) : NULL;
+    if (!b || n < 4096) return JS_UNDEFINED;
+    GCValue fn = code_cache_lookup_wasm(ctx, b, n);
+    return JS_IsUndefined(fn) ? fn : JS_EvalFunction(ctx, fn);
+}
+
+/* (src: "(function (R, I) {...})", the factory as a script's value; with the module's bytes, its bytecode kept under
+ * them (code_cache_note_wasm), else cached as a page script's is) */
 static GCValue js_wasm_factory(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
     (void)this_val;
-    size_t sl = 0;
+    size_t sl = 0, n = 0;
     const char *s = argc > 0 ? JS_ToCStringLen(ctx, &sl, argv[0]) : NULL;
     if (!s) return JS_EXCEPTION;
+    const uint8_t *b = argc > 1 && JS_IsObject(argv[1]) ? wasm_bytes_of(ctx, argv[1], &n) : NULL;
+    if (b && n >= 4096) {
+        code_cache_note_wasm(b, n, s, sl);
+        GCValue r = JS_Eval(ctx, s, sl, "<wasm-module>", JS_EVAL_TYPE_GLOBAL);
+        JS_FreeCString(ctx, s);
+        return r;
+    }
     GCValue fn = code_cache_lookup(ctx, s, sl);
     GCValue r = JS_IsUndefined(fn) ? JS_Eval(ctx, s, sl, "<wasm-module>", JS_EVAL_TYPE_GLOBAL) : JS_EvalFunction(ctx, fn);
     JS_FreeCString(ctx, s);
@@ -760,7 +778,8 @@ void platform_api_install(JSContextHandle ctx, GCValue global, GCValue window)
     platform_api_run(ctx, editing_js, "<editing>", global, window);
     JS_DefinePropertyValueStr(ctx, global, "__cyberWasmCodes", JS_NewCFunction(ctx, js_wasm_codes, "__cyberWasmCodes", 1), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, global, "__cyberWasmCodesPut", JS_NewCFunction(ctx, js_wasm_codes_put, "__cyberWasmCodesPut", 2), JS_PROP_CONFIGURABLE);
-    JS_DefinePropertyValueStr(ctx, global, "__cyberWasmFactory", JS_NewCFunction(ctx, js_wasm_factory, "__cyberWasmFactory", 1), JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, global, "__cyberWasmFactory", JS_NewCFunction(ctx, js_wasm_factory, "__cyberWasmFactory", 2), JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, global, "__cyberWasmCachedFactory", JS_NewCFunction(ctx, js_wasm_cached_factory, "__cyberWasmCachedFactory", 1), JS_PROP_CONFIGURABLE);
     platform_api_run(ctx, wasm_js, "<wasm>", global, window);
     webcrypto_install(ctx, global);
     platform_api_run(ctx, csp_js, "<csp>", global, window);   /* (before webcrypto.js takes __cyberWC: its digests) */

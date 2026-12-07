@@ -109,6 +109,15 @@ static uint64_t g_lq_layout_us, g_lq_layout_cpu_us;   /* wall and this thread's 
 /* Mirror change-log position and relayout requests at the cached layout;
  * layouts kept because nothing since could change a box. */
 static uint64_t g_lq_change_pos, g_lq_relayouts, g_lq_kept, g_lq_region_layouts;
+/* Relayout requests other than CSSOM sheet edits since the cached layout: those
+ * reach the mirror as SHEETS records (html_dom.c g_dom_cssom_relayouts), and the
+ * style cache restyles what the edited rules name rather than everything */
+extern uint64_t g_dom_cssom_relayouts;
+static uint64_t g_lq_cssom;
+static bool lq_relayout_asked(void)
+{
+    return g_dom_relayout_requests - g_lq_relayouts != g_dom_cssom_relayouts - g_lq_cssom;
+}
 static uint64_t g_lq_change_pos0;   /* the change log position of the cached layout (CYBER_LQ_LOG) */
 
 /* Changes past a subtree, as their anchors (layout indices; see the top of
@@ -1329,7 +1338,7 @@ static bool lq_note_changes(HtmlDocument *doc, char *why, size_t cap)
 {
     snprintf(why, cap, "?");
     css_layout_has_flip_reset();
-    if (g_dom_relayout_requests != g_lq_relayouts || lq_anim_moved()) { snprintf(why, cap, "%s", g_dom_relayout_requests != g_lq_relayouts ? "relayout request" : "animations moved"); return false; }
+    if (lq_relayout_asked() || lq_anim_moved()) { snprintf(why, cap, "%s", lq_relayout_asked() ? "relayout request" : "animations moved"); return false; }
     const HtmlMirrorChange *ch = NULL;
     size_t n = 0;
     if (!html_mirror_changes(doc, g_lq_change_pos, &ch, &n)) { snprintf(why, cap, "change log reset"); return false; }
@@ -1603,8 +1612,8 @@ static __attribute__((noinline)) bool lq_ensure(JSContextHandle ctx)
     extern uint64_t css_layout_maps_gen(void);
     bool maps_moved = g_lq_valid && css_layout_maps_gen() != g_lq_maps_gen;
     if (maps_moved) g_lq_style_all = true;
-    bool relayout = g_lq_valid && (g_dom_relayout_requests != g_lq_relayouts || lq_anim_moved() || img_gen != g_lq_img_gen || maps_moved);
-    if (relayout) snprintf(why, sizeof(why), "%s", g_dom_relayout_requests != g_lq_relayouts ? "relayout request" : img_gen != g_lq_img_gen ? "image size" : "animations moved");
+    bool relayout = g_lq_valid && (lq_relayout_asked() || lq_anim_moved() || img_gen != g_lq_img_gen || maps_moved);
+    if (relayout) snprintf(why, sizeof(why), "%s", lq_relayout_asked() ? "relayout request" : img_gen != g_lq_img_gen ? "image size" : "animations moved");
     if (!relayout && g_lq_valid && g_lq_cheap_ok && now - g_lq_full_at < LQ_FULL_CHECK_MS &&
         memcmp(cheap, g_lq_cheap, sizeof(cheap)) == 0) {
         g_lq_cheap_hits++;
@@ -1841,6 +1850,7 @@ static __attribute__((noinline)) bool lq_ensure(JSContextHandle ctx)
         }
         g_lq_change_pos = html_mirror_change_seq();
         g_lq_relayouts = g_dom_relayout_requests;
+        g_lq_cssom = g_dom_cssom_relayouts;
         g_lq_img_gen = img_gen;
         g_lq_maps_gen = css_layout_maps_gen();
         g_lq_anim_frame = g_anim_frame;

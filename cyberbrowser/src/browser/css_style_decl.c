@@ -844,9 +844,13 @@ static GCValue js_new_style_decl(JSContextHandle ctx, GCValue this_val, int argc
     return obj;
 }
 
-/* __cyberRelayout(): a style sheet changed through the CSSOM. */
+/* __cyberRelayout(): a style sheet changed through the CSSOM.  A relayout request as before, and counted as a sheet
+ * edit: the mirror logs it as a SHEETS change (html_dom.c), which a forced layout bounds as a <style>'s
+ * (layout_api.c's lq_relayout_asked) where a request left nothing of the last layout. */
 static GCValue js_relayout(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
     (void)ctx; (void)this_val; (void)argc; (void)argv;
+    extern uint64_t g_dom_cssom_relayouts;
+    g_dom_cssom_relayouts++;
     dom_request_relayout();
     return JS_UNDEFINED;
 }

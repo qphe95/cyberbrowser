@@ -291,9 +291,10 @@ function instantiateModule(M, importObject) {
     /* (the module's own: functions, then globals by their initializers, tables, memories, tags) */
     /* (the module's code, compiled: allowed by cspWasm already, so no eval check of its own) */
     /* (a large module's factory compiled as a script's value: its bytecode cached for the next load, as a page script's) */
-    var factory = M.factory || (M.factory = M.js.length > 65536 && typeof global.__cyberWasmFactory === 'function' ? global.__cyberWasmFactory('(function (R, I) {' + M.js + '\n})') :
+    var factory = M.factory || (M.factory = M.js.length > 65536 && typeof global.__cyberWasmFactory === 'function' ? global.__cyberWasmFactory('(function (R, I) {' + M.js + '\n})', M.bytes) :
         typeof global.__cyberFunction === 'function' ? global.__cyberFunction('R', 'I', M.js) :
         new Function('R', 'I', M.js));
+    M.js = M.bytes = null;   /* (megabytes of text, not needed again) */
     var made = factory(R, I);
     for (var fi = 0; fi < made.funcs.length; fi++) {
         var fx = new FuncInst(M.funcs[M.nFuncImports + fi], made.funcs[fi]);

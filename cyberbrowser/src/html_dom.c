@@ -2388,7 +2388,12 @@ static struct {
     uint64_t log_base, log_reset;
     uint64_t sheet_sig;         /* style/link elements and their parents, in order */
     bool sheet_sig_valid;
+    uint64_t cssom_seen;        /* g_dom_cssom_relayouts at the last mirror_update */
 } g_mir;
+
+/* CSSOM edits (insertRule, deleteRule, replaceSync, ...) through __cyberRelayout:
+ * mirror_update logs them as a SHEETS change, as it does an edited <style>. */
+uint64_t g_dom_cssom_relayouts;
 
 #define MIR_LOG_MAX 16384
 
@@ -3521,6 +3526,11 @@ static HtmlDocument *mirror_update(JSContextHandle ctx, GCValue js_doc, bool ful
         if (g_mir.structure) mir_reorder();
         if (g_mir.structure || rebuild || full || !g_mir.natives_ok) mir_natives_scan();
         if (g_mir.structure || !g_mir.sheet_sig_valid) mir_note_sheets();
+        /* (style sheets edited through the CSSOM since: a SHEETS record, as for a <style>'s text) */
+        if (g_mir.cssom_seen != g_dom_cssom_relayouts) {
+            if (!rebuild) { mir_log(HTML_MIRROR_SHEETS, 0, NULL, NULL); g_mir.changed = true; }
+            g_mir.cssom_seen = g_dom_cssom_relayouts;
+        }
         html_document_find_roots(g_mir.doc);
     }
     /* Page code run by getters during the update: its marks must survive

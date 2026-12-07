@@ -58,6 +58,7 @@ typedef struct Pending {
     char *src;
     size_t len;
     char *url;          /* (a module's: its name; NULL a classic script) */
+    bool wasm;          /* (a wasm module's factory: key and sha its bytes', the entry k_wfac_magic's) */
 } Pending;
 static Pending g_pending[CC_MAX_PENDING];
 static int g_npending;
@@ -191,6 +192,7 @@ static void note_url(const uint8_t sha[32], const char *key, const char *src, si
     p->src = copy;
     p->len = len;
     p->url = ucopy;
+    p->wasm = false;
 }
 
 static GCValue lookup_as(JSContextHandle ctx, const char *src, size_t len, const char *url);
@@ -330,6 +332,60 @@ void code_cache_blob_put(const char *tag, const void *data, size_t n, const void
     memcpy(e + head, val, val_len);
     g_store->save(key, e, head + val_len);
     free(e);
+}
+
+/* ---- a wasm module's instance factory, by its bytes: magic, the engine build (NUL-terminated), the key's SHA-256,
+ * the source's length and the bytecode's (u32 each), the source, the bytecode.  Gemini's three modules read their
+ * functions' text as JSON (~12 MB), joined it into the factory's source, hashed it and read its bytecode: ~150 ms of
+ * its load, ~55 of it here ---- */
+static const char k_wfac_magic[8] = "CBWFAC1";
+
+GCValue code_cache_lookup_wasm(JSContextHandle ctx, const void *bytes, size_t n) {
+    if (!g_store || !bytes) return JS_UNDEFINED;
+    double t0 = now_ms();
+    uint8_t sha[32];
+    if (!blob_sha("wasm-factory", bytes, n, sha)) return JS_UNDEFINED;
+    char key[33];
+    key_of(sha, key);
+    double t1 = now_ms();
+    g_stats.hash_ms += t1 - t0;
+    uint8_t *e = NULL;
+    size_t el = 0;
+    if (!g_store->load(key, &e, &el)) { g_stats.misses++; return JS_UNDEFINED; }
+    double t_loaded = now_ms();
+    const char *build = JS_GetBuildId();
+    size_t blen = strlen(build) + 1, head = sizeof(k_wfac_magic) + blen + 32 + 8;
+    uint32_t sl = 0, bl = 0;
+    if (el >= head) { memcpy(&sl, e + head - 8, 4); memcpy(&bl, e + head - 4, 4); }
+    GCValue fn = JS_UNDEFINED;
+    if (el >= head && !memcmp(e, k_wfac_magic, sizeof(k_wfac_magic)) && !memcmp(e + sizeof(k_wfac_magic), build, blen) &&
+        !memcmp(e + sizeof(k_wfac_magic) + blen, sha, 32) && (uint64_t)sl + bl == el - head) {
+        fn = JS_ReadObjectWithSource(ctx, e + head + sl, bl, JS_READ_OBJ_BYTECODE, (const char *)e + head, sl);
+        if (JS_IsException(fn)) { JS_GetException(ctx); fn = JS_UNDEFINED; }
+        if (JS_VALUE_GET_TAG(fn) == JS_TAG_MODULE) { JS_DropModule(ctx, fn); fn = JS_UNDEFINED; }
+    }
+    free(e);
+    {
+        static int lg = -1;
+        if (lg < 0) lg = getenv("CYBER_CODE_CACHE_LOG") != NULL;
+        if (lg) fprintf(stderr, "[code-cache] wasm factory %zu KB src %u KB: load %.2f ms, read %.2f ms, hash %.2f ms\n",
+                        el >> 10, sl >> 10, t_loaded - t1, now_ms() - t_loaded, t1 - t0);
+    }
+    g_stats.read_ms += now_ms() - t1;
+    if (JS_IsUndefined(fn)) g_stats.rejected++;
+    else g_stats.hits++;
+    return fn;
+}
+
+void code_cache_note_wasm(const void *bytes, size_t n, const char *src, size_t len) {
+    if (!g_store || !bytes || !src || len > CC_MAX_SOURCE) return;
+    uint8_t sha[32];
+    if (!blob_sha("wasm-factory", bytes, n, sha)) return;
+    char key[33];
+    key_of(sha, key);
+    int was = g_npending;
+    note_url(sha, key, src, len, NULL);
+    if (g_npending > was) g_pending[g_npending - 1].wasm = true;
 }
 
 /* (a built-in script's key: its name, length and FNV-1a hash, through SHA-256 for the entry's 32 bytes) */
@@ -482,10 +538,10 @@ bool code_cache_flush(JSContextHandle ctx, int max) {
         GCValue fn = JS_Eval(ctx, p.src, p.len, p.url ? p.url : "<cached>",
                              (p.url ? JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_NO_RESOLVE : JS_EVAL_TYPE_GLOBAL) |
                              JS_EVAL_FLAG_COMPILE_ONLY | JS_EVAL_FLAG_NO_LAZY);
-        free(p.src);
         free(p.url);
         if (JS_IsException(fn)) {
             JS_GetException(ctx);
+            free(p.src);
             continue;
         }
         size_t bclen = 0;
@@ -493,8 +549,32 @@ bool code_cache_flush(JSContextHandle ctx, int max) {
         if (JS_VALUE_GET_TAG(fn) == JS_TAG_MODULE) JS_DropModule(ctx, fn);
         if (!bc) {
             if (JS_HasException(ctx)) JS_GetException(ctx);
+            free(p.src);
             continue;
         }
+        if (p.wasm) {
+            /* (k_wfac_magic's: the source with the bytecode) */
+            const char *build = JS_GetBuildId();
+            size_t blen = strlen(build) + 1, head = sizeof(k_wfac_magic) + blen + 32 + 8;
+            uint8_t *entry = bclen <= 0xffffffffu ? (uint8_t *)malloc(head + p.len + bclen) : NULL;
+            if (entry) {
+                uint32_t sl = (uint32_t)p.len, bl = (uint32_t)bclen;
+                memcpy(entry, k_wfac_magic, sizeof(k_wfac_magic));
+                memcpy(entry + sizeof(k_wfac_magic), build, blen);
+                memcpy(entry + sizeof(k_wfac_magic) + blen, p.sha, 32);
+                memcpy(entry + head - 8, &sl, 4);
+                memcpy(entry + head - 4, &bl, 4);
+                memcpy(entry + head, p.src, p.len);
+                memcpy(entry + head + p.len, bc, bclen);
+                g_store->save(p.key, entry, head + p.len + bclen);
+                g_stats.saved++;
+                free(entry);
+            }
+            free(bc);
+            free(p.src);
+            continue;
+        }
+        free(p.src);
         const char *build = JS_GetBuildId();
         size_t blen = strlen(build) + 1, head = sizeof(k_magic) + blen + 32 + 4;
         uint8_t *entry = bclen <= 0xffffffffu ? (uint8_t *)malloc(head + bclen) : NULL;
