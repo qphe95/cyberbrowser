@@ -360,7 +360,7 @@ int find_due_timer(unsigned long long current_time) {
         Timer *t = &g_timer_state.timers[i];
         /* (equal times: the one set first, by id; slots are reused, so their order is not the timers', HTML "run steps
          * after a timeout" waits for the earlier ones with the same timeout) */
-        if (!timer_waits(t) && t->trigger_time <= current_time &&
+        if (t->id > 0 && !timer_waits(t) && t->trigger_time <= current_time &&
             (t->trigger_time < earliest_time || (t->trigger_time == earliest_time && t->id < due_id))) {
             earliest_time = t->trigger_time;
             due_id = t->id;
@@ -380,7 +380,7 @@ unsigned long long timer_next_due_ms(void) {
     unsigned long long earliest = (unsigned long long)(-1);
     for (int i = 0; i < g_timer_hw; i++) {
         Timer *t = &g_timer_state.timers[i];
-        if (!timer_waits(t) && t->trigger_time < earliest) {
+        if (t->id > 0 && !timer_waits(t) && t->trigger_time < earliest) {
             earliest = t->trigger_time;
         }
     }
@@ -517,6 +517,8 @@ void execute_timer(JSContextHandle ctx, int id) {
         args[i] = get_callback(timer->arg_handles[i]);
     }
     
+    /* (its type now: after the callback the slot may hold another timer, below) */
+    const int run_type = (int)timer->type;
     // Handle different timer types
     if (timer->type == TIMER_TYPE_TIMEOUT || timer->type == TIMER_TYPE_RAF || timer->type == TIMER_TYPE_IDLE_CALLBACK) {
         // One-shot timer: mark as inactive before executing
@@ -624,10 +626,14 @@ void execute_timer(JSContextHandle ctx, int id) {
     }
     // For one-shot timers, unregister roots after execution (they won't be accessed again)
     // For intervals, keep roots registered as they'll be called again
-    if (timer->type == TIMER_TYPE_TIMEOUT || timer->type == TIMER_TYPE_RAF || timer->type == TIMER_TYPE_IDLE_CALLBACK) {
+    /* (by the type it ran as, and only while the slot is still its own: an interval that cleared itself
+     * and set a timeout in its callback gave its slot to the new timer, whose type the slot then read; the
+     * new timeout lost its id here and stayed active with id 0, the earliest due, and find_due_timer's 0
+     * ran no timer again: Gemini froze, its event loop spinning ~300,000 turns a second) */
+    if (run_type == TIMER_TYPE_TIMEOUT || run_type == TIMER_TYPE_RAF || run_type == TIMER_TYPE_IDLE_CALLBACK) {
         // We need to re-acquire lock to safely access timer state
         pthread_mutex_lock(&g_timer_state.mutex);
-        unregister_timer_roots(timer);
+        if (timer->id == id && !timer->active) unregister_timer_roots(timer);
         pthread_mutex_unlock(&g_timer_state.mutex);
     }
 }

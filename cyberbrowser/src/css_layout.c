@@ -11356,8 +11356,10 @@ static bool cq_table_update(LayoutContext *ctx)
      * anything of it that differs: the styles stand, and their cache) */
     g_cq_selective = false;
     if (changed && (same_doc || cq_first_any())) {
-        NodeId diff[32];
-        int nd = cq_deps_diff(ctx, t, k, cq_salt_on() ? diff : NULL, 32);
+        /* (up to as many as the salt table holds: a table that came into a Gemini chat as a container
+         * changed ~60 elements' answers, and past 32 every element was styled again, ~60 ms) */
+        NodeId diff[CQ_SALT_MAX];
+        int nd = cq_deps_diff(ctx, t, k, cq_salt_on() ? diff : NULL, CQ_SALT_MAX);
         if (nd == 0) changed = false;
         else if (nd > 0) {
             /* (those elements alone: their old dependencies stay, theirs noted again as they restyle) */
@@ -13010,11 +13012,31 @@ static bool g_styleset_scratch;   /* (no extension of a cached set: css_layout_w
 
 /* Returns the compiled set for the list; *owned is true when the caller must
  * free it (lists with uncached sheets are compiled per layout). */
+/* (the superset layout_styleset_get last returned: its generation and the sheets the list no longer has;
+ * g_sup_gen 0 when it returned none) */
+#define SUP_MAX 32
+static uint64_t g_sup_gen;
+static SheetEntry *g_sup_rm[SUP_MAX];
+static int g_sup_n;
+static bool g_sup_last;   /* (the last call returned it) */
+static bool styleset_sheets_of(uint64_t gen, SheetEntry ***sheets, int *n)
+{
+    for (int i = 0; i < STYLESET_CACHE_MAX; i++)
+        if (g_styleset_cache[i].set && g_styleset_cache[i].gen == gen) {
+            *sheets = g_styleset_cache[i].sheets;
+            *n = g_styleset_cache[i].n;
+            return true;
+        }
+    return false;
+}
+static bool sup_removed_unmatched(LayoutContext *ctx, uint64_t gen, SheetEntry *const *rm, int n,
+                                  SheetEntry *const *all, int nall);
 static CssStyleSet *layout_styleset_get(LayoutStyleSheetList *list, double vw, double vh, bool *owned,
-                                       uint64_t *gen)
+                                       uint64_t *gen, LayoutContext *ctx)
 {
     *owned = false;
     *gen = 0;
+    g_sup_last = false;
     if (!list->all_cached) {
         *owned = true;
         return css_styleset_build(list->sheets, list->count, vw, vh);
@@ -13025,6 +13047,38 @@ static CssStyleSet *layout_styleset_get(LayoutStyleSheetList *list, double vw, d
         if (memcmp(c->sheets, list->entries, (size_t)list->count * sizeof(SheetEntry *)) != 0) continue;
         c->last_use = g_layout_clock;
         *gen = c->gen;
+        return c->set;
+    }
+    /* A cached set with the list's sheets and a few more the document dropped (Angular removes a destroyed
+     * component's): kept while their rules match nothing in the document, its results the same as a set
+     * without them, and the style cache stored under it still good.  Gemini's chat switches compiled the
+     * set anew (~30 ms) and restyled every element (~25 ms), twice a switch.  CYBER_STYLESET_SUPERSET=0: off */
+    static int sup_env = -1;
+    if (sup_env < 0) { const char *e = cyber_getenv("CYBER_STYLESET_SUPERSET"); sup_env = !(e && e[0] == '0'); }
+    for (int i = 0; sup_env && ctx && !g_styleset_scratch && i < STYLESET_CACHE_MAX; i++) {
+        StyleSetEntry *c = &g_styleset_cache[i];
+        if (!c->set || c->n <= list->count || c->n - list->count > SUP_MAX || c->vw != vw || c->vh != vh ||
+            c->scheme != css_media_color_scheme()) continue;
+        SheetEntry *rm[SUP_MAX];
+        int k = 0, nr = 0;
+        bool ok = true;
+        for (int m = 0; m < c->n && ok; m++) {
+            if (k < list->count && c->sheets[m] == list->entries[k]) k++;
+            else if (nr == SUP_MAX) ok = false;
+            else rm[nr++] = c->sheets[m];
+        }
+        if (!ok || k < list->count) {
+            if (g_css_log > 1) fprintf(stderr, "[css] style set superset: %d sheets of %d not in its order (%d in)\n", list->count, c->n, k);
+            continue;
+        }
+        if (!sup_removed_unmatched(ctx, c->gen, rm, nr, c->sheets, c->n)) continue;
+        c->last_use = g_layout_clock;
+        *gen = c->gen;
+        g_sup_gen = c->gen;
+        g_sup_last = true;
+        g_sup_n = nr;
+        memcpy(g_sup_rm, rm, (size_t)nr * sizeof(rm[0]));
+        if (g_css_log > 1) fprintf(stderr, "[css] style set superset: %d sheets of %d, %d removed match nothing\n", list->count, c->n, nr);
         return c->set;
     }
     int victim = 0;
@@ -13079,21 +13133,84 @@ static CssStyleSet *layout_styleset_get(LayoutStyleSheetList *list, double vw, d
         if (!cand) break;
     }
     free(cand);
+    /* (the sheets the set is built of: the list's; or, extending a superset (a cached set some of whose sheets
+     * the list no longer has, their rules matching nothing here), those too, each where it was) */
+    CssStylesheet **xs = list->sheets, **mx = NULL;
+    SheetEntry **xe = list->entries, **me = NULL;
+    int xn = list->count;
+    SheetEntry *sup_rm[SUP_MAX];
+    int sup_rm_n = -1;
+    if (base < 0 && extend_env && sup_env && ctx && !g_styleset_scratch) {
+        int best = -1, best_k = 0;
+        for (int i = 0; i < STYLESET_CACHE_MAX; i++) {
+            StyleSetEntry *c = &g_styleset_cache[i];
+            if (!c->set || c->vw != vw || c->vh != vh || c->scheme != css_media_color_scheme()) continue;
+            int p = 0, k = 0, nr = 0;
+            for (int m = 0; m < c->n; m++) {
+                int q = p;
+                while (q < list->count && list->entries[q] != c->sheets[m]) q++;
+                if (q < list->count) { p = q + 1; k++; }
+                else nr++;
+            }
+            if (nr == 0 || nr > SUP_MAX || 2 * k < c->n || k <= best_k) continue;
+            best = i;
+            best_k = k;
+        }
+        if (best >= 0) {
+            StyleSetEntry *c = &g_styleset_cache[best];
+            mx = (CssStylesheet **)malloc(((size_t)list->count + (size_t)c->n + 1) * sizeof(*mx));
+            me = (SheetEntry **)malloc(((size_t)list->count + (size_t)c->n + 1) * sizeof(*me));
+            int *rmap = (int *)malloc(((size_t)c->n + 1) * sizeof(int));
+            int mn = 0, nr = 0, p = 0;
+            bool ok = mx && me && rmap;
+            for (int m = 0; ok && m < c->n; m++) {
+                int q = p;
+                while (q < list->count && list->entries[q] != c->sheets[m]) q++;
+                if (q < list->count) {
+                    for (; p <= q; p++, mn++) { mx[mn] = list->sheets[p]; me[mn] = list->entries[p]; }
+                    rmap[m] = mn - 1;
+                } else if (!c->sheets[m]->sheet) {
+                    ok = false;
+                } else {
+                    sup_rm[nr++] = c->sheets[m];
+                    mx[mn] = c->sheets[m]->sheet;
+                    me[mn] = c->sheets[m];
+                    rmap[m] = mn++;
+                }
+            }
+            for (; ok && p < list->count; p++, mn++) { mx[mn] = list->sheets[p]; me[mn] = list->entries[p]; }
+            if (ok && sup_removed_unmatched(ctx, c->gen, sup_rm, nr, me, mn)) {
+                base = best;
+                free(remap);
+                remap = rmap;
+                xs = mx;
+                xe = me;
+                xn = mn;
+                sup_rm_n = nr;
+            } else {
+                free(rmap);
+                free(mx);
+                free(me);
+                mx = NULL;
+                me = NULL;
+            }
+        }
+    }
     CssStyleSet *set;
     uint64_t base_gen = 0;
     int base_nrules = 0;
     if (base >= 0) {
         const CssStyleSet *from = g_styleset_cache[base].set;
-        set = css_styleset_extend_map(from, list->sheets, list->count, vw, vh, remap);
+        set = css_styleset_extend_map(from, xs, xn, vw, vh, remap);
         free(remap);
         remap = NULL;
         base_gen = g_styleset_cache[base].gen;
         base_nrules = css_styleset_rule_count(from);
         if (g_css_log > 0)
-            fprintf(stderr, "[css] style set extended: %d sheets on %d (%d rules on %d)\n", list->count,
+            fprintf(stderr, "[css] style set extended: %d sheets on %d (%d rules on %d)\n", xn,
                     g_styleset_cache[base].n, css_styleset_rule_count(set), base_nrules);
         if (verify_env) {
-            CssStyleSet *full = css_styleset_build(list->sheets, list->count, vw, vh);
+            CssStyleSet *full = css_styleset_build(xs, xn, vw, vh);
             int c1, u1, c2, u2;
             css_styleset_stats(set, &c1, &u1);
             css_styleset_stats(full, &c2, &u2);
@@ -13107,7 +13224,7 @@ static CssStyleSet *layout_styleset_get(LayoutStyleSheetList *list, double vw, d
         }
     } else {
         free(remap);
-        set = css_styleset_build(list->sheets, list->count, vw, vh);
+        set = css_styleset_build(xs, xn, vw, vh);
     }
     /* The base was extended into this set: a page only adds sheets, so it
      * is not asked for again.  It goes rather than the least recently
@@ -13116,9 +13233,9 @@ static CssStyleSet *layout_styleset_get(LayoutStyleSheetList *list, double vw, d
     /* Evicted only now: the base may be the least recently used. */
     styleset_cache_drop(victim);
     StyleSetEntry *c = &g_styleset_cache[victim];
-    c->n = list->count;
-    c->sheets = (SheetEntry **)malloc(((size_t)list->count + 1) * sizeof(SheetEntry *));
-    memcpy(c->sheets, list->entries, (size_t)list->count * sizeof(SheetEntry *));
+    c->n = xn;
+    c->sheets = (SheetEntry **)malloc(((size_t)xn + 1) * sizeof(SheetEntry *));
+    memcpy(c->sheets, xe, (size_t)xn * sizeof(SheetEntry *));
     for (int k = 0; k < c->n; k++) c->sheets[k]->refs++;
     c->vw = vw;
     c->vh = vh;
@@ -13130,6 +13247,15 @@ static CssStyleSet *layout_styleset_get(LayoutStyleSheetList *list, double vw, d
     c->base_nrules = base_nrules;
     if (base_gen) styleset_hist_note(c->gen, base_gen, base_nrules);
     *gen = c->gen;
+    if (sup_rm_n >= 0) {
+        g_sup_gen = c->gen;
+        g_sup_last = true;
+        g_sup_n = sup_rm_n;
+        memcpy(g_sup_rm, sup_rm, (size_t)sup_rm_n * sizeof(sup_rm[0]));
+        if (g_css_log > 1) fprintf(stderr, "[css] style set superset extended: %d sheets in the list, %d in the set, %d removed\n", list->count, xn, sup_rm_n);
+    }
+    free(mx);
+    free(me);
     return c->set;
 }
 
@@ -13712,7 +13838,7 @@ void css_layout_warm_sheets(void)
             bool owned = false;
             uint64_t gen = 0;
             g_styleset_scratch = true;   /* (each from scratch: a copy compiled as the last of a shorter list stays in an extension) */
-            CssStyleSet *s = wl.all_cached ? layout_styleset_get(&wl, g_warm_vw, g_warm_vh, &owned, &gen) : NULL;
+            CssStyleSet *s = wl.all_cached ? layout_styleset_get(&wl, g_warm_vw, g_warm_vh, &owned, &gen, NULL) : NULL;
             g_styleset_scratch = false;
             if (s && owned) css_styleset_free(s);
             if (g_css_log) fprintf(stderr, "[css] style set warmed: %d sheets, %.1f ms%s\n", wl.count, layout_now_ms() - t0, s && !owned ? "" : " (not kept)");
@@ -15350,6 +15476,10 @@ typedef struct HasReq {
     uint64_t keys[HAS_REQ_MAX];
     int n;
     unsigned char deep;         /* more selector after the :has() compound */
+    /* (deep, with descendant and child combinators only after it and a feature its rightmost compound
+     * requires in HasSubjects.named_targets: a flip restyles the subject and the elements under it
+     * carrying such a feature, not its whole subtree) */
+    unsigned char targeted;
     /* What its :has() argument names (has_key of each tag, id, class and
      * attribute in it): a change carrying none of them cannot flip it.
      * arg_any: one that can match without any (a compound naming nothing,
@@ -15384,6 +15514,8 @@ typedef struct HasSubjects {
      * those elements are recomputed after any change (universal_deep, the
      * whole document, when a compound names nothing). */
     HasKeySet deep_targets;
+    /* (the features of HasReq.targeted rules' rightmost compounds) */
+    HasKeySet named_targets;
     /* What the arguments of those rules naming nothing (universal) name: a change carrying none of them flips
      * none of those rules, whatever element is their subject (uargs_any: one names nothing it needs, or too
      * many). Gemini's ":not(response-element):has(response-element>code-block) ..." made every change below
@@ -15400,6 +15532,21 @@ typedef struct HasSubjects {
     uint64_t udeep[HAS_UARGS_MAX];
     int nudeep;
     bool udeep_any;
+    /* (and of those, the ones whose argument is child combinators alone, ":has(>tbody>tr>:nth-child(3))":
+     * a change flips them only for its ancestors up to udeep_bd levels above it.  Gemini's markdown table
+     * rules end in :nth-child(3), which any element may be: every change restyled <html>'s whole subtree,
+     * ~1600 elements, several times a chat switch.  udeep_unb: some other rule, as above) */
+    int udeep_bd;
+    bool udeep_unb;
+    /* (the tags those arguments' first compounds require, ">:is(thead,tbody)>...": a change under a child
+     * of none of them flips none of them for that element; udeep_bany: some first compound names no tag) */
+    uint64_t udeep_bk[16];
+    int nudeep_bk;
+    bool udeep_bany;
+    /* (the rules a sibling combinator follows, ":not(x):has(y>z)+*": a flip restyles the subject's later
+     * siblings and below them, not its own subtree.  Gemini's markdown rules of this kind forced <html>'s
+     * whole subtree whenever a table-block or rich list card came in) */
+    bool udeep_sib;
 } HasSubjects;
 
 static uint64_t has_key(char kind, const char *s, size_t n)
@@ -15423,7 +15570,7 @@ static void has_add(HasSubjects *hs, HasKeySet *ks, uint64_t k, bool deep)
         if (nk) ks->keys = nk;
         unsigned char *nd = (unsigned char *)realloc(ks->deep, (size_t)nc);
         if (nd) ks->deep = nd;
-        if (!nk || !nd) { hs->universal = hs->universal_deep = hs->universal_self = hs->uargs_any = hs->udeep_any = true; return; }
+        if (!nk || !nd) { hs->universal = hs->universal_deep = hs->universal_self = hs->uargs_any = hs->udeep_any = hs->udeep_unb = true; return; }
         ks->cap = nc;
     }
     ks->keys[ks->n] = k;
@@ -15446,6 +15593,8 @@ static void has_free(HasSubjects *hs)
     free(hs->anc_req.v);
     free(hs->deep_targets.keys);
     free(hs->deep_targets.deep);
+    free(hs->named_targets.keys);
+    free(hs->named_targets.deep);
     memset(hs, 0, sizeof(*hs));
 }
 
@@ -15454,6 +15603,172 @@ static const char *has_compound_start(const char *sel, const char *end);
 /* One feature every element matching the rightmost compound of the complex
  * selector containing sel[at] carries (see HasSubjects.deep_targets); false
  * when that compound names none, or sel[at] is inside parentheses. */
+static bool has_rightmost_key(const char *sel, const char *at, uint64_t *key);
+/* (after the group opening at open, to its selector's end: descendant and child combinators only, no + or ~) */
+/* (a :has() argument, from just past its '(': how many child combinators deep it reaches when every
+ * alternative is "> a > b ..." alone, compounds with no combinator in their own arguments; else -1) */
+static int has_arg_child_depth(const char *a)
+{
+    int best = 0, cur = 0;
+    const char *q = a;
+    while (*q == ' ') q++;
+    if (*q != '>') return -1;
+    for (;;) {
+        char c = *q;
+        if (!c) return -1;
+        if (c == ')') break;
+        if (c == '>') { cur++; q++; while (*q == ' ') q++; continue; }
+        if (c == ',') {
+            if (cur > best) best = cur;
+            cur = 0;
+            q++;
+            while (*q == ' ') q++;
+            if (*q != '>') return -1;
+            continue;
+        }
+        if (c == '+' || c == '~' || c == '\\' || c == '"' || c == '\'') return -1;
+        if (c == ' ') {
+            while (*q == ' ') q++;
+            if (*q == '>' || *q == ',' || *q == ')') continue;
+            return -1;   /* (a descendant combinator) */
+        }
+        if (c == '[') {
+            while (*q && *q != ']') { if (*q == '"' || *q == '\'' || *q == '\\') return -1; q++; }
+            if (!*q) return -1;
+            q++;
+            continue;
+        }
+        if (c == '(') {
+            /* (a pseudo-class's argument: compounds and commas alone) */
+            int d = 1;
+            q++;
+            while (*q && d > 0) {
+                char e = *q;
+                if (e == '(') d++;
+                else if (e == ')') d--;
+                else if (e == '>' || e == '+' || e == '~' || e == '"' || e == '\'' || e == '\\') return -1;
+                else if (e == ' ') {
+                    const char *t = q;
+                    while (*t == ' ') t++;
+                    char pv = q[-1];
+                    if (!(pv == ',' || pv == '(' || *t == ',' || *t == ')')) return -1;
+                }
+                q++;
+            }
+            if (d) return -1;
+            continue;
+        }
+        q++;
+    }
+    if (cur > best) best = cur;
+    return best > 0 ? best : -1;
+}
+
+static void has_arg_first_tags(HasSubjects *hs, const char *a)
+{
+#define HAF_ADD(s_, n_) do { uint64_t k_ = has_key('t', (s_), (n_)); int i_ = 0; \
+        while (i_ < hs->nudeep_bk && hs->udeep_bk[i_] != k_) i_++; \
+        if (i_ == hs->nudeep_bk) { if (hs->nudeep_bk == 16) hs->udeep_bany = true; else hs->udeep_bk[hs->nudeep_bk++] = k_; } } while (0)
+    const char *q = a;
+    for (;;) {
+        while (*q == ' ' || *q == '>') q++;
+        if (isalpha((unsigned char)*q)) {
+            const char *t = q;
+            while (isalnum((unsigned char)*q) || *q == '-' || *q == '_') q++;
+            HAF_ADD(t, (size_t)(q - t));
+        } else if (!strncasecmp(q, ":is(", 4) || !strncasecmp(q, ":where(", 7)) {
+            q = strchr(q, '(') + 1;
+            for (;;) {
+                while (*q == ' ') q++;
+                const char *t = q;
+                while (isalnum((unsigned char)*q) || *q == '-' || *q == '_') q++;
+                if (q == t || !isalpha((unsigned char)*t)) { hs->udeep_bany = true; break; }
+                const char *e = q;
+                while (*q == ' ') q++;
+                if (*q != ',' && *q != ')') { hs->udeep_bany = true; break; }
+                HAF_ADD(t, (size_t)(e - t));
+                if (*q == ')') { q++; break; }
+                q++;
+            }
+        } else hs->udeep_bany = true;
+        /* (on to the next alternative) */
+        int d = 0;
+        while (*q && !(d == 0 && (*q == ',' || *q == ')'))) {
+            if (*q == '(' || *q == '[') d++;
+            else if (*q == ')' || *q == ']') d--;
+            q++;
+        }
+        if (*q != ',') break;
+        q++;
+    }
+#undef HAF_ADD
+}
+
+static bool has_after_desc_only(const char *open)
+{
+    const char *e = open;
+    int d = 0;
+    for (; *e; e++) {
+        if (*e == '(') d++;
+        else if (*e == ')' && --d == 0) { e++; break; }
+    }
+    for (d = 0; *e; e++) {
+        char c = *e;
+        if (c == '(' || c == '[') d++;
+        else if (c == ')' || c == ']') { if (d == 0) return true; d--; }
+        else if (d == 0 && (c == ',' || c == '{')) return true;
+        else if (d == 0 && (c == '+' || c == '~')) return false;
+    }
+    return true;
+}
+/* The ':has(' at sel[at], or the outermost function around it when each one between is :not() / :is() /
+ * :where() / :matches() of compounds only (":not(:has(x))", ":where(:not(:has(x)))"): the :has() is then
+ * about that compound's element.  Returns its '(' and sets *name to its start (at depth 0); NULL when the
+ * :has() sits in an attribute selector or a complex argument. */
+static const char *has_outer_open(const char *sel, const char *at, const char **name)
+{
+    const char *stack[16];
+    int d = 0, br = 0;
+    for (const char *q = sel; q < at; q++) {
+        if (*q == '[') br++;
+        else if (*q == ']') br--;
+        else if (br) continue;
+        else if (*q == '(') { if (d == 16) return NULL; stack[d++] = q; }
+        else if (*q == ')') { if (d) d--; }
+    }
+    if (br) return NULL;
+    if (!d) { *name = at; return at + 4; }
+    for (int i = 0; i < d; i++) {
+        const char *o = stack[i], *n0 = o;
+        while (n0 > sel && (isalnum((unsigned char)n0[-1]) || n0[-1] == '-')) n0--;
+        if (n0 == sel || n0[-1] != ':') return NULL;
+        size_t nl_ = (size_t)(o - n0);
+        if (!((nl_ == 3 && !strncasecmp(n0, "not", 3)) || (nl_ == 2 && !strncasecmp(n0, "is", 2)) ||
+              (nl_ == 5 && !strncasecmp(n0, "where", 5)) || (nl_ == 7 && !strncasecmp(n0, "matches", 7))))
+            return NULL;
+        /* (its argument: compounds only, no combinator at its own level) */
+        int dd = 0;
+        for (const char *q = o + 1; *q; q++) {
+            char c = *q;
+            if (c == '(' || c == '[') dd++;
+            else if (c == ')' || c == ']') { if (dd == 0) break; dd--; }
+            else if (dd) continue;
+            else if (c == '>' || c == '+' || c == '~') return NULL;
+            else if (c == ' ') {
+                const char *b = q, *a = q;
+                while (b > o + 1 && b[-1] == ' ') b--;
+                while (*a == ' ') a++;
+                bool lead = b == o + 1 || b[-1] == ',';
+                bool trail = *a == ',' || *a == ')';
+                if (!lead && !trail) return NULL;
+            }
+        }
+    }
+    *name = stack[0];
+    while (*name > sel && (isalnum((unsigned char)(*name)[-1]) || (*name)[-1] == '-')) (*name)--;
+    if (*name > sel && (*name)[-1] == ':') (*name)--;
+    return stack[0];
+}
 static bool has_rightmost_key(const char *sel, const char *at, uint64_t *key)
 {
     int d = 0;
@@ -15838,6 +16153,7 @@ static void has_scan_selector(HasSubjects *hs, const char *sel)
         /* After the argument: a combinator before the selector ends means
          * the :has() compound is not the rightmost one. */
         bool deep = false;
+        char deep_c = 0;   /* (the combinator: ' ', '>', '+' or '~') */
         {
             const char *e = p + 4;
             int d = 0;
@@ -15851,11 +16167,12 @@ static void has_scan_selector(HasSubjects *hs, const char *sel)
                 if (c == '(') d++;
                 else if (c == ')') { if (d > 0) d--; else outer++; }
                 else if (c == ',' && d == 0 && outer == 0) break;
-                else if (d == 0 && (c == '>' || c == '+' || c == '~')) { deep = true; break; }
+                else if (d == 0 && (c == '>' || c == '+' || c == '~')) { deep = true; deep_c = c; break; }
                 else if (d == 0 && c == ' ') {
                     const char *t = e;
                     while (*t == ' ') t++;
-                    if (*t && *t != ',' && *t != ')' && *t != '{') { deep = true; break; }
+                    if (*t == '>' || *t == '+' || *t == '~') { deep = true; deep_c = *t; break; }
+                    if (*t && *t != ',' && *t != ')' && *t != '{') { deep = true; deep_c = ' '; break; }
                 }
             }
         }
@@ -15922,9 +16239,20 @@ static void has_scan_selector(HasSubjects *hs, const char *sel)
                 fprintf(stderr, "[css] :has() universal%s: %.100s\n",
                         !deep ? "" : targeted ? " deep (rightmost compound targeted)" : " deep", st);
             hs->universal = true;
+            static int ubd_env = -1;
+            if (ubd_env < 0) { const char *e_ = cyber_getenv("CYBER_HAS_UDEEP_DEPTH"); ubd_env = !(e_ && e_[0] == '0'); }
+            const int ubd = deep && !targeted && ubd_env ? has_arg_child_depth(p + 5) : -1;
             if (!deep) hs->universal_self = true;
             else if (targeted) has_add(hs, &hs->deep_targets, target, false);
-            else hs->universal_deep = true;
+            else {
+                hs->universal_deep = true;
+                static int usib_env = -1;
+                if (usib_env < 0) { const char *e_ = cyber_getenv("CYBER_HAS_UDEEP_SIB"); usib_env = !(e_ && e_[0] == '0'); }
+                if (ubd > 0) { if (ubd > hs->udeep_bd) hs->udeep_bd = ubd; has_arg_first_tags(hs, p + 5); }
+                else if ((deep_c == '+' || deep_c == '~') && usib_env) hs->udeep_sib = true;
+                else hs->udeep_unb = true;
+            }
+            if (ubd > 0 && g_css_log > 2) fprintf(stderr, "[css] :has() universal deep, %d levels: %.100s\n", ubd, st);
             /* (what its argument names, for has_flip_keys) */
             uint64_t uk[8];
             int nu = 0;
@@ -15937,7 +16265,7 @@ static void has_scan_selector(HasSubjects *hs, const char *sel)
                 if (hs->nuargs == HAS_UARGS_MAX) hs->uargs_any = true;
                 else hs->uargs[hs->nuargs++] = uk[i];
             }
-            if (deep && !targeted) {
+            if (deep && !targeted && ubd <= 0) {
                 if (uany) hs->udeep_any = true;
                 for (int i = 0; i < nu && !hs->udeep_any; i++) {
                     int j = 0;
@@ -15947,6 +16275,26 @@ static void has_scan_selector(HasSubjects *hs, const char *sel)
                     else hs->udeep[hs->nudeep++] = uk[i];
                 }
             }
+        }
+        /* (a named subject's rule with descendant and child combinators only after it, its rightmost
+         * compound requiring a feature: a flip restyles the subject and the elements under it carrying the
+         * feature, not its whole subtree.  Gemini's body / chat-app / main :has() rules restyled ~950
+         * elements in each forced layout of a chat switch.  CYBER_HAS_NAMED_TARGETS=0: the whole subtree) */
+        {
+            static int nt_env = -1;
+            if (nt_env < 0) { const char *e_ = cyber_getenv("CYBER_HAS_NAMED_TARGETS"); nt_env = !(e_ && e_[0] == '0'); }
+            uint64_t tk;
+            const char *oname = NULL, *oopen = nt_env && deep ? has_outer_open(sel, p, &oname) : NULL;
+            if (oopen && (hs->self_req.n > n0s_ || hs->anc_req.n > n0a_) && has_after_desc_only(oopen) &&
+                has_rightmost_key(sel, oname, &tk)) {
+                for (int r = 0; r < 2; r++) {
+                    HasReqList *rl = r ? &hs->anc_req : &hs->self_req;
+                    for (int i = r ? n0a_ : n0s_; i < rl->n; i++) rl->v[i].targeted = 1;
+                }
+                has_add(hs, &hs->named_targets, tk, false);
+                if (g_css_log > 2) fprintf(stderr, "[css] :has() named deep, targeted: %.200s\n", sel);
+            } else if (deep && g_css_log > 2 && (hs->self_req.n > n0s_ || hs->anc_req.n > n0a_))
+                fprintf(stderr, "[css] :has() named deep, whole subtree: %.160s\n", sel);
         }
         /* (the compounds just recorded: what their argument names) */
         {
@@ -16032,12 +16380,15 @@ static int has_reqs_node(const HasReqList *rl, const HtmlNode *hn)
     uint64_t have[64];
     int nh = 0;
     if (!has_node_keys(hn, have, &nh)) return 2;
-    int r = 0;
+    /* (1 | 4: one matched is targeted (HasReq.targeted), its targets to restyle) */
+    int r = 0, t = 0;
     for (int i = 0; i < rl->n && r < 2; i++) {
         const HasReq *q = &rl->v[i];
-        if (has_req_keys_in(q, have, nh)) r = q->deep ? 2 : 1;
+        if (!has_req_keys_in(q, have, nh)) continue;
+        if (q->deep && !q->targeted) r = 2;
+        else { r = 1; if (q->targeted) t = 4; }
     }
-    return r;
+    return r >= 2 ? r : r | t;
 }
 
 /* Could layout node `idx` be the subject of some :has() rule? 0: no, 1: yes,
@@ -16415,15 +16766,18 @@ static int has_may_match_as(const HasSubjects *hs, LayoutContext *ctx, int idx, 
     if (ctx->tree.nodes[idx].dom_node_idx < 0) return 0;
     /* (A universal :has() compound with more selector after it changes the
      * elements the rightmost compound names, not itself: deep_targets.) */
-    int r = hs->universal_self ? 1 : 0;
-    if (hs->self_req.n) { int m = has_memo_at(ctx, hs, idx, 3); if (m > r) r = m; }
+    /* (| 4: a targeted rule's subject, HasReq.targeted) */
+    int r = hs->universal_self ? 1 : 0, t = 0;
+    if (hs->self_req.n) { int m = has_memo_at(ctx, hs, idx, 3); t |= m & 4; m &= 3; if (m > r) r = m; }
     if (hs->anc_req.n && r < 2) {
         for (int a = ctx->tree.nodes[idx].parent_idx; a >= 0 && r < 2; a = ctx->tree.nodes[a].parent_idx) {
             int m = has_memo_at(ctx, hs, a, 4);
+            t |= m & 4;
+            m &= 3;
             if (m > r) r = m;
         }
     }
-    return r;
+    return r >= 2 ? r : r | t;
 }
 
 /* What a compound selector that is not the rightmost one (".a > .b", the .a)
@@ -16459,12 +16813,21 @@ typedef struct StyleInval {
 static const char *const ctx_state_names[CTX_STATE_N] = { "hover", "active", "focus", "focus-visible", "focus-within", "target" };
 _Static_assert(DOM_ST_HOVER == 1 && DOM_ST_ACTIVE == 2 && DOM_ST_FOCUS == 4 && DOM_ST_FOCUS_VISIBLE == 8 &&
                DOM_ST_FOCUS_WITHIN == 16 && DOM_ST_TARGET == 32, "ctx_state_names follows the DOM_ST bits");
+/* The states a form control's value gives it (dom_validity_refresh), from DOM_ST_VALID up: items too.  They
+ * flip with no attribute changing (a textarea's value set by script): keyed on the attributes alone, Gemini's
+ * "textarea:not(:placeholder-shown) ~ .send-icon" left its send icon as it was */
+#define CTX_FORM_N 6
+static const char *const ctx_form_names[CTX_FORM_N] = { "valid", "invalid", "placeholder-shown", "default", "in-range", "out-of-range" };
+#define CTX_FORM_BITS (0x3fu * (uint32_t)DOM_ST_VALID)
+_Static_assert(DOM_ST_INVALID == DOM_ST_VALID << 1 && DOM_ST_PLACEHOLDER_SHOWN == DOM_ST_VALID << 2 && DOM_ST_DEFAULT == DOM_ST_VALID << 3 &&
+               DOM_ST_IN_RANGE == DOM_ST_VALID << 4 && DOM_ST_OUT_OF_RANGE == DOM_ST_VALID << 5, "ctx_form_names follows the DOM_ST bits");
 
 typedef struct StyleCtxFeatures {
     bool all;                   /* something this does not model: every attribute */
     bool dir_any;               /* (:dir(): an auto direction comes of the children, the whole structure counts) */
     bool states;                /* a state the browser sets (:visited, :defined): all of them in the structure */
     bool states_ctx;            /* :hover, :active, :focus... in context: those as items (ctx_state_names) */
+    bool form_ctx;              /* :placeholder-shown, :valid... in context: those as items (ctx_form_names) */
     bool all_tags;
     bool sibling;               /* '+' or '~' somewhere */
     bool nth_of;                /* (:nth-child(An+B of S): a sibling's change re-matches all its siblings) */
@@ -17629,7 +17992,11 @@ static void ctx_scan_compound(StyleCtxFeatures *f, const char *s, const char *e,
                 ctx_add(f, '[', "contenteditable", 15);
                 ctx_add(f, '[', "disabled", 8);
             }
-            else if (PN("placeholder-shown")) { ctx_add(f, '[', "type", 4); ctx_add(f, '[', "placeholder", 11); ctx_add(f, '[', "value", 5); }
+            else if (PN("placeholder-shown") || PN("valid") || PN("invalid") || PN("default") || PN("in-range") || PN("out-of-range")) {
+                if (PN("placeholder-shown")) { ctx_add(f, '[', "type", 4); ctx_add(f, '[', "placeholder", 11); ctx_add(f, '[', "value", 5); }
+                ctx_add(f, ':', name, nl);
+                f->form_ctx = true;
+            }
             else if (PN("link") || PN("any-link") || PN("-webkit-any-link")) ctx_add(f, '[', "href", 4);
             else if (PN("lang")) { f->nested++; ctx_add(f, '[', "lang", 4); ctx_add(f, '[', "-cb-xmllang", 11); f->nested--; }   /* (an ancestor's lang counts too: its subtree restyled) */
             else if (PN("dir")) { f->nested++; ctx_add(f, '[', "dir", 3); f->nested--; f->dir_any = true; }   /* (an ancestor's dir counts: its subtree restyled) */
@@ -17729,15 +18096,14 @@ static void ctx_scan_complex_as(StyleCtxFeatures *f, const char *s, const char *
  * subtrees restyled) if only descendant or child combinators follow it.
  * False if a selector may match anything. */
 static uint64_t ctx_host_target(const char *s, const char *e);
-static bool new_rule_targets(const CssStyleSet *set, int first, StyleKeySet *t, StyleKeySet *sub)
+static bool rule_targets(const CssRule *rule, StyleKeySet *t, StyleKeySet *sub)
 {
     bool fail = false;
-    for (int r = first, nr = css_styleset_rule_count(set); r < nr && !fail; r++) {
-        const CssRule *rule = css_styleset_rule(set, r);
+    {
         if (!rule || !rule->selector_text) return false;
         /* (no selector: the set compiles it to match nothing (css_style.c); a layer
          * statement or a @position-try still says something of the others) */
-        if (!rule->selector_text[0] && !rule->layer_name && !rule->try_name) continue;
+        if (!rule->selector_text[0] && !rule->layer_name && !rule->try_name) return true;
         const char *s = rule->selector_text, *e = s + strlen(s);
         /* (:has() as any other: its subject carries the rightmost compound's key, ctx_compound_target skipping the
          *  argument; the :has() subjects the new rules add are scanned anew (g_has, its flags and memo per pass).
@@ -17808,6 +18174,12 @@ static bool new_rule_targets(const CssStyleSet *set, int first, StyleKeySet *t, 
         }
     }
     return !fail;
+}
+static bool new_rule_targets(const CssStyleSet *set, int first, StyleKeySet *t, StyleKeySet *sub)
+{
+    for (int r = first, nr = css_styleset_rule_count(set); r < nr; r++)
+        if (!rule_targets(css_styleset_rule(set, r), t, sub)) return false;
+    return true;
 }
 
 static void ctx_scan_list(StyleCtxFeatures *f, const char *s, const char *e, bool ctx);
@@ -18003,6 +18375,7 @@ static uint64_t style_ctx_items(const StyleCtxFeatures *f, const HtmlNode *hn, c
         uint32_t st = dom_element_state(hn->store_id) &
                       ((f->states || f->states_ctx ? 0xffffu & ~CTX_STATE_BITS : 0u) | DOM_ST_MODAL | DOM_ST_POPOVER_OPEN);
         if (f->all && f->states_ctx) st |= dom_element_state(hn->store_id) & CTX_STATE_BITS;
+        if (f->all && f->form_ctx) st |= dom_element_state(hn->store_id) & CTX_FORM_BITS;
         if (st) h = style_mix(h, &st, sizeof st);
     }
     if (f->all) {
@@ -18033,6 +18406,14 @@ static uint64_t style_ctx_items(const StyleCtxFeatures *f, const HtmlNode *hn, c
         for (int i = 0; st && i < CTX_STATE_N; i++) {
             if (!(st & (1u << i))) continue;
             uint64_t k = has_key(':', ctx_state_names[i], strlen(ctx_state_names[i]));
+            if (keyset_has(&f->keys, k)) ctx_buf_push(b, k, 0);
+        }
+    }
+    if (f->form_ctx && hn->store_id) {
+        uint32_t st = (dom_element_state(hn->store_id) & CTX_FORM_BITS) / (uint32_t)DOM_ST_VALID;
+        for (int i = 0; st && i < CTX_FORM_N; i++) {
+            if (!(st & (1u << i))) continue;
+            uint64_t k = has_key(':', ctx_form_names[i], strlen(ctx_form_names[i]));
             if (keyset_has(&f->keys, k)) ctx_buf_push(b, k, 0);
         }
     }
@@ -18131,6 +18512,102 @@ static bool ctx_targets_match(const StyleKeySet *t, const HtmlNode *hn)
         }
     }
     return false;
+}
+
+/* (layout_styleset_get's superset: can the rules of the sheets rm[n], which the cached set of generation gen
+ * holds and the document no longer has, match nothing in ctx's tree?  Only plain style rules qualify (no
+ * @keyframes, layers, @scope, @position-try, shadow scopes), each with a feature some element must carry.
+ * Their targets are kept for the next asks of the same sheets) */
+/* (does value name `nm` as a whole identifier?) */
+static bool sup_names(const char *value, const char *nm)
+{
+    size_t l = strlen(nm);
+    for (const char *p = value; p && (p = strstr(p, nm)); p++) {
+        bool before = p == value || !(isalnum((unsigned char)p[-1]) || p[-1] == '-' || p[-1] == '_');
+        bool after = !(isalnum((unsigned char)p[l]) || p[l] == '-' || p[l] == '_');
+        if (before && after) return true;
+    }
+    return false;
+}
+static bool sup_removed_unmatched(LayoutContext *ctx, uint64_t gen, SheetEntry *const *rm, int n,
+                                  SheetEntry *const *all, int nall)
+{
+    static StyleKeySet t, sub;
+    static uint64_t sig;
+    static bool sig_ok;
+    /* (the removed sheets' @keyframes names: allowed when no remaining sheet defines or names one, and
+     *  no element's style attribute names one; the set would find them still) */
+    enum { SUP_KF_MAX = 64 };
+    static const char *kfn[SUP_KF_MAX];
+    static int nkf;
+    uint64_t h = style_mix(1469598103934665603ull, &gen, sizeof gen);
+    h = style_mix(h, rm, (size_t)n * sizeof(rm[0]));
+    h = style_mix(h, all, (size_t)nall * sizeof(all[0]));
+    if (h != sig) {
+        sig = h;
+        keyset_clear(&t);
+        keyset_clear(&sub);
+        sig_ok = true;
+        nkf = 0;
+        for (int i = 0; i < n && sig_ok; i++) {
+            const CssStylesheet *sh = rm[i]->sheet;
+            for (int j = 0; sh && j < sh->kf_n && sig_ok; j++) {
+                if (nkf == SUP_KF_MAX || !sh->kf[j].name) sig_ok = false;
+                else kfn[nkf++] = sh->kf[j].name;
+            }
+            if (rm[i]->host || !sh || sh->user_agent || !sig_ok) {
+                if (g_css_log > 1) fprintf(stderr, "[css] style set superset: removed sheet %d: host %d, kf %d\n", i, rm[i]->host != NULL, sh ? sh->kf_n : -1);
+                sig_ok = false;
+                break;
+            }
+            for (int r = 0; r < sh->rule_count && sig_ok; r++) {
+                const CssRule *ru = &sh->rules[r];
+                if (!ru->selector_text || !ru->selector_text[0] || ru->layer_name || ru->try_name || ru->scope_root ||
+                    ru->shadow || ru->scoped || ru->part || !rule_targets(ru, &t, &sub)) {
+                    if (g_css_log > 1) fprintf(stderr, "[css] style set superset: removed sheet %d's rule: %.100s\n", i, ru->selector_text ? ru->selector_text : "-");
+                    sig_ok = false;
+                }
+            }
+        }
+        for (int a = 0; a < nall && sig_ok && nkf; a++) {
+            bool removed = false;
+            for (int i = 0; i < n && !removed; i++) removed = all[a] == rm[i];
+            const CssStylesheet *sh = all[a]->sheet;
+            if (removed || !sh) continue;
+            for (int k = 0; k < nkf && sig_ok; k++)
+                if (css_keyframes_find(sh, kfn[k])) {
+                    if (g_css_log > 1) fprintf(stderr, "[css] style set superset: @keyframes %s also in a kept sheet\n", kfn[k]);
+                    sig_ok = false;
+                }
+            for (int r = 0; r < sh->rule_count && sig_ok; r++) {
+                const CssRule *ru = &sh->rules[r];
+                for (int dI = 0; dI < ru->declaration_count && sig_ok; dI++) {
+                    const CssDeclaration *dc = &ru->declarations[dI];
+                    if (!dc->property || !dc->value || !strstr(dc->property, "animation")) continue;
+                    for (int k = 0; k < nkf && sig_ok; k++)
+                        if (sup_names(dc->value, kfn[k])) {
+                            if (g_css_log > 1) fprintf(stderr, "[css] style set superset: a kept rule names @keyframes %s\n", kfn[k]);
+                            sig_ok = false;
+                        }
+                }
+            }
+        }
+    }
+    if (!sig_ok) return false;
+    for (int idx = 0; idx < ctx->tree.count; idx++) {
+        HtmlNode *hn = layout_node_dom(ctx, ctx->tree.nodes[idx].dom_node_idx);
+        if (!hn || hn->type != HTML_NODE_ELEMENT) continue;
+        if (nkf) {
+            const char *st = layout_node_attribute(hn, "style");
+            for (int k = 0; st && k < nkf; k++)
+                if (strstr(st, "animation") && sup_names(st, kfn[k])) return false;
+        }
+        if (ctx_targets_match(&t, hn) || (sub.n && ctx_targets_match(&sub, hn))) {
+            if (g_css_log > 1) fprintf(stderr, "[css] style set superset: a removed sheet's rule may match <%s>\n", hn->tag_name ? hn->tag_name : "?");
+            return false;
+        }
+    }
+    return true;
 }
 
 /* The structure part of element c's key (style_cache_prepare): its parent,
@@ -18509,11 +18986,38 @@ static void style_cache_prepare(StylePass *P, uint64_t global, const HasSubjects
     if (has && has->any) {
         uint64_t *below = bits_new(n);
         if (below) {
+            /* (levels from each element down to the nearest change under it, for udeep_bd) */
+            /* (cdist2: the same through a child the rules' first compounds may be, else 255; an element
+             * whose own children changed counts as 0: a child of theirs may have gone) */
+            unsigned char *cdist = has->universal_deep && has->udeep_bd > 0 ? malloc((size_t)n * 2) : NULL;
+            unsigned char *cdist2 = cdist ? cdist + n : NULL;
+            if (cdist) memset(cdist, 255, (size_t)n * 2);
+            uint64_t *kch = cdist && ctx->tree_kept && ctx->dom_map ? bits_new(n) : NULL;   /* (children changed) */
+            for (int k = 0; kch && k < ctx->child_n; k++) {
+                int d = html_mirror_index_of(ctx->doc, ctx->child_ids[k]);
+                int li = d >= 0 && d < ctx->dom_map_n ? ctx->dom_map[d] : -1;
+                if (li >= 0 && li < n) bit_set(kch, li);
+            }
             for (int pos = n - 1; pos >= 0; pos--) {
                 int idx = pre[pos];
                 int p = ctx->tree.nodes[idx].parent_idx;
+                if (cdist && CHANGED_HAS(idx)) { cdist[idx] = 0; if (!kch || bit_get(kch, idx) || !P->cached[idx]) cdist2[idx] = 0; }
                 if (p >= 0 && (bit_get(below, idx) || CHANGED_HAS(idx))) bit_set(below, p);
+                if (cdist && p >= 0 && cdist[idx] < 254) {
+                    if (cdist[idx] + 1 < cdist[p]) cdist[p] = (unsigned char)(cdist[idx] + 1);
+                    bool first = has->udeep_bany;
+                    if (!first && key[idx]) {
+                        HtmlNode *dn = layout_node_dom(ctx, ctx->tree.nodes[idx].dom_node_idx);
+                        uint64_t tk = dn && dn->tag_name ? has_key('t', dn->tag_name, strlen(dn->tag_name)) : 0;
+                        for (int i = 0; tk && i < has->nudeep_bk && !first; i++) first = has->udeep_bk[i] == tk;
+                    }
+                    if (first && cdist[idx] + 1 < cdist2[p]) cdist2[p] = (unsigned char)(cdist[idx] + 1);
+                }
             }
+            /* (the ancestors of changes alone, before the earlier siblings join them: what udeep_sib's rules,
+             * whose arguments look down only, can flip) */
+            uint64_t *anc = has->universal_deep && has->udeep_sib ? bits_new(n) : NULL;
+            if (anc) memcpy(anc, below, (size_t)((n + 63) / 64) * sizeof(uint64_t));
             /* :has(+ x) / :has(~ x): a change in or under a later sibling
              * can flip an earlier sibling too. */
             if (has->sibling_relative) {
@@ -18530,15 +19034,28 @@ static void style_cache_prepare(StylePass *P, uint64_t global, const HasSubjects
             }
             /* Only elements some :has() rule could be about. */
             bool any_change = false;
-            bool deep_flips = !has->universal_deep || rs_ck_deep_flips(ctx);
+            /* (the unbounded rules: by the changes' keys; the bounded: by how far below the change is) */
+            bool deep_flips = !has->universal_deep || (has->udeep_unb && rs_ck_deep_flips(ctx));
+            bool sib_flips = has->universal_deep && has->udeep_sib && !deep_flips && rs_ck_deep_flips(ctx);
+            int nsibf = 0;
+            uint64_t *tsub = has->named_targets.n ? bits_new(n) : NULL;   /* (subjects of targeted rules) */
             for (int idx = 0; idx < n; idx++) {
                 if (CHANGED_HAS(idx) && key[idx]) any_change = true;
                 if (!bit_get(below, idx) || P->force[idx] == 2 || !key[idx]) continue;
                 int m = has_may_match(has, ctx, idx);
+                int tg = m & 4;
+                m &= 3;
                 if (m && !rs_ck_flips(ctx, idx)) {
                     if (g_css_log > 2) fprintf(stderr, "[has-force] below %d: none of the changes' keys in its arguments\n", idx);
                     m = 0;
-                } else if (m == 2 && !deep_flips) m = has_may_match_as(has, ctx, idx, false);
+                } else if (m == 2 && !deep_flips && !(cdist2 && cdist2[idx] <= has->udeep_bd)) {
+                    m = has_may_match_as(has, ctx, idx, false); tg = m & 4; m &= 3;
+                    /* (a sibling rule's subject: what follows it) */
+                    if (sib_flips && (!anc || bit_get(anc, idx)))
+                        for (int c = ctx->tree.nodes[idx].next_sibling_idx; c >= 0; c = ctx->tree.nodes[c].next_sibling_idx)
+                            if (key[c] && P->force[c] != 2) { P->force[c] = 2; nsibf++; }
+                }
+                if (m == 1 && tg && tsub) bit_set(tsub, idx);
                 if (m > P->force[idx]) P->force[idx] = (unsigned char)m;
                 if (m && g_css_log > 2) {
                     HtmlNode *hn_ = layout_node_dom(ctx, ctx->tree.nodes[idx].dom_node_idx);
@@ -18563,7 +19080,30 @@ static void style_cache_prepare(StylePass *P, uint64_t global, const HasSubjects
                     }
                 }
             }
+            /* Under the subjects of targeted rules: the elements carrying their rightmost compounds'
+             * features, self only (their children follow if their style changed). */
+            if (tsub) {
+                int end_pos = -1, nt = 0;
+                for (int pos = 0; pos < n; pos++) {
+                    int idx = pre[pos];
+                    if (pos < end_pos) {
+                        if (P->force[idx] || !key[idx]) continue;
+                        HtmlNode *dn = layout_node_dom(ctx, ctx->tree.nodes[idx].dom_node_idx);
+                        if (dn && dn->type == HTML_NODE_ELEMENT && has_match_target(&has->named_targets, dn)) { P->force[idx] = 1; nt++; }
+                    } else if (bit_get(tsub, idx)) {
+                        int q = pos + 1;
+                        while (q < n && depth[pre[q]] > depth[idx]) q++;
+                        end_pos = q;
+                    }
+                }
+                if (g_css_log > 2) fprintf(stderr, "[has-force] named targets: %d\n", nt);
+                free(tsub);
+            }
             free(below);
+            free(cdist);
+            free(kch);
+            free(anc);
+            if (g_css_log > 2 && sib_flips) fprintf(stderr, "[has-force] later siblings of sibling-rule subjects: %d\n", nsibf);
             /* Subtrees under elements :has() forced whole. */
             for (int pos = 0; pos < n; pos++) {
                 int idx = pre[pos];
@@ -22354,14 +22894,30 @@ static void style_subtree(StylePass *P, StyleThread *T, Job *self, int pos)
     /* (a serial pass: a changed element's large subtree, all of it recomputed (YouTube's home page: an ancestor's
      * flip restyled ~1,700 elements on one thread, ~290 ms), styled in parallel all the same) */
     if (grain == INT32_MAX && P->late_grain && !by_dirty && end - pos > P->late_min) grain = P->late_grain;
+    /* (by the elements to restyle, but a subtree with any at a quarter of its size at least, and no more
+     * than the cut's worth of them styled here: an element restyled whose style changed restyles its
+     * children too, which dirty_n can't know.  Gemini's sidebar, ~600 elements with each chat's row
+     * forced, a few apiece, was one job of ~25 ms while the rest of the pass took 5.
+     * CYBER_STYLE_SPLIT_SIZE=0: by the elements to restyle alone) */
+    static int split_size = -1;
+    if (split_size < 0) { const char *e_ = cyber_getenv("CYBER_STYLE_SPLIT_SIZE"); split_size = !(e_ && e_[0] == '0'); }
     int cut = grain;
-    if (grain < INT32_MAX / 4 && (by_dirty ? P->dirty_n[idx] : end - pos) > 2 * grain)
-        cut = grain / 8 > 8 ? grain / 8 : 8;
+    {
+        int w_ = by_dirty ? P->dirty_n[idx] : end - pos;
+        if (by_dirty && split_size && w_ > 0 && (end - pos) / 4 > w_) w_ = (end - pos) / 4;
+        if (grain < INT32_MAX / 4 && w_ > 2 * grain) cut = grain / 8 > 8 ? grain / 8 : 8;
+    }
+    int inl = 0;   /* (styled here so far) */
     for (int c = pos + 1; c < end; c = P->pre_end[c]) {
         int work = P->pre_end[c] - c;
         if (by_dirty) {
-            work = P->dirty_n[pre[c]];
-            if (work == 0) { style_copy_subtree(P, T, c); continue; }
+            int dn = P->dirty_n[pre[c]];
+            if (dn == 0) { style_copy_subtree(P, T, c); continue; }
+            if (split_size) {
+                work = work / 4 > dn ? work / 4 : dn;
+                if (grain < INT32_MAX / 4 && inl > 2 * cut) work = cut + 1;
+                inl += P->pre_end[c] - c;
+            } else work = dn;
         }
         if (work > cut) {
             job_spawn(job_new(style_job, self, P, (uint32_t)c, 0));
@@ -22565,6 +23121,7 @@ static struct {
     uint64_t key, set_gen;
     double vw, vh;
     int nsheets;
+    bool sup;   /* (a superset: its removed sheets checked again each layout) */
 } g_sheets_memo;
 
 static const CssStyleSet *styleset_cached(uint64_t gen, double vw, double vh)
@@ -27137,8 +27694,16 @@ static void layout_apply_stylesheet(LayoutContext *ctx, CssStylesheet *sheet)
     if (memo_env < 0) { const char *e = getenv("CSS_SHEETS_MEMO"); memo_env = !(e && strcmp(e, "0") == 0); }
     uint64_t skey = sheet || !memo_env ? 0 : layout_sheets_key(ctx);
     const CssStyleSet *memo_set = NULL;
+    SheetEntry **sup_all_ = NULL;
+    int sup_nall_ = 0;
     if (skey && skey == g_sheets_memo.key)
         memo_set = styleset_cached(g_sheets_memo.set_gen, ctx->viewport_width, ctx->viewport_height);
+    if (memo_set && g_sheets_memo.sup &&
+        !(g_sup_gen == g_sheets_memo.set_gen && styleset_sheets_of(g_sup_gen, &sup_all_, &sup_nall_) &&
+          sup_removed_unmatched(ctx, g_sup_gen, g_sup_rm, g_sup_n, sup_all_, sup_nall_))) {
+        memo_set = NULL;
+        g_sheets_memo.key = 0;
+    }
     LayoutStyleSheetList list = {0};
     if (!memo_set) {
         layout_collect_document_stylesheets(ctx, &list, ctx->base_url);
@@ -27171,8 +27736,9 @@ static void layout_apply_stylesheet(LayoutContext *ctx, CssStylesheet *sheet)
         set_gen = g_sheets_memo.set_gen;
         list.count = g_sheets_memo.nsheets;
     } else {
-        P.set = layout_styleset_get(&list, ctx->viewport_width, ctx->viewport_height, &set_owned, &set_gen);
+        P.set = layout_styleset_get(&list, ctx->viewport_width, ctx->viewport_height, &set_owned, &set_gen, ctx);
         g_sheets_memo.key = 0;
+        g_sheets_memo.sup = g_sup_last;
         if (skey && set_gen && !set_owned && !list.incomplete) {
             g_sheets_memo.key = skey;
             g_sheets_memo.set_gen = set_gen;
@@ -59204,8 +59770,10 @@ static void extent_walk(const LayoutContext *ctx, int idx, int stop, bool under,
         double yb = y + h > t_ext_cap ? t_ext_cap : y + h;
         if (x + w > *right) *right = x + w;
         if (yb > *bottom) *bottom = yb;
-        /* (layout or paint containment: what is in it no scrollable overflow outside it) */
-        if (!cb->s->contain_layout && !cb->s->contain_paint) {
+        /* (layout or paint containment: what is in it no scrollable overflow outside it; nor a box that clips
+         * (a scroller): its border box counts, not its content (CSS Overflow 3 2.2).  Gemini's chat scroller's
+         * messages made its overflow:auto ancestors scrollable, and the wheel past its end scrolled them away) */
+        if (!cb->s->contain_layout && !cb->s->contain_paint && !css_layout_box_clips(ctx, c)) {
             if ((cb->clamp_clip == 1 || cb->clamp_clip == 2) && yb < t_ext_cap) t_ext_cap = yb;   /* (clamped: what is under its end is ink) */
             extent_walk(ctx, c, stop, u, right, bottom);
         }
@@ -59242,7 +59810,7 @@ static void extent_walk_start(const LayoutContext *ctx, int idx, int stop, bool 
         extent_box(ctx, c, stop, u, &x, &y, &w, &h);
         if (x < *left) *left = x;
         if (y < *top) *top = y;
-        extent_walk_start(ctx, c, stop, u, left, top);
+        if (!css_layout_box_clips(ctx, c)) extent_walk_start(ctx, c, stop, u, left, top);   /* (a scroller: its box alone, as above) */
     }
 }
 
