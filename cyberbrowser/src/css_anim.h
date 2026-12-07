@@ -127,6 +127,9 @@ bool anim_cancels_due(void);
 
 /* The documents of the elements with rows, up to cap. */
 int anim_docs(NodeId *out, int cap);
+/* The same, of what moves now alone: running transitions, animations not paused, ended or in their delay
+ * (not the idle transitions' bases every element with a transition property has) */
+int anim_moving_docs(NodeId *out, int cap);
 
 /* ---- Element.getAnimations() ---- */
 /* The running animations and transitions of el (its pseudo-elements too),

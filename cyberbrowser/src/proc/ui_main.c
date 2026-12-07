@@ -691,6 +691,33 @@ static void typed_url(const char *in, char *out, size_t cap) {
 
 static LRESULT CALLBACK wnd_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp);
 
+/* The window's outline, drawn by the desktop compositor (DWM) as other windows' are: the frame
+ * extended a pixel into the client brings back its border and shadow, which a window whose client
+ * is all of it (WM_NCCALCSIZE) has none of; square corners, as the strip's.  Cyan while the window
+ * is the active one, dim otherwise.  (Windows 11 colours the border; Windows 10 shows the shadow
+ * alone.  dwmapi.dll loaded here, not linked: nothing else uses it.) */
+static void window_outline(HWND h, bool active, bool first) {
+    typedef struct { int l, r, t, b; } Margins;
+    static HRESULT (WINAPI *extend)(HWND, const Margins *);
+    static HRESULT (WINAPI *set_attr)(HWND, DWORD, LPCVOID, DWORD);
+    static int loaded;
+    if (!loaded) {
+        loaded = 1;
+        HMODULE m = LoadLibraryW(L"dwmapi.dll");
+        if (m) {
+            extend = (HRESULT (WINAPI *)(HWND, const Margins *))(void (*)(void))GetProcAddress(m, "DwmExtendFrameIntoClientArea");
+            set_attr = (HRESULT (WINAPI *)(HWND, DWORD, LPCVOID, DWORD))(void (*)(void))GetProcAddress(m, "DwmSetWindowAttribute");
+        }
+    }
+    if (first) {
+        if (extend) { Margins mg = { 1, 1, 1, 1 }; extend(h, &mg); }
+        if (set_attr) { DWORD corner = 1 /* DWMWCP_DONOTROUND */; set_attr(h, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, &corner, sizeof corner); }
+    }
+    /* (COLORREF: 0x00bbggrr; the page's --cyan #00f0ff, its dim #5a6a8a) */
+    DWORD color = active ? 0x00fff000u : 0x008a6a5au;
+    if (set_attr) set_attr(h, 34 /* DWMWA_BORDER_COLOR */, &color, sizeof color);
+}
+
 /* A window's content window (content_proc): hidden until a frame is presented. */
 static HWND make_content(Win *w) {
     return CreateWindowW(L"CyberContent", NULL, WS_CHILD | WS_CLIPSIBLINGS, 0, CONTENT_Y, content_w(w),
@@ -752,6 +779,7 @@ static int new_window(int x, int y, int cw, int ch) {
     }
     /* (the frame gone: WM_NCCALCSIZE gives the whole window to the client) */
     SetWindowPos(w->wnd, NULL, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    window_outline(w->wnd, true, true);
     w->content = make_content(w);
     w->ui = make_ui(w);
     start_ui_tab(wi);
@@ -1703,6 +1731,7 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_ACTIVATE:
         if (LOWORD(wp) != WA_INACTIVE) g_focus = wi;
+        window_outline(h, LOWORD(wp) != WA_INACTIVE, false);
         break;
     case WM_TIMER:
         drain_all();            /* also during Windows' move and resize loops */

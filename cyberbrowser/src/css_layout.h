@@ -1458,6 +1458,10 @@ int css_layout_slots(const LayoutContext *ctx, const LayoutSlot **out);
 /* A frame of changes that only repaint (inline opacity, color, transform): the boxes' styles made again in place,
  * no layout; false (nothing done) when it isn't one. css_layout_paint_only_note after each full layout. */
 bool css_layout_paint_only(LayoutContext *ctx, HtmlDocument *doc, double vw, double vh);
+/* Whether ctx's styles may point into freed style-cache memory: two arena flips since its last style
+ * pass (the first retires the arena, the second frees it).  A list built from it then, or a paint-only
+ * pass over it, reads them; lay it out again first (a relayout after a flip restyles everything). */
+bool css_layout_styles_gone(const LayoutContext *ctx);
 void css_layout_paint_only_note(LayoutContext *ctx);
 /* (the last css_layout_paint_only that was one, of ctx: the boxes whose transforms it wrote, *boxes, their
  * count; -1 when it wrote other things too, or ones that begin or end a transform) */

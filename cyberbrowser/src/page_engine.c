@@ -1463,7 +1463,9 @@ void page_frame_build(PageFrame *f, HtmlDocument *doc, ImageCache *images, int w
         /* (nothing moving: not the idle transitions' rows anim_any counts, which YouTube always has.  CYBER_PO_MOVING=0: those too) */
         static int pom_env_ = -1;
         if (pom_env_ < 0) { const char *e_ = cyber_getenv("CYBER_PO_MOVING"); pom_env_ = !(e_ && e_[0] == '0'); }
-        if (f->valid && f->layout.doc == doc && f == page_frame() && !((pom_env_ ? anim_moving_any() : anim_any()) && !anim_live_composited_only()))
+        /* (not over styles a flip freed: css_layout_styles_gone) */
+        if (f->valid && f->layout.doc == doc && f == page_frame() && !css_layout_styles_gone(&f->layout) &&
+            !((pom_env_ ? anim_moving_any() : anim_any()) && !anim_live_composited_only()))
             po_ = css_layout_paint_only(&f->layout, doc, (double)width, (double)height);
     }
     /* (only transforms that move, or nothing: the last list patched, css_layout_paint_only_moved;
@@ -2716,6 +2718,10 @@ void page_turn(bool run_timers, bool wait, int width, int height, PageTurn *out)
     if (g_dom_scrolls.paint && g_rendering && g_frame.valid) {
         { extern void webgpu_present_flush(void); webgpu_present_flush(); }
         display_list_free(&g_frame.dl);
+        /* (a layout whose styles a flip freed since, by the query layouts' passes: laid out again, not read;
+         * Gemini's chat, scrolled, read a list item's freed ::marker record) */
+        if (css_layout_styles_gone(&g_frame.layout)) page_frame_build(&g_frame, g_doc, g_loop_images, width, height);
+        else
         g_frame.valid = css_layout_build_display_list(&g_frame.layout, &g_frame.dl);
         g_frame_dl_gen = g_frame.layout.layout_gen;
         out->new_frame = g_frame.valid;

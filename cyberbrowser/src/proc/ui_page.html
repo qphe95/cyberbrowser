@@ -25,9 +25,10 @@ button{font:inherit;color:inherit;background:none;border:0;cursor:default}
 #tabs{position:relative;display:flex;align-items:flex-end;height:var(--strip);flex:0 1 auto;min-width:0;padding-left:4px}
 /* (side by side as Chrome's are: each tab's slanted shape is 8px in from its box on both sides, so the
  * boxes overlap by 17px and neighbours share one slanted edge, their borders on the same pixel) */
-.tab{position:relative;height:28px;width:200px;min-width:56px;flex:0 1 200px;margin-right:-17px;
-  animation:tabin .3s cubic-bezier(.2,.9,.3,1.2)}
-@keyframes tabin{from{opacity:0;transform:translateY(-14px) scaleX(.5)}to{opacity:1;transform:none}}
+.tab{position:relative;height:28px;width:200px;min-width:56px;flex:0 1 200px;margin-right:-17px}
+/* (a tab opens and closes by fading alone: scaled, its slanted edges turned as it grew (upright at half width);
+ * the tabs of the first state, none: renderTabs) */
+@keyframes tabin{from{opacity:0}to{opacity:1}}
 .tab .sk{position:absolute;left:8px;right:8px;top:0;bottom:0;transform:skewX(-22deg);
   background:var(--panel2);border:1px solid rgba(90,106,138,.45);border-bottom:0;
   transition:background .15s,border-color .15s}
@@ -50,7 +51,7 @@ button{font:inherit;color:inherit;background:none;border:0;cursor:default}
 .tab.drag{z-index:5;transition:none;opacity:.9}
 .tab.drag .sk{border-color:var(--yel)}
 .tab.out{animation:tabout .2s ease-in forwards}
-@keyframes tabout{to{opacity:0;transform:translateY(-12px) scaleX(.4)}}
+@keyframes tabout{to{opacity:0}}
 
 /* (right after the last tab: its shape's slanted edge on that tab's, as Chrome's button sits) */
 #newtab{position:relative;flex:none;width:34px;height:28px;margin-left:4px;color:var(--cyan);font-size:20px;line-height:26px}
@@ -184,6 +185,7 @@ body.full #screen{display:flex}
     });
     d.querySelector('.x').addEventListener('click', function (e) {
       e.stopPropagation();
+      d.style.animation = '';   /* (its opening fade's, inline, over .out's) */
       d.className += ' out';
       setTimeout(function () { send('close ' + d._key); }, 160);
     });
@@ -196,7 +198,7 @@ body.full #screen{display:flex}
     for (var i = 0; i < S.tabs.length; i++) {
       var t = S.tabs[i];
       var d = els[t.k];
-      if (!d) { d = els[t.k] = makeTab(t); }
+      if (!d) { d = els[t.k] = makeTab(t); if (booted) d.style.animation = 'tabin .15s ease-out'; }
       seen[t.k] = 1;
       var cls = 'tab' + (i === S.a ? ' on' : '') + (t.s === 'starting' || t.s === 'loading' ? ' ld' : '') +
                 (t.s === 'failed' || t.s === 'crashed' ? ' bad' : '') + (drag && drag.on && drag.key === t.k ? ' drag' : '');
@@ -284,7 +286,9 @@ body.full #screen{display:flex}
     if (n.dc && drag) { if (drag.on) drag.el.style.transform = ''; drag = null; }
     S = n;
     render();
+    booted = true;
   };
+  var booted = false;   /* (a state rendered: tabs made after it fade in, the first state's are there at once) */
 
   /* dragging a tab along the strip; out of it, the UI takes it (another window, or one of its own) */
   document.addEventListener('mousemove', function (e) {

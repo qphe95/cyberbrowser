@@ -15176,9 +15176,15 @@ static bool style_maps_full(void)
 }
 
 static uint32_t g_sc_arena_gen = 1;   /* (bumped as the style cache's arena is retired) */
+/* (the document the cache holds: its viewport's area and when it last stored.  A layout of another
+ * document with a smaller viewport while it's still at work reads the cache but leaves it, as
+ * cache_readonly: Gemini's hidden 0x0 frame, restyled each frame, flipped the arenas each time,
+ * the page's chat then laid out from nothing every scroll step) */
+static double g_sc_owner_area = -1.0, g_sc_owner_at;
 /* (the style cache's maps and records as they are now: a layout styled before the
  * generation changed may hold custom-property maps and pseudo records since freed) */
 uint64_t css_layout_maps_gen(void) { return ((uint64_t)g_sc_arena_gen << 32) | g_cp_gen; }
+bool css_layout_styles_gone(const LayoutContext *ctx) { return ctx->sc_arena_gen && g_sc_arena_gen - ctx->sc_arena_gen >= 2; }
 static void style_maps_flip(void)
 {
     g_sc_arena_gen++;
@@ -27416,12 +27422,25 @@ static void layout_apply_stylesheet(LayoutContext *ctx, CssStylesheet *sheet)
         P.text_style_check = check_text != 0;
     }
     g_restyle_reused = g_restyle_recomputed = g_restyle_matched_same = 0;
+    /* (another document's cache, still in use, and this one's viewport smaller: read it, leave it.
+     * CYBER_SC_OWNER=0: every document stores, flipping the arenas between them) */
+    bool sc_ro = false;
+    {
+        static int owner_env = -1;
+        if (owner_env < 0) { const char *e = cyber_getenv("CYBER_SC_OWNER"); owner_env = !(e && e[0] == '0'); }
+        double area = ctx->viewport_width * ctx->viewport_height;
+        if (owner_env && !ctx->cache_readonly && P.inc && P.entry_key && sc_global && g_sc.global && sc_global != g_sc.global &&
+            area < g_sc_owner_area && layout_now_ms() - g_sc_owner_at < 2000.0) {
+            sc_ro = true;
+            if (g_css_log > 1) fprintf(stderr, "[css] style cache read only: another document's (vw %g vh %g)\n", ctx->viewport_width, ctx->viewport_height);
+        }
+    }
     free(ctx->pseudo_rec);
     ctx->pseudo_rec = (const void **)calloc((size_t)n + 1, sizeof(void *));
     if (!ctx->pseudo_rec) return;
     /* A store follows: the maps go where the entries' live, a new
      * generation of them first when the store will empty every entry. */
-    if (P.inc && P.entry_key && !ctx->cache_readonly) {
+    if (P.inc && P.entry_key && !ctx->cache_readonly && !sc_ro) {
         if (!g_cp_cur) {
             g_cp_cur = (FrameArena *)calloc((size_t)P.nthreads + 1, sizeof(FrameArena));
             g_cp_old = (FrameArena *)calloc((size_t)P.nthreads + 1, sizeof(FrameArena));
@@ -27499,9 +27518,13 @@ static void layout_apply_stylesheet(LayoutContext *ctx, CssStylesheet *sheet)
     /* The cache keeps the boxes as the cascade left them (before generated
      * content and blockification below). */
     /* (a pass that stores nothing leaves the notes behind) */
-    if (!P.inc || !P.entry_key || ctx->cache_readonly) ctx->sc_order = 0;
+    if (!P.inc || !P.entry_key || ctx->cache_readonly || sc_ro) ctx->sc_order = 0;
     if (P.inc && P.entry_key) {
-        if (!ctx->cache_readonly) style_cache_store(&P, sc_global, gen, gen_total);
+        if (!ctx->cache_readonly && !sc_ro) {
+            style_cache_store(&P, sc_global, gen, gen_total);
+            g_sc_owner_area = ctx->viewport_width * ctx->viewport_height;
+            g_sc_owner_at = layout_now_ms();
+        }
         g_restyle_reused = atomic_load(&P.reused);
         g_restyle_recomputed = atomic_load(&P.recomputed);
         g_restyle_matched_same = atomic_load(&P.matched_same);

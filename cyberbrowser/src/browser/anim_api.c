@@ -644,9 +644,14 @@ int anim_api_tick(JSContextHandle ctx)
     }
     if (!anim_any()) return 0;
     /* (the other documents with transitions see their style changes: the
-     * main one's frames lay it out, theirs only queries do) */
+     * main one's frames lay it out, theirs only queries do.  Those with something moving alone: one with
+     * idle transition bases only, laid out each frame, took the layout mirror and style cache from the
+     * page each time (Gemini's hidden frame: the chat laid out from nothing at every scroll step).
+     * CYBER_ANIM_DOCS_ALL=1: all, as before) */
     NodeId docs[16];
-    int nd = anim_docs(docs, 16);
+    static int all_env = -1;
+    if (all_env < 0) { const char *e = getenv("CYBER_ANIM_DOCS_ALL"); all_env = e && e[0] == '1'; }
+    int nd = all_env ? anim_docs(docs, 16) : anim_moving_docs(docs, 16);
     for (int i = 0; i < nd; i++) {
         if (docs[i] == g_dom_document) continue;
         JSContextHandle realm = dom_realm_of_document(docs[i]);

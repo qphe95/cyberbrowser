@@ -1639,6 +1639,22 @@ int anim_docs(NodeId *out, int cap)
     return n;
 }
 
+static bool row_still(int r, double now);
+int anim_moving_docs(NodeId *out, int cap)
+{
+    int n = 0;
+    double now_ = anim_now();
+    for (int r = 0; r < A.n; r++) {
+        if (A.kind[r] == K_BASE || A.kind[r] == K_TRACK || !bit(A.alive, r) || !dom_valid(A.el[r])) continue;
+        if (A.kind[r] != K_TRANS && row_still(r, now_)) continue;
+        NodeId d = dom_owner(A.el[r]);
+        int i = 0;
+        while (i < n && out[i] != d) i++;
+        if (i == n && n < cap) out[n++] = d;
+    }
+    return n;
+}
+
 /* ---- getAnimations() ---- */
 
 /* (all: the ended ones that fill nothing too, not cancelled ones: a scroll-driven animation's driver brings them back) */
