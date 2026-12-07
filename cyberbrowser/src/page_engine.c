@@ -2557,6 +2557,15 @@ static void page_scroll_clamp(void) {
     }
 }
 
+/* (CYBER_LAYOUT_WHO=1: also the frames the turn lays out for animations, and scroll frames laid out
+ * again for styles a flip freed (dom_request_layout names the rest)) */
+static int layout_who_env(void)
+{
+    static int v = -1;
+    if (v < 0) v = getenv("CYBER_LAYOUT_WHO") ? 1 : 0;
+    return v;
+}
+
 /* Animations that loop for ever (a spinner, a pulse) lay the page out again
  * at every frame, which a large page can't afford (Wikipedia's article page:
  * 130 ms a frame for a pulsing dot).  In a browser's tab their frames come as
@@ -2599,6 +2608,7 @@ void page_turn(bool run_timers, bool wait, int width, int height, PageTurn *out)
         gap = gap < 16.0 ? 16.0 : gap > 1000.0 ? 1000.0 : gap;
         if (now - g_input_at >= 500 && (double)(now - g_anim_layout_at) >= gap) {
             g_dom_needs_layout = 1;
+            if (layout_who_env()) fprintf(stderr, "[layout-who] anim-layout\n");
             g_anim_layout_at = now;
             { extern uint64_t g_anim_frame; g_anim_frame++; }
         }
@@ -2609,6 +2619,7 @@ void page_turn(bool run_timers, bool wait, int width, int height, PageTurn *out)
         extern unsigned long long timer_frame_ms(void);
         unsigned long long now = gc_os_now_ns() / 1000000ull;
         if (g_dom_needs_layout || now - g_anim_due_at + 1 >= timer_frame_ms()) {
+            if (layout_who_env()) fprintf(stderr, "[layout-who] anim-frame-due%s\n", g_dom_needs_layout ? " (already)" : "");
             g_dom_needs_layout = 1;
             g_anim_due_at = now;
             g_dom_anim_frame_due = false;
@@ -2720,6 +2731,7 @@ void page_turn(bool run_timers, bool wait, int width, int height, PageTurn *out)
         display_list_free(&g_frame.dl);
         /* (a layout whose styles a flip freed since, by the query layouts' passes: laid out again, not read;
          * Gemini's chat, scrolled, read a list item's freed ::marker record) */
+        if (layout_who_env() && css_layout_styles_gone(&g_frame.layout)) fprintf(stderr, "[layout-who] styles-gone\n");
         if (css_layout_styles_gone(&g_frame.layout)) page_frame_build(&g_frame, g_doc, g_loop_images, width, height);
         else
         g_frame.valid = css_layout_build_display_list(&g_frame.layout, &g_frame.dl);

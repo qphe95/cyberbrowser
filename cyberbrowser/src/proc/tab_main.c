@@ -1251,7 +1251,7 @@ static void slots_prepare(const DisplayList *dl, unsigned char layers, uint32_t 
             c->loop = false;
             css_layout_comp_block(a->el);
             page_request_layout();
-            if (dbg) fprintf(stderr, "[slots] slot %d refused (%s)\n", k + 1, bad[k + 1] ? "in a layer" : "no values");
+            if (dbg) { const char *rc_ = dom_get_attr_str(a->el, "class"); fprintf(stderr, "[slots] slot %d refused (%s) <%.60s> ps %d script %d inl %d\n", k + 1, bad[k + 1] ? "in a layer" : "no values", rc_ ? rc_ : "", a->ps, (int)a->script, (int)a->inl); }
         }
     }
     g_sc_n[bk] = (uint32_t)n;

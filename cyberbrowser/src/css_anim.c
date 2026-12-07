@@ -1937,12 +1937,24 @@ bool anim_compositable(NodeId el, int ps, double *cycle)
  * (out of its delay). */
 bool anim_slottable(NodeId el, int ps, double now, double *span, bool *loop)
 {
-    int anims = 0, tracks = 0;
+    int anims = 0, tracks = 0, trans = 0;
     double sp = 0.0;
     bool lp = false;
+    /* (or transitions alone, of transform and opacity: to their last end, held there after (their end is the
+     * style's own).  CYBER_SLOT_TRANS=0: none, laid out each frame as before -- Gemini's input box faded in for
+     * 100 ms as a chat scrolled, the whole page laid out at every display frame of it, 300 a second) */
+    static int trans_env = -1;
+    if (trans_env < 0) { const char *e = getenv("CYBER_SLOT_TRANS"); trans_env = !(e && e[0] == '0'); }
     FOR_ROWS(r, el) {
         if (A.ps[r] != ps || !bit(A.alive, r)) continue;
-        if (A.kind[r] == K_TRANS) return false;
+        if (A.kind[r] == K_TRANS) {
+            if (!trans_env || (A.prop[r] != ANIM_TRANSFORM && A.prop[r] != ANIM_OPACITY) || bit(A.paused, r) || bit(A.killed, r)) return false;
+            double end = A.start[r] + A.delay[r] + A.dur[r];
+            if (!(end - now > 0.0)) return false;
+            if (end - now > sp) sp = end - now;
+            trans++;
+            continue;
+        }
         if (A.kind[r] == K_ANIM) {
             if (++anims > 1 || bit(A.paused, r) || !(A.dur[r] > 0.0) || A.comp[r] || bit(A.killed, r)) return false;
             /* (in its delay: not yet; its samples are its values in effect, held past its end) */
@@ -1960,7 +1972,8 @@ bool anim_slottable(NodeId el, int ps, double now, double *span, bool *loop)
             tracks++;
         }
     }
-    if (anims != 1 || !tracks || sp < 16.0 || (ps == 0 && anim_api_web_style(el))) return false;
+    if (trans ? anims || sp < 16.0 || sp > 30000.0 : anims != 1 || !tracks || sp < 16.0) return false;
+    if (ps == 0 && anim_api_web_style(el)) return false;
     *span = sp;
     *loop = lp;
     return true;
