@@ -48,6 +48,7 @@ static struct {
     int *owner, *next, *iter;
     uint32_t *gen;
     AnimVal *a, *b;
+    char **own;             /* (a transition's from value's list, its own copy: a's tf when it was one mixed (below)) */
     float (*kfo)[ANIM_KF];
     AnimVal (*kfv)[ANIM_KF];
     uint8_t (*kfe)[ANIM_KF];          /* (a keyframe's own timing function: kind + 1, 0 the animation's) */
@@ -867,8 +868,9 @@ static bool rows_grow(void)
     int cap = A.cap ? A.cap * 2 : 64;
 #define G(f) do { void *q = realloc((void *)A.f, (size_t)cap * sizeof(*A.f)); if (!q) return false; A.f = q; } while (0)
     G(el); G(ps); G(kind); G(prop); G(ease); G(dir); G(fill); G(kfn); G(comp); G(ep); G(start); G(delay); G(dur);
-    G(iters); G(pause_at); G(name); G(owner); G(next); G(iter); G(gen); G(a); G(b); G(kfo); G(kfv); G(kfe); G(kfp);
+    G(iters); G(pause_at); G(name); G(owner); G(next); G(iter); G(gen); G(a); G(b); G(own); G(kfo); G(kfv); G(kfe); G(kfp);
 #undef G
+    memset(A.own + A.cap, 0, (size_t)(cap - A.cap) * sizeof(*A.own));
     size_t words = (size_t)cap / 64, old = (size_t)A.cap / 64;
     uint64_t **bits[] = { &A.alive, &A.ev_run, &A.ev_start, &A.ev_end, &A.seen, &A.paused, &A.held, &A.killed, &A.t_dur, &A.t_delay, &A.t_iter };
     for (size_t i = 0; i < sizeof bits / sizeof bits[0]; i++) {
@@ -938,6 +940,8 @@ static int row_new(NodeId el, int ps, int kind, int prop)
 static void row_free(int r)
 {
     if (r < 0 || !bit(A.alive, r)) return;
+    free(A.own[r]);
+    A.own[r] = NULL;
     uint32_t s = dom_slot(A.el[r]);
     for (int *link = &A.head[s]; *link; link = &A.next[*link - 1])
         if (*link - 1 == r) { *link = A.next[r]; break; }
@@ -1355,6 +1359,13 @@ void anim_box(NodeId el, int ps, const char *spec, const AnimVal base[ANIM_NPROP
             }
             if (val_same(&A.a[b], &base[p])) continue;
             AnimVal from = t >= 0 ? trans_value(t, now) : A.a[b];
+            /* (a running one's value now: a transform's list mixed into one of the ring's eight buffers, or the
+             * row's own copy, freed with it below; kept here, and the new row given its own.  Kept as it was,
+             * eight mixes later it was another element's: the loading bar retargeted as a page's first frame
+             * showed was drawn with the tab spinner's rotate() for a moment, or not at all, and its list
+             * matching nothing, flipped to the end halfway instead of going there) */
+            char from_tf_[sizeof t_tf_ring[0]];
+            if (from.tf) { snprintf(from_tf_, sizeof from_tf_, "%s", from.tf); from.tf = from_tf_; }
             bool cur_both = A.a[b].ok == 3 && base[p].ok == 3;   /* (a border color that is currentcolor before and after: the color's transition, not one of its own) */
             if (t >= 0) { note_cancel(t, ANIM_EV_TCANCEL, now); row_free(t); }
             A.a[b] = base[p];
@@ -1371,6 +1382,7 @@ void anim_box(NodeId el, int ps, const char *spec, const AnimVal base[ANIM_NPROP
             t = row_new(el, ps, K_TRANS, p);
             if (t < 0) continue;
             A.a[t] = from;
+            if (from.tf) { A.own[t] = strdup(from.tf); A.a[t].tf = A.own[t]; }
             A.b[t] = base[p];
             A.start[t] = now;
             A.dur[t] = dur;
