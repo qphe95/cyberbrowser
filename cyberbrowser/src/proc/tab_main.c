@@ -2683,6 +2683,7 @@ static bool net_request(const char *url, const char *method, const char *body, s
     uint8_t *m = net_call(TN_REQUEST, q.id, &q, sizeof(q), strs, (uint32_t)o, body, (uint32_t)body_len, &len);
     g_net_main_limit = 0;
     free(strs);
+    trace(method[0] == 'P' ? "response POST" : "response", len);
     if (net_log())
         fprintf(stderr, "[net] %llu ms +%llu ms %s %u bytes %s %.120s\n", t0 - g_start_tick, GetTickCount64() - t0,
                 GetCurrentThreadId() == g_main_thread ? "main" : "pool", len, method, url);

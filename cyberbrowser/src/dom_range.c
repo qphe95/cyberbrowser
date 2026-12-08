@@ -121,18 +121,30 @@ void dom_range_inserted(NodeId parent, uint32_t index, uint32_t count)
     }
 }
 
-static bool inclusive_descendant(NodeId x, NodeId node)
+/* Is x node or under it?  node is parent's child: a walk up from x that meets parent first is outside it.
+ * (Ranges die with their objects, at a collection: a page that makes them as it measures keeps hundreds live
+ * between collections, many at the same few containers -- the last answers kept, keyed by container, for
+ * one removal; Gemini's chat switches walked ancestor chains for each before.) */
+typedef struct { NodeId x; bool in; } RangeDescMemo;
+static bool inclusive_descendant(NodeId x, NodeId node, NodeId parent, RangeDescMemo *m)
 {
-    for (; x; x = dom_parent(x))
-        if (x == node) return true;
-    return false;
+    RangeDescMemo *e = &m[(x * 0x9E3779B1u) >> 28];
+    if (e->x == x && x) return e->in;
+    bool in = false;
+    for (NodeId y = x; y && y != parent; y = dom_parent(y))
+        if (y == node) { in = true; break; }
+    e->x = x;
+    e->in = in;
+    return in;
 }
 
 void dom_range_removed(NodeId parent, uint32_t index, NodeId node)
 {
+    RangeDescMemo m[16];
+    memset(m, 0, sizeof m);
     FOR_LIVE(r) {
-        if (inclusive_descendant(R.sn[r], node)) { R.sn[r] = parent; R.so[r] = index; }
-        if (inclusive_descendant(R.en[r], node)) { R.en[r] = parent; R.eo[r] = index; }
+        if (inclusive_descendant(R.sn[r], node, parent, m)) { R.sn[r] = parent; R.so[r] = index; }
+        if (inclusive_descendant(R.en[r], node, parent, m)) { R.en[r] = parent; R.eo[r] = index; }
         if (R.sn[r] == parent && R.so[r] > index) R.so[r]--;
         if (R.en[r] == parent && R.eo[r] > index) R.eo[r]--;
     }

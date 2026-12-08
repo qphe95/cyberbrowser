@@ -929,6 +929,123 @@ bool dom_validity_struct_matters(uint32_t p, uint32_t c)
     return false;
 }
 
+/* Validity to look at again, one control at a time (CYBER_VALIDITY_INC=0: none, every change that may matter has
+ * every control asked about again, as before).  Gemini inserts and removes chat items with buttons in them a dozen
+ * times a chat switch, and each had 400-750 controls asked about again (6 ms).  A change pends the controls it
+ * brings and the forms and fieldsets around it; one that may change other controls' validity (a radio's group,
+ * a select's options, a textarea's text, a legend, a form or fieldset brought, a shadow tree) still has all asked
+ * about (g_dom_validity_gen). */
+extern uint64_t g_dom_validity_gen;
+static uint32_t *g_vpend;
+static uint32_t g_vpend_n, g_vpend_cap;
+static int vinc_on(void)
+{
+    static int env = -1;
+    if (env < 0) { const char *e = getenv("CYBER_VALIDITY_INC"); env = !(e && e[0] == '0'); }
+    return env;
+}
+static void vpend_push(uint32_t s)
+{
+    if (g_vpend_n == g_vpend_cap) {
+        uint32_t nc = g_vpend_cap ? g_vpend_cap * 2 : 64;
+        uint32_t *nv = nc <= 8192 ? (uint32_t *)realloc(g_vpend, nc * sizeof(uint32_t)) : NULL;
+        if (!nv) { g_dom_validity_gen++; g_vpend_n = 0; return; }   /* (too many: all of them) */
+        g_vpend = nv;
+        g_vpend_cap = nc;
+    }
+    g_vpend[g_vpend_n++] = s;
+}
+static CssAtom g_a_type_v, g_t_form_v, g_t_datalist_v;
+static void vatoms(void)
+{
+    atoms_init();
+    if (g_a_type_v) return;
+    css_atom_reserve(3);
+    g_a_type_v = css_atom_intern("type", 4);
+    g_t_form_v = css_atom_intern("form", 4);
+    g_t_datalist_v = css_atom_intern("datalist", 8);
+}
+/* (a control whose validity is its own alone: not a radio button (its group's), nor a form, fieldset or legend) */
+static bool v_own_control(uint32_t x)
+{
+    if (g_dom.kind[x] != DOM_K_ELEMENT || g_dom.ns[x] != DOM_NS_HTML) return false;
+    CssAtom t = g_dom.tag[x];
+    if (t == g_t_form[1]) {
+        uint32_t n;
+        const char *ty = attr_val(x, g_a_type_v, &n);
+        return !(ty && n == 5 && !strncasecmp(ty, "radio", 5));
+    }
+    if (t == g_t_form[0] || t == g_t_form[2] || t == g_t_form[3] || t == g_t_form[4] || t == g_t_form[5]) return true;
+    return dom_face_tag(t);
+}
+/* (the forms and fieldsets around p, pended; false: something there makes it every control's) */
+static bool vpend_around(uint32_t p)
+{
+    for (uint32_t a = p; a && a < g_dom.count; a = g_dom.parent[a] ? g_dom.parent[a] : g_dom.host[a]) {
+        if (g_dom.kind[a] != DOM_K_ELEMENT || g_dom.ns[a] != DOM_NS_HTML) continue;
+        CssAtom t = g_dom.tag[a];
+        if (t == g_t_form[2] || t == g_t_form[3] || t == g_t_form[4] || t == g_t_form[5] || t == g_t_datalist_v) return false;
+        if (t == g_t_form_v || t == g_t_form[6]) vpend_push(a);
+    }
+    return true;
+}
+/* (subtree c linked under p, or unlinked from it (c's links already cut: its subtree as it was)) */
+void dom_validity_struct_note(uint32_t p, uint32_t c, bool linked)
+{
+    if (!dom_validity_struct_matters(p, c)) return;
+    if (!vinc_on()) { g_dom_validity_gen++; return; }
+    vatoms();
+    uint32_t mark = g_vpend_n;
+    bool all = false;
+    if (c && c < g_dom.count) {
+        int seen = 0;
+        for (uint32_t x = c; x && !all; x = dom_next_in_subtree(x, c)) {
+            if (++seen > 200000 || g_dom.shadow[x] || g_dom.content[x]) { all = true; break; }
+            if (g_dom.kind[x] != DOM_K_ELEMENT || g_dom.ns[x] != DOM_NS_HTML) continue;
+            CssAtom t = g_dom.tag[x];
+            if (t == g_t_form_v || t == g_t_form[6] || t == g_t_legend) { all = true; break; }
+            if (!form_control(x)) continue;
+            if (!v_own_control(x)) { all = true; break; }
+            if (linked) vpend_push(x);
+        }
+    }
+    if (!all && !vpend_around(p)) all = true;
+    if (all) { g_vpend_n = mark; g_dom_validity_gen++; }
+}
+/* (attribute nm of s set or removed, one validity may read: true when seen to here, false when every control's) */
+bool dom_validity_attr_note(uint32_t s, const char *nm)
+{
+    if (!vinc_on() || !nm || s >= g_dom.count) return false;
+    vatoms();
+    if (g_dom.kind[s] != DOM_K_ELEMENT || g_dom.ns[s] != DOM_NS_HTML) return false;
+    CssAtom t = g_dom.tag[s];
+    bool ctl = form_control(s) || t == g_t_form_v || t == g_t_datalist_v || t == g_t_legend;
+    /* (no form element: an id, disabled, value or name of a div is nothing to validity) */
+    if (!ctl) return true;
+    /* (an id: what form= and list= name, neither in validity as it is looked at (the form's is its descendants')) */
+    if (!strcmp(nm, "id") && t != g_t_form_v) return true;
+    if (!v_own_control(s) || t == g_t_form[4] || t == g_t_form[5]) return false;
+    /* (a button's type is its own: whether it is a submit button, a candidate) */
+    if (!strcmp(nm, "type") && t != g_t_form[0]) return false;
+    if (!strcmp(nm, "name") || !strcmp(nm, "form") || !strcmp(nm, "checked") || !strcmp(nm, "id")) return false;
+    uint32_t mark = g_vpend_n;
+    vpend_push(s);
+    if (!vpend_around(g_dom.parent[s] ? g_dom.parent[s] : g_dom.host[s])) { g_vpend_n = mark; return false; }
+    return true;
+}
+/* (control el's value or custom validity changed: true when seen to here) */
+bool dom_validity_el_note(NodeId el)
+{
+    if (!vinc_on() || !dom_valid(el)) return false;
+    vatoms();
+    uint32_t s = dom_slot(el);
+    if (!v_own_control(s) || g_dom.tag[s] == g_t_form[4] || g_dom.tag[s] == g_t_form[5]) return false;
+    uint32_t mark = g_vpend_n;
+    vpend_push(s);
+    if (!vpend_around(g_dom.parent[s] ? g_dom.parent[s] : g_dom.host[s])) { g_vpend_n = mark; return false; }
+    return true;
+}
+
 /* Each form control's, form's and fieldset's validity, as :valid and :invalid
  * match it in style (they can't ask script while styling); what changed is
  * restyled. Only when some style asks (g_css_saw_validity). */
@@ -948,10 +1065,53 @@ void dom_validity_refresh(void)
         static uint64_t last_ = ~0ull;
         if (every_ < 0) { const char *e_ = getenv("CYBER_VALIDITY_EVERY"); every_ = e_ && e_[0] == '1'; }
         if (any_ < 0) { const char *e_ = getenv("CYBER_VALIDITY_ANY_MUTATION"); any_ = e_ && e_[0] == '1'; }
-        uint64_t k_ = g_dom_validity_gen * 0x9e3779b97f4a7c15ull ^ (uint64_t)g_dom.count << 40;
+        /* (not the slot count: a new node's slot is beyond the last refresh's, none of its validity yet; a freed
+         * one forgets it, dom_validity_forget; one placed where validity matters bumps the generation.
+         * CYBER_VALIDITY_COUNT=1: any new node counts, as before) */
+        static int count_ = -1;
+        if (count_ < 0) { const char *e_ = getenv("CYBER_VALIDITY_COUNT"); count_ = e_ && e_[0] == '1'; }
+        uint64_t k_ = g_dom_validity_gen * 0x9e3779b97f4a7c15ull ^ (count_ ? (uint64_t)g_dom.count << 40 : 0);
         if (any_) k_ ^= g_dom.structure_version * 0xc2b2ae3d27d4eb4full ^ g_dom.connected_version;
-        if (!every_ && k_ == last_) return;
+        if (!every_ && k_ == last_) {
+            if (g_vpend_n) {
+                /* (only what changes pended: the controls first, then the forms and fieldsets from theirs) */
+                atoms_init();
+                if (g_validity_cap < g_dom.count) {
+                    uint8_t *nv = (uint8_t *)realloc(g_validity, g_dom.count);
+                    if (!nv) return;
+                    memset(nv + g_validity_cap, 0, g_dom.count - g_validity_cap);
+                    g_validity = nv;
+                    g_validity_cap = g_dom.count;
+                }
+                vatoms();
+                uint32_t np_ = g_vpend_n;
+                g_vpend_n = 0;
+                for (int pass_ = 0; pass_ < 2; pass_++)
+                    for (uint32_t i = 0; i < np_; i++) {
+                        uint32_t s = g_vpend[i];
+                        if (!s || s >= g_dom.count || g_dom.kind[s] != DOM_K_ELEMENT || g_dom.ns[s] != DOM_NS_HTML) continue;
+                        bool box_ = g_dom.tag[s] == g_t_form_v || g_dom.tag[s] == g_t_form[6];
+                        if (box_ != (pass_ == 1)) continue;
+                        uint8_t v = 0;
+                        if (box_) {
+                            v = 1;
+                            for (uint32_t x = g_dom.first[s]; x && v == 1; x = dom_next_in_subtree(x, s))
+                                if (g_dom.kind[x] == DOM_K_ELEMENT && form_control(x) && g_dom.tag[x] != g_t_form[6] && (g_validity[x] & 3) == 2) v = 2;
+                        } else if (form_control(s)) {
+                            v = (uint8_t)g_dom_query_validity(dom_id_of(s));
+                            extern int (*g_dom_query_formstate)(NodeId el);
+                            if (g_dom_query_formstate) v |= (uint8_t)(g_dom_query_formstate(dom_id_of(s)) << 2);
+                        }
+                        if (v != g_validity[s]) {
+                            g_validity[s] = v;
+                            dom_mark_dirty(dom_id_of(s), DOMF_DIRTY_ATTR);
+                        }
+                    }
+            }
+            return;
+        }
         last_ = k_;
+        g_vpend_n = 0;   /* (all of them, below) */
     }
     atoms_init();
     if (g_validity_cap < g_dom.count) {
@@ -982,6 +1142,12 @@ void dom_validity_refresh(void)
             dom_mark_dirty(dom_id_of(s), DOMF_DIRTY_ATTR);
         }
     }
+}
+
+/* (a slot freed: what its node's validity was goes with it, the next node there starting with none) */
+void dom_validity_forget(uint32_t s)
+{
+    if (g_validity && s < g_validity_cap) g_validity[s] = 0;
 }
 
 /* (a slot: does anything flatten into it? html_dom.c, which knows attributes) */

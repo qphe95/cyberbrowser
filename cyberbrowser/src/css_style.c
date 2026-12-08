@@ -715,12 +715,17 @@ typedef struct CChain {
     uint16_t n;
     uint8_t never;
     uint8_t bloom_n;
+    uint8_t bloom_any_n;    /* (an ancestor one of these: an :is() / :where() on the ancestors' side, each of its
+                             *  selectors keyed by a class, tag or id; 0 none) */
     int32_t spec;
     int32_t owner;          /* rule g, after-branch id, or -1 */
     CssAtom bloom[BLOOM_REQ];
+    CssAtom bloom_any[BLOOM_REQ];
 } CChain;
 
 typedef struct CList { uint32_t first, n; } CList;
+struct CssStyleSet;
+static int chain_keys(const struct CssStyleSet *S, const CChain *ch, uint64_t *keys, int max, int depth);
 
 typedef struct CRule {
     const CssRule *rule;
@@ -912,6 +917,7 @@ struct CssStyleSet {
     AttrTest *atests; size_t natests;
     CComp *comps; size_t ncomps;
     CChain *chains; size_t nchains;
+    uint8_t *chain_has;     /* (by chain: a :has() in it, at any depth; for_candidates matches it loosely first) */
     CList *lists; size_t nlists;
     CssAtom *atoms; size_t natoms;
     CRule *rules; int nrules;
@@ -1096,6 +1102,39 @@ static int32_t compile_chain(Builder *b, const char *text, int32_t owner)
             for (int j = 0; j < ch.bloom_n; j++) if (ch.bloom[j] == req[k]) dup = true;
             if (!dup) ch.bloom[ch.bloom_n++] = req[k];
         }
+        /* (none of its own, an :is() / :where() each of whose selectors has a class, tag or id: one of them.  Gemini's
+         * ":where(:is(:where(.md-content), .__cb_s)) > ..." rules, in no bucket, were matched on every element.
+         * CYBER_BLOOM_ANY=0: not) */
+        static int bany_env = -1;
+        if (bany_env < 0) { const char *e_ = getenv("CYBER_BLOOM_ANY"); bany_env = !(e_ && e_[0] == '0'); }
+        if (bany_env && !nr && !ch.bloom_any_n && tmp[i].where >= 0 && b->lists.v && b->chains.v) {
+            struct CssStyleSet *tset = (struct CssStyleSet *)calloc(1, sizeof(struct CssStyleSet));
+            if (tset) {
+                tset->comps = b->comps.v; tset->atoms = b->atoms.v; tset->atests = b->atests.v; tset->atom_html = atom_cstr("html");
+                tset->lists = b->lists.v; tset->chains = b->chains.v;
+                const CList *l = &b->lists.v[tmp[i].where];
+                CssAtom any[BLOOM_REQ];
+                int na = 0;
+                bool ok = l->n > 0;
+                for (uint32_t a = 0; ok && a < l->n; a++) {
+                    uint64_t keys[BLOOM_REQ];
+                    int nk = chain_keys(tset, &b->chains.v[b->atoms.v[l->first + a]], keys, BLOOM_REQ, 0);
+                    if (!nk) ok = false;
+                    for (int k = 0; ok && k < nk; k++) {
+                        int kind = (int)(keys[k] >> 32);
+                        CssAtom at = (CssAtom)(keys[k] & 0xffffffffu);
+                        if (kind != K_CLS && kind != K_TAG && kind != K_ID) { ok = false; break; }
+                        bool dup = false;
+                        for (int j = 0; j < na; j++) if (any[j] == at) dup = true;
+                        if (dup) continue;
+                        if (na >= BLOOM_REQ) { ok = false; break; }
+                        any[na++] = at;
+                    }
+                }
+                if (ok && na) { memcpy(ch.bloom_any, any, (size_t)na * sizeof(CssAtom)); ch.bloom_any_n = (uint8_t)na; }
+                free(tset);
+            }
+        }
     }
     ch.first = (uint32_t)b->comps.n;
     for (int i = 0; i < count; i++) VEC_PUSH(b->comps, tmp[i]);
@@ -1190,11 +1229,46 @@ static inline bool nth_matches(int a, int b, int pos)
  * (atoms are case-folded) must satisfy the operator. */
 /* (element n's directionality, 1 ltr or 2 rtl: the nearest dir="ltr" or "rtl" up from it, else ltr) */
 /* (element n's language: the nearest lang attribute up from it; NULL none) */
-static const char *lang_of(const CssStyleDoc *D, int n)
+/* (no lang up to the root: an <html> root's language from a <meta http-equiv=content-language> under it, its
+ * content a single tag; NULL none.  This pass's, per thread) */
+static __thread struct { const CssStyleDoc *D; uint64_t pass; int root; const char *tag; } t_lang_meta;
+static const char *lang_doc_meta(const CssStyleDoc *D, int root)
+{
+    if (root < 0 || root >= D->count || !D->is_elem[root]) return NULL;
+    if (t_lang_meta.D == D && t_lang_meta.pass == D->pass && t_lang_meta.root == root) return t_lang_meta.tag;
+    static CssAtom a_html, a_meta, a_equiv, a_content;
+    if (!a_html) a_html = css_atom_intern("html", 4);
+    if (!a_meta) a_meta = css_atom_intern("meta", 4);
+    if (!a_equiv) a_equiv = css_atom_intern("http-equiv", 10);
+    if (!a_content) a_content = css_atom_intern("content", 7);
+    const char *tag = NULL;
+    if (D->tag[root] == a_html) {
+        for (int i = 0; i < D->count && !tag; i++) {
+            if (!D->is_elem[i] || D->tag[i] != a_meta) continue;
+            int up = i;
+            while (up >= 0 && up != root) up = D->parent[up];
+            if (up != root) continue;
+            const CssAtom *attrs = D->pool + D->attr_off[i];
+            const char *eq = NULL, *ct = NULL;
+            for (uint32_t j = 0; j < D->attr_n[i]; j++) {
+                if (attrs[j] == a_equiv) eq = D->pool_val[D->attr_off[i] + j];
+                else if (attrs[j] == a_content) ct = D->pool_val[D->attr_off[i] + j];
+            }
+            if (eq && ct && ct[0] && !strchr(ct, ',') && !strcasecmp(eq, "content-language")) tag = ct;
+        }
+    }
+    t_lang_meta.D = D;
+    t_lang_meta.pass = D->pass;
+    t_lang_meta.root = root;
+    t_lang_meta.tag = tag;
+    return tag;
+}
+static const char *lang_of_walk(const CssStyleDoc *D, int n)
 {
     static CssAtom a_lang, a_xlang;
     if (!a_lang) a_lang = css_atom_intern("lang", 4);
     if (!a_xlang) a_xlang = css_atom_intern("-cb-xmllang", 11);
+    int last = -1;
     for (int k = n, guard = 0; k >= 0 && guard < 4096; k = D->parent[k], guard++) {
         const CssAtom *attrs = D->pool + D->attr_off[k];
         const char *l = NULL;
@@ -1203,8 +1277,56 @@ static const char *lang_of(const CssStyleDoc *D, int n)
             if (attrs[j] == a_lang && !l) l = D->pool_val[D->attr_off[k] + j];
         }
         if (l) return l;
+        last = k;
     }
-    return NULL;
+    return lang_doc_meta(D, last);
+}
+/* (by element, this pass's: Gemini's ":where(.theme-host) :lang(te), ... :lang(my)" asked it of every element,
+ * each walking up to <html>.  CYBER_LANG_MEMO=0: walked each time) */
+static __thread struct { const CssStyleDoc *D; uint64_t pass; int n; const char *tag; } t_lang_memo[1024];
+/* (its own lang or xml:lang, or none: 1 found, *tag what it says) */
+static bool lang_own(const CssStyleDoc *D, int k, const char **tag)
+{
+    static CssAtom a_lang, a_xlang;
+    if (!a_lang) a_lang = css_atom_intern("lang", 4);
+    if (!a_xlang) a_xlang = css_atom_intern("-cb-xmllang", 11);
+    const CssAtom *attrs = D->pool + D->attr_off[k];
+    const char *l = NULL;
+    for (uint32_t j = 0; j < D->attr_n[k]; j++) {
+        if (attrs[j] == a_xlang) { *tag = D->pool_val[D->attr_off[k] + j]; return true; }   /* (xml:lang first) */
+        if (attrs[j] == a_lang && !l) l = D->pool_val[D->attr_off[k] + j];
+    }
+    if (l) { *tag = l; return true; }
+    return false;
+}
+static const char *lang_of(const CssStyleDoc *D, int n)
+{
+    static int env = -1;
+    if (env < 0) { const char *e_ = getenv("CYBER_LANG_MEMO"); env = !(e_ && e_[0] == '0'); }
+    if (!env || n < 0) return lang_of_walk(D, n);
+    /* (up to the nearest element with one of its own or one remembered, the answer remembered for each on the
+     *  way: an element's children ask after it, nearly always) */
+    enum { PATH = 64 };
+    int path[PATH], np = 0;
+    const char *tag = NULL;
+    bool found = false;
+    int k = n, last = -1;
+    for (int guard = 0; k >= 0 && guard < 4096; k = D->parent[k], guard++) {
+        unsigned slot = (unsigned)k & 1023u;
+        if (t_lang_memo[slot].D == D && t_lang_memo[slot].pass == D->pass && t_lang_memo[slot].n == k) { tag = t_lang_memo[slot].tag; found = true; break; }
+        if (lang_own(D, k, &tag)) { found = true; if (np < PATH) path[np++] = k; break; }
+        if (np < PATH) path[np++] = k;
+        last = k;
+    }
+    if (!found) tag = k < 0 ? lang_doc_meta(D, last) : NULL;
+    for (int i = 0; i < np; i++) {
+        unsigned slot = (unsigned)path[i] & 1023u;
+        t_lang_memo[slot].D = D;
+        t_lang_memo[slot].pass = D->pass;
+        t_lang_memo[slot].n = path[i];
+        t_lang_memo[slot].tag = tag;
+    }
+    return tag;
 }
 
 /* (a language tag against one range, RFC 4647 3.3.2: the first subtags
@@ -1240,10 +1362,36 @@ static bool lang_range_ok(const char *tag, const char *range)
 }
 
 /* (any of :lang()'s ranges, quoted or not, a \ escape dropped) */
+static bool lang_match_ranges(const char *tag, const char *ranges);
+/* (the last answers by tag and range list: a page has a language or two) */
+static __thread struct { char rc[48]; char tagc[32]; bool r; } t_lang_res[64];
 static bool lang_match(const CssStyleDoc *D, int n, const char *ranges)
 {
     const char *tag = lang_of(D, n);
     if (!tag) return false;
+    size_t tl = strlen(tag);
+    size_t rl = strlen(ranges);
+    if (tl >= 32 || rl >= 48) return lang_match_ranges(tag, ranges);
+    unsigned slot = (unsigned)(rl * 31u ^ (unsigned char)ranges[rl ? rl - 1 : 0] * 5u ^ (uintptr_t)tl ^ (unsigned char)tag[0] * 7u) & 63u;
+    if (!strcmp(t_lang_res[slot].rc, ranges) && !strcmp(t_lang_res[slot].tagc, tag) && t_lang_res[slot].tagc[0]) return t_lang_res[slot].r;
+    bool r = lang_match_ranges(tag, ranges);
+    memcpy(t_lang_res[slot].rc, ranges, rl + 1);
+    memcpy(t_lang_res[slot].tagc, tag, tl + 1);
+    t_lang_res[slot].r = r;
+    return r;
+}
+static bool lang_match_ranges(const char *tag, const char *ranges)
+{
+    /* (lists after a ';': another :lang() of the compound, each to match) */
+    const char *semi = strchr(ranges, ';');
+    if (semi) {
+        char first[96];
+        size_t fl = (size_t)(semi - ranges);
+        if (fl >= sizeof first) return false;
+        memcpy(first, ranges, fl);
+        first[fl] = 0;
+        return lang_match_ranges(tag, first) && lang_match_ranges(tag, semi + 1);
+    }
     for (const char *p = ranges; *p;) {
         char r[64];
         size_t l = 0;
@@ -1394,6 +1542,27 @@ static __thread const CComp *t_ha_parts;
 static __thread int t_ha_node, t_ha_comb;
 static bool chain_match(const CssStyleSet *S, const CssStyleDoc *D, const CChain *ch, int node);
 
+/* (chain ci costly to match: a :has() in it, or a list (:is() / :where() / :not() / of S) with combinators in
+ * it, at any depth) */
+static uint8_t chain_has_has(const CssStyleSet *S, uint32_t ci, int depth)
+{
+    if (depth > 8) return 1;
+    const CChain *ch = &S->chains[ci];
+    if (depth > 0 && ch->n > 1) return 1;
+    for (uint32_t i = 0; i < ch->n; i++) {
+        const CComp *c = &S->comps[ch->first + i];
+        if (c->has >= 0) return 1;
+        int32_t ls[3] = { c->where, c->not_list, c->nth_of };
+        for (int k = 0; k < 3; k++) {
+            if (ls[k] < 0) continue;
+            const CList *l = &S->lists[ls[k]];
+            for (uint32_t j = 0; j < l->n; j++)
+                if (chain_has_has(S, S->atoms[l->first + j], depth + 1)) return 1;
+        }
+    }
+    return 0;
+}
+
 /* (more than one compound after the relative combinator: "+ div .test") */
 static bool has_list_deep(const CssStyleSet *S, int32_t li)
 {
@@ -1433,8 +1602,12 @@ static bool has_deep(const CssStyleSet *S, const CssStyleDoc *D, const CComp *c,
     return hit;
 }
 
+/* (a loose match, for_candidates': every :has() and :not() taken to be true (none is looked at under a :not()):
+ * a chain matching so may match, one not cannot) */
+static __thread int t_relax;
 static bool has_match(const CssStyleSet *S, const CssStyleDoc *D, const CComp *c, int n)
 {
+    if (t_relax) return true;
     if (c->has_comb == '+' && !has_list_deep(S, c->has)) return D->next_elem[n] >= 0 && list_match(S, D, c->has, D->next_elem[n]);
     HasMemo *m = t_has_memo;
     if (!m) {
@@ -1554,11 +1727,16 @@ static bool comp_match(const CssStyleSet *S, const CssStyleDoc *D, const CComp *
         int pos = same_type ? (from_end ? D->type_last[n] : D->type_first[n])
                             : (from_end ? D->pos_last[n] : D->pos_first[n]);
         if (c->nth_of >= 0) {
-            /* (of S: it matching S, its place among the siblings that do) */
-            if (!list_match(S, D, c->nth_of, n)) return false;
+            /* (of S: it matching S, its place among the siblings that do; matched exactly when loose: a count of
+             *  loose matches is not one that may match) */
+            int rl_ = t_relax;
+            t_relax = 0;
+            bool self_ = list_match(S, D, c->nth_of, n);
             pos = 1;
-            for (int32_t k = from_end ? D->next_elem[n] : D->prev_elem[n]; k >= 0; k = from_end ? D->next_elem[k] : D->prev_elem[k])
+            for (int32_t k = from_end ? D->next_elem[n] : D->prev_elem[n]; self_ && k >= 0; k = from_end ? D->next_elem[k] : D->prev_elem[k])
                 if (list_match(S, D, c->nth_of, k)) pos++;
+            t_relax = rl_;
+            if (!self_) return false;
         }
         if (!nth_matches(c->nth_a, c->nth_b, pos)) return false;
     }
@@ -1578,7 +1756,7 @@ static bool comp_match(const CssStyleSet *S, const CssStyleDoc *D, const CComp *
     }
     if (c->tag && D->tag[n] != c->tag) return false;
     if (c->where >= 0 && !list_match(S, D, c->where, n)) return false;
-    if (c->not_list >= 0 && list_match(S, D, c->not_list, n)) return false;
+    if (c->not_list >= 0 && !t_relax && list_match(S, D, c->not_list, n)) return false;
     if (c->has >= 0 && !has_match(S, D, c, n)) return false;
     return true;
 }
@@ -1725,6 +1903,38 @@ static bool chain_key(const CssStyleSet *S, const CChain *ch, uint64_t *key)
     if (c->tag) { *key = ((uint64_t)K_TAG << 32) | c->tag; return true; }
     if (c->root) { *key = ((uint64_t)K_TAG << 32) | S->atom_html; return true; }
     return false;
+}
+
+/* Keys of a chain, any one of which an element it matches has: its rightmost compound's own, or else, where that
+ * compound has an :is() / :where(), each of its selectors' (an element matching one has that one's).  0: none (the
+ * universal bucket); at most max.  A chain under two keys an element has both of is visited twice: its rule is
+ * counted once (on_rule_hit, on_after_hit).  Gemini's ":where(.theme-host) ...", ":where(:is(:where(.md-content),
+ * .__cb_s)) > ...", "... + :where(:is(h1,h2,...))" were in none, tested on every element styled.
+ * CYBER_CHAIN_KEYS=0: the own key only */
+static int chain_keys(const CssStyleSet *S, const CChain *ch, uint64_t *keys, int max, int depth)
+{
+    static int env = -1;
+    if (env < 0) { const char *e_ = getenv("CYBER_CHAIN_KEYS"); env = !(e_ && e_[0] == '0'); }
+    if (max < 1) return 0;
+    if (chain_key(S, ch, &keys[0])) return 1;
+    const CComp *c = &S->comps[ch->first + ch->n - 1];
+    if (!env || c->where < 0 || depth > 4 || !S->lists || !S->chains) return 0;
+    const CList *l = &S->lists[c->where];
+    if (!l->n) return 0;
+    int n = 0;
+    for (uint32_t i = 0; i < l->n; i++) {
+        uint64_t sub[8];
+        int k = chain_keys(S, &S->chains[S->atoms[l->first + i]], sub, 8, depth + 1);
+        if (!k) return 0;
+        for (int j = 0; j < k; j++) {
+            bool dup = false;
+            for (int x = 0; x < n && !dup; x++) dup = keys[x] == sub[j];
+            if (dup) continue;
+            if (n >= max) return 0;
+            keys[n++] = sub[j];
+        }
+    }
+    return n;
 }
 
 /* ============================================================================
@@ -1935,10 +2145,12 @@ static void compile_rule(Builder *b, CssStyleSet *S, CssStylesheet *sheet, int s
         const CChain *ch = &b->chains.v[o->rchains->v[k]];
         if (ch->never) continue;
         /* Key from the builder arrays (S not populated yet). */
-        CssStyleSet tmp = { .comps = b->comps.v, .atoms = b->atoms.v, .atests = b->atests.v, .atom_html = S->atom_html };
-        uint64_t key;
-        if (chain_key(&tmp, ch, &key)) { KeyItem ki = { key, (uint32_t)o->rchains->v[k] }; VEC_PUSH(*o->keys, ki); }
-        else VEC_PUSH(*o->uni, (uint32_t)o->rchains->v[k]);
+        CssStyleSet tmp = { .comps = b->comps.v, .atoms = b->atoms.v, .atests = b->atests.v, .atom_html = S->atom_html,
+                            .lists = b->lists.v, .chains = b->chains.v };
+        uint64_t keys_[8];
+        int nk_ = chain_keys(&tmp, ch, keys_, 8, 0);
+        for (int j = 0; j < nk_; j++) { KeyItem ki = { keys_[j], (uint32_t)o->rchains->v[k] }; VEC_PUSH(*o->keys, ki); }
+        if (!nk_) VEC_PUSH(*o->uni, (uint32_t)o->rchains->v[k]);
     }
 
     /* ::after branches (naive comma split, as the legacy code did). */
@@ -1992,10 +2204,12 @@ static void compile_rule(Builder *b, CssStyleSet *S, CssStylesheet *sheet, int s
                         ch->owner = aid;
                         if (o->after_owned) VEC_PUSH(*o->after_owned, ci);
                         if (ch->never) continue;
-                        CssStyleSet tmp = { .comps = b->comps.v, .atoms = b->atoms.v, .atests = b->atests.v, .atom_html = S->atom_html };
-                        uint64_t key;
-                        if (chain_key(&tmp, ch, &key)) { KeyItem ki = { key, (uint32_t)ci }; VEC_PUSH(*o->akeys, ki); }
-                        else VEC_PUSH(*o->auni, (uint32_t)ci);
+                        CssStyleSet tmp = { .comps = b->comps.v, .atoms = b->atoms.v, .atests = b->atests.v, .atom_html = S->atom_html,
+                                            .lists = b->lists.v, .chains = b->chains.v };
+                        uint64_t keys_[8];
+                        int nk_ = chain_keys(&tmp, ch, keys_, 8, 0);
+                        for (int j = 0; j < nk_; j++) { KeyItem ki = { keys_[j], (uint32_t)ci }; VEC_PUSH(*o->akeys, ki); }
+                        if (!nk_) VEC_PUSH(*o->auni, (uint32_t)ci);
                     }
                 }
             }
@@ -2223,6 +2437,8 @@ static CssStyleSet *styleset_compile(const CssStyleSet *from, CssStylesheet *con
     S->chains = b.chains.v; S->nchains = b.chains.n;
     S->lists = b.lists.v; S->nlists = b.lists.n;
     S->atoms = b.atoms.v; S->natoms = b.atoms.n;
+    S->chain_has = (uint8_t *)malloc(S->nchains + 1);
+    for (size_t ci = 0; S->chain_has && ci < S->nchains; ci++) S->chain_has[ci] = chain_has_has(S, (uint32_t)ci, 0);
     S->atests = b.atests.v; S->natests = b.atests.n;
     S->afters = afters.v; S->nafters = (int)afters.n;
     /* Revalidation chains: every chain whose result can differ between two
@@ -2314,6 +2530,7 @@ void css_styleset_free(CssStyleSet *S)
     for (size_t i = 0; i < S->natests; i++) free(S->atests[i].val);
     free(S->atests);
     free(S->comps); free(S->chains); free(S->lists); free(S->atoms);
+    free(S->chain_has);
     free(S->rules); free(S->afters); free(S->reval);
     free(S->bkeys); free(S->bakeys); free(S->buni); free(S->bauni);
     free(S->skeys); free(S->sakeys);
@@ -2457,11 +2674,42 @@ static inline bool bloom_ok(const CssStyleScratch *t, const CChain *ch)
         bloom_bits(ch->bloom[i], &b1, &b2);
         if (!t->bloom[b1] || !t->bloom[b2]) return false;
     }
+    if (ch->bloom_any_n) {
+        for (int i = 0; i < ch->bloom_any_n; i++) {
+            uint32_t b1, b2;
+            bloom_bits(ch->bloom_any[i], &b1, &b2);
+            if (t->bloom[b1] && t->bloom[b2]) return true;
+        }
+        return false;
+    }
     return true;
 }
 
 /* Visit every candidate chain for node `n` in map `m`. */
 typedef void (*CandFn)(CssStyleScratch *t, const CChain *ch, int32_t ci);
+/* A candidate chain: one with a :has() in it matched loosely first (t_relax), the :has() scans only where the
+ * rest of it matches.  Gemini's markdown rules (":where(.md-content) > :where(*) + :where(:is(x:has(>y),
+ * :not(x):has(x>y)))", a dozen of them, in no bucket) scanned every element's subtree for each; matched right to
+ * left, the :has() came before the parent test that fails nearly everywhere.  CYBER_HAS_RELAX=0: not */
+static inline bool chain_match_cand(const CssStyleSet *S, const CssStyleDoc *D, const CChain *ch, uint32_t ci, int n)
+{
+    static int env = -1;
+    if (env < 0) { const char *e_ = getenv("CYBER_HAS_RELAX"); env = !(e_ && e_[0] == '0'); }
+    if (env && S->chain_has && S->chain_has[ci] && !t_relax) {
+        t_relax = 1;
+        bool may = chain_match(S, D, ch, n);
+        t_relax = 0;
+        static int check = -1;
+        if (check < 0) check = getenv("CYBER_HAS_RELAX_CHECK") ? 1 : 0;
+        if (!may && check && chain_match(S, D, ch, n)) {
+            const CssRule *ru = ch->owner >= 0 && ch->owner < (int32_t)S->nrules ? S->rules[ch->owner].rule : NULL;
+            fprintf(stderr, "[has-relax] WRONG: loose said no, the chain matches: %.200s\n", ru && ru->selector_text ? ru->selector_text : "?");
+            return true;
+        }
+        if (!may) return false;
+    }
+    return chain_match(S, D, ch, n);
+}
 static void for_candidates(const CssStyleSet *S, const CssStyleDoc *D, const BucketMap *m,
                            int n, CssStyleScratch *t, int dom, CandFn fn)
 {
@@ -2474,7 +2722,7 @@ static void for_candidates(const CssStyleSet *S, const CssStyleDoc *D, const Buc
             const CChain *ch = &S->chains[ci]; t->stats.candidates++; \
             if (!bloom_ok(t, ch)) { t->stats.bloom_rejects++; continue; } \
             t->stats.full_matches++; \
-            if (chain_match(S, D, ch, n)) fn(t, ch, (int32_t)ci); } } } while (0)
+            if (chain_match_cand(S, D, ch, ci, n)) fn(t, ch, (int32_t)ci); } } } while (0)
     if (D->id[n]) VISIT_SLOT(bucket_find(m, K_ID, D->id[n]));
     const CssAtom *cls = D->pool + D->cls_off[n];
     for (uint32_t i = 0; i < D->cls_n[n]; i++) {
@@ -2496,7 +2744,7 @@ static void for_candidates(const CssStyleSet *S, const CssStyleDoc *D, const Buc
         t->stats.candidates++;
         if (!bloom_ok(t, ch)) { t->stats.bloom_rejects++; continue; }
         t->stats.full_matches++;
-        if (chain_match(S, D, ch, n)) fn(t, ch, (int32_t)ci);
+        if (chain_match_cand(S, D, ch, ci, n)) fn(t, ch, (int32_t)ci);
     }
 #undef VISIT_SLOT
     t_vis_link = vis_held;

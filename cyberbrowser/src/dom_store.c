@@ -402,6 +402,7 @@ static void attrs_release(DomAttrList *l) {
 
 void dom_free_slot(uint32_t s) {
     if (!s || s >= g_dom.count || g_dom.kind[s] == DOM_K_FREE) return;
+    { extern void dom_validity_forget(uint32_t s); dom_validity_forget(s); }
     dom_str_release(&g_dom.text[s]);
     attrs_release(&g_dom.attrs[s]);
     dom_cls_note(s, NULL, 0);
@@ -757,10 +758,50 @@ static void attrs_make_owned(DomAttrList *l, int need) {
     l->blk = 0;
 }
 
-/* (what validity depends on changed: any attribute but the two scripts write at every frame, dom_validity_refresh) */
+/* (what validity depends on changed: an attribute a control's validity or form state reads, dom_validity_refresh.
+ * Was any but style and class: Gemini's aria and data attributes, set through each chat switch, had every button
+ * asked about again at each style read, ~60 ms a switch.  CYBER_VALIDITY_ATTRS=0: any attribute, as before) */
 uint64_t g_dom_validity_gen;
 extern bool dom_validity_struct_matters(uint32_t p, uint32_t c);   /* (dom_query.c) */
-static void validity_note(const char *nm) { if (!nm || (strcmp(nm, "style") && strcmp(nm, "class"))) g_dom_validity_gen++; }
+static bool validity_attr(const char *nm)
+{
+    static int env = -1;
+    if (env < 0) { const char *e = getenv("CYBER_VALIDITY_ATTRS"); env = !(e && e[0] == '0'); }
+    if (!nm) return true;
+    if (!env) return strcmp(nm, "style") && strcmp(nm, "class");
+    static const char *const names[] = { "required", "pattern", "min", "max", "step", "minlength", "maxlength", "type", "value",
+                                         "disabled", "readonly", "multiple", "checked", "selected", "name", "form", "placeholder",
+                                         "id", "novalidate", "formnovalidate", "label", "accept", "size",
+                                         "command", "commandfor" };   /* (the last two: a button's type, form_controls.js buttonType) */
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) if (!strcmp(nm, names[i])) return true;
+    return false;
+}
+extern bool dom_validity_attr_note(uint32_t s, const char *nm);   /* (dom_query.c) */
+extern void dom_validity_struct_note(uint32_t p, uint32_t c, bool linked);
+/* (moves when an embed, form, iframe, img or object element comes into or leaves a tree: the elements a
+ * document's named properties can name (layout_api.c js_named_lookup's list, walked again only then; each
+ * DOM change walked it before, and Gemini's scripts read names the document lacks between changes) */
+uint64_t g_dom_named_stamp = 1;
+static void dom_named_note(uint32_t c)
+{
+    static CssAtom t_[5];
+    if (!t_[0]) {
+        css_atom_reserve(5);
+        t_[0] = css_atom_intern("img", 3); t_[1] = css_atom_intern("object", 6); t_[2] = css_atom_intern("embed", 5);
+        t_[3] = css_atom_intern("form", 4); t_[4] = css_atom_intern("iframe", 6);
+    }
+    for (uint32_t x = c; x; x = dom_next_in_subtree(x, c)) {
+        if (g_dom.kind[x] != DOM_K_ELEMENT) continue;
+        CssAtom t = g_dom.tag[x];
+        if (t == t_[0] || t == t_[1] || t == t_[2] || t == t_[3] || t == t_[4]) { g_dom_named_stamp++; return; }
+    }
+}
+static void validity_note_at(uint32_t s, const char *nm)
+{
+    if (!validity_attr(nm)) return;
+    if (dom_validity_attr_note(s, nm)) return;
+    g_dom_validity_gen++;
+}
 
 void dom_set_attr(NodeId id, CssAtom name, const char *value, size_t n) {
     if (!dom_valid(id) || !name) return;
@@ -789,7 +830,7 @@ void dom_set_attr(NodeId id, CssAtom name, const char *value, size_t n) {
     }
     if (name == class_name) dom_cls_note(s, value, n);
     if (name == id_name || name == class_name) g_dom.class_version++;
-    validity_note(css_atom_str(name));
+    validity_note_at(s, css_atom_str(name));
     dom_note_mutation(s, DOMF_DIRTY_ATTR);
     g_dom.attr_version++;
 }
@@ -848,7 +889,7 @@ bool dom_remove_attr(NodeId id, CssAtom name) {
         memmove(&l->a[i], &l->a[i + 1], (size_t)(l->n - i - 1) * sizeof(DomAttr));
         l->n--;
         const char *nm = css_atom_str(name);
-        validity_note(nm);
+        validity_note_at(s, nm);
         if (nm && strcmp(nm, "id") == 0) g_dom.id_atom[s] = CSS_ATOM_NONE;
         if (nm && strcmp(nm, "class") == 0) dom_cls_note(s, NULL, 0);
         if (nm && (strcmp(nm, "id") == 0 || strcmp(nm, "class") == 0)) g_dom.class_version++;
@@ -927,7 +968,7 @@ int dom_set_attr_at(NodeId id, int i, uint32_t ns, const char *qn, size_t qnl, c
     }
     if (nm && !strcmp(nm, "class")) dom_cls_note(s, value, n);
     if (nm && (!strcmp(nm, "id") || !strcmp(nm, "class"))) g_dom.class_version++;
-    if (l->a[i].ns) g_dom_validity_gen++; else validity_note(nm);
+    if (l->a[i].ns) g_dom_validity_gen++; else validity_note_at(s, nm);
     dom_note_mutation(s, DOMF_DIRTY_ATTR);
     g_dom.attr_version++;
     return i;
@@ -941,7 +982,7 @@ void dom_remove_attr_at(NodeId id, int i) {
     attrs_make_owned(l, l->n);
     const char *nm = l->a[i].ns ? NULL : css_atom_str(l->a[i].name);
     bool idc = nm && (!strcmp(nm, "id") || !strcmp(nm, "class"));
-    if (l->a[i].ns) g_dom_validity_gen++; else validity_note(nm);
+    if (l->a[i].ns) g_dom_validity_gen++; else validity_note_at(s, nm);
     if (nm && !strcmp(nm, "id")) g_dom.id_atom[s] = CSS_ATOM_NONE;
     if (nm && !strcmp(nm, "class")) dom_cls_note(s, NULL, 0);
     dom_str_release(&l->a[i].value);
@@ -1041,7 +1082,8 @@ void dom_link_before(NodeId parent, NodeId child, NodeId ref) {
         g_dom.prev[r] = c;
     }
     g_dom.structure_version++;
-    if (dom_validity_struct_matters(p, c)) g_dom_validity_gen++;
+    dom_validity_struct_note(p, c, true);
+    dom_named_note(c);
     dom_note_connected_change(p);
     if (g_dom_ranges_live) {
         /* (live ranges after it move on: DOM 4.2.3 "insert" step 7) */
@@ -1085,7 +1127,8 @@ void dom_unlink(NodeId child) {
     else g_dom.last[p] = g_dom.prev[c];
     g_dom.parent[c] = g_dom.next[c] = g_dom.prev[c] = 0;
     g_dom.structure_version++;
-    if (dom_validity_struct_matters(p, c)) g_dom_validity_gen++;
+    dom_validity_struct_note(p, c, false);
+    dom_named_note(c);
     /* (live ranges in it move out to where it was: DOM 4.2.3 "remove") */
     if (g_dom_ranges_live) dom_range_removed(dom_id_of(p), index, child);
 }
@@ -1119,7 +1162,11 @@ static void free_subtree_slot(uint32_t root) {
     free(list);
     free(stack);
     g_dom.structure_version++;
-    g_dom_validity_gen++;
+    /* (a freed slot's validity is forgotten with it, dom_free_slot: the nodes were out of the tree, their
+     * unlinking noted.  CYBER_VALIDITY_FREE=1: every free counts, as before) */
+    static int free_env = -1;
+    if (free_env < 0) { const char *e = getenv("CYBER_VALIDITY_FREE"); free_env = e && e[0] == '1'; }
+    if (free_env) g_dom_validity_gen++;
 }
 
 void dom_free_subtree(NodeId root) {

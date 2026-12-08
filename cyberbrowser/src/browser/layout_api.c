@@ -3421,8 +3421,11 @@ static GCValue js_named_lookup(JSContextHandle ctx, GCValue this_val, int argc, 
     static NodeId cand_root_, *cand_;
     static int cand_n_, cand_cap_;
     static uint64_t cand_stamp_;
+    extern uint64_t g_dom_named_stamp;
+    static int st_env = -1;
+    if (st_env < 0) { const char *e_ = getenv("CYBER_NAMED_STAMP"); st_env = !(e_ && e_[0] == '0'); }
     extern uint64_t dom_change_stamp(void);
-    uint64_t st = dom_change_stamp();
+    uint64_t st = st_env ? g_dom_named_stamp : dom_change_stamp();
     if (k[0] && (!cand_ || cand_root_ != root || cand_stamp_ != st)) {
         cand_n_ = 0;
         cand_root_ = root;

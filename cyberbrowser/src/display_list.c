@@ -10687,9 +10687,16 @@ static void paint_input_text(LayoutContext *ctx, DisplayList *dl, int i, HtmlNod
     double rgba[4] = { s->color_r, s->color_g, s->color_b, s->color_a };
     if (btn && !v) v = btn == 2 ? "Submit" : btn == 3 ? "Reset" : NULL;
     if (btn && (!v || !v[0])) return;
-    if (!v || !v[0]) {
-        v = node_attribute_value(node, "placeholder");
-        if (!v || !v[0]) return;
+    /* (empty and focused: its caret at the line's start, over the placeholder if it has one -- without it,
+     * a new tab's empty address bar, or a page's search box clicked into, showed no caret until a key) */
+    const double tc0_[4] = { rgba[0], rgba[1], rgba[2], rgba[3] };
+    bool efoc_ = (!v || !v[0]) && node->store_id && (dom_element_state(node->store_id) & DOM_ST_FOCUS);
+    const char *ph0_ = !v || !v[0] ? node_attribute_value(node, "placeholder") : NULL;
+    if ((!v || !v[0]) && (!ph0_ || !ph0_[0])) {
+        if (!efoc_) return;
+        v = "";
+    } else if (!v || !v[0]) {
+        v = ph0_;
         DlPh ph = { { 117.0 / 255.0, 117.0 / 255.0, 117.0 / 255.0, 1.0 }, node, { s->color_r, s->color_g, s->color_b, s->color_a }, ctx, i, 1.0 };   /* (the UA's: #757575) */
         /* (what the ::placeholder rules came to, by the element, its style and variables, the rules and
          * anything a selector sees (g_html_match_epoch: attributes, children, :hover, :focus, not style
@@ -10716,7 +10723,7 @@ static void paint_input_text(LayoutContext *ctx, DisplayList *dl, int i, HtmlNod
         }
         memcpy(rgba, ph.c, sizeof rgba);
         rgba[3] *= ph.op;
-        if (rgba[3] <= 0.0) return;
+        if (rgba[3] <= 0.0) { if (!efoc_) return; v = ""; }
     }
     char buf[1024];
     size_t n = 0;
@@ -10727,7 +10734,7 @@ static void paint_input_text(LayoutContext *ctx, DisplayList *dl, int i, HtmlNod
         else buf[n++] = (char)*p;
     }
     buf[n] = 0;
-    if (!n) return;
+    if (!n && !efoc_) return;
     double fs = s->font_size > 0.0 ? s->font_size : 16.0;
     float scale = (float)(fs / 16.0);
     int fslot = box->font_slot >= 0 ? box->font_slot : display_list_resolve_font_slot(s->font_family, s->font_weight, s->font_italic ? 1 : 0);
@@ -10869,11 +10876,14 @@ static void paint_input_text(LayoutContext *ctx, DisplayList *dl, int i, HtmlNod
         se_ = bi > n ? n : bi;
         if (sb_ > n) sb_ = n;
     }
-    /* (collapsed: the caret there, steady, in caret-color -- else the text's) */
+    if (efoc_) { caret_ = true; sb_ = se_ = 0; }
+    /* (collapsed: the caret there, steady, in caret-color -- else the text's (not the placeholder's)) */
     if (caret_) {
-        double cr[4] = { rgba[0], rgba[1], rgba[2], rgba[3] };
+        double cr[4] = { tc0_[0], tc0_[1], tc0_[2], tc0_[3] };
         if (s->caret_color && strcasecmp(s->caret_color, "auto") && strcasecmp(s->caret_color, "transparent")) css_layout_parse_color_text(s->caret_color, cr);
         double cx_ = x + text_shaper_span_width(font, buf, 0, sb_, scale);
+        /* (empty: where its text would start, by its alignment, on a whole pixel inside its box: one on the edge, cut by its clip, was drawn two wide) */
+        if (efoc_) cx_ = s->direction == 1 || s->text_align == CSS_TEXT_ALIGN_RIGHT ? cx + cw - 1.0 : s->text_align == CSS_TEXT_ALIGN_CENTER ? cx + cw / 2.0 : ceil(cx);
         double lhc = s->line_height > 0.0 ? s->line_height : lh;
         if (lhc > ch) lhc = ch;
         if (s->caret_color == NULL || strcasecmp(s->caret_color, "transparent"))
@@ -10904,7 +10914,7 @@ static void paint_input_text(LayoutContext *ctx, DisplayList *dl, int i, HtmlNod
         if (sb_ > 0) text_shaper_shape_span(font, buf, 0, sb_, (float)x, (float)y, scale, false, (float)rgba[0], (float)rgba[1], (float)rgba[2], (float)rgba[3] * op, dl);
         text_shaper_shape_span(font, buf, sb_, se_, (float)x0, (float)y, scale, false, tc_[0], tc_[1], tc_[2], tc_[3] * op, dl);
         if (se_ < n) text_shaper_shape_span(font, buf, se_, n, (float)x1, (float)y, scale, false, (float)rgba[0], (float)rgba[1], (float)rgba[2], (float)rgba[3] * op, dl);
-    } else
+    } else if (n)
     text_shaper_shape_span(font, buf, 0, n, (float)x, (float)y, scale, false, (float)rgba[0], (float)rgba[1], (float)rgba[2], (float)rgba[3] * op, dl);
     /* (given display: inline, a control the line's decorations reach into: theirs over its text too) */
     if (s->inl_ctl && w > 0.0) {

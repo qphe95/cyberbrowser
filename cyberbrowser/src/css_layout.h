@@ -1182,6 +1182,11 @@ typedef struct LayoutContext {
      * position it was built for: the next run on the same mirror document
      * keeps it when no element's children changed since. */
     bool tree_keep;
+    /* (display: contents boxes whose children layout_anon_tables moved to their parent: triples of the box,
+     *  its first child and their count, in the order done; a kept tree undoes them, its style pass sees
+     *  each element under its own parent, as a tree built again does) */
+    int *splice_rec;
+    int splice_n, splice_cap;
     uint64_t tree_seq;
     /* The style cache's arena generation its last style pass left: kept
      * pseudo records and custom-property maps live in those arenas, which a

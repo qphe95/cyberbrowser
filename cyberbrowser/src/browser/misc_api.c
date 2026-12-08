@@ -2547,6 +2547,10 @@ JSClassDef js_mutation_observer_class_def = {
     .gc_mark   = js_mutation_observer_mark,
 };
 
+/* (a registration list or the registry changed: g_mo_ver moves, the caches below are rebuilt when next asked) */
+static uint32_t g_mo_ver = 1;
+static void mo_dirty(void) { g_mo_ver++; }
+
 // Forward declarations for the async-delivery helpers defined below.
 static void mo_registry_add(JSContextHandle ctx, GCValue observer);
 static void mo_registry_remove(JSContextHandle ctx, GCValue observer);
@@ -2575,6 +2579,7 @@ GCValue js_mutation_observer_constructor(JSContextHandle ctx, GCValue new_target
     JS_SetPropertyStr(ctx, obj, "__mo_subtree", JS_FALSE);
     JS_SetPropertyStr(ctx, obj, "__mo_regs", JS_NewArray(ctx));
     JS_SetPropertyStr(ctx, obj, "__mo_registered", JS_FALSE);
+    mo_dirty();
     return obj;
 }
 
@@ -2658,6 +2663,7 @@ GCValue js_mutation_observer_observe(JSContextHandle ctx, GCValue this_val, int 
         JS_SetPropertyStr(ctx, reg, "target", target);
         JS_SetPropertyStr(ctx, reg, "options", options);
         JS_SetPropertyUint32(ctx, regs, ri, reg);
+        mo_dirty();
     }
     if (!JS_ToBool(ctx, JS_GetPropertyStr(ctx, this_val, "__mo_registered"))) {
         mo_registry_add(ctx, this_val);
@@ -2678,6 +2684,7 @@ GCValue js_mutation_observer_disconnect(JSContextHandle ctx, GCValue this_val, i
     mo_registry_remove(ctx, this_val);
     JS_SetPropertyStr(ctx, this_val, "__mo_registered", JS_FALSE);
     JS_SetPropertyStr(ctx, this_val, "__mo_regs", JS_NewArray(ctx));
+    mo_dirty();
     JS_SetPropertyStr(ctx, this_val, "__mo_records", JS_NewArray(ctx));   /* queue emptied */
     JS_SetPropertyStr(ctx, this_val, "__mo_target", JS_UNDEFINED);
     JS_SetPropertyStr(ctx, this_val, "__mo_options", JS_UNDEFINED);
@@ -2711,6 +2718,7 @@ static GCValue mo_registry(JSContextHandle ctx) {
 }
 
 static void mo_registry_add(JSContextHandle ctx, GCValue observer) {
+    mo_dirty();
     GCValue reg = mo_registry(ctx);
     GCValue len_val = JS_GetPropertyStr(ctx, reg, "length");
     uint32_t len = 0;
@@ -2719,6 +2727,7 @@ static void mo_registry_add(JSContextHandle ctx, GCValue observer) {
 }
 
 static void mo_registry_remove(JSContextHandle ctx, GCValue observer) {
+    mo_dirty();
     GCValue reg = mo_registry(ctx);
     GCValue len_val = JS_GetPropertyStr(ctx, reg, "length");
     uint32_t len = 0;
@@ -2841,6 +2850,230 @@ static bool mo_registration_interested(JSContextHandle ctx, GCValue ot, GCValue 
     return false;
 }
 
+/* What each observer of the registry observes, natively: its registrations' target nodes and what they
+ * take, rebuilt when g_mo_ver moved.  Every DOM change asked each observer's registrations through their
+ * JS objects, by property name: Gemini's chat turns, built node by node under its observers, spent ~40%
+ * of their appendChild and setAttribute time there.  The cache says only which observers can't take a
+ * change; those that may are asked as before.  CYBER_MO_CACHE=0: none. */
+enum { MOC_CHILD = 1, MOC_ATTR = 2, MOC_CDATA = 4, MOC_SUBTREE = 8, MOC_ANY = 16, MOC_AOV = 32, MOC_COV = 64, MOC_FILTER = 128 };
+/* (a registration: its target node, what it takes; fi, fn: its attributeFilter's names, fnames[fi .. fi + fn),
+ * with MOC_FILTER; obs: its observer's index in the registry, jsi: its index in that observer's __mo_regs;
+ * next: the next one of its node's hash chain) */
+typedef struct { NodeId node; unsigned char flags; int fi, fn; int obs, jsi; int next; } MoCacheReg;
+typedef struct {
+    JSContextHandle ctx;
+    uint32_t ver;
+    int nobs;
+    int *first;           /* (nobs + 1: observer i's registrations as built are regs[first[i] .. first[i+1])) */
+    MoCacheReg *regs;
+    int nregs, cap, obs_cap, built;   /* (built: those of the build; after them transient ones added since) */
+    char **fnames;
+    int nf, fcap;
+    int *head;            /* (hcap chains by node) */
+    int hcap;
+    unsigned char *oany;  /* (an observer with a registration not known natively: asked through JS) */
+    signed char *verdict; /* (of the last mo_cache_eval: 1 takes it, 0 not, -1 not known) */
+    unsigned char *wold;  /* (and whether a taker asks the old value) */
+} MoCache;
+static MoCache g_moc[4];
+static int g_moc_next;
+static int mo_cache_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = cyber_getenv("CYBER_MO_CACHE"); on = !(e && e[0] == '0'); }
+    return on;
+}
+static inline uint32_t mo_node_hash(NodeId n, int cap) { return ((uint32_t)n * 2654435761u) >> 7 & (uint32_t)(cap - 1); }
+static bool mo_cache_rehash(MoCache *c, int want) {
+    int nc = c->hcap ? c->hcap : 64;
+    while (nc < want * 2) nc *= 2;
+    if (nc != c->hcap) {
+        int *nh = (int *)realloc(c->head, (size_t)nc * sizeof(int));
+        if (!nh) return false;
+        c->head = nh;
+        c->hcap = nc;
+    }
+    for (int i = 0; i < c->hcap; i++) c->head[i] = -1;
+    for (int i = 0; i < c->nregs; i++) {
+        MoCacheReg *r = &c->regs[i];
+        if (r->flags & MOC_ANY) continue;
+        uint32_t h = mo_node_hash(r->node, c->hcap);
+        r->next = c->head[h];
+        c->head[h] = i;
+    }
+    return true;
+}
+static MoCacheReg *mo_cache_push(MoCache *c) {
+    if (c->nregs == c->cap) {
+        int nc = c->cap ? c->cap * 2 : 64;
+        MoCacheReg *nv = (MoCacheReg *)realloc(c->regs, (size_t)nc * sizeof(MoCacheReg));
+        if (!nv) return NULL;
+        c->regs = nv;
+        c->cap = nc;
+    }
+    MoCacheReg *r = &c->regs[c->nregs++];
+    memset(r, 0, sizeof *r);
+    r->next = -1;
+    return r;
+}
+static MoCache *mo_cache(JSContextHandle ctx, GCValue registry, uint32_t nobs) {
+    if (!mo_cache_on()) return NULL;
+    MoCache *c = NULL;
+    for (int i = 0; i < 4; i++) if (g_moc[i].ctx == ctx) { c = &g_moc[i]; break; }
+    if (c && c->ver == g_mo_ver && c->nobs == (int)nobs) return c;
+    if (!c) { c = &g_moc[g_moc_next]; g_moc_next = (g_moc_next + 1) & 3; c->ctx = ctx; }
+    c->ver = 0;
+    if ((int)nobs + 1 > c->obs_cap) {
+        int nc = (int)nobs + 16;
+        int *nf = (int *)realloc(c->first, (size_t)nc * sizeof(int));
+        if (!nf) return NULL;
+        c->first = nf;
+        unsigned char *na = (unsigned char *)realloc(c->oany, (size_t)nc);
+        if (!na) return NULL;
+        c->oany = na;
+        signed char *nv = (signed char *)realloc(c->verdict, (size_t)nc);
+        if (!nv) return NULL;
+        c->verdict = nv;
+        unsigned char *nw = (unsigned char *)realloc(c->wold, (size_t)nc);
+        if (!nw) return NULL;
+        c->wold = nw;
+        c->obs_cap = nc;
+    }
+    c->nregs = 0;
+    for (int i = 0; i < c->nf; i++) free(c->fnames[i]);
+    c->nf = 0;
+    for (uint32_t o = 0; o < nobs; o++) {
+        c->first[o] = c->nregs;
+        c->oany[o] = 0;
+        GCValue obs = JS_GetPropertyUint32(ctx, registry, o);
+        GCValue regs = JS_GetPropertyStr(ctx, obs, "__mo_regs");
+        uint32_t n = 0;
+        if (JS_IsArray(ctx, regs)) JS_ToUint32(ctx, &n, JS_GetPropertyStr(ctx, regs, "length"));
+        for (uint32_t i = 0; i < n; i++) {
+            GCValue r = JS_GetPropertyUint32(ctx, regs, i);
+            GCValue opts = JS_GetPropertyStr(ctx, r, "options");
+            GCValue t = JS_GetPropertyStr(ctx, r, "target");
+            if (JS_IsUndefined(t) || JS_IsNull(t) || !JS_IsObject(opts)) continue;   /* (takes nothing) */
+            unsigned char fl = 0;
+            if (JS_ToBool(ctx, JS_GetPropertyStr(ctx, opts, "childList"))) fl |= MOC_CHILD;
+            if (JS_ToBool(ctx, JS_GetPropertyStr(ctx, opts, "attributes"))) fl |= MOC_ATTR;
+            if (JS_ToBool(ctx, JS_GetPropertyStr(ctx, opts, "characterData"))) fl |= MOC_CDATA;
+            if (JS_ToBool(ctx, JS_GetPropertyStr(ctx, opts, "subtree"))) fl |= MOC_SUBTREE;
+            if (JS_ToBool(ctx, JS_GetPropertyStr(ctx, opts, "attributeOldValue"))) fl |= MOC_AOV;
+            if (JS_ToBool(ctx, JS_GetPropertyStr(ctx, opts, "characterDataOldValue"))) fl |= MOC_COV;
+            NodeId nd = dom_node_of(t);
+            if (!nd) fl |= MOC_ANY;
+            int fi = c->nf, fnn = 0;
+            GCValue filter = JS_GetPropertyStr(ctx, opts, "attributeFilter");
+            if (JS_IsArray(ctx, filter)) {
+                fl |= MOC_FILTER;
+                uint32_t fl_n = 0;
+                JS_ToUint32(ctx, &fl_n, JS_GetPropertyStr(ctx, filter, "length"));
+                for (uint32_t k = 0; k < fl_n; k++) {
+                    const char *s = JS_ToCString(ctx, JS_GetPropertyUint32(ctx, filter, k));
+                    if (!s) continue;
+                    if (c->nf == c->fcap) {
+                        int nc = c->fcap ? c->fcap * 2 : 32;
+                        char **nv = (char **)realloc(c->fnames, (size_t)nc * sizeof(char *));
+                        if (!nv) { fl |= MOC_ANY; break; }
+                        c->fnames = nv;
+                        c->fcap = nc;
+                    }
+                    char *d = strdup(s);
+                    if (!d) { fl |= MOC_ANY; break; }
+                    c->fnames[c->nf++] = d;
+                    fnn++;
+                }
+            }
+            MoCacheReg *cr = mo_cache_push(c);
+            if (!cr) return NULL;
+            cr->node = nd;
+            cr->flags = fl;
+            cr->fi = fi;
+            cr->fn = fnn;
+            cr->obs = (int)o;
+            cr->jsi = (int)i;
+            if (fl & MOC_ANY) c->oany[o] = 1;
+        }
+    }
+    c->first[nobs] = c->nregs;
+    c->built = c->nregs;
+    c->nobs = (int)nobs;
+    if (!mo_cache_rehash(c, c->nregs)) return NULL;
+    c->ver = g_mo_ver;
+    return c;
+}
+
+/* (the takers of a change of type want (MOC_*) at node t, for an attribute named name (in a namespace: ns_attr),
+ * into c->verdict and c->wold by observer: one walk up t's parents, each a hash look-up of the registrations on
+ * that node.  As mo_match over the registrations' JS objects, which every DOM change asked each observer's
+ * registrations by property name, a walk up the parents each subtree one: Gemini's chat turns, built under ~30
+ * observers, spent ~40% of their appendChild and setAttribute time there.  want 0: the registrations with
+ * subtree at or above t, whatever they take (transient ones' sources).  False: not known (each -1).
+ * CYBER_MO_TAKE=0: never known) */
+static bool mo_cache_eval(MoCache *c, NodeId t, unsigned want, const char *name, bool ns_attr) {
+    static int env = -1;
+    if (env < 0) { const char *e = cyber_getenv("CYBER_MO_TAKE"); env = !(e && e[0] == '0'); }
+    if (!c) return false;
+    if (!env || !t || !c->hcap) { memset(c->verdict, -1, (size_t)c->nobs); return false; }
+    for (int o = 0; o < c->nobs; o++) { c->verdict[o] = c->oany[o] ? -1 : 0; c->wold[o] = 0; }
+    for (NodeId x = t; x; x = dom_parent(x)) {
+        for (int i = c->head[mo_node_hash(x, c->hcap)]; i >= 0; i = c->regs[i].next) {
+            const MoCacheReg *r = &c->regs[i];
+            if (r->node != x || c->verdict[r->obs] < 0) continue;
+            if (x != t && !(r->flags & MOC_SUBTREE)) continue;
+            if (!want) {
+                if (!(r->flags & MOC_SUBTREE)) continue;
+            } else {
+                if (!(r->flags & want)) continue;
+                if (want == MOC_ATTR && (r->flags & MOC_FILTER)) {
+                    if (ns_attr) continue;
+                    if (name) {
+                        int k = 0;
+                        while (k < r->fn && strcmp(c->fnames[r->fi + k], name)) k++;
+                        if (k == r->fn) continue;
+                    }
+                }
+            }
+            c->verdict[r->obs] = 1;
+            if ((want == MOC_ATTR && (r->flags & MOC_AOV)) || (want == MOC_CDATA && (r->flags & MOC_COV))) c->wold[r->obs] = 1;
+        }
+    }
+    return true;
+}
+/* (observer o's verdict of the last mo_cache_eval: 1, 0 or -1) */
+static int mo_cache_verdict(const MoCache *c, int o, bool *want_old) {
+    *want_old = false;
+    if (!c || o < 0 || o >= c->nobs) return -1;
+    if (c->verdict[o] == 1) *want_old = c->wold[o];
+    return c->verdict[o];
+}
+/* (the native registration for observer o's __mo_regs[jsi], NULL not known) */
+static const MoCacheReg *mo_cache_reg_of(const MoCache *c, int o, int jsi) {
+    if (!c || o < 0 || o >= c->nobs) return NULL;
+    for (int i = c->first[o]; i < c->first[o + 1]; i++) if (c->regs[i].jsi == jsi) return &c->regs[i];
+    for (int i = c->built; i < c->nregs; i++) if (c->regs[i].obs == o && c->regs[i].jsi == jsi) return &c->regs[i];
+    return NULL;
+}
+/* (a transient registration added to observer o's __mo_regs[jsi]: on node, as src takes) */
+static bool mo_cache_add_transient(MoCache *c, int o, int jsi, NodeId node, const MoCacheReg *src) {
+    if (!node || !src) return false;
+    int si = (int)(src - c->regs);
+    MoCacheReg *r = mo_cache_push(c);
+    if (!r) return false;
+    src = &c->regs[si];   /* (the push may have moved them) */
+    r->node = node;
+    r->flags = src->flags;
+    r->fi = src->fi;
+    r->fn = src->fn;
+    r->obs = o;
+    r->jsi = jsi;
+    if (c->nregs * 2 > c->hcap) return mo_cache_rehash(c, c->nregs);
+    uint32_t h = mo_node_hash(node, c->hcap);
+    r->next = c->head[h];
+    c->head[h] = c->nregs - 1;
+    return true;
+}
+
 /* Is any MutationObserver observing anything?  (A cheap test before
  * building records for many changes at once, as the parser makes.) */
 bool mo_any_observing(JSContextHandle ctx) {
@@ -2856,7 +3089,14 @@ bool mo_child_list_observed(JSContextHandle ctx, GCValue target) {
     GCValue len_val = JS_GetPropertyStr(ctx, reg, "length");
     uint32_t len = 0;
     JS_ToUint32(ctx, &len, len_val);
+    MoCache *mc = len ? mo_cache(ctx, reg, len) : NULL;
+    NodeId tn = mc ? dom_node_of(target) : 0;
+    bool ev_ = mo_cache_eval(mc, tn, MOC_CHILD, NULL, false);
     for (uint32_t i = 0; i < len; i++) {
+        bool wo_;
+        int tk_ = ev_ ? mo_cache_verdict(mc, (int)i, &wo_) : -1;
+        if (tk_ == 0) continue;
+        if (tk_ == 1) return true;
         GCValue observer = JS_GetPropertyUint32(ctx, reg, i);
         if (mo_observer_interested(ctx, observer, target, "childList")) return true;
     }
@@ -3079,7 +3319,15 @@ static void mo_add_transients(JSContextHandle ctx, GCValue parent, GCValue remov
     if (!JS_IsArray(ctx, reg)) return;
     uint32_t nobs = 0;
     JS_ToUint32(ctx, &nobs, JS_GetPropertyStr(ctx, reg, "length"));
+    /* (the observers with a subtree registration at or above parent, from the cache; and the cache follows
+     * the transient ones added here, not rebuilt for them: Gemini's turns, a removal each few changes, rebuilt
+     * it from every registration's JS object each time) */
+    MoCache *mc = nobs ? mo_cache(ctx, reg, nobs) : NULL;
+    bool ev = mo_cache_eval(mc, mc ? dom_node_of(parent) : 0, 0, NULL, false);
+    bool keep = ev;
+    uint32_t v0 = g_mo_ver, nadd = 0;   /* (the version moves by the adds here alone, or the cache is rebuilt) */
     for (uint32_t o = 0; o < nobs; o++) {
+        if (ev && mc->verdict[o] == 0) continue;
         GCValue obs = JS_GetPropertyUint32(ctx, reg, o);
         GCValue regs = JS_GetPropertyStr(ctx, obs, "__mo_regs");
         if (!JS_IsArray(ctx, regs)) continue;
@@ -3101,11 +3349,19 @@ static void mo_add_transients(JSContextHandle ctx, GCValue parent, GCValue remov
                 uint32_t len = 0;
                 JS_ToUint32(ctx, &len, JS_GetPropertyStr(ctx, regs, "length"));
                 JS_SetPropertyUint32(ctx, regs, len, t);
+                mo_dirty();
+                nadd++;
+                if (keep) {
+                    const MoCacheReg *src = mo_cache_reg_of(mc, (int)o, (int)i);
+                    NodeId rn = dom_node_of(JS_GetPropertyUint32(ctx, removed, k));
+                    if (!src || !mo_cache_add_transient(mc, (int)o, (int)len, rn, src)) keep = false;
+                }
             }
             /* (it's next notified: then they go) */
             if (notify) mo_schedule_callback(ctx, obs);
         }
     }
+    if (keep && g_mo_ver == v0 + nadd) mc->ver = g_mo_ver;
 }
 
 /* The observer's registrations without its transient ones (all of them,
@@ -3123,7 +3379,7 @@ static void mo_drop_transients(JSContextHandle ctx, GCValue observer, GCValue so
         if (k != i) JS_SetPropertyUint32(ctx, regs, k, r);
         k++;
     }
-    if (k != n) JS_SetPropertyStr(ctx, regs, "length", JS_NewUint32(ctx, k));
+    if (k != n) { JS_SetPropertyStr(ctx, regs, "length", JS_NewUint32(ctx, k)); mo_dirty(); }
 }
 
 void mo_note_removal(JSContextHandle ctx, GCValue parent, GCValue node) {
@@ -3175,9 +3431,15 @@ static void mo_notify_child_list_now(JSContextHandle ctx, GCValue target, GCValu
     GCValue len_val = JS_GetPropertyStr(ctx, reg, "length");
     uint32_t len = 0;
     JS_ToUint32(ctx, &len, len_val);
+    MoCache *mc = len ? mo_cache(ctx, reg, len) : NULL;
+    NodeId tn = mc ? dom_node_of(target) : 0;
+    bool ev_ = mo_cache_eval(mc, tn, MOC_CHILD, NULL, false);
     for (uint32_t i = 0; i < len; i++) {
+        bool wo_;
+        int tk_ = ev_ ? mo_cache_verdict(mc, (int)i, &wo_) : -1;
+        if (tk_ == 0) continue;
         GCValue observer = JS_GetPropertyUint32(ctx, reg, i);
-        if (mo_observer_interested(ctx, observer, target, "childList")) {
+        if (tk_ == 1 || mo_observer_interested(ctx, observer, target, "childList")) {
             GCValue record = mo_create_record_full(ctx, target, added, removed, "childList", NULL, NULL);
             mr_set(ctx, record, 4, JS_IsObject(prev) ? prev : JS_NULL);
             mr_set(ctx, record, 5, JS_IsObject(next) ? next : JS_NULL);
@@ -3192,10 +3454,15 @@ void mo_notify_character_data(JSContextHandle ctx, GCValue target, const char *o
     GCValue len_val = JS_GetPropertyStr(ctx, reg, "length");
     uint32_t len = 0;
     JS_ToUint32(ctx, &len, len_val);
+    MoCache *mc = len ? mo_cache(ctx, reg, len) : NULL;
+    NodeId tn = mc ? dom_node_of(target) : 0;
+    bool ev_ = mo_cache_eval(mc, tn, MOC_CDATA, NULL, false);
     for (uint32_t i = 0; i < len; i++) {
-        GCValue observer = JS_GetPropertyUint32(ctx, reg, i);
         bool want_old;
-        if (mo_match(ctx, observer, target, "characterData", NULL, false, "characterDataOldValue", &want_old)) {
+        int tk_ = ev_ ? mo_cache_verdict(mc, (int)i, &want_old) : -1;
+        if (tk_ == 0) continue;
+        GCValue observer = JS_GetPropertyUint32(ctx, reg, i);
+        if (tk_ == 1 || mo_match(ctx, observer, target, "characterData", NULL, false, "characterDataOldValue", &want_old)) {
             GCValue empty = JS_NewArray(ctx);
             GCValue record = mo_create_record_full(ctx, target, empty, empty, "characterData", NULL,
                                                    want_old ? old_value : NULL);
@@ -3216,10 +3483,15 @@ void mo_notify_attribute_ns(JSContextHandle ctx, GCValue target, const char *nam
     GCValue len_val = JS_GetPropertyStr(ctx, reg, "length");
     uint32_t len = 0;
     JS_ToUint32(ctx, &len, len_val);
+    MoCache *mc = len ? mo_cache(ctx, reg, len) : NULL;
+    NodeId tn = mc ? dom_node_of(target) : 0;
+    bool ev_ = mo_cache_eval(mc, tn, MOC_ATTR, name ? name : "", ns != NULL);
     for (uint32_t i = 0; i < len; i++) {
-        GCValue observer = JS_GetPropertyUint32(ctx, reg, i);
         bool want_old;
-        if (mo_match(ctx, observer, target, "attributes", name ? name : "", ns != NULL, "attributeOldValue", &want_old)) {
+        int tk_ = ev_ ? mo_cache_verdict(mc, (int)i, &want_old) : -1;
+        if (tk_ == 0) continue;
+        GCValue observer = JS_GetPropertyUint32(ctx, reg, i);
+        if (tk_ == 1 || mo_match(ctx, observer, target, "attributes", name ? name : "", ns != NULL, "attributeOldValue", &want_old)) {
             GCValue empty = JS_NewArray(ctx);
             GCValue record = mo_create_record_full(ctx, target, empty, empty, "attributes", name,
                                                    want_old ? old_value : NULL);

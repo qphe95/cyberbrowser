@@ -1357,8 +1357,20 @@ static void smooth_scroll(Win *w, int dy, int x, int y) {
 /* The tab's steps of the smooth scrolls running (every 8 ms or so: its
  * frames come as they can, the screen follows the curve itself); true while
  * any runs. */
+/* (over a page's scroller each step is the frame the screen shows, the GPU
+ * can't follow a curve inside the page: so those go every 2 ms, a frame a
+ * vblank or two -- at 8 ms Gemini's chats scrolled at 100 fps on a 500 Hz
+ * display. CYBER_BOX_STEP_MS sets it) */
+static double box_step_ms(void) {
+    static double ms = -1.0;
+    if (ms < 0.0) { const char *e = getenv("CYBER_BOX_STEP_MS"); ms = e && atof(e) > 0.0 ? atof(e) : 2.0; }
+    return ms;
+}
+
+static bool g_box_running;
 static bool smooth_step(void) {
     bool any = false;
+    g_box_running = false;
     double now = ui_now_ms();
     for (int i = 0; i < MAX_TABS; i++) {
         Tab *t = &g_tabs[i];
@@ -1366,7 +1378,8 @@ static bool smooth_step(void) {
         if (!t->started) { t->sc_on = false; continue; }
         any = true;
         bool done = !sc_running(&t->sc, now);
-        if (!done && now - t->sc_step_at < 8.0) continue;
+        if (t->sc_box) g_box_running = true;
+        if (!done && now - t->sc_step_at < (t->sc_box ? box_step_ms() - 0.25 : 8.0)) continue;
         t->sc_step_at = now;
         smooth_send(t, (int64_t)llround(sc_at(&t->sc, now)) - t->sc_sent);
         if (done) t->sc_on = false;
@@ -2176,7 +2189,7 @@ int cb_ui_main(int argc, char **argv) {
         }
         /* (a script polls every millisecond, but a waitfile wakes on its folder) */
         DWORD timeout = g_script ? 1 : INFINITE;
-        if (smooth_step()) timeout = 4;
+        if (smooth_step()) timeout = g_box_running ? 1 : 4;
         bool note = g_script && g_in_waitfile && g_wf_note != INVALID_HANDLE_VALUE;
         if (note) { waits[n++] = g_wf_note; timeout = 20; }
         if (!ready) MsgWaitForMultipleObjectsEx((DWORD)n, waits, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);

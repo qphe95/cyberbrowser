@@ -11,6 +11,8 @@
 'use strict';
 if (typeof global.TransformStream !== 'function') return;
 function TE(m) { return new TypeError(m); }
+/* (the encoder below in C, platform_api.c; the same bytes) */
+var nativeDeflate = typeof global.__cyberDeflateEncode === 'function' ? global.__cyberDeflateEncode : null;
 
 /* ---- checksums ---- */
 var CRC = (function () {
@@ -282,6 +284,10 @@ function decodeAll(format, data) {
 }
 function encodeAll(format, data) {
     if (format === 'brotli') return brotliEncode(data);
+    if (nativeDeflate) {
+        var r = nativeDeflate(format === 'deflate-raw' ? 0 : format === 'deflate' ? 1 : 2, data.buffer.slice(data.byteOffset, data.byteOffset + data.length));
+        if (r) return new Uint8Array(r);
+    }
     var raw = deflateRaw(data);
     if (format === 'deflate-raw') return raw;
     if (format === 'deflate') {

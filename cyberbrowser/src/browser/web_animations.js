@@ -2450,6 +2450,9 @@
     }
     function sizeResolved(el, prop, v) {
         if (!SIZE_PROP.test(prop) || typeof v !== 'string' || /^\s*none\s*$/i.test(v)) return v;
+        /* (a length as it is: none of its style asked for, which brings the page's style up to date) */
+        var cs0 = /^\s*calc-size\(/i.test(v);
+        if (!cs0 && !SIZE_KEYWORD.test(v)) return v;
         /* (a logical size: the physical one it is in this writing mode) */
         var horiz = /^horizontal/.test(global.getComputedStyle(el).writingMode || 'horizontal-tb');
         var wide = /width/.test(prop) || (/inline-size/.test(prop) && horiz) || (/block-size/.test(prop) && !horiz);

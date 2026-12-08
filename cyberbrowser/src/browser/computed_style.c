@@ -1306,8 +1306,10 @@ static bool before_size_special(NodeId el, const CssPropDef *p)
 static int g_in_calc;
 
 /* A new document: nothing read of the last one's elements counts. */
+static ComputedStyle *g_ar_keep[1024];
 void computed_style_reset(void)
 {
+    for (int i = 0; i < 1024; i++) if (g_ar_keep[i]) { computed_style_free(g_ar_keep[i]); g_ar_keep[i] = NULL; }
     extern int css_layout_take_restyled(NodeId *out, int cap);
     extern bool g_css_saw_transition;
     NodeId none[1];
@@ -1325,6 +1327,37 @@ void computed_style_reset(void)
 
 static bool g_frame_pass;
 void computed_style_after_restyle(JSContextHandle ctx);
+
+/* (an element's style for computed_style_after_restyle: kept by element, taken again in place, its declarations
+ * kept where its style key is the same (refresh).  A new one each pass cascaded every element read before that
+ * a restyle touched: ~100 ms of a Gemini chat switch.  The caller frees it as one of its own.  CYBER_AR_KEEP=0:
+ * a new one each time) */
+static ComputedStyle *g_ar_keep[1024];
+static ComputedStyle *after_restyle_style(JSContextHandle ctx, NodeId el)
+{
+    static int env = -1;
+    if (env < 0) { const char *e = getenv("CYBER_AR_KEEP"); env = !(e && e[0] == '0'); }
+    if (!env) {
+        ComputedStyle *t = computed_style_new(el);
+        if (t) refresh(ctx, t);
+        return t;
+    }
+    uint32_t h = ((uint32_t)el * 2654435761u) >> 22;
+    ComputedStyle *e = g_ar_keep[h];
+    if (e && e->el == el && !e->pseudo) {
+        e->stamp = ~(uint64_t)0;
+        refresh(ctx, e);
+        e->refs++;
+        return e;
+    }
+    ComputedStyle *t = computed_style_new(el);
+    if (!t) return NULL;
+    refresh(ctx, t);
+    if (e) computed_style_free(e);
+    g_ar_keep[h] = t;
+    t->refs++;
+    return t;
+}
 
 /* A style pass styled these elements: of what was read of them, what it comes
  * to now, and a transition from what it was (that is when they start). */
@@ -1374,6 +1407,15 @@ void computed_style_after_restyle(JSContextHandle ctx)
             for (int k = 0; k < n && !hit; k++) hit = els[k] == el;
         }
         if (!hit || !dom_valid(el)) continue;
+        /* (one with no transition or animation now: nothing starts from what it was; the value read before is
+         * kept as it was (the same, unless this restyle changed it) rather than its style taken again.  Gemini
+         * reads visibility, display, line-height of a dozen elements a restyle, none with a transition: each
+         * cascaded again, ~100 ms of a chat switch.  CYBER_AR_ALL=1: taken all the same) */
+        static int ar_all = -1;
+        if (ar_all < 0) { const char *e_ = getenv("CYBER_AR_ALL"); ar_all = e_ && e_[0] == '1'; }
+        if (!ar_all && n >= 0 && !g_before[i].held && !anim_has(el, 0) && !layout_query_has_anim_spec(el)) {
+            continue;
+        }
         budget--;
         if (n < 0) rot = (i + 1) % BEFORE_N;
         int depth = 0;
@@ -1411,9 +1453,9 @@ void computed_style_after_restyle(JSContextHandle ctx)
         /* (a style of its own: a script's holds no values that skipped the transition) */
         if (t_el != el) {
             if (t) computed_style_free(t);
-            t = computed_style_new(el);
-            t_el = el;
-            refresh(ctx, t);
+            t = after_restyle_style(ctx, el);
+            t_el = t ? el : 0;
+            if (!t) continue;
         }
         const char *now = t->styled && t->spec ? computed_of(ctx, t, g_before[i].p->name) : NULL;
         if (now && strcmp(now, g_before[i].v)) {

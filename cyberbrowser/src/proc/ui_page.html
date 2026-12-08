@@ -76,6 +76,7 @@ button{font:inherit;color:inherit;background:none;border:0;cursor:default}
 #uw{position:relative;flex:1 1 0;height:24px;min-width:80px;background:#000;border:1px solid rgba(0,240,255,.3)}
 /* (the box stays as it is when focused; the text selected in it is what shows) */
 #url::selection{background:var(--cyan);color:#000}
+#url.cb{caret-color:transparent}
 #uw .pr{position:absolute;left:8px;top:0;line-height:22px;color:var(--mag);font-family:"Cascadia Mono","Consolas",monospace;font-size:13px}
 #url{position:absolute;left:24px;right:8px;top:1px;height:20px;border:0;outline:0;background:transparent;color:#bdf6ff;
   font-family:"Cascadia Mono","Consolas",monospace;font-size:13px;caret-color:var(--cyan)}
@@ -329,10 +330,21 @@ body.full #screen{display:flex}
    * tab or Ctrl+L has selected it already, and a select later would take the first keys typed) */
   var clickFocus = false;
   url.addEventListener('mousedown', function () { clickFocus = document.activeElement !== url; });
-  url.addEventListener('focus', function () { uw.className = 'f'; send('focus 1'); });
+  /* (the caret blinks as the system's does, 530 ms on and off; shown steady again at each key or click) */
+  var blinkT = 0;
+  function blink() {
+    clearInterval(blinkT);
+    blinkT = 0;
+    url.classList.remove('cb');
+    if (document.activeElement === url) blinkT = setInterval(function () { url.classList.toggle('cb'); }, 530);
+  }
+  url.addEventListener('focus', function () { uw.className = 'f'; send('focus 1'); blink(); });
   url.addEventListener('mouseup', function () { if (clickFocus) { clickFocus = false; url.select(); } });
-  url.addEventListener('blur', function () { uw.className = ''; send('focus 0'); });
+  url.addEventListener('mousedown', blink);
+  url.addEventListener('input', blink);
+  url.addEventListener('blur', function () { uw.className = ''; send('focus 0'); blink(); });
   url.addEventListener('keydown', function (e) {
+    blink();
     if (e.key === 'Enter') { var v = url.value.trim(); if (v) send('go ' + v); url.blur(); e.preventDefault(); }
     else if (e.key === 'Escape') { url.blur(); renderBar(); }
   });

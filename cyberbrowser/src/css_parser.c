@@ -3175,10 +3175,18 @@ static void css_apply_pseudo(CssSimpleSelector *out,
             while (i < al && arg[i] != ',') i++;
             if (i < al) i++;
         }
-        if (complex) {
-            if (al > 0 && al < sizeof(out->lang_ranges) && !out->lang_ranges[0]) {
-                memcpy(out->lang_ranges, arg, al);
-                out->lang_ranges[al] = '\0';
+        /* (a single range too: as an attribute list (below) it walked every element's ancestors for [lang|=x], and
+         * a compound with an :is() / :where() already lost it: ":where(.x):lang(my)" matched everything.  Another
+         * :lang() in the compound is added after a ';', each list to match (lang_match_ranges).  CYBER_LANG_WHERE=1:
+         * single ranges as attribute lists, as before) */
+        static int lang_where = -1;
+        if (lang_where < 0) { const char *e_ = getenv("CYBER_LANG_WHERE"); lang_where = e_ && e_[0] == '1'; }
+        if (complex || !lang_where) {
+            size_t have = strlen(out->lang_ranges);
+            if (al > 0 && !memchr(arg, ';', al) && have + (have ? 1 : 0) + al < sizeof(out->lang_ranges)) {
+                if (have) out->lang_ranges[have++] = ';';
+                memcpy(out->lang_ranges + have, arg, al);
+                out->lang_ranges[have + al] = '\0';
                 out->has_substantive = true;
                 out->lang_count++;
             } else out->never_match = true;

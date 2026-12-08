@@ -658,6 +658,136 @@ static GCValue js_brotli_decode(JSContextHandle ctx, GCValue this_val, int argc,
     free(o);
     return a;
 }
+/* __cyberDeflateEncode(format, ArrayBuffer): the whole input compressed, an ArrayBuffer; format 0 deflate-raw,
+ * 1 deflate (zlib), 2 gzip.  compression.js's encoder (LZ77 over a 32 KiB window, chains of 64, the fixed
+ * Huffman codes) in C, its output byte for byte: Gemini compresses its logs with CompressionStream at each
+ * click, ~130 ms of a chat switch's click handler in the JS one. */
+typedef struct { uint8_t *out; size_t n, cap; uint32_t buf; int nb; bool fail; } DfW;
+static void dfw_byte(DfW *w, uint8_t b) {
+    if (w->n == w->cap) {
+        size_t nc = w->cap ? w->cap * 2 : 4096;
+        uint8_t *no = (uint8_t *)realloc(w->out, nc);
+        if (!no) { w->fail = true; return; }
+        w->out = no;
+        w->cap = nc;
+    }
+    w->out[w->n++] = b;
+}
+static void dfw_bits(DfW *w, uint32_t v, int n) {
+    w->buf |= v << w->nb;
+    w->nb += n;
+    while (w->nb >= 8) { dfw_byte(w, (uint8_t)(w->buf & 0xff)); w->buf >>= 8; w->nb -= 8; }
+}
+static void dfw_rev(DfW *w, uint32_t code, int len) {
+    uint32_t r = 0;
+    for (int i = 0; i < len; i++) { r = (r << 1) | (code & 1); code >>= 1; }
+    dfw_bits(w, r, len);
+}
+static void dfw_lit(DfW *w, int sym) {
+    if (sym < 144) dfw_rev(w, 0x30 + sym, 8);
+    else if (sym < 256) dfw_rev(w, 0x190 + sym - 144, 9);
+    else if (sym < 280) dfw_rev(w, sym - 256, 7);
+    else dfw_rev(w, 0xC0 + sym - 280, 8);
+}
+static void deflate_raw_fixed(DfW *w, const uint8_t *d, size_t n) {
+    static const int LB[29] = { 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258 };
+    static const int LE[29] = { 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0 };
+    static const int DB[30] = { 1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577 };
+    static const int DE[30] = { 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13 };
+    enum { HASH = 1 << 15 };
+    dfw_bits(w, 1, 1);
+    dfw_bits(w, 1, 2);
+    int32_t *head = (int32_t *)malloc(HASH * sizeof(int32_t));
+    int32_t *prev = (int32_t *)calloc(n ? n : 1, sizeof(int32_t));
+    if (!head || !prev) { free(head); free(prev); w->fail = true; return; }
+    for (int i = 0; i < HASH; i++) head[i] = -1;
+#define DF_HASH(i) ((((uint32_t)d[(i)] << 10) ^ ((uint32_t)d[(i) + 1] << 5) ^ d[(i) + 2]) & (HASH - 1))
+    size_t i = 0;
+    while (i < n && !w->fail) {
+        int best = 0, bdist = 0;
+        if (i + 2 < n) {
+            uint32_t h = DF_HASH(i);
+            int32_t j = head[h];
+            int chain = 64;
+            while (j >= 0 && (int64_t)i - j <= 32768 && chain-- > 0) {
+                int l = 0, max = n - i < 258 ? (int)(n - i) : 258;
+                while (l < max && d[j + l] == d[i + l]) l++;
+                if (l > best) { best = l; bdist = (int)(i - (size_t)j); if (l == max) break; }
+                j = prev[j];
+            }
+            prev[i] = head[h];
+            head[h] = (int32_t)i;
+        }
+        if (best >= 3) {
+            int li = 0;
+            while (li < 28 && LB[li + 1] <= best) li++;
+            dfw_lit(w, 257 + li);
+            if (LE[li]) dfw_bits(w, (uint32_t)(best - LB[li]), LE[li]);
+            int di = 0;
+            while (di < 29 && DB[di + 1] <= bdist) di++;
+            dfw_rev(w, (uint32_t)di, 5);
+            if (DE[di]) dfw_bits(w, (uint32_t)(bdist - DB[di]), DE[di]);
+            for (int k = 1; k < best; k++) {
+                size_t p = i + (size_t)k;
+                if (p + 2 < n) { uint32_t hh = DF_HASH(p); prev[p] = head[hh]; head[hh] = (int32_t)p; }
+            }
+            i += (size_t)best;
+        } else {
+            dfw_lit(w, d[i]);
+            i++;
+        }
+    }
+#undef DF_HASH
+    dfw_lit(w, 256);
+    if (w->nb > 0) dfw_byte(w, (uint8_t)(w->buf & 0xff));
+    w->buf = 0; w->nb = 0;
+    free(head);
+    free(prev);
+}
+static uint32_t df_crc32(const uint8_t *b, size_t n) {
+    static uint32_t t[256];
+    static int init;
+    if (!init) {
+        for (uint32_t k = 0; k < 256; k++) { uint32_t c = k; for (int j = 0; j < 8; j++) c = c & 1 ? 0xEDB88320u ^ (c >> 1) : c >> 1; t[k] = c; }
+        init = 1;
+    }
+    uint32_t c = 0xffffffffu;
+    for (size_t i = 0; i < n; i++) c = t[(c ^ b[i]) & 0xff] ^ (c >> 8);
+    return ~c;
+}
+static uint32_t df_adler32(const uint8_t *b, size_t n) {
+    uint32_t s1 = 1, s2 = 0;
+    for (size_t i = 0; i < n;) {
+        size_t m = n - i < 3800 ? n - i : 3800;
+        for (; m > 0; m--, i++) { s1 += b[i]; s2 += s1; }
+        s1 %= 65521; s2 %= 65521;
+    }
+    return (s2 << 16) | s1;
+}
+static GCValue js_deflate_encode(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    (void)this_val;
+    int32_t fmt = 0;
+    if (argc < 2 || JS_ToInt32(ctx, &fmt, argv[0]) < 0) return JS_NULL;
+    size_t n = 0;
+    uint8_t *p = JS_GetArrayBuffer(ctx, &n, argv[1]);
+    if (!p) { JS_GetException(ctx); if (n) return JS_NULL; p = (uint8_t *)""; n = 0; }
+    DfW w = { 0 };
+    if (fmt == 1) { dfw_byte(&w, 0x78); dfw_byte(&w, 0x9c); }
+    else if (fmt == 2) { static const uint8_t gh[10] = { 0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255 }; for (int i = 0; i < 10; i++) dfw_byte(&w, gh[i]); }
+    deflate_raw_fixed(&w, p, n);
+    if (fmt == 1) {
+        uint32_t a = df_adler32(p, n);
+        dfw_byte(&w, (uint8_t)(a >> 24)); dfw_byte(&w, (uint8_t)(a >> 16)); dfw_byte(&w, (uint8_t)(a >> 8)); dfw_byte(&w, (uint8_t)a);
+    } else if (fmt == 2) {
+        uint32_t c = df_crc32(p, n), sz = (uint32_t)n;
+        for (int i = 0; i < 4; i++) dfw_byte(&w, (uint8_t)(c >> (8 * i)));
+        for (int i = 0; i < 4; i++) dfw_byte(&w, (uint8_t)(sz >> (8 * i)));
+    }
+    if (w.fail) { free(w.out); return JS_NULL; }
+    GCValue r = JS_NewArrayBufferCopy(ctx, w.out ? w.out : (const uint8_t *)"", w.n);
+    free(w.out);
+    return r;
+}
 /* ---- WebCodecs' decoders (webcodecs.js): __cyberCodecSupported(video, codec); __cyberCodecOpen(video, codec,
  * description ArrayBuffer or null, sampleRate, channels): an id, -1 none; __cyberCodecDecode(id, ArrayBuffer or null
  * (flush), pts, duration): its outputs [{pts, duration, width, height | rate, channels, frames, data}], null an error;
@@ -745,6 +875,7 @@ static void ws_natives_install(JSContextHandle ctx, GCValue global) {
     JS_DefinePropertyValueStr(ctx, global, "__cyberCodecDecode", JS_NewCFunction(ctx, js_codec_decode, "__cyberCodecDecode", 4), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, global, "__cyberCodecClose", JS_NewCFunction(ctx, js_codec_close, "__cyberCodecClose", 1), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, global, "__cyberBrotliDecode", JS_NewCFunction(ctx, js_brotli_decode, "__cyberBrotliDecode", 1), JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, global, "__cyberDeflateEncode", JS_NewCFunction(ctx, js_deflate_encode, "__cyberDeflateEncode", 2), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, global, "__cyberCookieList", JS_NewCFunction(ctx, js_cookie_list, "__cyberCookieList", 1), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, global, "__cyberCookieGen", JS_NewCFunction(ctx, js_cookie_gen, "__cyberCookieGen", 0), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, global, "__cyberCookieWrite", JS_NewCFunction(ctx, js_cookie_write, "__cyberCookieWrite", 2), JS_PROP_CONFIGURABLE);

@@ -551,7 +551,8 @@ static GCValue js_live_value(JSContextHandle ctx, GCValue this_val, int argc, GC
     const char *v = argc > 1 && !JS_IsNull(argv[1]) && !JS_IsUndefined(argv[1]) ? JS_ToCString(ctx, argv[1]) : NULL;
     dom_live_value_set(el, v);
     extern uint64_t g_dom_validity_gen;
-    g_dom_validity_gen++;
+    extern bool dom_validity_el_note(NodeId el);
+    if (!dom_validity_el_note(el)) g_dom_validity_gen++;
     (void)0;   /* (the string is the collector's) */
     dom_mark_dirty(el, DOMF_DIRTY_ATTR);
     dom_request_layout();
@@ -618,7 +619,11 @@ static GCValue js_el_state(JSContextHandle ctx, GCValue this_val, int argc, GCVa
         }
         if (now != was) {
             extern uint64_t g_dom_validity_gen;
-            g_dom_validity_gen++;
+            /* (of these states, only checkedness is something validity reads: a hover or focus asked every
+             * control about again.  CYBER_VALIDITY_STATES=1: any, as before) */
+            static int vs_env = -1;
+            if (vs_env < 0) { const char *e_ = getenv("CYBER_VALIDITY_STATES"); vs_env = e_ && e_[0] == '1'; }
+            if (vs_env || ((now ^ was) & (DOM_ST_CHECKED | DOM_ST_CHECK_SET | DOM_ST_INDETERMINATE))) g_dom_validity_gen++;
             g_dom.state[s] = now;
             dom_mark_dirty(el, DOMF_DIRTY_ATTR);
             dom_request_layout();
