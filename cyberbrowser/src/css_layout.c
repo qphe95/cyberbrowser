@@ -893,6 +893,9 @@ void css_layout_tree_free(LayoutContext *ctx)
     free((void *)ctx->custom_props);
     atomic_fetch_sub(&g_ctx_arena_cap, ctx->arena.cap);
     frame_arena_reset(&ctx->arena);
+    free(ctx->prec_tab);
+    ctx->prec_tab = NULL;
+    ctx->prec_tab_n = ctx->prec_tab_cap = 0;
     free(ctx->float_stack);
     layout_spare_give(&g_spare_nodes, ctx->tree.nodes, (size_t)ctx->tree.count * sizeof(LayoutNodeRef));
     free(ctx->tree.preorder);
@@ -15332,6 +15335,8 @@ typedef struct StyleThread {
     uint64_t shared, share_misses;
     const LayoutStyle *last_src;   /* (the style it shared last, a text style in the arena or a slot, and its shared copy) */
     LayoutStyle *last_sh;
+    void *prec_loc;             /* (the pseudo-element records it made this pass, by content: PrecSlot) */
+    uint32_t prec_loc_n, prec_loc_cap;
 } StyleThread;
 
 /* A context feature of an element: the key, and for attributes the value. */
@@ -15540,8 +15545,14 @@ static double g_sc_owner_area = -1.0, g_sc_owner_at;
  * generation changed may hold custom-property maps and pseudo records since freed) */
 uint64_t css_layout_maps_gen(void) { return ((uint64_t)g_sc_arena_gen << 32) | g_cp_gen; }
 bool css_layout_styles_gone(const LayoutContext *ctx) { return ctx->sc_arena_gen && g_sc_arena_gen - ctx->sc_arena_gen >= 2; }
+/* (the cache arena's pseudo records by content (PrecSlot): one copy of each; starts over with the arena) */
+static void *g_sc_prec;
+static uint32_t g_sc_prec_n, g_sc_prec_cap;
 static void style_maps_flip(void)
 {
+    free(g_sc_prec);
+    g_sc_prec = NULL;
+    g_sc_prec_n = g_sc_prec_cap = 0;
     g_sc_arena_gen++;
     g_sc.global = 0;   /* (until the store: no entry holds without its maps) */
     frame_arena_reset(&g_sc.retired);
@@ -20367,13 +20378,95 @@ static int pseudo_decl_cmp(const void *a, const void *b)
 
 /* The element's PseudoRec from its ::before / ::after matches (NULL when
  * neither makes a box), in T's arena. */
+/* (pseudo-element records by content: each side's content and declarations, pointers into the style set's
+ * rules; a record is never written once made) */
+typedef struct PrecSlot { uint64_t h; const PseudoRec *r; } PrecSlot;
+static uint64_t prec_hash(const PseudoRec *r)
+{
+    uint64_t h = 1469598103934665603ull;
+    for (int s = 0; s < PSEUDO_SIDES; s++) {
+        const PseudoSide *d = &r->side[s];
+        if (!d->content && !d->n) continue;
+        h = (h ^ (uint64_t)s) * 1099511628211ull;
+        h = (h ^ (uint64_t)(uintptr_t)d->content) * 1099511628211ull;
+        h = (h ^ (uint64_t)d->n) * 1099511628211ull;
+        for (int k = 0; k < d->n; k++) h = (h ^ (uint64_t)(uintptr_t)d->decls[k]) * 1099511628211ull;
+    }
+    h ^= h >> 29; h *= 0xbf58476d1ce4e5b9ull; h ^= h >> 32;
+    return h;
+}
+static bool prec_eq(const PseudoRec *a, const PseudoRec *b)
+{
+    for (int s = 0; s < PSEUDO_SIDES; s++) {
+        const PseudoSide *x = &a->side[s], *y = &b->side[s];
+        if (x->content != y->content || x->n != y->n) return false;
+        if (x->n && memcmp(x->decls, y->decls, (size_t)x->n * sizeof(*x->decls)) != 0) return false;
+    }
+    return true;
+}
+static const PseudoRec *prec_find(const void *tab_, uint32_t cap, uint64_t h, const PseudoRec *r)
+{
+    const PrecSlot *tab = (const PrecSlot *)tab_;
+    if (!tab) return NULL;
+    for (uint32_t i = (uint32_t)h & (cap - 1);; i = (i + 1) & (cap - 1)) {
+        if (!tab[i].r) return NULL;
+        if (tab[i].h == h && prec_eq(tab[i].r, r)) return tab[i].r;
+    }
+}
+static void prec_put(void **tab_, uint32_t *n, uint32_t *cap, uint64_t h, const PseudoRec *r)
+{
+    if ((*n + 1) * 2 > *cap) {
+        uint32_t nc = *cap ? *cap * 2 : 1024;
+        PrecSlot *nt = (PrecSlot *)calloc(nc, sizeof(PrecSlot));
+        if (!nt) return;
+        PrecSlot *ot = (PrecSlot *)*tab_;
+        for (uint32_t i = 0; ot && i < *cap; i++) {
+            if (!ot[i].r) continue;
+            uint32_t j = (uint32_t)ot[i].h & (nc - 1);
+            while (nt[j].r) j = (j + 1) & (nc - 1);
+            nt[j] = ot[i];
+        }
+        free(ot);
+        *tab_ = nt;
+        *cap = nc;
+    }
+    PrecSlot *t = (PrecSlot *)*tab_;
+    uint32_t j = (uint32_t)h & (*cap - 1);
+    while (t[j].r) j = (j + 1) & (*cap - 1);
+    t[j].h = h;
+    t[j].r = r;
+    (*n)++;
+}
+/* (a thread's records made this pass into the context's table: they are in its arena now) */
+static void prec_merge(LayoutContext *ctx, StyleThread *T)
+{
+    PrecSlot *t = (PrecSlot *)T->prec_loc;
+    for (uint32_t i = 0; ctx && t && i < T->prec_loc_cap; i++)
+        if (t[i].r && !prec_find(ctx->prec_tab, ctx->prec_tab_cap, t[i].h, t[i].r))
+            prec_put(&ctx->prec_tab, &ctx->prec_tab_n, &ctx->prec_tab_cap, t[i].h, t[i].r);
+    free(T->prec_loc);
+    T->prec_loc = NULL;
+    T->prec_loc_n = T->prec_loc_cap = 0;
+}
+static bool prec_intern_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = cyber_getenv("CYBER_PREC_INTERN"); on = !(e && e[0] == '0'); }
+    return on;
+}
+
 static const PseudoRec *style_pseudo_rec(StylePass *P, StyleThread *T, const CssAfterMatch *am, int n)
 {
     if (n <= 0) return NULL;
     PseudoDecl stack[64];
     PseudoDecl *all = n * 8 <= 64 ? stack : NULL;
     int cap = all ? 64 : 0, cnt = 0;
+    /* (built here first: a record like one made before is that one, ~1.1 KB not left per element restyled) */
+    PseudoRec tmp_;
     PseudoRec *rec = NULL;
+    const CssDeclaration *dbuf[256];
+    int dused = 0;
+    bool spill = false;
     for (int side = 0; side < PSEUDO_SIDES; side++) {
         const char *content = NULL;
         int bi = -1, bs = -1, bo = -1;
@@ -20421,19 +20514,39 @@ static const PseudoRec *style_pseudo_rec(StylePass *P, StyleThread *T, const Css
         /* (no box without content, but its style is still there to read) */
         if (!content && !cnt) continue;
         if (!rec) {
-            rec = (PseudoRec *)frame_arena_alloc(&T->arena, sizeof(PseudoRec));
-            if (!rec) break;
+            rec = &tmp_;
             memset(rec, 0, sizeof(*rec));
         }
         qsort(all, (size_t)cnt, sizeof(PseudoDecl), pseudo_decl_cmp);
-        const CssDeclaration **ds = cnt ? (const CssDeclaration **)frame_arena_alloc(&T->arena, (size_t)cnt * sizeof(*ds)) : NULL;
+        const CssDeclaration **ds = NULL;
+        if (cnt && dused + cnt <= (int)(sizeof dbuf / sizeof dbuf[0])) { ds = &dbuf[dused]; dused += cnt; }
+        else if (cnt) { ds = (const CssDeclaration **)frame_arena_alloc(&T->arena, (size_t)cnt * sizeof(*ds)); spill = true; }
         for (int k = 0; ds && k < cnt; k++) ds[k] = all[k].d;
         rec->side[side].content = content;
         rec->side[side].n = ds ? cnt : 0;
         rec->side[side].decls = ds;
     }
     if (all != stack) free(all);
-    return rec;
+    if (!rec) return NULL;
+    bool intern = !spill && prec_intern_on();
+    uint64_t h = intern ? prec_hash(rec) : 0;
+    if (intern) {
+        const PseudoRec *had = prec_find(P->ctx->prec_tab, P->ctx->prec_tab_cap, h, rec);
+        if (!had) had = prec_find(T->prec_loc, T->prec_loc_cap, h, rec);
+        if (had) return had;
+    }
+    PseudoRec *out = (PseudoRec *)frame_arena_alloc(&T->arena, sizeof(PseudoRec));
+    if (!out) return NULL;
+    *out = *rec;
+    const CssDeclaration **mine = dused ? (const CssDeclaration **)frame_arena_alloc(&T->arena, (size_t)dused * sizeof(*mine)) : NULL;
+    if (dused && !mine) return NULL;
+    if (mine) memcpy(mine, dbuf, (size_t)dused * sizeof(*mine));
+    for (int s = 0; s < PSEUDO_SIDES; s++) {
+        const CssDeclaration *const *d = out->side[s].decls;
+        if (d && d >= dbuf && d < dbuf + dused) out->side[s].decls = mine + (d - dbuf);
+    }
+    if (intern) prec_put(&T->prec_loc, &T->prec_loc_n, &T->prec_loc_cap, h, out);
+    return out;
 }
 
 /* A PseudoRec the style cache can keep: its own copy, in its arena (copy:
@@ -20441,6 +20554,12 @@ static const PseudoRec *style_pseudo_rec(StylePass *P, StyleThread *T, const Css
 static const PseudoRec *pseudo_rec_copy(const PseudoRec *r)
 {
     if (!r) return NULL;
+    bool intern = prec_intern_on();
+    uint64_t h = intern ? prec_hash(r) : 0;
+    if (intern) {
+        const PseudoRec *had = prec_find(g_sc_prec, g_sc_prec_cap, h, r);
+        if (had) return had;
+    }
     PseudoRec *c = (PseudoRec *)frame_arena_alloc(&g_sc.arena, sizeof(PseudoRec));
     if (!c) return NULL;
     *c = *r;
@@ -20454,6 +20573,7 @@ static const PseudoRec *pseudo_rec_copy(const PseudoRec *r)
         memcpy(ds, r->side[side].decls, b);
         c->side[side].decls = ds;
     }
+    if (intern && prec_eq(c, r)) prec_put(&g_sc_prec, &g_sc_prec_n, &g_sc_prec_cap, h, c);   /* (a side short of memory: not as asked) */
     return c;
 }
 
@@ -23950,6 +24070,7 @@ bool css_layout_style_unchanged(LayoutContext *ctx, int idx, int dom_now)
     free(T->gen);
     if (T->scratch) css_style_scratch_free(T->scratch);
     free(T->bits);
+    prec_merge(NULL, T);   /* (dropped: its arena goes) */
     frame_arena_reset(&T->arena);
     free(P.threads);
     free(P.cls);
@@ -29090,6 +29211,7 @@ static void layout_apply_stylesheet(LayoutContext *ctx, CssStylesheet *sheet)
         frame_arena_shrink(&T->arena);
         atomic_fetch_add(&g_ctx_arena_cap, T->arena.cap);
         frame_arena_absorb(&ctx->arena, &T->arena);
+        prec_merge(ctx, T);
         free(T->bits);
         T->bits = NULL;
         if (T->scratch) {
@@ -59086,6 +59208,9 @@ void css_layout_tree_stats(uint64_t *kept, uint64_t *built)
  * properties and their arena start over, as on a tree built afresh. */
 static void layout_restyle_all(LayoutContext *ctx)
 {
+    free(ctx->prec_tab);
+    ctx->prec_tab = NULL;
+    ctx->prec_tab_n = ctx->prec_tab_cap = 0;
     for (int i = 0; i < ctx->tree.count; i++) ctx->boxes[i].s = ctx->slot[i];
     memset((void *)ctx->custom_props, 0, ((size_t)ctx->tree.count + 1) * sizeof(*ctx->custom_props));
     atomic_fetch_sub(&g_ctx_arena_cap, ctx->arena.cap);
@@ -59149,6 +59274,9 @@ static bool layout_tree_carry(LayoutContext *ctx, HtmlDocument *doc, bool prune)
     ctx->styles = old.styles;                old.styles = NULL;
     ctx->styles_n = old.styles_n;
     ctx->arena = old.arena;                  memset(&old.arena, 0, sizeof(old.arena));
+    ctx->prec_tab = old.prec_tab;            old.prec_tab = NULL;
+    ctx->prec_tab_n = old.prec_tab_n;
+    ctx->prec_tab_cap = old.prec_tab_cap;
     ctx->attr_ids = old.attr_ids;            old.attr_ids = NULL;
     ctx->attr_n = old.attr_n;
     ctx->attr_cap = old.attr_cap;

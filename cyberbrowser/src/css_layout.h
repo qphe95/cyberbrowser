@@ -1098,6 +1098,10 @@ typedef struct LayoutContext {
 
     /* Allocations that live as long as this layout (variable maps, ...). */
     FrameArena arena;
+    /* (its pseudo-element records by content, all in arena: one shared by every element whose are the same;
+     * starts over with the arena) */
+    void *prec_tab;
+    uint32_t prec_tab_n, prec_tab_cap;
 
     /* Floats placed so far during the flow, in page coordinates.  Inline
      * lines shrink around them while they are vertically active; they also
