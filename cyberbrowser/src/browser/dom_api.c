@@ -5602,6 +5602,14 @@ static JSAtom attr_atom(JSContextHandle ctx, int i) {
 static void attr_set(JSContextHandle ctx, GCValue attr, const char *field, GCValue v) {
     for (int i = 0; i < ATTR_NFIELDS; i++)
         if (field == k_attr_fields[i] || !strcmp(field, k_attr_fields[i])) {
+            /* (an owned Attr's ownerDocument field is not kept (its element's is read, js_attr_field_get):
+             * losing its owner, it takes that element's document) */
+            if (i == 7 && !JS_IsObject(v)) {
+                GCValue old = JS_GetProperty(ctx, attr, attr_atom(ctx, 7));
+                if (JS_IsObject(old))
+                    JS_DefinePropertyValue(ctx, attr, attr_atom(ctx, 8), JS_GetPropertyStr(ctx, old, "ownerDocument"),
+                                           JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+            }
             JS_DefinePropertyValue(ctx, attr, attr_atom(ctx, i), v, JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
             return;
         }
@@ -5847,21 +5855,35 @@ static GCValue attr_make_at(JSContextHandle ctx, GCValue el, const DomAttr *a) {
     return attr;
 }
 
+static bool attr_ns_arg(JSContextHandle ctx, GCValue v, uint32_t *ns);
+
 /* An Attr's value (also its nodeValue and textContent): its owner element's
- * attribute while it has one, else what it holds (__value). */
+ * attribute while it has one, else what it holds (__value).  (Its own fields
+ * read by atom and the attribute found in the store: through the accessors
+ * and a getAttributeNS call it was six native calls, Gemini's sanitizer
+ * reading every attribute of a reply twice) */
 static GCValue js_attr_value_get(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
     (void)argc; (void)argv;
-    GCValue el = JS_GetPropertyStr(ctx, this_val, "ownerElement");
-    if (JS_IsObject(el) && dom_node_of(el)) {
-        GCValue a[2] = { JS_GetPropertyStr(ctx, this_val, "namespaceURI"), JS_GetPropertyStr(ctx, this_val, "localName") };
-        GCValue v = JS_Call(ctx, JS_GetPropertyStr(ctx, el, "getAttributeNS"), el, 2, a);
-        if (JS_IsString(v)) return v;
+    if (!JS_IsObject(this_val)) return JS_NewString(ctx, "");
+    GCValue el = JS_GetProperty(ctx, this_val, attr_atom(ctx, 7));          /* (__a_ownerElement) */
+    NodeId n = JS_IsObject(el) ? dom_node_of(el) : 0;
+    if (n) {
+        GCValue nsv = JS_GetProperty(ctx, this_val, attr_atom(ctx, 2));     /* (__a_namespaceURI) */
+        GCValue lv = JS_GetProperty(ctx, this_val, attr_atom(ctx, 3));      /* (__a_localName) */
+        uint32_t ns = 0;
+        size_t ln = 0;
+        const char *local = JS_IsString(lv) && attr_ns_arg(ctx, nsv, &ns) ? JS_ToCStringLen(ctx, &ln, lv) : NULL;
+        if (local) {
+            const DomAttr *a = dom_attr_at(n, dom_attr_index_ns(n, ns, local, ln));
+            JS_FreeCString(ctx, local);
+            if (a) return JS_NewStringLen(ctx, a->value.s ? a->value.s : "", a->value.len);
+        }
+        if (JS_HasException(ctx)) (void)JS_GetException(ctx);
     }
-    GCValue v = JS_GetPropertyStr(ctx, this_val, "__value");
+    GCValue v = JS_GetProperty(ctx, this_val, attr_atom(ctx, ATTR_A_VALUE));
     return JS_IsString(v) ? v : JS_NewString(ctx, "");
 }
 
-static bool attr_ns_arg(JSContextHandle ctx, GCValue v, uint32_t *ns);
 static GCValue js_attr_value_set(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
     GCValue v = argc > 0 && !JS_IsNull(argv[0]) ? JS_ToString(ctx, argv[0]) : JS_NewString(ctx, "");
     if (JS_IsException(v)) return v;
@@ -5916,7 +5938,7 @@ static GCValue create_attr_obj(JSContextHandle ctx, GCValue owner_element,
     attr_set(ctx, attr, "nodeType", JS_NewInt32(ctx, 2));
     attr_set(ctx, attr, "specified", JS_TRUE);
     attr_set(ctx, attr, "ownerElement", owner_element);
-    attr_set(ctx, attr, "ownerDocument", JS_IsObject(owner_element) ? JS_GetPropertyStr(ctx, owner_element, "ownerDocument")
+    attr_set(ctx, attr, "ownerDocument", JS_IsObject(owner_element) ? JS_NULL   /* (its element's, read when asked) */
                                                                     : JS_GetPropertyStr(ctx, JS_GetGlobalObject(ctx), "document"));
     if (!env && JS_IsObject(proto)) JS_SetPrototype(ctx, attr, proto);
     return attr;

@@ -1553,6 +1553,9 @@ void JS_SetCanBlock(JSRuntimeHandle rt, BOOL can_block)
  * so the per-instruction check is one load, not a handle lookup.  JS runs
  * on one thread. */
 uint32_t g_interrupt_countdown;   /* not static: compiled code counts it down too */
+static uint32_t g_t2cc_gen = 1;     /* the T2 call cache's generation (t2_call) */
+static int g_t2cc_on = -1;          /* QJS_T2_CALL_CACHE */
+static void t2cc_mark_roots(JSRuntimeHandle rt, JS_MarkFunc *mark_func);
 
 void JS_SetInterruptHandler(JSRuntimeHandle rt, JSInterruptHandler *handler, void *opaque)
 {
@@ -20351,12 +20354,12 @@ static inline __attribute__((always_inline)) uint8_t *js_stack_alloc(size_t tota
 /* js_bc_frame_enter_pooled's work on the JS stack.  NULL, having changed
  * nothing, when the frame does not fit (or the stack cannot be made). */
 static inline __attribute__((always_inline))
-JSStackFrame *js_stack_frame_enter(JSRuntimeHandle rt, JSObjectHandle p, JSFunctionBytecodeHandle b,
-                                   const JSFunctionBytecode *bp, GCValue func_obj, int argc, GCValue *argv,
-                                   JSInterpFrame *F)
+JSStackFrame *js_stack_frame_enter_core(JSRuntimeHandle rt, GCHandle var_refs_handle, JSFunctionBytecodeHandle b,
+                                        int arg_count, int var_count, int stack_size, int js_mode,
+                                        GCHandle realm_handle, GCValue func_obj, int argc, GCValue *argv,
+                                        JSInterpFrame *F)
 {
     const size_t frame_size = (sizeof(JSStackFrame) + 15) & ~(size_t)15;
-    int arg_count = bp->arg_count, var_count = bp->var_count, stack_size = bp->stack_size;
     size_t total_size = frame_size + sizeof(GCValue) * (arg_count + var_count + stack_size);
     JSRuntime *rtp;
     JSStackFrame *sf;
@@ -20393,7 +20396,7 @@ JSStackFrame *js_stack_frame_enter(JSRuntimeHandle rt, JSObjectHandle p, JSFunct
     sf->arg_count = arg_count;
     sf->var_count = var_count;
     sf->stack_size = stack_size;
-    sf->js_mode = bp->js_mode;
+    sf->js_mode = js_mode;
     sf->cur_func = func_obj;
     sf->prev_frame = rtp->current_frame;
     sf->prev_frame_handle = sf->prev_frame ? sf->prev_frame->self_handle : GC_HANDLE_NULL;
@@ -20408,15 +20411,25 @@ JSStackFrame *js_stack_frame_enter(JSRuntimeHandle rt, JSObjectHandle p, JSFunct
         var_buf[i] = JS_UNDEFINED;
 
     F->sf = sf;
-    F->ctx = (JSContextHandle)bp->realm_handle;
+    F->ctx = (JSContextHandle)realm_handle;
     F->arg_buf = arg_buf;
     F->var_buf = var_buf;
     F->stack_buf = stack_buf;
     F->sf_var_refs = (GCHandle *)(mem + total_size);
     F->sp = stack_buf;
-    F->var_refs_handle = SAFE_GET_OR(p, JSObjectHandle, u.func.var_refs_handle, GC_HANDLE_NULL);
+    F->var_refs_handle = var_refs_handle;
     F->var_refs = (JSVarRefHandle *)gc_deref(F->var_refs_handle);
     return sf;
+}
+
+static inline __attribute__((always_inline))
+JSStackFrame *js_stack_frame_enter(JSRuntimeHandle rt, JSObjectHandle p, JSFunctionBytecodeHandle b,
+                                   const JSFunctionBytecode *bp, GCValue func_obj, int argc, GCValue *argv,
+                                   JSInterpFrame *F)
+{
+    return js_stack_frame_enter_core(rt, SAFE_GET_OR(p, JSObjectHandle, u.func.var_refs_handle, GC_HANDLE_NULL), b,
+                                     bp->arg_count, bp->var_count, bp->stack_size, bp->js_mode,
+                                     bp->realm_handle, func_obj, argc, argv, F);
 }
 
 /* js_bc_frame_enter for a frame that goes on the JS stack, or fits the
@@ -21189,7 +21202,7 @@ static const T2Code *js_t2_get(JSContextHandle ctx, JSFunctionBytecodeHandle b)
         return NULL;
     if (bp->func_kind != JS_FUNC_NORMAL || bp->func_parse_state != JS_FUNC_PARSED ||
         bp->byte_code_len <= 0) {
-        bp->t2_code = T2_CODE_FAILED;
+        bp->t2_code = T2_CODE_FAILED, g_t2cc_gen++;
         return NULL;
     }
     {
@@ -21241,7 +21254,7 @@ static const T2Code *js_t2_get(JSContextHandle ctx, JSFunctionBytecodeHandle b)
         }
     }
     bp = (JSFunctionBytecode *)gc_deref(b);
-    bp->t2_code = tc ? tc : T2_CODE_FAILED;
+    bp->t2_code = tc ? tc : T2_CODE_FAILED, g_t2cc_gen++;
     return tc;
 }
 
@@ -21287,7 +21300,7 @@ void t2_deopt(JSInterpFrame *F, uint8_t *state, const GCValue *a, const GCValue 
     bp->jit_budget = 0;
     bp->t2_calls = 0;
     bp->t2_deopts++;
-    bp->t2_code = bp->t2_deopts >= JS_T2_MAX_DEOPTS ? T2_CODE_FAILED : NULL;
+    bp->t2_code = bp->t2_deopts >= JS_T2_MAX_DEOPTS ? T2_CODE_FAILED : NULL, g_t2cc_gen++;
     if (t2_logging())
         fprintf(stderr, "[t2] deopt at %u op %d (%s)\n", (unsigned)(F->pc - js_bc_byte_code_buf(F->b)),
                 F->pc[0], numbers ? "double" : state ? "other" : "no state");
@@ -24939,6 +24952,7 @@ uint32_t t2_proto_epoch(JSAtom atom)
 /* The retention set, for JS_GCEnumerateEngineRoots. */
 static void jit_ic_mark_roots(JSRuntimeHandle rt, JS_MarkFunc *mark_func)
 {
+    t2cc_mark_roots(rt, mark_func);
     if (g_ic_keep_epoch != g_gc_epoch)
         return;
     for (uint32_t i = 0; i < g_ic_keep_cap; i++)
@@ -25711,6 +25725,71 @@ void *jit_call_prepare(JSInterpFrame *F, JSInterpFrame *F2, int argc, int kind)
     return entry;
 }
 
+/* The T2 call cache: for a callee function object (by handle), what a
+ * direct call from T2 code to its T2 code needs, so the call reads neither
+ * the object nor its bytecode (on Gemini's chat switches each was a cache
+ * miss, the calls' cost then above what the compiled code saved).  Only
+ * functions whose frames go on the JS stack.  The cached objects are roots
+ * (t2cc_mark_roots): a handle here is not freed and reused while cached,
+ * and its bytecode and var_refs live through it.  Any change of a
+ * function's T2 code (g_t2cc_gen) or a new heap empties it.
+ * QJS_T2_CALL_CACHE=0: off. */
+#define T2CC_BITS 12
+typedef struct T2CallEnt {
+    GCHandle p, b, var_refs, realm, bc_handle;
+    uint32_t gen, epoch, bc_offset;
+    uint16_t arg_count, var_count, stack_size;
+    uint8_t js_mode;
+    const T2Code *tc;
+} T2CallEnt;
+static T2CallEnt g_t2cc[1 << T2CC_BITS];
+
+static void t2cc_mark_roots(JSRuntimeHandle rt, JS_MarkFunc *mark_func)
+{
+    if (g_t2cc_on <= 0)
+        return;
+    for (int i = 0; i < (1 << T2CC_BITS); i++)
+        if (g_t2cc[i].p != GC_HANDLE_NULL && g_t2cc[i].epoch == g_gc_epoch)
+            mark_func(rt, g_t2cc[i].p);
+}
+
+/* Fills e for the function object h (whose T2 code a call would enter), or
+ * 0 (e emptied) when it does not apply. */
+static __attribute__((noinline)) int t2cc_fill(T2CallEnt *e, GCHandle h)
+{
+    JSObject *o = GC_DEREF_H((JSObjectHandle)h, JSObjectHandle);
+    JSFunctionBytecode *bp;
+    JSFunctionBytecodeHandle b;
+    const T2Code *tc;
+    e->p = GC_HANDLE_NULL;
+    if (!o || o->class_id != JS_CLASS_BYTECODE_FUNCTION)
+        return 0;
+    b = (JSFunctionBytecodeHandle)o->u.func.function_bytecode_handle;
+    bp = (JSFunctionBytecode *)gc_deref(b);
+    if (!bp || bp->func_parse_state != JS_FUNC_PARSED || bp->func_kind != JS_FUNC_NORMAL)
+        return 0;
+    tc = bp->t2_code;
+    if (!tc || tc == T2_CODE_FAILED || !js_bc_stack_frame_ok(b, bp))
+        return 0;
+    bp = (JSFunctionBytecode *)gc_deref(b);
+    if (bp->byte_code_handle == GC_HANDLE_NULL)
+        return 0;
+    e->b = b;
+    e->var_refs = o->u.func.var_refs_handle;
+    e->realm = bp->realm_handle;
+    e->bc_handle = bp->byte_code_handle;
+    e->bc_offset = bp->byte_code_handle == b ? bp->byte_code_offset : 0;
+    e->arg_count = bp->arg_count;
+    e->var_count = bp->var_count;
+    e->stack_size = bp->stack_size;
+    e->js_mode = bp->js_mode;
+    e->tc = tc;
+    e->gen = g_t2cc_gen;
+    e->epoch = g_gc_epoch;
+    e->p = h;
+    return 1;
+}
+
 /* After a direct call's compiled code stopped with r: finish the call (in
  * the interpreter, when it stopped on an exception or to be interpreted),
  * then push the result.  Returns JSOP_NEXT, or JSOP_EXCEPTION with the
@@ -25744,7 +25823,52 @@ int jit_call_finish(JSInterpFrame *F, JSInterpFrame *F2, int r, int argc, int ki
 int t2_call(JSInterpFrame *F, int argc, int kind)
 {
     JSInterpFrame F2;
-    int (*entry)(JSInterpFrame *) = (int (*)(JSInterpFrame *))jit_call_prepare_kind(F, &F2, argc, kind, 1);
+    int (*entry)(JSInterpFrame *);
+    if (unlikely(g_t2cc_on < 0)) {
+        const char *e_ = getenv("QJS_T2_CALL_CACHE");
+        g_t2cc_on = !(e_ && e_[0] == '0');
+    }
+    if (likely(kind != JIT_CALL_CONSTRUCTOR) && likely(g_t2cc_on > 0)) {
+        GCValue *call_argv = F->sp - argc;
+        GCValue func_obj = jit_value_load(&call_argv[-1]);
+        if (likely(JS_VALUE_GET_TAG(func_obj) == JS_TAG_OBJECT)) {
+            GCHandle h = (GCHandle)JS_VALUE_GET_OBJ(func_obj);
+            T2CallEnt *e = &g_t2cc[(uint32_t)(h * 0x9e3779b1u) >> (32 - T2CC_BITS)];
+            if (likely(e->p == h && e->gen == g_t2cc_gen && e->epoch == g_gc_epoch) || t2cc_fill(e, h)) {
+                if (!js_check_stack_overflow(F->rt, 0) && g_interrupt_countdown != 1 && likely(g_handle_history == NULL)) {
+                    F->sf->pc_offset = (uint32_t)(F->pc - F->byte_code);
+                    if (js_stack_frame_enter_core(F->rt, e->var_refs, (JSFunctionBytecodeHandle)e->b, e->arg_count,
+                                                  e->var_count, e->stack_size, e->js_mode, e->realm,
+                                                  func_obj, argc, call_argv, &F2)) {
+                        const uint8_t *bc = (const uint8_t *)gc_deref(e->bc_handle) + e->bc_offset;
+                        F2.pc = bc;
+                        F2.ret_val = JS_UNDEFINED;
+                        F2.caller_ctx = F->ctx;
+                        F2.rt = F->rt;
+                        F2.p = (JSObjectHandle)h;
+                        F2.b = (JSFunctionBytecodeHandle)e->b;
+                        F2.func_obj = func_obj;
+                        F2.this_obj = kind == JIT_CALL_METHOD ? jit_value_load(&call_argv[-2]) : JS_UNDEFINED;
+                        F2.new_target = JS_UNDEFINED;
+                        F2.argc = argc;
+                        F2.argv = call_argv;
+                        F2.flags = 0;
+                        F2.code = NULL;
+                        F2.byte_code = bc;
+                        F2.jit_exit = JSOP_NEXT;
+                        DET_CLOCK_CALL();
+                        gc_poll();
+                        if (g_interrupt_countdown)
+                            g_interrupt_countdown--;
+                        g_t2_dyn_calls[0]++;
+                        entry = (int (*)(JSInterpFrame *))e->tc->entry;
+                        return jit_call_finish(F, &F2, entry(&F2), argc, kind);
+                    }
+                }
+            }
+        }
+    }
+    entry = (int (*)(JSInterpFrame *))jit_call_prepare_kind(F, &F2, argc, kind, 1);
     if (!entry) {
         if (F2.jit_exit == JSOP_DONE) {
             g_t2_dyn_calls[1]++;
