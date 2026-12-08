@@ -40622,6 +40622,7 @@ static __thread int t_bw_mc = -1;   /* (the multicol container being mapped) */
 static __thread int t_lanes_bl;   /* (asking a lane item for a real baseline) */
 static __thread double t_bw_cut = 1e30;
 static __thread int t_bw_marker;   /* (a marker's: into blocks that clip too) */
+static void ifc_atom_metrics(LayoutContext *ctx, int b, IfcVa *v);
 static double layout_baseline_walk(LayoutContext *ctx, int i, int depth, bool first, bool atomic)
 {
     double best = NAN;
@@ -40749,6 +40750,13 @@ static double layout_baseline_walk(LayoutContext *ctx, int i, int depth, bool fi
             /* (an inline flex or grid on the line: its own baseline, as the line set it, not lines walked in it: The Verge's
              * menu button, an inline-flex in an inline-block, stood on its bottom edge, its nav 6px taller than Chrome's) */
             v = layout_baseline_walk(ctx, c, depth + 1, cb->s->baseline_src != 2, true);
+        } else if (cb->s->inline_level && cb->s->display != CSS_DISPLAY_INLINE && table_is_table(cb) && !t_bw_marker && !cb->s->writing_mode && !ib->s->writing_mode) {
+            /* (an inline table on the line: its own baseline there, its first row's, not lines walked in its cells --
+             * KaTeX's sub- and superscripts are inline tables whose lines sit in zero-height blocks under their
+             * rows, moved up: walked, the deepest set the formula's baseline, and the next piece stood a line lower) */
+            IfcVa am;
+            ifc_atom_metrics(ctx, c, &am);
+            v = cb->y - cb->margin_top + am.A;
         } else if (cb->s->overflow == 0 || (t_bw_marker && cb->s->display == CSS_DISPLAY_BLOCK) ||
                    (first && atomic && cb->s->display == CSS_DISPLAY_BLOCK && ib->s->display == CSS_DISPLAY_BLOCK)) {   /* (a flex or grid item's block that clips: its lines still) */
             t_bw_cut = cut;
@@ -40843,6 +40851,26 @@ static void ifc_atom_metrics(LayoutContext *ctx, int b, IfcVa *v)
         base = ab->s->display == CSS_DISPLAY_FLEX || grid_base_items(ctx, b)   /* (a flex container: its first line's first item's; a grid's baseline-aligned one's) */
              ? layout_baseline_walk(ctx, b, 0, ab->s->baseline_src != 2, true)
              : layout_last_baseline(ctx, b, 0, ab->s->baseline_src ? ab->s->baseline_src == 1 : table_is_table(ab));
+    if (!isnan(base) && table_is_table(ab) && !ab->s->contain_layout) {
+        /* (a first row with cells but none on the baseline -- all top, middle or bottom: the row's bottom edge, CSS 2
+         * 17.5.3, not a line inside one.  KaTeX's stacks are such tables: a superscript's one row of a bottom cell
+         * whose line sits in a zero-height block, moved up; read as the baseline, v^3 sat a line above the rest) */
+        int r = -1;
+        for (int k = ctx->tree.nodes[b].first_child_idx; k >= 0 && r < 0; k = ctx->tree.nodes[k].next_sibling_idx) {
+            const LayoutBox *kb = layout_box(ctx, k);
+            if (kb->s->table_role == 3) r = k;
+            else if (kb->s->table_role == 2)
+                for (int q = ctx->tree.nodes[k].first_child_idx; q >= 0 && r < 0; q = ctx->tree.nodes[q].next_sibling_idx) if (layout_box(ctx, q)->s->table_role == 3) r = q;
+        }
+        bool cells = false, on_base = false;
+        for (int q = r >= 0 ? ctx->tree.nodes[r].first_child_idx : -1; q >= 0; q = ctx->tree.nodes[q].next_sibling_idx) {
+            const LayoutBox *cb = layout_box(ctx, q);
+            if (cb->s->table_role != 4) continue;
+            cells = true;
+            if (cb->s->vertical_align == 0 || cb->s->vertical_align >= 4) on_base = true;
+        }
+        if (cells && !on_base) base = layout_box(ctx, r)->y + layout_box(ctx, r)->height;
+    }
     if (isnan(base) && n && n->type == HTML_NODE_ELEMENT && n->tag_name && !strcasecmp(n->tag_name, "button"))
         base = ab->y + ab->height - ab->s->border_bottom - ab->padding_bottom;   /* (a button with no line, or contained: its content box's bottom) */
     /* (a text field or an input button: its one line of text centered in its content box, whatever its overflow) */
@@ -53373,6 +53401,26 @@ static void layout_table_box(LayoutContext *ctx, int idx, LayoutBox *tb)
             }
         }
         double free_h = h - cell->height;
+        if (cell->s->height_set && cell->s->writing_mode == 0 && cell->s->vertical_align != 0 && cell->s->vertical_align != 2 && cell->s->vertical_align < 4 &&
+            !cell->mc_n && free_h < h) {
+            /* (a height of its own: the room to align its content in is what its content leaves, not what its
+             * height does -- laid out again (a flex scroller's items are, twice), it kept the height the row gave
+             * it the last time, its content back at its top and nothing left to move it down: KaTeX's sub- and
+             * superscripts, bottom cells as tall as their row, stood a row too high in Gemini's chats) */
+            double top_ = cell->y + cell->s->border_top + cell->padding_top, ext_ = top_;
+            bool any_ = false;
+            for (int k = ctx->tree.nodes[c->idx].first_child_idx; k >= 0; k = ctx->tree.nodes[k].next_sibling_idx) {
+                const LayoutBox *kb = layout_box(ctx, k);
+                if (!layout_is_in_flow(kb) || kb->s->display == CSS_DISPLAY_NONE) continue;
+                double e_ = kb->y + kb->height + (kb->s->display == CSS_DISPLAY_INLINE ? 0.0 : kb->margin_bottom);
+                if (e_ > ext_) ext_ = e_;
+                any_ = true;
+            }
+            if (any_) {
+                double used_ = (ext_ - cell->y) + cell->padding_bottom + cell->s->border_bottom;
+                if (used_ < cell->height - 0.01) free_h = h - used_;
+            }
+        }
         /* (across a collapsed row, taller than the rows left: its content past them not shown) */
         if (vis_ < c->rs && free_h < -0.5) { cell->clamp_clip = 4; cell->clamp_y = (float)(cell->y + h); }
         if (free_h > 0.0) {
