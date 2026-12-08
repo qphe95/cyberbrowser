@@ -527,6 +527,20 @@ static const char *element_interface_name(NodeId id) {
     return name && !strchr(name, '-') ? "HTMLUnknownElement" : "HTMLElement";
 }
 
+/* A node wrapper made with its prototype: the (proto, class) shape is found in the shape table and shared.
+ * Made then re-prototyped (JS_SetPrototype), each wrapper cloned the class's initial shape, which no object
+ * kept, so it was freed and made again: ~360k shapes (36 MB) in one Gemini chat switch.
+ * CYBER_WRAP_PROTO_NEW=0: as before. */
+static GCValue node_obj_with_proto(JSContextHandle ctx, GCValue proto) {
+    static int env = -1;
+    if (env < 0) { const char *e = cyber_getenv("CYBER_WRAP_PROTO_NEW"); env = !(e && e[0] == '0'); }
+    if (!JS_IsObject(proto)) return JS_NewObjectClass(ctx, js_dom_node_class_id);
+    if (env) return JS_NewObjectProtoClass(ctx, proto, js_dom_node_class_id);
+    GCValue obj = JS_NewObjectClass(ctx, js_dom_node_class_id);
+    if (!JS_IsException(obj)) JS_SetPrototype(ctx, obj, proto);
+    return obj;
+}
+
 GCValue dom_create_wrapper(JSContextHandle ctx, NodeId id) {
     int kind = dom_kind(id);
     GCValue obj = JS_UNDEFINED;
@@ -543,33 +557,30 @@ GCValue dom_create_wrapper(JSContextHandle ctx, NodeId id) {
             }
             dom_bind(ctx, id, obj);
         } else {
-            obj = JS_NewObjectClass(ctx, js_dom_node_class_id);
-            if (JS_IsException(obj)) return JS_NULL;
             const char *proto_name = element_interface_name(id);
             GCValue proto = global_proto(ctx, proto_name);
             if (!JS_IsObject(proto) && dom_ns(id) == DOM_NS_SVG) proto = global_proto(ctx, "SVGElement");
             if (!JS_IsObject(proto)) proto = global_proto(ctx, "HTMLElement");
-            if (JS_IsObject(proto)) JS_SetPrototype(ctx, obj, proto);
+            obj = node_obj_with_proto(ctx, proto);
+            if (JS_IsException(obj)) return JS_NULL;
             dom_bind(ctx, id, obj);
         }
         dom_element_setup_wrapper(ctx, id, obj);
         return obj;
     case DOM_K_TEXT: {
         /* Text.prototype is the CharacterData prototype (data, length, ...). */
-        obj = JS_NewObjectClass(ctx, js_dom_node_class_id);
         GCValue proto = global_proto(ctx, "Text");
         if (!JS_IsObject(proto)) proto = global_proto(ctx, "Node");
-        if (JS_IsObject(proto)) JS_SetPrototype(ctx, obj, proto);
+        obj = node_obj_with_proto(ctx, proto);
         dom_bind(ctx, id, obj);
         return obj;
     }
     case DOM_K_COMMENT: {
         /* data/length/textContent come from the CharacterData prototype, so
          * they follow the store (own snapshots went stale on change). */
-        obj = JS_NewObjectClass(ctx, js_dom_node_class_id);
         GCValue proto = global_proto(ctx, "Comment");
         if (!JS_IsObject(proto)) proto = global_proto(ctx, "Node");
-        if (JS_IsObject(proto)) JS_SetPrototype(ctx, obj, proto);
+        obj = node_obj_with_proto(ctx, proto);
         dom_bind(ctx, id, obj);
         /* (nodeType and nodeName are Node.prototype's getters, by kind:
          * assigning them threw, and built a stack trace, per comment) */
@@ -578,20 +589,18 @@ GCValue dom_create_wrapper(JSContextHandle ctx, NodeId id) {
     case DOM_K_CDATA:
     case DOM_K_PI:
     case DOM_K_DOCTYPE: {
-        obj = JS_NewObjectClass(ctx, js_dom_node_class_id);
         GCValue proto = global_proto(ctx, kind == DOM_K_CDATA ? "CDATASection"
                                           : kind == DOM_K_PI  ? "ProcessingInstruction"
                                                               : "DocumentType");
         if (!JS_IsObject(proto)) proto = global_proto(ctx, "Node");
-        if (JS_IsObject(proto)) JS_SetPrototype(ctx, obj, proto);
+        obj = node_obj_with_proto(ctx, proto);
         dom_bind(ctx, id, obj);
         return obj;
     }
     case DOM_K_FRAGMENT: {
-        obj = JS_NewObjectClass(ctx, js_dom_node_class_id);
         GCValue proto = global_proto(ctx, "DocumentFragment");
         if (!JS_IsObject(proto)) proto = global_proto(ctx, "Node");
-        if (JS_IsObject(proto)) JS_SetPrototype(ctx, obj, proto);
+        obj = node_obj_with_proto(ctx, proto);
         dom_bind(ctx, id, obj);
         return obj;
     }
@@ -5565,28 +5574,48 @@ GCValue js_document_create_event(JSContextHandle ctx, GCValue this_val, int argc
  * the object's hidden fields (__a_<name>); Attr.prototype inherits
  * Node.prototype ---- */
 
+static const char *const k_attr_fields[] = { "name", "nodeName", "namespaceURI", "localName", "prefix", "nodeType",
+                                             "specified", "ownerElement", "ownerDocument" };
+#define ATTR_NFIELDS ((int)(sizeof k_attr_fields / sizeof k_attr_fields[0]))
+#define ATTR_A_VALUE ATTR_NFIELDS   /* ("__value") */
+
+/* The atom of hidden field i (__a_<k_attr_fields[i]>, or __value), made once per context: Gemini's
+ * sanitizer reads element.attributes for every node of a reply, each Attr made with nine fields, each
+ * formatted and interned (~110 ms of a long chat's switch).  (As dom_token_list.c: atoms are the
+ * context's runtime's; per thread, as workers have runtimes of their own.) */
+static JSAtom attr_atom(JSContextHandle ctx, int i) {
+    static __thread JSAtom keys[ATTR_NFIELDS + 1];
+    static __thread uint32_t keys_serial;
+    if (keys_serial != JS_GetContextSerial(ctx)) {
+        memset(keys, 0, sizeof keys);
+        keys_serial = JS_GetContextSerial(ctx);
+    }
+    if (!keys[i]) {
+        char key[40];
+        if (i == ATTR_A_VALUE) snprintf(key, sizeof key, "__value");
+        else snprintf(key, sizeof key, "__a_%s", k_attr_fields[i]);
+        keys[i] = JS_NewAtom(ctx, key);
+    }
+    return keys[i];
+}
+
 static void attr_set(JSContextHandle ctx, GCValue attr, const char *field, GCValue v) {
+    for (int i = 0; i < ATTR_NFIELDS; i++)
+        if (field == k_attr_fields[i] || !strcmp(field, k_attr_fields[i])) {
+            JS_DefinePropertyValue(ctx, attr, attr_atom(ctx, i), v, JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+            return;
+        }
     char key[40];
     snprintf(key, sizeof key, "__a_%s", field);
     JS_DefinePropertyValueStr(ctx, attr, key, v, JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
 }
 
-static const char *const k_attr_fields[] = { "name", "nodeName", "namespaceURI", "localName", "prefix", "nodeType",
-                                             "specified", "ownerElement", "ownerDocument" };
-
 static GCValue js_attr_field_get(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv, int magic) {
     (void)argc; (void)argv;
-    char key[40];
-    snprintf(key, sizeof key, "__a_%s", k_attr_fields[magic]);
-    JSAtom a = JS_NewAtom(ctx, key), n = JS_NewAtom(ctx, "__a_name");
+    JSAtom a = attr_atom(ctx, magic), n = attr_atom(ctx, 0);
     int own = JS_IsObject(this_val) ? JS_GetOwnProperty(ctx, NULL, this_val, n) : 0;
-    JS_FreeAtom(ctx, n);
-    if (own <= 0) {
-        JS_FreeAtom(ctx, a);
-        return JS_ThrowTypeError(ctx, "Illegal invocation");
-    }
+    if (own <= 0) return JS_ThrowTypeError(ctx, "Illegal invocation");
     GCValue v = JS_GetProperty(ctx, this_val, a);
-    JS_FreeAtom(ctx, a);
     /* (an owned Attr's document is its element's: it moves with adoption) */
     if (!strcmp(k_attr_fields[magic], "ownerDocument")) {
         GCValue el = JS_GetPropertyStr(ctx, this_val, "__a_ownerElement");
@@ -5756,7 +5785,7 @@ static int attr_list_find(JSContextHandle ctx, GCValue l, const char *ns, const 
     uint32_t n = attr_list_len(ctx, l);
     for (uint32_t i = 0; i < n; i++) {
         GCValue a = JS_GetPropertyUint32(ctx, l, i);
-        GCValue an = JS_GetPropertyStr(ctx, a, "__a_namespaceURI"), al = JS_GetPropertyStr(ctx, a, "__a_localName");
+        GCValue an = JS_GetProperty(ctx, a, attr_atom(ctx, 2)), al = JS_GetProperty(ctx, a, attr_atom(ctx, 3));
         const char *as = JS_IsString(an) ? JS_ToCString(ctx, an) : NULL, *ls = JS_ToCString(ctx, al);
         bool eq = (ns ? as && !strcmp(as, ns) : !as) && ls && !strcmp(ls, local);
         if (as) JS_FreeCString(ctx, as);
@@ -5870,11 +5899,16 @@ static GCValue js_attr_value_set(JSContextHandle ctx, GCValue this_val, int argc
 
 static GCValue create_attr_obj(JSContextHandle ctx, GCValue owner_element,
                                const char *name, const char *value) {
-    GCValue attr = JS_NewObject(ctx);
+    /* (an Attr, when the realm has the interface: made with it, so the fields below follow the shared
+     * shapes' transitions; re-prototyped after them, each Attr's ten-field shape was cloned) */
+    static int env = -1;
+    if (env < 0) { const char *e = cyber_getenv("CYBER_ATTR_PROTO_NEW"); env = !(e && e[0] == '0'); }
+    GCValue proto = global_proto(ctx, "Attr");
+    GCValue attr = env && JS_IsObject(proto) ? JS_NewObjectProto(ctx, proto) : JS_NewObject(ctx);
     if (JS_IsException(attr)) return attr;
     attr_set(ctx, attr, "name", JS_NewString(ctx, name ? name : ""));
-    JS_DefinePropertyValueStr(ctx, attr, "__value", JS_NewString(ctx, value ? value : ""),
-                              JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValue(ctx, attr, attr_atom(ctx, ATTR_A_VALUE), JS_NewString(ctx, value ? value : ""),
+                           JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
     attr_set(ctx, attr, "nodeName", JS_NewString(ctx, name ? name : ""));
     attr_set(ctx, attr, "namespaceURI", JS_NULL);
     attr_set(ctx, attr, "localName", JS_NewString(ctx, name ? name : ""));
@@ -5884,9 +5918,7 @@ static GCValue create_attr_obj(JSContextHandle ctx, GCValue owner_element,
     attr_set(ctx, attr, "ownerElement", owner_element);
     attr_set(ctx, attr, "ownerDocument", JS_IsObject(owner_element) ? JS_GetPropertyStr(ctx, owner_element, "ownerDocument")
                                                                     : JS_GetPropertyStr(ctx, JS_GetGlobalObject(ctx), "document"));
-    /* (an Attr, when the realm has the interface) */
-    GCValue proto = global_proto(ctx, "Attr");
-    if (JS_IsObject(proto)) JS_SetPrototype(ctx, attr, proto);
+    if (!env && JS_IsObject(proto)) JS_SetPrototype(ctx, attr, proto);
     return attr;
 }
 

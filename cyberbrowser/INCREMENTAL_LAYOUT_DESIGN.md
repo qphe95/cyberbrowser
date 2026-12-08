@@ -1,0 +1,155 @@
+# Forced layouts that do only what changed
+
+Status: proposal. Changes `css_layout.c` (tree keep, style pass, flow, post-passes) and the layout
+query path in `browser/layout_api.c`. Copies Blink's dirty-bit model: a layout after a small DOM
+change touches the changed elements, their ancestors and what their size affects, and nothing else.
+
+## Why
+
+Switching between Gemini chats, measured with the 5-switch sequence (`swm2.ps1`, 2026-12-08, after
+b8208e7): chat 4 takes ~0.82 s, of which ~320 ms is 11 forced layouts (Gemini reads `offsetHeight`,
+computed styles and `getBoundingClientRect` between DOM writes). Each costs 7–55 ms on a
+~14,000-box page. In Chrome the same reads after the same small changes cost well under 1 ms each.
+
+All 154 forced layouts of the five switches, by stage (`CYBER_LQ_PHASES=1`, `phsum.js`), 2.28 s:
+
+| Stage | ms | Whole tree each run? |
+|---|---|---|
+| f: flow | 551 | yes: reused subtrees copied box by box (`flow_reuse_children`), two `boxes[]` snapshots |
+| style (parallel) | 446 | yes: clean subtrees copied node by node (`style_copy_subtree`) |
+| collect sheets / compile (cached) / parse (cached) | 338 | no, but memo lookups cost ~2 ms a run |
+| restyle prepare | 142 | yes: ~15 per-node arrays, several full scans (`style_cache_prepare`) |
+| tree build + setup (includes t: keep, t: build, t: remap) | 121 | yes: any child-list change rebuilds the tree (`layout_tree_carry`) and remaps every id |
+| p: pseudo_attach, pa: * | ~155 | yes: pseudo boxes detached and attached again, orders rebuilt |
+| p: animate, counters, text passes, anon tables, collapse borders, blockify, share styles | ~240 | yes: each starts with a full scan |
+| s: box start, s: fonts, white space, f: begin/end, offsets | ~200 | yes: geometry reset for every box, then restored by reuse |
+
+(Stages nest: "tree build + setup" contains the t: stages, and "t: style check" is measured from the same start as "t: keep"; the table lists only outer ones.) Nearly every stage scales with the page, not with the change. Gemini changes a child list in almost
+every forced layout ("1 children", "6 children"), so almost every one also rebuilds the tree.
+
+**Ceiling, measured.** A forced layout with no DOM change at all (Gemini, "animations moved") takes
+7.2 ms: that floor is what the walks over unchanged boxes cost. Chat 4's layouts take 20-55 ms; one of
+38 ms splits into flow 7.8, style 5.9, tree 2.6, restyle prepare 2.2, pseudo attach 1.8, element
+features 1.4, sheets 1.1 and ~20 small stages of 0.3-0.9 ms each. Part of that is real work on the new
+reply content (hundreds of new elements to style and lay out). A full implementation of this plan
+should bring those layouts to roughly 3-10 ms: chat 4 from ~0.82 s to ~0.6 s. The remaining ~0.5 s
+is JavaScript.
+
+## How Blink does it
+
+- **Dirty bits on nodes, propagated to the root.** A DOM change sets `needs-style-recalc` on the
+  element (or invalidation sets decide which descendants), and `child-needs-style-recalc` on each
+  ancestor. Layout has `needs-layout` / `child-needs-layout` (and `needs-positioned-movement` etc.).
+- **Walks descend only into marked children.** Style recalc starts at the root and skips any child
+  without a bit; so does layout. An unchanged subtree is not visited at all: its computed styles and
+  its layout results stay where they are.
+- **Layout results are cached on the box with the constraints they were computed under** (LayoutNG
+  layout result cache): a box asked again with the same available size returns its cached fragment.
+- **Size containment stops propagation**: a change inside a box whose size can't depend on it marks
+  that box as the layout root for the change.
+- **No per-layout whole-tree arrays.** The tree is persistent; state lives on the nodes.
+
+## What carries over
+
+Most of the inputs exist already (see the map in section 4): the mirror change log, the kept tree,
+`attr_ids` / `child_ids` / `lattr_ids`, per-box style slots with versions, the flow record and its
+clean test, and the query side's dirty regions and anchors. What is missing is the walk: decisions
+are made by scanning dense per-node arrays, and reuse is done by copying. The plan is to turn the
+existing clean tests into bits on the kept tree and make each pass skip unmarked subtrees.
+
+## Plan
+
+Each milestone stands alone, keeps the old path behind an env switch, and is gated on the Gemini
+switch sequence (chat 3/4/5 times, forced-layout totals) plus screenshot equality with
+`CYBER_FLOW_REUSE=0` (`swshots.ps1`), and on the YouTube replay and github.com load staying flat.
+
+### I1. Child-list changes splice instead of rebuilding
+
+Today any `HTML_MIRROR_CHILDREN` record sends the kept tree through `layout_tree_carry`: a full
+build, index map and O(N) id remap. Instead, splice: for each changed parent, build the new
+children's subtrees alone, unlink removed ones, and append the new nodes at the end of the node
+array (indices of existing nodes stay; `layout_unsplice` / splice records already exist for pseudo
+boxes). Preorder/postorder become linked (or rebuilt lazily only when a pass needs them in order).
+Expected: most of the 121 ms of tree stages (~0.8 ms a layout), and stable indices across runs, which I3-I5 get simpler with.
+
+### I2. Dirty bits on the kept tree
+
+Per box: `style_dirty`, `child_style_dirty`, `layout_dirty`, `child_layout_dirty`, set from the
+mirror log at keep time (attr/state changes: the element, or what `:has()` / sibling invalidation
+already computes; child changes: the parent) and propagated to the root. Kept across runs; cleared
+by the pass that handles them. Every later milestone reads these instead of scanning.
+
+### I3. Style pass skips clean subtrees
+
+`style_root_job` descends only into `child_style_dirty` children; a clean subtree's slots, custom
+props and pseudo records stay as they are (no `style_copy_subtree`). Per-node arrays in
+`style_cache_prepare` become sparse (the dirty list) or persistent on the context. The store notes
+only restyled elements. Expected: most of the 446 + 142 ms.
+
+### I4. Flow keeps clean boxes in place
+
+Today flow resets every box's geometry ("s: box start"), lays out, and copies reused subtrees back
+from a snapshot. Instead: a box whose `layout_dirty` and `child_layout_dirty` are clear, asked with
+the same available width (and floats key) as last time, keeps its geometry and fragments in place;
+the flow only moves it (its position, as Blink's layout results are relative). Drop the two
+`boxes[]` snapshots and the per-run fragment copy into the record. Size boundaries (fixed-size,
+`contain: size`, out-of-flow) stop `layout_dirty` propagating upward, as `lq_change_reach` already
+reasons. Expected: most of the 551 ms plus box start/fonts/white space.
+
+### I5. Post-passes from the dirty list
+
+pseudo_attach, counters, text transforms, Arabic/Hangul, hyphens, anon tables, collapse borders,
+animate, blockify, share styles, offsets: each runs over restyled boxes (and, for counters, from
+the first changed counter scope on) instead of a scan of all. Pseudo boxes stay attached across
+runs unless their owner restyled.
+
+### I6. The query side
+
+`lq_ensure`'s kept-path `dom_node_idx` remap and `lq_map_slots` after each layout become
+incremental (stable indices from I1 make the remap unnecessary).
+
+## Risks
+
+- **Correctness is the whole risk.** Every missed dirty bit is a stale layout. Each milestone keeps a
+  verify mode that runs the old full path after the new one and compares boxes (the style pass has
+  `CYBER_STYLE_VERIFY`-style checks already; flow needs the same), run on Gemini, github.com,
+  YouTube and Wikipedia before it is on by default.
+- **Floats, margins collapsing through, intrinsic sizes, percentages and container queries** make a
+  child's size depend on things outside it. These cases mark wider (the parent, or the formatting
+  context root) rather than trying to be exact, as Blink does.
+- **Stable indices** (I1) change an assumption many passes make (preorder index order). Audit each
+  `for idx < n` loop that relies on order; most only need the set.
+
+## Order and payoff
+
+By measured payoff: I2 + I3 (style, ~590 ms with prepare) and I4 (flow, ~550 ms) first, then I5, then
+I1 (tree, ~120 ms) and I6. The cached stylesheet lookups (collect sheets / compile / parse, ~340 ms,
+~2 ms a layout) are a separate, cheaper fix to try first. If the whole plan
+lands, a forced layout after a small change should cost about what the change touches: on Gemini,
+11 forced layouts at ~1–3 ms instead of ~30, so chat 4 would drop from ~0.82 s by roughly 0.3 s.
+The rest is Gemini's JavaScript (see `JS_PERF_DESIGN.md`).
+
+## 4. Map of today's forced layout (2026-12-08)
+
+- JS read (`js_offset_height` etc., layout_api.c) → `lq_metric` → `lq_query` → `lq_ensure`, which
+  keeps the cached layout when the asked box is outside every dirty region and independent of every
+  anchor (`lq_note_changes`, `lq_change_reach`, `lq_anchor_independent`); else
+  `css_layout_run(&g_lq_layout, ...)`.
+- `css_layout_run_in`: `layout_tree_keep` (carry on any child change) → `layout_apply_stylesheet`
+  (sheets memo, `style_cache_prepare`, `style_count_dirty`, parallel style with
+  `style_copy_subtree` for clean subtrees, store, merge, post-passes) → `css_layout_document`
+  (box start, fonts, white space, `layout_flow_begin`, `layout_flow_job` with `flow_try` /
+  `flow_reuse_children`, `layout_flow_snap`, `layout_flow_end`, offsets) → container-query /
+  column-marker / first-line re-passes (`goto again`) → `remember_sizes`, `render_list_update`,
+  then `lq_map_slots`.
+
+## 5. Re-measured payoff (2026-12-08, later)
+
+Chat 4's 12 forced layouts now total ~285 ms: flow 79, style 44, container-query re-pass ~20 (one
+layout), tree 25, restyle prepare 24, and ~25 stages of 0.3-11 ms. A clean subtree already costs
+little in the style pass (`style_copy_subtree`: a few stores per element, the slot kept when its
+version matches, ~1-2 ms a layout across threads), so I2+I3 would save at most ~2 ms a layout
+(~25 ms a chat-4 switch), not the ~590 ms the stage totals above suggested: most of the style time
+is real restyling of the new reply's elements. The "subtrees of N boxes reused" counts in the [LQ]
+lines are global counters that include the render layouts between forced ones, not repeated copies.
+Chat 3 (~3.1 s) is ~2.2 s of Gemini's JavaScript; layout work cannot close its gap.

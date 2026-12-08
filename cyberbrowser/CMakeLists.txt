@@ -305,7 +305,7 @@ endif()
 # Disable some warnings for QuickJS
 if(NOT MSVC)
     set_source_files_properties(${QUICKJS_SOURCES} PROPERTIES
-        COMPILE_FLAGS "-Wno-sign-compare -Wno-unused-parameter -Wno-unused-variable"
+        COMPILE_FLAGS "-Wno-sign-compare -Wno-unused-parameter -Wno-unused-variable -fno-tree-slp-vectorize"
     )
 else()
     set_source_files_properties(${QUICKJS_SOURCES} PROPERTIES

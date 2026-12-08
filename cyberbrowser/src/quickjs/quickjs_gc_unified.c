@@ -27,6 +27,8 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdatomic.h>
+#include <pthread.h>
+#include <time.h>
 
 #include "quickjs.h"
 #include "quickjs_gc_unified.h"
@@ -66,12 +68,28 @@ static void cyber_counters_dump(void)
     fflush(stderr);
 }
 
+/* (CYBER_COUNTERS=2: also once a second, between the log's other lines: tab processes are killed at the end
+ * of a run, not exited) */
+static void *cyber_counters_every(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        struct timespec ts_ = { 1, 0 };
+        nanosleep(&ts_, NULL);
+        cyber_counters_dump();
+    }
+    return NULL;
+}
 __attribute__((constructor)) static void cyber_counters_init(void)
 {
     const char *e = getenv("CYBER_COUNTERS");
     if (e && *e && strcmp(e, "0") != 0) {
         g_cyber_counters_on = 1;
         atexit(cyber_counters_dump);
+        if (e[0] == '2') {
+            pthread_t t;
+            if (pthread_create(&t, NULL, cyber_counters_every, NULL) == 0) pthread_detach(t);
+        }
     }
 }
 

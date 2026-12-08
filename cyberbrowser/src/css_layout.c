@@ -15812,6 +15812,10 @@ typedef struct HasReq {
      * requires in HasSubjects.named_targets: a flip restyles the subject and the elements under it
      * carrying such a feature, not its whole subtree) */
     unsigned char targeted;
+    /* (targeted: the features of its rule's rightmost compound, tk[0..ntk); ntk 0: not known, all of
+     * HasSubjects.named_targets) */
+    unsigned char ntk;
+    uint64_t tk[6];
     /* What its :has() argument names (has_key of each tag, id, class and
      * attribute in it): a change carrying none of them cannot flip it.
      * arg_any: one that can match without any (a compound naming nothing,
@@ -15891,6 +15895,11 @@ typedef struct HasSubjects {
      * selector.  Gemini's are ":has(...)+:where(*)": a turn that gained a table restyled every later turn
      * whole, ~1,400 elements, at each turn prepended on a revisit) */
     bool usib_far;
+    /* (and one with more selector after the sibling's compound: "x:has(y) + z w".  Without one, the sibling
+     * is the subject and restyles alone, its children following if its style changed.  Gemini's
+     * ":has(response-element>table-block)+:where(*)" restyled every later chat turn whole, ~7,500 elements in
+     * one forced layout of a chat switch) */
+    bool usib_deep;
 } HasSubjects;
 
 static uint64_t has_key(char kind, const char *s, size_t n)
@@ -15948,6 +15957,8 @@ static const char *has_compound_start(const char *sel, const char *end);
  * selector containing sel[at] carries (see HasSubjects.deep_targets); false
  * when that compound names none, or sel[at] is inside parentheses. */
 static bool has_rightmost_key(const char *sel, const char *at, uint64_t *key);
+static bool has_rm_compound_key(const char *st, const char *end, uint64_t *key);
+static __thread const char **g_rm_end;   /* (per thread: style sets are scanned on job threads at once) */
 /* (after the group opening at open, to its selector's end: descendant and child combinators only, no + or ~) */
 /* (a :has() argument, from just past its '(': how many child combinators deep it reaches when every
  * alternative is "> a > b ..." alone, compounds with no combinator in their own arguments; else -1) */
@@ -16136,7 +16147,12 @@ static bool has_rightmost_key(const char *sel, const char *at, uint64_t *key)
     }
     if (d0 > 0 && d != 0) return false;
     while (end > at && end[-1] == ' ') end--;
-    const char *st = has_compound_start(sel, end);
+    if (g_rm_end) *g_rm_end = end;
+    return has_rm_compound_key(has_compound_start(sel, end), end, key);
+}
+static bool has_rm_compound_key(const char *st, const char *end, uint64_t *key)
+{
+    int d;
     for (const char *q = st; q < end; q++) if (*q == '\\') return false;
     const char *q = st;
     if (q < end && (isalpha((unsigned char)*q) || *q == '-' || *q == '_')) {
@@ -16163,6 +16179,63 @@ static bool has_rightmost_key(const char *sel, const char *at, uint64_t *key)
         }
     }
     if (attr) { *key = attr; return true; }
+    return false;
+}
+
+/* has_rightmost_key, and when the rightmost compound names its element only inside :is() / :where() /
+ * :matches() ("table :is(th,td):is(:first-child,:last-child)"), one key per alternative of the first such
+ * group whose alternatives all name one: the element is one of those.  Blink's invalidation sets do the
+ * same.  Gemini's horizontal-scroll-wrapper table rules restyled whole chat subtrees (~7,000 elements in
+ * one forced layout of a chat switch).  CYBER_HAS_RM_IS=0: those rules are untargeted. */
+static bool has_rightmost_keys(const char *sel, const char *at, uint64_t *keys, int max, int *n)
+{
+    *n = 0;
+    const char *end = NULL;
+    g_rm_end = &end;
+    bool ok = has_rightmost_key(sel, at, &keys[0]);
+    g_rm_end = NULL;
+    if (ok) { *n = 1; return true; }
+    static int is_env = -1;
+    if (is_env < 0) { const char *e_ = cyber_getenv("CYBER_HAS_RM_IS"); is_env = !(e_ && e_[0] == '0'); }
+    if (!is_env || !end) return false;
+    const char *st = has_compound_start(sel, end);
+    for (const char *q = st; q < end; q++) if (*q == '\\') return false;
+    int d = 0;
+    for (const char *q = st; q < end; q++) {
+        if (*q == '[') { d++; continue; }
+        if (*q == ']') { d--; continue; }
+        if (*q == ')') { d--; continue; }
+        if (*q != '(') continue;
+        if (d++) continue;
+        const char *n0 = q;
+        while (n0 > st && (isalnum((unsigned char)n0[-1]) || n0[-1] == '-')) n0--;
+        if (n0 == st || n0[-1] != ':') continue;
+        size_t nl_ = (size_t)(q - n0);
+        if (!((nl_ == 2 && !strncasecmp(n0, "is", 2)) || (nl_ == 5 && !strncasecmp(n0, "where", 5)) ||
+              (nl_ == 7 && !strncasecmp(n0, "matches", 7))))
+            continue;
+        /* (each alternative's rightmost compound names a feature) */
+        int cnt = 0, dd = 0;
+        bool all = true;
+        const char *a0 = q + 1, *c = q + 1;
+        for (;; c++) {
+            if (c >= end) { all = false; break; }
+            if (*c == '(' || *c == '[') { dd++; continue; }
+            if ((*c == ')' || *c == ']') && dd) { dd--; continue; }
+            if (dd) continue;
+            if (*c != ',' && *c != ')') continue;
+            const char *ae = c;
+            while (ae > a0 && ae[-1] == ' ') ae--;
+            const char *as = has_compound_start(a0, ae);
+            uint64_t k;
+            if (as >= ae || cnt == max || !has_rm_compound_key(as, ae, &k)) all = false;
+            else keys[cnt++] = k;
+            if (*c == ')') break;
+            a0 = c + 1;
+            while (*a0 == ' ') a0++;
+        }
+        if (all && cnt) { *n = cnt; return true; }
+    }
     return false;
 }
 
@@ -16615,8 +16688,9 @@ static void has_scan_selector(HasSubjects *hs, const char *sel)
             }
         }
         if (!named) {
-            uint64_t target;
-            bool targeted = deep && has_rightmost_key(sel, p, &target);
+            uint64_t target[8];
+            int ntarget = 0;
+            bool targeted = deep && has_rightmost_keys(sel, p, target, 8, &ntarget);
             if (g_css_log > 1)
                 fprintf(stderr, "[css] :has() universal%s: %.100s\n",
                         !deep ? "" : targeted ? " deep (rightmost compound targeted)" : " deep", st);
@@ -16625,7 +16699,7 @@ static void has_scan_selector(HasSubjects *hs, const char *sel)
             if (ubd_env < 0) { const char *e_ = cyber_getenv("CYBER_HAS_UDEEP_DEPTH"); ubd_env = !(e_ && e_[0] == '0'); }
             const int ubd = deep && !targeted && ubd_env ? has_arg_child_depth(p + 5) : -1;
             if (!deep) hs->universal_self = true;
-            else if (targeted) has_add(hs, &hs->deep_targets, target, false);
+            else if (targeted) for (int i_ = 0; i_ < ntarget; i_++) has_add(hs, &hs->deep_targets, target[i_], false);
             else {
                 hs->universal_deep = true;
                 static int usib_env = -1;
@@ -16637,6 +16711,25 @@ static void has_scan_selector(HasSubjects *hs, const char *sel)
                     if (far_env < 0) { const char *e_ = cyber_getenv("CYBER_HAS_SIB_NEXT"); far_env = e_ && e_[0] == '0'; }
                     if (far_env || deep_c == '~' || !deep_at) hs->usib_far = true;
                     else for (const char *t_ = deep_at + 1; *t_ && !hs->usib_far; t_++) if (*t_ == '+' || *t_ == '~') hs->usib_far = true;
+                    if (!deep_at) hs->usib_deep = true;
+                    else {
+                        int d_ = 0;
+                        const char *t_ = deep_at + 1;
+                        while (*t_ == ' ') t_++;
+                        for (; *t_ && !hs->usib_deep; t_++) {
+                            char c_ = *t_;
+                            if (c_ == '(' || c_ == '[') d_++;
+                            else if (c_ == ')' || c_ == ']') { if (!d_) hs->usib_deep = true; else d_--; }
+                            else if (d_) continue;
+                            else if (c_ == ',' || c_ == '{') break;
+                            else if (c_ == '>' || c_ == '+' || c_ == '~') hs->usib_deep = true;
+                            else if (c_ == ' ') {
+                                const char *u_ = t_;
+                                while (*u_ == ' ') u_++;
+                                if (*u_ && *u_ != ',' && *u_ != '{') hs->usib_deep = true;
+                            }
+                        }
+                    }
                     static int skey_env = -1;
                     if (skey_env < 0) { const char *e_ = cyber_getenv("CYBER_HAS_SIB_KEYS"); skey_env = !(e_ && e_[0] == '0'); }
                     uint64_t rk_[8];
@@ -16683,15 +16776,20 @@ static void has_scan_selector(HasSubjects *hs, const char *sel)
         {
             static int nt_env = -1;
             if (nt_env < 0) { const char *e_ = cyber_getenv("CYBER_HAS_NAMED_TARGETS"); nt_env = !(e_ && e_[0] == '0'); }
-            uint64_t tk;
+            uint64_t tk[8];
+            int ntk = 0;
             const char *oname = NULL, *oopen = nt_env && deep ? has_outer_open(sel, p, &oname) : NULL;
             if (oopen && (hs->self_req.n > n0s_ || hs->anc_req.n > n0a_) && has_after_desc_only(oopen) &&
-                has_rightmost_key(sel, oname, &tk)) {
+                has_rightmost_keys(sel, oname, tk, 8, &ntk)) {
                 for (int r = 0; r < 2; r++) {
                     HasReqList *rl = r ? &hs->anc_req : &hs->self_req;
-                    for (int i = r ? n0a_ : n0s_; i < rl->n; i++) rl->v[i].targeted = 1;
+                    for (int i = r ? n0a_ : n0s_; i < rl->n; i++) {
+                        rl->v[i].targeted = 1;
+                        rl->v[i].ntk = ntk <= 6 ? (unsigned char)ntk : 0;
+                        if (ntk <= 6) memcpy(rl->v[i].tk, tk, (size_t)ntk * sizeof(uint64_t));
+                    }
                 }
-                has_add(hs, &hs->named_targets, tk, false);
+                for (int i_ = 0; i_ < ntk; i_++) has_add(hs, &hs->named_targets, tk[i_], false);
                 if (g_css_log > 2) fprintf(stderr, "[css] :has() named deep, targeted: %.200s\n", sel);
             } else if (deep && g_css_log > 2 && (hs->self_req.n > n0s_ || hs->anc_req.n > n0a_))
                 fprintf(stderr, "[css] :has() named deep, whole subtree: %.160s\n", sel);
@@ -17240,6 +17338,42 @@ static int has_may_match_as(const HasSubjects *hs, LayoutContext *ctx, int idx, 
         }
     }
     return r >= 2 ? r : r | t;
+}
+
+/* The target features of the targeted rules subject idx matches (its own, as self_req has them, and its
+ * ancestors', as anc_req): added to out[*n..cap); false when one is not known (all of named_targets then). */
+static bool has_reqs_targets(const HasReqList *rl, const HtmlNode *hn, uint64_t *out, int cap, int *n)
+{
+    uint64_t have[64];
+    int nh = 0;
+    if (!has_node_keys(hn, have, &nh)) return false;
+    for (int i = 0; i < rl->n; i++) {
+        const HasReq *q = &rl->v[i];
+        if (!q->targeted || !has_req_keys_in(q, have, nh)) continue;
+        if (!q->ntk) return false;
+        for (int k = 0; k < q->ntk; k++) {
+            int j = 0;
+            while (j < *n && out[j] != q->tk[k]) j++;
+            if (j < *n) continue;
+            if (*n == cap) return false;
+            out[(*n)++] = q->tk[k];
+        }
+    }
+    return true;
+}
+static int has_subject_targets(const HasSubjects *hs, LayoutContext *ctx, int idx, uint64_t *out, int cap)
+{
+    int n = 0;
+    if (hs->self_req.n && (has_memo_at(ctx, hs, idx, 3) & 4)) {
+        HtmlNode *hn = layout_node_dom(ctx, ctx->tree.nodes[idx].dom_node_idx);
+        if (!hn || !has_reqs_targets(&hs->self_req, hn, out, cap, &n)) return -1;
+    }
+    for (int a = ctx->tree.nodes[idx].parent_idx; hs->anc_req.n && a >= 0; a = ctx->tree.nodes[a].parent_idx) {
+        if (!(has_memo_at(ctx, hs, a, 4) & 4)) continue;
+        HtmlNode *an = layout_node_dom(ctx, ctx->tree.nodes[a].dom_node_idx);
+        if (!an || !has_reqs_targets(&hs->anc_req, an, out, cap, &n)) return -1;
+    }
+    return n;
 }
 
 /* What a compound selector that is not the rightmost one (".a > .b", the .a)
@@ -19804,7 +19938,10 @@ static void style_cache_prepare(StylePass *P, uint64_t global, const HasSubjects
                     if (sib_flips && (!anc || bit_get(anc, idx)))
                         for (int c = ctx->tree.nodes[idx].next_sibling_idx; c >= 0; c = ctx->tree.nodes[c].next_sibling_idx) {
                             if (!key[c]) continue;
-                            if (P->force[c] != 2) { P->force[c] = 2; nsibf++; }
+                            static int sself_env = -1;
+                            if (sself_env < 0) { const char *e_ = cyber_getenv("CYBER_HAS_SIB_SELF"); sself_env = !(e_ && e_[0] == '0'); }
+                            unsigned char fm_ = has->usib_deep || !sself_env ? 2 : 1;
+                            if (P->force[c] < fm_) { P->force[c] = fm_; nsibf++; }
                             if (!has->usib_far) break;   /* (+ alone: the next element) */
                         }
                 }
@@ -19835,7 +19972,50 @@ static void style_cache_prepare(StylePass *P, uint64_t global, const HasSubjects
             }
             /* Under the subjects of targeted rules: the elements carrying their rightmost compounds'
              * features, self only (their children follow if their style changed). */
-            if (tsub) {
+            /* (each subject's own rules' targets: Gemini's chat turns flip as subjects of rules aimed at their
+             * prompt bar or side nav, and every td, th and li of the turn was restyled for other rules' targets,
+             * ~700 elements a forced layout.  CYBER_HAS_SUBJECT_TARGETS=0: all rules' targets under any subject) */
+            static int st_env = -1;
+            if (st_env < 0) { const char *e_ = cyber_getenv("CYBER_HAS_SUBJECT_TARGETS"); st_env = !(e_ && e_[0] == '0'); }
+            if (tsub && st_env) {
+                enum { ST_MAX = 256, KP_MAX = 4096 };
+                struct { int end, k0, kn; } *st_ = malloc(ST_MAX * sizeof *st_);
+                uint64_t *kp = malloc(KP_MAX * sizeof(uint64_t));
+                int sp = 0, kpn = 0, nall = 0, nt = 0;
+                bool all_rest = !st_ || !kp;
+                for (int pos = 0; pos < n; pos++) {
+                    int idx = pre[pos];
+                    while (sp > 0 && pos >= st_[sp - 1].end) { sp--; kpn = st_[sp].k0; if (st_[sp].kn < 0) nall--; }
+                    if ((sp > 0 || all_rest) && !P->force[idx] && key[idx]) {
+                        HtmlNode *dn = layout_node_dom(ctx, ctx->tree.nodes[idx].dom_node_idx);
+                        if (dn && dn->type == HTML_NODE_ELEMENT) {
+                            bool hit = false;
+                            uint64_t have[64];
+                            int nh = 0;
+                            if (nall > 0 || all_rest || !has_node_keys(dn, have, &nh)) hit = has_match_target(&has->named_targets, dn);
+                            else
+                                for (int h = 0; h < nh && !hit; h++)
+                                    for (int k = 0; k < kpn && !hit; k++) hit = kp[k] == have[h];
+                            if (hit) { P->force[idx] = 1; nt++; }
+                        }
+                    }
+                    if (!bit_get(tsub, idx) || all_rest) continue;
+                    int q = pos + 1;
+                    while (q < n && depth[pre[q]] > depth[idx]) q++;
+                    if (sp == ST_MAX) { all_rest = true; continue; }
+                    int kn = has_subject_targets(has, ctx, idx, kp + kpn, KP_MAX - kpn);
+                    st_[sp].end = q;
+                    st_[sp].k0 = kpn;
+                    st_[sp].kn = kn;
+                    sp++;
+                    if (kn < 0) nall++;
+                    else kpn += kn;
+                }
+                free(st_);
+                free(kp);
+                if (g_css_log > 2) fprintf(stderr, "[has-force] named targets: %d (by subject)\n", nt);
+                free(tsub);
+            } else if (tsub) {
                 int end_pos = -1, nt = 0;
                 for (int pos = 0; pos < n; pos++) {
                     int idx = pre[pos];

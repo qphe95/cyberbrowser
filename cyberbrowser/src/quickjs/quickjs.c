@@ -9043,6 +9043,26 @@ static void build_backtrace(JSContextHandle ctx, GCValue error_obj,
        thrown deep in a recursion otherwise walks and prints every frame, and
        a page catching one per level spins for seconds) */
     int frames_left = 10;
+    /* (Error.stackTraceLimit, when the page made it a number: V8 honors it, and pages raise it to see where
+     * work starts.  Read as a plain data property: no getter runs while an error is built) */
+    {
+        GCValue g_ = JS_GetGlobalObject(ctx);
+        JSPropertyDescriptor d_;
+        JSAtom ea_ = JS_NewAtom(ctx, "Error"), la_ = JS_NewAtom(ctx, "stackTraceLimit");
+        if (JS_IsObject(g_) && JS_GetOwnPropertyInternal(ctx, &d_, JS_VALUE_GET_OBJ(g_), ea_) > 0) {
+            GCValue ec_ = d_.value;
+            JSPropertyDescriptor d2_;
+            if (!(d_.flags & JS_PROP_GETSET) && JS_IsObject(ec_) &&
+                JS_GetOwnPropertyInternal(ctx, &d2_, JS_VALUE_GET_OBJ(ec_), la_) > 0) {
+                if (!(d2_.flags & JS_PROP_GETSET) && JS_IsNumber(d2_.value)) {
+                    double v_;
+                    if (!JS_ToFloat64(ctx, &v_, d2_.value)) frames_left = v_ < 0 || v_ != v_ ? 0 : v_ > 1000 ? 1000 : (int)v_;
+                }
+            }
+        }
+        JS_FreeAtom(ctx, ea_);
+        JS_FreeAtom(ctx, la_);
+    }
     for(sf = js_rt_current_stack_frame(ctx_rt); sf != NULL; sf = JS_SF_PREV(sf)) {
         if (sf->js_mode & JS_MODE_BACKTRACE_BARRIER)
             break;
