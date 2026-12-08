@@ -775,9 +775,11 @@ bool html_populate_js_document(JSContextHandle ctx, GCValue js_doc, HtmlDocument
 static GCValue new_js_document(JSContextHandle ctx) {
     NodeId d = dom_create_document();
     GCValue js_doc = dom_js(ctx, d);
-    JS_SetPropertyStr(ctx, js_doc, "nodeType", JS_NewInt32(ctx, 9));
+    /* (nodeType: dom_js's.  contentType: what Document.prototype's getter reads (url_classes.c).  Both are
+     * getters without setters there: a plain set threw, and the exception, left pending, came out of the
+     * next native that failed -- an iframe's contentWindow, a sanitizer's createHTMLDocument) */
     dom_doc_set(ctx, js_doc, "readyState", JS_NewString(ctx, "complete"));
-    JS_SetPropertyStr(ctx, js_doc, "contentType", JS_NewString(ctx, "text/html"));
+    JS_DefinePropertyValueStr(ctx, js_doc, "__cyber_ct", JS_NewString(ctx, "text/html"), JS_PROP_CONFIGURABLE);
     JS_SetPropertyStr(ctx, js_doc, "createElement",
         JS_NewCFunction(ctx, js_document_create_element, "createElement", 1));
     JS_SetPropertyStr(ctx, js_doc, "createTextNode",

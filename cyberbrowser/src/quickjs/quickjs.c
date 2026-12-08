@@ -11851,7 +11851,12 @@ int JS_SetPropertyStr(JSContextHandle ctx, GCValue this_obj,
         
         return -1;
     }
-    ret = JS_SetPropertyInternal(ctx, this_obj, atom, val, this_obj, JS_PROP_THROW);
+    /* (no TypeError for a property it cannot set -- a getter without a setter, a read-only one: false, as a
+     * sloppy assignment.  Its ~1300 native callers set up objects and almost none look at the result, so the
+     * exception stayed pending and came out of whatever native next returned an exception: document wrappers
+     * set nodeType and head under Document.prototype's getters, and Gemini's sanitizer (createHTMLDocument)
+     * then failed for every reply.  A setter's own exception still comes out) */
+    ret = JS_SetPropertyInternal(ctx, this_obj, atom, val, this_obj, 0);
     JS_FreeAtom(ctx, atom);
     return ret;
 }
@@ -41619,9 +41624,10 @@ static uint64_t bc_fp_compute(JSContextHandle ctx, JSFunctionBytecodeHandle b, F
         int tag = JS_VALUE_GET_TAG(v);
         h = bc_fp_mix(h, &tag, sizeof(tag));
         if (tag == JS_TAG_STRING) {
-            const char *str = JS_ToCString(ctx, v);
+            size_t sl_ = 0;   /* (all of it: a regexp's bytecode is a string with zero bytes in it) */
+            const char *str = JS_ToCStringLen(ctx, &sl_, v);
             if (str)
-                h = bc_fp_mix(h, str, strlen(str));
+                h = bc_fp_mix(h, str, sl_);
         } else if (tag == JS_TAG_FUNCTION_BYTECODE) {
             JSFunctionBytecodeHandle c = (JSFunctionBytecodeHandle)GC_VALUE_GET_HANDLE(v);
             uint32_t off = SAFE_GET_OR(c, JSFunctionBytecodeHandle, debug.source_offset, 0);
@@ -74683,6 +74689,9 @@ int JS_SnapshotRestore(JSRuntimeHandle *prt, JSContextHandle *pctx)
     JSContextHandle ctx = g_jsnap.ctx;
     js_rt_set_atom_hash(rt, na);
     js_rt_set_atom_hash_retired(rt, NULL);
+    /* (the atoms the last document made are gone, their indexes free again: JS_NewAtomLen's per-thread
+     * cache of C strings' atoms forgets them) */
+    atomic_fetch_add_explicit(&g_atom_remove_gen, 1, memory_order_release);
     js_rt_set_shape_hash(rt, ns);
     js_rt_set_shape_hash_retired(rt, NULL);
     lf_hash_destroy_chain(la, lar);

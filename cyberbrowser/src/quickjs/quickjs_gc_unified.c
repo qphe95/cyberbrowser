@@ -933,6 +933,11 @@ GCHeader *gc_core_alloc_object_memory(GCAllocCtx *a, size_t payload, JSGCObjectT
     if (total >= GC_HUMONGOUS_MIN) {
         uint32_t n = (uint32_t)((total + GC_HEADER_SIZE + GC_REGION_SIZE - 1) >> GC_REGION_SHIFT);
         GCRegion *r = region_acquire_humongous(n);
+        /* (an atom's string this big is permanent too: no cycle may free it, as the atom table names it by
+         * index.  Its regions were left collectable, so Gemini's 1.3 MB atoms were freed under the table and a
+         * later look-up of a string with the same hash read the given-back memory) */
+        if (a->permanent)
+            for (uint32_t k = 0; k < n; k++) r[k].permanent = true;
         GCHeader *hdr = (GCHeader *)(gc_core_region_start(r) + GC_HEADER_SIZE);
         hdr->info = info;
         atomic_store_explicit(&r->top, (uintptr_t)hdr + total, memory_order_release);

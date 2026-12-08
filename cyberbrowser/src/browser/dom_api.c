@@ -601,7 +601,17 @@ GCValue dom_create_wrapper(JSContextHandle ctx, NodeId id) {
         if (!JS_IsObject(proto)) proto = global_proto(ctx, "Node");
         if (JS_IsObject(proto)) JS_SetPrototype(ctx, obj, proto);
         dom_bind(ctx, id, obj);
-        JS_SetPropertyStr(ctx, obj, "nodeType", JS_NewInt32(ctx, DOM_NODE_TYPE_DOCUMENT));
+        /* (an own nodeType only while the prototype has none that says 9: Node.prototype's is a getter
+         * without a setter, so a plain set threw and left the exception pending -- the next native to fail
+         * returned it: Gemini's sanitizer, calling createHTMLDocument for each reply, rendered no reply) */
+        {
+            GCValue nt = JS_GetPropertyStr(ctx, obj, "nodeType");
+            int32_t v = 0;
+            if (JS_IsException(nt)) JS_GetException(ctx);
+            else if (JS_IsNumber(nt)) JS_ToInt32(ctx, &v, nt);
+            if (v != DOM_NODE_TYPE_DOCUMENT)
+                JS_DefinePropertyValueStr(ctx, obj, "nodeType", JS_NewInt32(ctx, DOM_NODE_TYPE_DOCUMENT), JS_PROP_CONFIGURABLE);
+        }
         return obj;
     }
     default:

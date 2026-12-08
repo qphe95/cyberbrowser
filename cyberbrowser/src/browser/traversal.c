@@ -34,9 +34,11 @@ typedef struct Cell { Trav *t; } Cell;
 static JSClassID g_walker_class, g_iter_class;
 
 static Trav *trav_of(JSContextHandle ctx, GCValue obj, JSClassID *which) {
-    GCHandle h = JS_GetOpaqueHandle2(ctx, obj, g_walker_class);
+    /* (asked without throwing: a NodeIterator, asked as a TreeWalker first, left "TreeWalker object expected"
+     * pending, and the next native to fail returned it -- Gemini's reply rendering walks with NodeIterators) */
+    GCHandle h = JS_GetOpaqueHandle(obj, g_walker_class);
     *which = g_walker_class;
-    if (h == GC_HANDLE_NULL) { h = JS_GetOpaqueHandle2(ctx, obj, g_iter_class); *which = g_iter_class; }
+    if (h == GC_HANDLE_NULL) { h = JS_GetOpaqueHandle(obj, g_iter_class); *which = g_iter_class; }
     if (h == GC_HANDLE_NULL) return NULL;
     Cell *c = (Cell *)gc_deref(h);
     return c ? c->t : NULL;
