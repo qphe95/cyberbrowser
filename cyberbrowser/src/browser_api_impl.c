@@ -2207,6 +2207,7 @@ void init_browser_api_impl(JSContextHandle ctx, GCValue global) {
     JSAtom outer_html_atom = JS_NewAtom(ctx, "outerHTML");
     JS_DefinePropertyGetSet(ctx, element_proto, outer_html_atom, outer_html_getter, outer_html_setter, JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
     JS_FreeAtom(ctx, outer_html_atom);
+    JS_DefinePropertyValueStr(ctx, global, "__cyberXmlSer", JS_NewCFunction(ctx, js_xml_serialize_fast, "__cyberXmlSer", 2), JS_PROP_CONFIGURABLE);
     
     // dataset getter
     GCValue dataset_getter = JS_NewCFunction(ctx, js_element_get_dataset, "get dataset", 0);

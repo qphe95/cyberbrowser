@@ -279,39 +279,49 @@ GCValue js_cyber_upgrade_element(JSContextHandle ctx, GCValue this_val, int argc
 // a frame, enqueues into it, and pops/flushes it before returning.  This lets
 // nested operations (e.g. a parent constructor appending children) flush their
 // own reactions before the outer operation continues.
+/* (the depth and which frames exist, per realm in C: every insertion pushes and pops a frame, and as JS objects, a
+ * new frame and its two arrays each time and the depth a global property, that was ~2% of a Gemini chat switch,
+ * its sanitizer appending node by node. A frame is made when a reaction is queued at its depth: mat's bit) */
+typedef struct { JSContextHandle ctx; int32_t depth; uint64_t mat; } CeRealm;
+static __thread CeRealm g_ce_realms[256];
+static __thread int g_ce_realm_n;
+static CeRealm *ce_realm(JSContextHandle ctx) {
+    for (int i = 0; i < g_ce_realm_n; i++) if (g_ce_realms[i].ctx == ctx) return &g_ce_realms[i];
+    int i = g_ce_realm_n < 256 ? g_ce_realm_n++ : (int)(((uintptr_t)ctx >> 4) & 255);   /* (full: one taken over) */
+    g_ce_realms[i].ctx = ctx;
+    g_ce_realms[i].depth = 0;
+    g_ce_realms[i].mat = 0;
+    return &g_ce_realms[i];
+}
+static bool ce_mat(const CeRealm *r, int32_t d) { return d >= 64 || (r->mat >> d & 1); }
+
 static GCValue cyber_ce_stack(JSContextHandle ctx) {
     GCValue global = JS_GetGlobalObject(ctx);
     GCValue stack = JS_GetPropertyStr(ctx, global, "__cyber_ce_stack");
     if (!JS_IsArray(ctx, stack)) {
         stack = JS_NewArray(ctx);
         JS_SetPropertyStr(ctx, global, "__cyber_ce_stack", stack);
-        // Depth 0 always has a frame so scheduled background flushes work.
-        GCValue frame = JS_NewObject(ctx);
-        JS_SetPropertyStr(ctx, frame, "reactions", JS_NewArray(ctx));
-        JS_SetPropertyStr(ctx, frame, "callbacks", JS_NewArray(ctx));
-        JS_SetPropertyUint32(ctx, stack, 0, frame);
-        JS_SetPropertyStr(ctx, global, "__cyber_ce_depth", JS_NewInt32(ctx, 0));
+        /* (a realm new at this context: its frames from none; depth 0's made with its first reaction) */
+        ce_realm(ctx)->mat = 0;
     }
     return stack;
 }
 
 static int32_t cyber_ce_depth(JSContextHandle ctx) {
-    GCValue global = JS_GetGlobalObject(ctx);
-    GCValue depth_val = JS_GetPropertyStr(ctx, global, "__cyber_ce_depth");
-    int32_t depth = 0;
-    JS_ToInt32(ctx, &depth, depth_val);
-    return depth;
+    return ce_realm(ctx)->depth;
 }
 
 static GCValue cyber_ce_current_frame(JSContextHandle ctx) {
     GCValue stack = cyber_ce_stack(ctx);
-    int32_t depth = cyber_ce_depth(ctx);
-    GCValue frame = JS_GetPropertyUint32(ctx, stack, depth);
+    CeRealm *r = ce_realm(ctx);
+    int32_t depth = r->depth;
+    GCValue frame = ce_mat(r, depth) ? JS_GetPropertyUint32(ctx, stack, depth) : JS_UNDEFINED;
     if (!JS_IsObject(frame)) {
         frame = JS_NewObject(ctx);
         JS_SetPropertyStr(ctx, frame, "reactions", JS_NewArray(ctx));
         JS_SetPropertyStr(ctx, frame, "callbacks", JS_NewArray(ctx));
         JS_SetPropertyUint32(ctx, stack, depth, frame);
+        if (depth < 64) r->mat |= 1ull << depth;
     }
     return frame;
 }
@@ -337,22 +347,23 @@ static GCValue cyber_ce_callback_queue(JSContextHandle ctx) {
 }
 
 void js_cyber_ce_push_stack(JSContextHandle ctx) {
-    GCValue stack = cyber_ce_stack(ctx);
-    int32_t depth = cyber_ce_depth(ctx);
-    depth++;
-    JS_SetPropertyStr(ctx, JS_GetGlobalObject(ctx), "__cyber_ce_depth", JS_NewInt32(ctx, depth));
-    GCValue frame = JS_NewObject(ctx);
-    JS_SetPropertyStr(ctx, frame, "reactions", JS_NewArray(ctx));
-    JS_SetPropertyStr(ctx, frame, "callbacks", JS_NewArray(ctx));
-    JS_SetPropertyUint32(ctx, stack, depth, frame);
+    CeRealm *r = ce_realm(ctx);
+    r->depth++;
+    if (r->depth < 64) r->mat &= ~(1ull << r->depth);
+    else JS_SetPropertyUint32(ctx, cyber_ce_stack(ctx), (uint32_t)r->depth, JS_UNDEFINED);   /* (made fresh when used) */
 }
 
 void js_cyber_ce_pop_stack(JSContextHandle ctx) {
-    int32_t depth = cyber_ce_depth(ctx);
+    CeRealm *r = ce_realm(ctx);
+    int32_t depth = r->depth;
     if (depth > 0) {
+        bool had = ce_mat(r, depth);
+        if (depth < 64) r->mat &= ~(1ull << depth);
+        r->depth = depth - 1;
+        if (!had) return;     /* (nothing was queued in it) */
         GCValue stack = cyber_ce_stack(ctx);
         GCValue old_frame = JS_GetPropertyUint32(ctx, stack, depth);
-        JS_SetPropertyStr(ctx, JS_GetGlobalObject(ctx), "__cyber_ce_depth", JS_NewInt32(ctx, depth - 1));
+        JS_SetPropertyUint32(ctx, stack, (uint32_t)depth, JS_UNDEFINED);
 
         // If the frame we are leaving still has pending reactions or callbacks,
         // merge them into the new current frame so they are not orphaned when
@@ -485,6 +496,10 @@ GCValue js_cyber_ce_flush_reactions(JSContextHandle ctx, GCValue this_val, int a
     (void)this_val; (void)argc; (void)argv;
     GCValue global = JS_GetGlobalObject(ctx);
     JS_SetPropertyStr(ctx, global, "__cyber_ce_reaction_scheduled", JS_FALSE);
+    {
+        CeRealm *r_ = ce_realm(ctx);
+        if (!ce_mat(r_, r_->depth)) return JS_UNDEFINED;   /* (no reaction queued at this depth) */
+    }
 
     GCValue queue = cyber_ce_reaction_queue(ctx);
     int max_waves = 100000;

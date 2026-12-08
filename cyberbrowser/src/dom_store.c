@@ -1119,7 +1119,9 @@ void dom_unlink(NodeId child) {
             if (g_dom.state[a] & DOM_ST_HOVER) { g_dom.state[a] &= (uint16_t)~DOM_ST_HOVER; dom_mark_dirty(dom_id_of(a), DOMF_DIRTY_ATTR); }
     }
     uint32_t index = 0;
-    if (g_dom_ranges_live)
+    extern bool dom_range_removal_matters(NodeId parent, NodeId node);
+    bool rng_ = g_dom_ranges_live && dom_range_removal_matters(dom_id_of(p), child);
+    if (rng_)
         for (uint32_t x = g_dom.prev[c]; x; x = g_dom.prev[x]) index++;
     if (g_dom.prev[c]) g_dom.next[g_dom.prev[c]] = g_dom.next[c];
     else g_dom.first[p] = g_dom.next[c];
@@ -1130,7 +1132,7 @@ void dom_unlink(NodeId child) {
     dom_validity_struct_note(p, c, false);
     dom_named_note(c);
     /* (live ranges in it move out to where it was: DOM 4.2.3 "remove") */
-    if (g_dom_ranges_live) dom_range_removed(dom_id_of(p), index, child);
+    if (rng_) dom_range_removed(dom_id_of(p), index, child);
 }
 
 static void free_subtree_slot(uint32_t root) {

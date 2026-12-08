@@ -4813,6 +4813,101 @@ char *dom_serialize(JSContextHandle ctx, NodeId n, bool outer, size_t *len_out) 
     return b.data;
 }
 
+/* XMLSerializer (DOM Parsing 3.2.1, "require well-formed" off) for the trees it is asked for most: elements without
+ * prefixes, attributes without namespaces, no doctype; anything else is left to platform_api.js's walk (false back).
+ * Gemini's sanitizer serialized each reply's body this way, its words in the JS walk ~4 ms per 25 KB, 740 ms a long
+ * chat. The context namespace starts null, as the walk's; a child in another namespace than its parent's names it. */
+static void sb_xml_escape(SBuf *b, const char *s, size_t n, bool attr) {
+    size_t run = 0;
+    for (size_t i = 0; i < n; i++) {
+        const char *rep;
+        switch (s[i]) {
+        case '&': rep = "&amp;"; break;
+        case '<': rep = "&lt;"; break;
+        case '>': rep = "&gt;"; break;
+        case '"': if (!attr) continue; rep = "&quot;"; break;
+        default: continue;
+        }
+        sb_put(b, s + run, i - run);
+        sb_str(b, rep);
+        run = i + 1;
+    }
+    sb_put(b, s + run, n - run);
+}
+
+static bool xml_html_void(const char *t) {
+    static const char *const v[] = { "area", "base", "basefont", "bgsound", "br", "col", "embed", "frame", "hr", "img", "input",
+                                     "keygen", "link", "menuitem", "meta", "param", "source", "track", "wbr" };
+    for (size_t i = 0; i < sizeof v / sizeof v[0]; i++) if (!strcmp(t, v[i])) return true;
+    return false;
+}
+
+static bool xml_ser_node(SBuf *b, NodeId n, uint32_t ctx_ns, int depth) {
+    uint32_t len = 0;
+    if (depth > 4000) return false;
+    switch (dom_kind(n)) {
+    case DOM_K_TEXT: { const char *t = dom_text(n, &len); sb_xml_escape(b, t, len, false); return true; }
+    case DOM_K_CDATA: { const char *t = dom_text(n, &len); sb_str(b, "<![CDATA["); sb_put(b, t, len); sb_str(b, "]]>"); return true; }
+    case DOM_K_COMMENT: { const char *t = dom_text(n, &len); sb_str(b, "<!--"); sb_put(b, t, len); sb_str(b, "-->"); return true; }
+    case DOM_K_PI: { const char *t = dom_text(n, &len); sb_str(b, "<?"); sb_str(b, dom_node_name(n)); sb_str(b, " "); sb_put(b, t, len); sb_str(b, "?>"); return true; }
+    case DOM_K_DOCUMENT: case DOM_K_FRAGMENT:
+        for (NodeId c = dom_first_child(n); c; c = dom_next_sibling(c)) if (!xml_ser_node(b, c, ctx_ns, depth + 1)) return false;
+        return true;
+    case DOM_K_ELEMENT: break;
+    default: return false;
+    }
+    uint32_t ns = dom_ns(n);
+    if (dom_prefix(n) || ns == DOM_NS_XML) return false;
+    int na = dom_attr_count(n);
+    for (int i = 0; i < na; i++) if (dom_attr_at(n, i)->ns) return false;
+    const char *ln = dom_local_name(n);
+    sb_str(b, "<");
+    sb_str(b, ln);
+    if (ns != ctx_ns) {
+        const char *u = dom_ns_uri(ns);
+        sb_str(b, " xmlns=\"");
+        if (u) sb_xml_escape(b, u, strlen(u), true);
+        sb_str(b, "\"");
+    }
+    for (int i = 0; i < na; i++) {
+        const DomAttr *a = dom_attr_at(n, i);
+        sb_str(b, " ");
+        sb_str(b, dom_attr_local_name(a));
+        sb_str(b, "=\"");
+        sb_xml_escape(b, a->value.s ? a->value.s : "", a->value.len, true);
+        sb_str(b, "\"");
+    }
+    NodeId src = ns == DOM_NS_HTML && dom_template_content(n) ? dom_template_content(n) : n;
+    if (!dom_first_child(src)) {
+        if (ns == DOM_NS_HTML && xml_html_void(ln)) { sb_str(b, " />"); return true; }
+        if (ns != DOM_NS_HTML) { sb_str(b, "/>"); return true; }
+    }
+    sb_str(b, ">");
+    for (NodeId c = dom_first_child(src); c; c = dom_next_sibling(c)) if (!xml_ser_node(b, c, ns, depth + 1)) return false;
+    sb_str(b, "</");
+    sb_str(b, ln);
+    sb_str(b, ">");
+    return true;
+}
+
+/* __cyberXmlSer(node, kidsOnly): the string, or false where the walk must do it */
+GCValue js_xml_serialize_fast(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    (void)this_val;
+    NodeId n = argc > 0 ? dom_node_of(argv[0]) : 0;
+    if (!n) return JS_FALSE;
+    bool kids = argc > 1 && JS_ToBool(ctx, argv[1]);
+    SBuf b = { 0 };
+    sb_put(&b, "", 0);
+    bool ok = true;
+    if (kids) {
+        NodeId src = dom_kind(n) == DOM_K_ELEMENT && dom_ns(n) == DOM_NS_HTML && dom_template_content(n) ? dom_template_content(n) : n;
+        for (NodeId c = dom_first_child(src); c && ok; c = dom_next_sibling(c)) ok = xml_ser_node(&b, c, DOM_NS_NULL, 1);
+    } else ok = xml_ser_node(&b, n, DOM_NS_NULL, 0);
+    GCValue out = ok ? JS_NewStringLen(ctx, b.data, b.len) : JS_FALSE;
+    free(b.data);
+    return out;
+}
+
 GCValue js_element_get_inner_html(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
     (void)argc; (void)argv;
     NodeId n = dom_node_of(this_val);

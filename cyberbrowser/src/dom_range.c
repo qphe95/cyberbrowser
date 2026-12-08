@@ -21,11 +21,83 @@ static struct {
 
 uint32_t g_dom_ranges_live;
 
+/* The live rows' boundary containers, each with how many boundaries it holds (a row's start and end two):
+ * a hook whose nodes hold none, and none of whose removed subtree does, returns without the walk.  (Gemini
+ * keeps hundreds of ranges live between collections, at a few containers; its chat switches insert and
+ * remove thousands of nodes, each walking every row.)  Open addressing; a key whose count came to 0 stays
+ * until the table is built again. */
+static struct {
+    NodeId *k;
+    uint32_t *c;
+    uint32_t cap, keys, distinct;
+} H;
+
+static uint32_t h_slot(NodeId n) { return (uint32_t)((n * 0x9E3779B97F4A7C15ull) >> 32) & (H.cap - 1); }
+
+static uint32_t h_count(NodeId n)
+{
+    if (!n || !H.cap) return 0;
+    for (uint32_t i = h_slot(n);; i = (i + 1) & (H.cap - 1)) {
+        if (H.k[i] == n) return H.c[i];
+        if (!H.k[i]) return 0;
+    }
+}
+
+static bool h_build(uint32_t want);
+static void h_add(NodeId n)
+{
+    if (!n) return;
+    if (!H.cap || (H.keys + 1) * 2 > H.cap) {
+        uint32_t want = 64;
+        while (want < (H.distinct + 1) * 4) want *= 2;
+        if (!h_build(want)) return;
+    }
+    uint32_t i = h_slot(n);
+    for (; H.k[i] && H.k[i] != n; i = (i + 1) & (H.cap - 1)) {}
+    if (!H.k[i]) { H.k[i] = n; H.keys++; }
+    if (H.c[i]++ == 0) H.distinct++;
+}
+
+static void h_del(NodeId n)
+{
+    if (!n || !H.cap) return;
+    for (uint32_t i = h_slot(n); H.k[i]; i = (i + 1) & (H.cap - 1))
+        if (H.k[i] == n) { if (H.c[i] && --H.c[i] == 0) H.distinct--; return; }
+}
+
+static void set_sn(int r, NodeId n) { if (R.sn[r] != n) { h_del(R.sn[r]); h_add(n); R.sn[r] = n; } }
+static void set_en(int r, NodeId n) { if (R.en[r] != n) { h_del(R.en[r]); h_add(n); R.en[r] = n; } }
+
 static inline bool bit(const uint64_t *b, int i) { return (b[i >> 6] >> (i & 63)) & 1; }
 static inline void bset(uint64_t *b, int i, bool on)
 {
     if (on) b[i >> 6] |= 1ull << (i & 63);
     else b[i >> 6] &= ~(1ull << (i & 63));
+}
+
+static bool h_build(uint32_t want)
+{
+    NodeId *k = (NodeId *)calloc(want, sizeof(NodeId));
+    uint32_t *c = (uint32_t *)calloc(want, sizeof(uint32_t));
+    if (!k || !c) { free(k); free(c); return false; }
+    NodeId *ok = H.k;
+    uint32_t *oc = H.c, ocap = H.cap;
+    H.k = k;
+    H.c = c;
+    H.cap = want;
+    H.keys = H.distinct = 0;
+    for (uint32_t j = 0; j < ocap; j++)
+        if (ok[j] && oc[j]) {
+            uint32_t i = h_slot(ok[j]);
+            for (; H.k[i]; i = (i + 1) & (H.cap - 1)) {}
+            H.k[i] = ok[j];
+            H.c[i] = oc[j];
+            H.keys++;
+            H.distinct++;
+        }
+    free(ok);
+    free(oc);
+    return true;
 }
 
 static bool grow(void)
@@ -60,14 +132,14 @@ int dom_range_new(NodeId n, uint32_t off, bool live)
     R.so[r] = R.eo[r] = off;
     bset(R.used, r, true);
     bset(R.live, r, live);
-    if (live) g_dom_ranges_live++;
+    if (live) { g_dom_ranges_live++; h_add(n); h_add(n); }
     return r;
 }
 
 void dom_range_free(int r)
 {
     if (r < 0 || r >= R.n || !bit(R.used, r)) return;
-    if (bit(R.live, r)) g_dom_ranges_live--;
+    if (bit(R.live, r)) { g_dom_ranges_live--; h_del(R.sn[r]); h_del(R.en[r]); }
     bset(R.used, r, false);
     bset(R.live, r, false);
     R.next[r] = R.free_head;
@@ -86,9 +158,9 @@ void dom_range_get(int r, NodeId *sn, uint32_t *so, NodeId *en, uint32_t *eo)
 void dom_range_set(int r, NodeId sn, uint32_t so, NodeId en, uint32_t eo)
 {
     if (r < 0 || r >= R.n || !bit(R.used, r)) return;
-    R.sn[r] = sn;
+    if (bit(R.live, r)) { set_sn(r, sn); set_en(r, en); }
+    else { R.sn[r] = sn; R.en[r] = en; }
     R.so[r] = so;
-    R.en[r] = en;
     R.eo[r] = eo;
 }
 
@@ -115,6 +187,7 @@ uint32_t dom_utf16_len(const char *s, size_t n)
 
 void dom_range_inserted(NodeId parent, uint32_t index, uint32_t count)
 {
+    if (!h_count(parent)) return;
     FOR_LIVE(r) {
         if (R.sn[r] == parent && R.so[r] > index) R.so[r] += count;
         if (R.en[r] == parent && R.eo[r] > index) R.eo[r] += count;
@@ -138,13 +211,50 @@ static bool inclusive_descendant(NodeId x, NodeId node, NodeId parent, RangeDesc
     return in;
 }
 
-void dom_range_removed(NodeId parent, uint32_t index, NodeId node)
+/* Does removing node from parent move a live range's boundary (one at the parent, or in what goes)? Asked
+ * before the node's index is counted: dom_unlink walked its earlier siblings for each node removed, a
+ * Gemini list cleared child by child quadratic. */
+bool dom_range_removal_matters(NodeId parent, NodeId node)
 {
+    if (!g_dom_ranges_live) return false;
+    if (h_count(parent)) return true;
+    bool any = false, walked = true;
+    uint32_t root = dom_slot(node), k = root;
+    for (int budget = 64; k; k = dom_next_in_subtree(k, root)) {
+        if (--budget < 0) { walked = false; break; }
+        if (h_count(dom_id_of(k))) { any = true; break; }
+    }
+    if (walked) return any;
     RangeDescMemo m[16];
     memset(m, 0, sizeof m);
+    for (uint32_t i = 0; i < H.cap; i++)
+        if (H.k[i] && H.c[i] && inclusive_descendant(H.k[i], node, parent, m)) return true;
+    return false;
+}
+
+void dom_range_removed(NodeId parent, uint32_t index, NodeId node)
+{
+    if (!g_dom_ranges_live) return;
+    RangeDescMemo m[16];
+    memset(m, 0, sizeof m);
+    /* (no boundary at the parent nor in what left: nothing moves) */
+    if (!h_count(parent)) {
+        /* (a small subtree by its own nodes, each looked up; past 64 of them, each boundary by its ancestors: a
+         * Gemini reply's hundreds of live ranges walked up for each span its renderer moved, ~2% of a switch) */
+        bool any = false, walked = true;
+        uint32_t root = dom_slot(node), k = root;
+        for (int budget = 64; k; k = dom_next_in_subtree(k, root)) {
+            if (--budget < 0) { walked = false; break; }
+            if (h_count(dom_id_of(k))) { any = true; break; }
+        }
+        if (!walked)
+            for (uint32_t i = 0; i < H.cap && !any; i++)
+                if (H.k[i] && H.c[i] && inclusive_descendant(H.k[i], node, parent, m)) any = true;
+        if (!any) return;
+    }
     FOR_LIVE(r) {
-        if (inclusive_descendant(R.sn[r], node, parent, m)) { R.sn[r] = parent; R.so[r] = index; }
-        if (inclusive_descendant(R.en[r], node, parent, m)) { R.en[r] = parent; R.eo[r] = index; }
+        if (inclusive_descendant(R.sn[r], node, parent, m)) { set_sn(r, parent); R.so[r] = index; }
+        if (inclusive_descendant(R.en[r], node, parent, m)) { set_en(r, parent); R.eo[r] = index; }
         if (R.sn[r] == parent && R.so[r] > index) R.so[r]--;
         if (R.en[r] == parent && R.eo[r] > index) R.eo[r]--;
     }
@@ -152,6 +262,7 @@ void dom_range_removed(NodeId parent, uint32_t index, NodeId node)
 
 void dom_range_replaced(NodeId node, uint32_t off, uint32_t count, uint32_t len)
 {
+    if (!h_count(node)) return;
     FOR_LIVE(r) {
         if (R.sn[r] == node) {
             if (R.so[r] > off && R.so[r] <= off + count) R.so[r] = off;
@@ -166,20 +277,22 @@ void dom_range_replaced(NodeId node, uint32_t off, uint32_t count, uint32_t len)
 
 void dom_range_merged(NodeId node, uint32_t len, NodeId next, NodeId parent, uint32_t index)
 {
+    if (!h_count(next) && !h_count(parent)) return;
     FOR_LIVE(r) {
-        if (R.sn[r] == next) { R.sn[r] = node; R.so[r] += len; }
-        if (R.en[r] == next) { R.en[r] = node; R.eo[r] += len; }
-        if (R.sn[r] == parent && R.so[r] == index) { R.sn[r] = node; R.so[r] = len; }
-        if (R.en[r] == parent && R.eo[r] == index) { R.en[r] = node; R.eo[r] = len; }
+        if (R.sn[r] == next) { set_sn(r, node); R.so[r] += len; }
+        if (R.en[r] == next) { set_en(r, node); R.eo[r] += len; }
+        if (R.sn[r] == parent && R.so[r] == index) { set_sn(r, node); R.so[r] = len; }
+        if (R.en[r] == parent && R.eo[r] == index) { set_en(r, node); R.eo[r] = len; }
     }
 }
 
 void dom_range_split(NodeId node, uint32_t off, NodeId new_node, NodeId parent, uint32_t index)
 {
     if (!parent) return;
+    if (!h_count(node) && !h_count(parent)) return;
     FOR_LIVE(r) {
-        if (R.sn[r] == node && R.so[r] > off) { R.sn[r] = new_node; R.so[r] -= off; }
-        if (R.en[r] == node && R.eo[r] > off) { R.en[r] = new_node; R.eo[r] -= off; }
+        if (R.sn[r] == node && R.so[r] > off) { set_sn(r, new_node); R.so[r] -= off; }
+        if (R.en[r] == node && R.eo[r] > off) { set_en(r, new_node); R.eo[r] -= off; }
         if (R.sn[r] == parent && R.so[r] == index) R.so[r]++;
         if (R.en[r] == parent && R.eo[r] == index) R.eo[r]++;
     }

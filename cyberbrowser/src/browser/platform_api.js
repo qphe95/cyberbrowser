@@ -11342,6 +11342,9 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             }
         };
         var xmlSerialize = function (node, kidsOnly) {
+            /* (dom_api.c's, for trees without prefixes or namespaced attributes: false for the rest) */
+            var fast = typeof global.__cyberXmlSer === 'function' ? global.__cyberXmlSer(node, !!kidsOnly) : false;
+            if (typeof fast === 'string') return fast;
             var m = new Map(); m.set(XML_NS, ['xml']);
             var out = [], ctr = { i: 1 };
             if (kidsOnly) {

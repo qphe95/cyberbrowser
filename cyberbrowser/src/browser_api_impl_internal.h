@@ -266,6 +266,7 @@ GCValue js_element_get_dataset(JSContextHandle ctx, GCValue this_val, int argc, 
 GCValue js_element_get_inner_html(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv);
 GCValue js_element_set_inner_html(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv);
 GCValue js_element_get_outer_html(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv);
+GCValue js_xml_serialize_fast(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv);
 GCValue js_element_set_outer_html(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv);
 GCValue js_node_get_text_content(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv);
 GCValue js_node_set_text_content(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv);

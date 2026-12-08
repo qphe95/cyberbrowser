@@ -1188,6 +1188,11 @@ typedef struct LayoutContext {
     int *splice_rec;
     int splice_n, splice_cap;
     uint64_t tree_seq;
+    /* (the style set superset's last check that passed on this context's tree: its sheets' signature and the
+     * mirror seq its run ended at; pending until the run ends) */
+    uint64_t sup_ok_sig, sup_ok_seq;
+    bool sup_ok_valid, sup_ok_pending;
+    bool sup_ok_carried;   /* (layout_tree_carry: the check's tree is the one this was built again from) */
     /* The style cache's arena generation its last style pass left: kept
      * pseudo records and custom-property maps live in those arenas, which a
      * flip by another context (the query layout's) may free. */
@@ -1207,6 +1212,10 @@ typedef struct LayoutContext {
      * the others the :has() pass leaves out) */
     uint32_t *nsattr_ids;
     int nsattr_n, nsattr_cap;
+    /* (of nsattr_ids, those with a change of an attribute layout may read itself, apart from its style:
+     * not class, id, aria-*, data-* and the like; the flow's reuse looks at these, the style at the rest) */
+    uint32_t *lattr_ids;
+    int lattr_n, lattr_cap;
     /* Each box's own style slot (boxes[i].s is it, or a text box's shared
      * style), from a pool that a tree rebuilt after children changed takes
      * over with the slots of the boxes it keeps (css_layout.c); styles is

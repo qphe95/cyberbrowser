@@ -919,6 +919,9 @@ void css_layout_tree_free(LayoutContext *ctx)
     free(ctx->nsattr_ids);
     ctx->nsattr_ids = NULL;
     ctx->nsattr_n = ctx->nsattr_cap = 0;
+    free(ctx->lattr_ids);
+    ctx->lattr_ids = NULL;
+    ctx->lattr_n = ctx->lattr_cap = 0;
     free(ctx->sc_key);
     free(ctx->sc_entry);
     free(ctx->slot_ver);
@@ -11124,11 +11127,13 @@ unsigned css_layout_cq_gen(void)
  * (style_cache_prepare), so those alone miss the cache and restyle, their
  * subtrees after them as for a changed attribute, in place of a new
  * g_cq_gen restyling every element. */
-#define CQ_SALT_MAX 256
+/* (8192: a Gemini chat's table came in as a new container and changed its ~1,000 elements' answers, its
+ * KaTeX spans among them; past the old 256 every element was styled again, ~70 ms a switch) */
+#define CQ_SALT_MAX 8192
 /* (by node, open addressing, at most half full.  Salts stay until a new generation: a list of 256 filled
  * after a few Gemini chat switches, and each container change after restyled every element, ~2,000 of
  * them; and every element's key looked through the list) */
-#define CQ_SALT_SLOTS 16384
+#define CQ_SALT_SLOTS 65536
 static struct { NodeId node; uint32_t salt; } g_cq_salt[CQ_SALT_SLOTS];
 static int g_cq_nsalt;
 static bool g_cq_selective;             /* (the last cq_table_update's change: salted, not a new generation) */
@@ -11168,6 +11173,60 @@ static int g_cq_n;
 static __thread int t_cq_idx = -1;
 static __thread bool t_cq_self;         /* (the first container looked for may be the element itself) */
 
+/* A container not laid out yet (new since the table was made, so not in it): styled as one in this pass, an
+ * inline-size container in a block, guessed as wide as the nearest container above that was laid out. Answered
+ * as none, a Gemini reply's every table-block (min-width: 732px) came out false, then true once laid out, and
+ * those elements were styled and laid out again, ~30-60 ms a switch. The guess is the same whichever table is
+ * asked (the element is in neither until laid out), so cq_deps_diff still finds an answer it got wrong, and
+ * that pass is made again as before. CYBER_CQ_GUESS=0: none */
+static const CqBox *cq_lookup_in(const LayoutContext *ctx, int dom);
+static const CqBox *cq_guess_new(const LayoutContext *ctx, int dom)
+{
+    static int env = -1;
+    if (env < 0) { const char *e = cyber_getenv("CYBER_CQ_GUESS"); env = !(e && e[0] == '0'); }
+    if (!env || !ctx->dom_map || dom < 0 || dom >= ctx->dom_map_n || !ctx->boxes) return NULL;
+    int li = ctx->dom_map[dom];
+    if (li < 0 || li >= ctx->tree.count) return NULL;
+    const LayoutBox *b = &ctx->boxes[li];
+    if (b->flags & LAYOUT_STYLE_SKIPPED) return NULL;
+    const LayoutStyle *st = b->s;
+    if (!st || st->skipped || st->container_type != 1 || st->display == CSS_DISPLAY_NONE || st->display == CSS_DISPLAY_INLINE ||
+        st->table_role > 0 || st->writing_mode != 0 || st->disp_contents)
+        return NULL;
+    const HtmlNode *hn = layout_node_dom((LayoutContext *)ctx, dom);
+    if (!hn || !hn->store_id || dom_ns(hn->store_id) != DOM_NS_HTML) return NULL;
+    /* (the nearest one above in the table: ancestors new too are passed over) */
+    double w = -1.0;
+    for (int p = po_array_parent(&ctx->doc->array, dom), guard = 0; p >= 0 && guard < 256; p = po_array_parent(&ctx->doc->array, p), guard++) {
+        const HtmlNode *pn = layout_node_dom((LayoutContext *)ctx, p);
+        NodeId pnode = pn ? pn->store_id : 0;
+        if (!pnode) continue;
+        int lo = 0, hi = g_cq_n - 1;
+        while (lo <= hi) {
+            int m = (lo + hi) / 2;
+            if (g_cq_box[m].node == pnode) { if (g_cq_box[m].type && !g_cq_box[m].unsized && !g_cq_box[m].wm) w = g_cq_box[m].w; lo = hi + 1; p = -2; break; }
+            if (g_cq_box[m].node < pnode) lo = m + 1; else hi = m - 1;
+        }
+        if (p == -2) break;
+    }
+    if (w < 0.0) return NULL;
+    static __thread CqBox ring[64];
+    static __thread unsigned ri;
+    CqBox *c = &ring[ri++ & 63];
+    memset(c, 0, sizeof *c);
+    c->dom = dom;
+    c->node = hn->store_id;
+    c->w = w;
+    c->h = 0.0;
+    double cz = st->zoom > 0.0f ? (double)st->zoom : 1.0;
+    c->fs = st->font_size / cz;
+    c->type = 1;
+    c->wm = 0;
+    c->unsized = 0;
+    c->name = st->container_name;
+    return c;
+}
+
 /* The container that dom (an index in ctx's document) is, or NULL: a copy, its
  * dom that index (a ring of them: callers hold a few while asking more). */
 static const CqBox *cq_lookup_in(const LayoutContext *ctx, int dom)
@@ -11189,7 +11248,7 @@ static const CqBox *cq_lookup_in(const LayoutContext *ctx, int dom)
         }
         if (g_cq_box[m].node < node) lo = m + 1; else hi = m - 1;
     }
-    return NULL;
+    return cq_guess_new(ctx, dom);
 }
 
 static int cq_box_cmp(const void *a, const void *b)
@@ -11444,7 +11503,7 @@ static bool cq_table_update(LayoutContext *ctx)
     if (changed && (same_doc || cq_first_any())) {
         /* (up to as many as the salt table holds: a table that came into a Gemini chat as a container
          * changed ~60 elements' answers, and past 32 every element was styled again, ~60 ms) */
-        NodeId diff[CQ_SALT_MAX];
+        static NodeId diff[CQ_SALT_MAX];   /* (the layout thread's alone) */
         int nd = cq_deps_diff(ctx, t, k, cq_salt_on() ? diff : NULL, CQ_SALT_MAX);
         if (nd == 0) changed = false;
         else if (nd > 0) {
@@ -19117,13 +19176,12 @@ static bool sup_names(const char *value, const char *nm)
     }
     return false;
 }
-/* (the last check that passed: of the tree of ctx's run that then ended at mirror seq g_sup_ok_seq, with the
- * sheets of signature g_sup_ok_sig; a run keeping that tree checks the elements changed since alone.  Each
- * Gemini layout checked all ~4,000 elements against the removed sheets' targets, ~0.6 ms a layout.
+/* (the last check that passed: of the tree of ctx's run that then ended at mirror seq ctx->sup_ok_seq, with the
+ * sheets of signature ctx->sup_ok_sig; a run keeping that tree checks the elements changed since alone.  Each
+ * Gemini layout checked all ~4,000 elements against the removed sheets' targets, ~0.6 ms a layout.  Per
+ * context: one in globals, a forced layout's and a frame's undid each other's, and each checked all, ~1.2 ms.
  * CYBER_SUP_INC=0: all each time) */
-static const LayoutContext *g_sup_ok_ctx, *g_sup_kept_ctx;
-static uint64_t g_sup_ok_sig, g_sup_ok_seq;
-static bool g_sup_ok_pending, g_sup_ok_valid;
+static const LayoutContext *g_sup_kept_ctx;
 static bool sup_el_ok(const StyleKeySet *t, const StyleKeySet *sub, const char *const *kfn, int nkf, HtmlNode *hn)
 {
     if (!hn || hn->type != HTML_NODE_ELEMENT) return true;
@@ -19205,8 +19263,8 @@ static bool sup_removed_unmatched(LayoutContext *ctx, uint64_t gen, SheetEntry *
     if (!sig_ok) return false;
     static int inc_env = -1;
     if (inc_env < 0) { const char *e_ = cyber_getenv("CYBER_SUP_INC"); inc_env = !(e_ && e_[0] == '0'); }
-    bool inc = inc_env && g_sup_ok_valid && g_sup_ok_ctx == ctx && g_sup_ok_sig == h && g_sup_kept_ctx == ctx &&
-               ctx->tree_seq == g_sup_ok_seq && ctx->dom_map && ctx->doc;
+    bool inc = inc_env && ctx->sup_ok_valid && ctx->sup_ok_sig == h && g_sup_kept_ctx == ctx &&
+               (ctx->tree_seq == ctx->sup_ok_seq || ctx->sup_ok_carried) && ctx->dom_map && ctx->doc;
     if (inc) {
         int n_ = ctx->tree.count;
         const int *pre = ctx->tree.preorder;
@@ -19214,7 +19272,7 @@ static bool sup_removed_unmatched(LayoutContext *ctx, uint64_t gen, SheetEntry *
             int d = html_mirror_index_of(ctx->doc, ctx->attr_ids[k]);
             int li = d >= 0 && d < ctx->dom_map_n ? ctx->dom_map[d] : -1;
             if (li < 0 || li >= n_) continue;   /* (not in the tree: nothing of it styled) */
-            if (!sup_el_ok(&t, &sub, kfn, nkf, layout_node_dom(ctx, ctx->tree.nodes[li].dom_node_idx))) { g_sup_ok_valid = false; return false; }
+            if (!sup_el_ok(&t, &sub, kfn, nkf, layout_node_dom(ctx, ctx->tree.nodes[li].dom_node_idx))) { ctx->sup_ok_valid = false; return false; }
         }
         /* (under an element whose children changed: what came, its subtree, contiguous in preorder: until a box
          *  whose parent is not of it) */
@@ -19235,7 +19293,7 @@ static bool sup_removed_unmatched(LayoutContext *ctx, uint64_t gen, SheetEntry *
                 int a = ctx->tree.nodes[x].parent_idx;
                 if (a < 0 || st_[a] != k + 1) break;
                 st_[x] = k + 1;
-                if (!sup_el_ok(&t, &sub, kfn, nkf, layout_node_dom(ctx, ctx->tree.nodes[x].dom_node_idx))) { free(at_); free(st_); g_sup_ok_valid = false; return false; }
+                if (!sup_el_ok(&t, &sub, kfn, nkf, layout_node_dom(ctx, ctx->tree.nodes[x].dom_node_idx))) { free(at_); free(st_); ctx->sup_ok_valid = false; return false; }
             }
         }
         free(at_);
@@ -19243,12 +19301,11 @@ static bool sup_removed_unmatched(LayoutContext *ctx, uint64_t gen, SheetEntry *
     }
     if (!inc) {
         for (int idx = 0; idx < ctx->tree.count; idx++)
-            if (!sup_el_ok(&t, &sub, kfn, nkf, layout_node_dom(ctx, ctx->tree.nodes[idx].dom_node_idx))) { g_sup_ok_valid = false; return false; }
+            if (!sup_el_ok(&t, &sub, kfn, nkf, layout_node_dom(ctx, ctx->tree.nodes[idx].dom_node_idx))) { ctx->sup_ok_valid = false; return false; }
     }
-    g_sup_ok_ctx = ctx;
-    g_sup_ok_sig = h;
-    g_sup_ok_pending = true;
-    g_sup_ok_valid = false;   /* (until the run ends: its seq) */
+    ctx->sup_ok_sig = h;
+    ctx->sup_ok_pending = true;
+    ctx->sup_ok_valid = false;   /* (until the run ends: its seq) */
     return true;
 }
 
@@ -25940,6 +25997,19 @@ static void layout_pseudo_attach(LayoutContext *ctx, bool em_defer)
             if (pk && (pk->used || pk->animated || pk->content != pcontent || pk->n != ps->n ||
                        (ps->n && memcmp(pk->decls, ps->decls, (size_t)ps->n * sizeof(*ps->decls)) != 0)))
                 pk = NULL;
+            /* (styled again, its element's style changed: its boxes are new, but the flow may still find the last
+             * layout's and compare styles and text there; unlinked, each such pseudo box was new to the flow,
+             * all above it laid out again, Gemini's icons' and table headers' a forced layout, ~300 of them.
+             * CYBER_PSEUDO_MAP=0: unlinked, as before) */
+            int map_old_ = -1;
+            {
+                static int pm_env = -1;
+                if (pm_env < 0) { const char *e_ = cyber_getenv("CYBER_PSEUDO_MAP"); pm_env = !(e_ && e_[0] == '0'); }
+                if (pm_env && !pk && ptab && ctx->ids && ctx->ids[owner]) {
+                    int jm_ = layout_parked_find(ctx, ptab, ptab_cap, ctx->ids[owner], side);
+                    if (jm_ >= 0 && !ctx->parked[jm_].used) map_old_ = ctx->parked[jm_].old_pe;
+                }
+            }
             if (pk) {
                 pk->used = 1;
                 *he = pk->e;
@@ -26015,6 +26085,16 @@ static void layout_pseudo_attach(LayoutContext *ctx, bool em_defer)
                     t_pold_shift = true;
                 }
             } else {
+                if (map_old_ >= 0) {
+                    if (ctx->flow_old) {
+                        ctx->flow_old[pe] = map_old_;
+                        ctx->flow_old[pt] = map_old_ + 1;
+                    } else if (pt - base < t_pold_n) {
+                        t_pold[pe - base] = map_old_;
+                        t_pold[pt - base] = map_old_ + 1;
+                        if (pe != map_old_) t_pold_shift = true;
+                    }
+                }
                 layout_pseudo_style(ctx, pe, owner, ps, em_defer);
                 /* (a script animation's style on it (Element.animate with its pseudoElement): over its rules) */
                 {
@@ -27441,11 +27521,26 @@ static void layout_text_transforms(LayoutContext *ctx)
     int n = ctx->tree.count;
     bool any = false;
     bool hot_ = hot_sync(ctx);
-    for (int i = 0; i < n && !any; i++) any = (!hot_ || (ctx->hot[i] & HOT_TT)) && (ctx->boxes[i].s->text_transform != 0 || ctx->boxes[i].s->wst != 0);
+    /* (whether a word goes on across boxes matters to capitalize only, and the word-space-transform looks at the
+     * text around it: with neither, only the boxes that transform are looked at, not every text of the page,
+     * ~0.4 ms a Gemini forced layout. CYBER_TT_ALL=1: all, as before) */
+    bool ctx_ = !hot_;
+    for (int i = 0; i < n; i++) {
+        if (hot_ && !(ctx->hot[i] & HOT_TT)) continue;
+        const LayoutStyle *s_ = ctx->boxes[i].s;
+        if (s_->text_transform != 0 || s_->wst != 0) any = true;
+        if (s_->wst != 0 || (s_->text_transform & 3) == 3) { ctx_ = true; break; }
+    }
     if (!any || !ctx->tree.preorder) return;
+    {
+        static int tt_env = -1;
+        if (tt_env < 0) { const char *e = cyber_getenv("CYBER_TT_ALL"); tt_env = e && e[0] == '1'; }
+        if (tt_env) ctx_ = true;
+    }
     bool in_word = false, changed = false;
     for (int k = 0; k < n; k++) {
         int i = ctx->tree.preorder[k];
+        if (!ctx_ && !(ctx->hot[i] & HOT_TT)) continue;
         const LayoutBox *b = &ctx->boxes[i];
         int d = ctx->tree.nodes[i].dom_node_idx;
         HtmlNode *hn = layout_node_dom(ctx, d);
@@ -27717,9 +27812,18 @@ static void layout_arabic_joining(LayoutContext *ctx)
         HtmlNode *hn = layout_node_dom(ctx, ctx->tree.nodes[i].dom_node_idx);
         if (!hn || hn->type != HTML_NODE_TEXT) continue;
         const char *t = css_layout_node_text(ctx, hn);
-        for (const unsigned char *p = (const unsigned char *)t; p && *p && !any; p++) any = *p == 0xD8 || *p == 0xD9;
-        /* (an f at a text box's end, or a box that is one: a ligature may cross into the next) */
         size_t tl_ = t ? strlen(t) : 0;
+        /* (ASCII eight bytes at a time: Arabic letters' lead bytes are past 0x7F) */
+        for (size_t o_ = 0; o_ < tl_ && !any;) {
+            if (o_ + 8 <= tl_) {
+                uint64_t w_;
+                memcpy(&w_, t + o_, 8);
+                if (!(w_ & 0x8080808080808080ull)) { o_ += 8; continue; }
+            }
+            unsigned char c_ = (unsigned char)t[o_++];
+            any = c_ == 0xD8 || c_ == 0xD9;
+        }
+        /* (an f at a text box's end, or a box that is one: a ligature may cross into the next) */
         if (!any && tl_ > 0 && t[tl_ - 1] == 'f') fend = true;
     }
     /* (only f-ligatures across boxes, which need ligatures asked for: none, nothing to do) */
@@ -53960,8 +54064,12 @@ static void layout_flow_begin(LayoutContext *ctx)
     /* (CYBER_FLOW_STY_ATTR=0: a style attribute change too, as before) */
     static int sty_attr = -1;
     if (sty_attr < 0) { const char *e = cyber_getenv("CYBER_FLOW_STY_ATTR"); sty_attr = !(e && e[0] == '0'); }
-    int an_ = sty_attr ? ctx->nsattr_n : ctx->attr_n;
-    const uint32_t *aid_ = sty_attr ? ctx->nsattr_ids : ctx->attr_ids;
+    /* (CYBER_FLOW_LATTR=0: any attribute but style, class and the like too, as before; Gemini's Angular
+     * toggled ~180 classes and aria attributes a forced layout, each of those boxes and all above laid out again) */
+    static int lattr_env = -1;
+    if (lattr_env < 0) { const char *e = cyber_getenv("CYBER_FLOW_LATTR"); lattr_env = !(e && e[0] == '0'); }
+    int an_ = sty_attr ? (lattr_env ? ctx->lattr_n : ctx->nsattr_n) : ctx->attr_n;
+    const uint32_t *aid_ = sty_attr ? (lattr_env ? ctx->lattr_ids : ctx->nsattr_ids) : ctx->attr_ids;
     unsigned char *nsattr = ctx->attr_n > 0 && F->sty_rec ? (unsigned char *)calloc((size_t)n + 1, 1) : NULL;
     for (int k = 0; nsattr && k < an_; k++) {
         int d = html_mirror_index_of(ctx->doc, aid_[k]);
@@ -54070,11 +54178,19 @@ static void flow_reuse_lines(LayoutContext *ctx, const LayoutFlowBuf *R, const L
     LayoutTextFragList *tf = ctx->text_frags && c < ctx->text_frags_n ? &ctx->text_frags[c] : NULL;
     if (tf && (n > 0 || tf->n > 0)) {
         LayoutTextFrag *g;
+        /* (from the block: no allocation each, for each text box on the page, each layout; taken with a compare
+         * and swap, the flex items' and cells' jobs reusing their subtrees at once: two jobs given the same room,
+         * one box got another's fragments, Gemini's titles and formulas painted past their text, at times a crash) */
+        size_t at_ = (size_t)-1;
+        if (n > 0 && !(tf->pooled && n <= tf->cap) && !tf->f && ctx->frag_pool) {
+            size_t cur_ = __atomic_load_n(&ctx->frag_pool_n, __ATOMIC_RELAXED);
+            while (cur_ + (size_t)n <= ctx->frag_pool_cap &&
+                   !__atomic_compare_exchange_n(&ctx->frag_pool_n, &cur_, cur_ + (size_t)n, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+            if (cur_ + (size_t)n <= ctx->frag_pool_cap) at_ = cur_;
+        }
         if (n > 0 && tf->pooled && n <= tf->cap) g = tf->f;   /* (taken again, in the absolute pass) */
-        else if (n > 0 && !tf->f && ctx->frag_pool && ctx->frag_pool_n + (size_t)n <= ctx->frag_pool_cap) {
-            /* (from the block: no allocation each, for each text box on the page, each layout) */
-            g = ctx->frag_pool + ctx->frag_pool_n;
-            ctx->frag_pool_n += (size_t)n;
+        else if (at_ != (size_t)-1) {
+            g = ctx->frag_pool + at_;
             tf->pooled = 1;
             tf->cap = n;
         } else if (n > 0 && tf->pooled) {
@@ -54621,7 +54737,31 @@ static void layout_node_serial2(LayoutContext *ctx, int idx)
 {
     LayoutFlow *F = ctx->flow;
     if (F && F->pass) {
-        uint64_t e = flow_entry_hash(&ctx->boxes[idx]);
+        uint64_t e;
+        {
+            /* (what the box holds from the last layout is not what its container set: an auto-height block's
+             * height in a plain block parent, any box's content height, a multicol field 0 in a fresh box and -1
+             * once laid out. In the key, Gemini's chat turns, 1,000 boxes each, missed reuse whenever a layout
+             * had zeroed them. CYBER_FLOW_KEY_OLD=1: the whole box, as before) */
+            static int old_key = -1;
+            if (old_key < 0) { const char *e_ = cyber_getenv("CYBER_FLOW_KEY_OLD"); old_key = e_ && e_[0] == '1'; }
+            const LayoutBox *b_ = &ctx->boxes[idx];
+            if (old_key) e = flow_entry_hash(b_);
+            else {
+                const LayoutStyle *s_ = b_->s;
+                int p_ = ctx->tree.nodes[idx].parent_idx;
+                const LayoutStyle *ps_ = p_ >= 0 ? ctx->boxes[p_].s : NULL;
+                bool lo_ = !s_->height_set && !b_->flex_def_h && !b_->flex_given && s_->table_role == 0 && !b_->pct_indef &&
+                           s_->position != CSS_POSITION_ABSOLUTE && s_->position != CSS_POSITION_FIXED &&
+                           (s_->display == CSS_DISPLAY_BLOCK || s_->display == CSS_DISPLAY_LIST_ITEM) &&
+                           ps_ && (ps_->display == CSS_DISPLAY_BLOCK || ps_->display == CSS_DISPLAY_LIST_ITEM) && ps_->table_role == 0;
+                LayoutBox k_ = *b_;
+                if (lo_) k_.height = 0.0;
+                k_.content_height = 0.0;
+                if (k_.mc_n == 0) k_.mc_rgap = -1.0f;
+                e = flow_entry_hash(&k_);
+            }
+        }
         if (F->reuse && ctx->boxes[idx].s->writing_mode == 0 && t_wm_nest == 0 && flow_try(ctx, F, idx, e)) return;
         flow_why(ctx, F, idx, e);
         uint64_t fk_ = flow_floats_key(ctx, idx);
@@ -59018,6 +59158,15 @@ static bool layout_tree_carry(LayoutContext *ctx, HtmlDocument *doc, bool prune)
     ctx->nsattr_ids = old.nsattr_ids;        old.nsattr_ids = NULL;
     ctx->nsattr_n = old.nsattr_n;
     ctx->nsattr_cap = old.nsattr_cap;
+    /* (the style set superset's last check: of the tree this one is built from, its changes since noted as
+     * for any kept tree; lost here, Gemini's every forced layout checked all ~13,000 elements, ~1.2 ms) */
+    ctx->sup_ok_sig = old.sup_ok_sig;
+    ctx->sup_ok_seq = old.sup_ok_seq;
+    ctx->sup_ok_valid = old.sup_ok_valid && old.sup_ok_seq == old.tree_seq;
+    ctx->sup_ok_carried = ctx->sup_ok_valid;
+    ctx->lattr_ids = old.lattr_ids;          old.lattr_ids = NULL;
+    ctx->lattr_n = old.lattr_n;
+    ctx->lattr_cap = old.lattr_cap;
     ctx->sc_order = old.sc_order;
     ctx->sc_global = old.sc_global;
     ctx->has_bits_gen = old.has_bits_gen;
@@ -59086,6 +59235,30 @@ static bool layout_tree_carry(LayoutContext *ctx, HtmlDocument *doc, bool prune)
     return true;
 }
 
+/* (an attribute layout reads only through the style: its rules may see it, and the flow compares styles) */
+static bool attr_flow_neutral(const char *n)
+{
+    if (!n) return false;
+    if (!strcmp(n, "class") || !strcmp(n, "id") || !strcmp(n, "style") || !strcmp(n, "role") || !strcmp(n, "tabindex") ||
+        !strcmp(n, "title"))
+        return true;
+    return !strncmp(n, "aria-", 5) || !strncmp(n, "data-", 5) || !strncmp(n, "ng-reflect-", 11) || !strncmp(n, "_ngcontent-", 11) ||
+           !strncmp(n, "_nghost-", 8) || !strcmp(n, "jslog") || !strcmp(n, "jsaction") || !strcmp(n, "jscontroller") ||
+           !strcmp(n, "jsname") || !strcmp(n, "jsmodel") || !strcmp(n, "jsdata");
+}
+static bool attr_change_flow_neutral(const HtmlMirrorChange *c)
+{
+    if (c->state_changed) return false;
+    for (int pass = 0; pass < 2; pass++)
+        for (const HtmlAttribute *a = pass ? c->old_attrs : c->new_attrs; a; a = a->next) {
+            if (attr_flow_neutral(a->name)) continue;
+            const HtmlAttribute *o = pass ? c->new_attrs : c->old_attrs;
+            while (o && (!o->name || strcmp(o->name, a->name))) o = o->next;
+            if (!o || !o->value || !a->value || strcmp(o->value, a->value)) return false;
+        }
+    return true;
+}
+
 static bool layout_tree_keep(LayoutContext *ctx, HtmlDocument *doc, bool prune)
 {
     static int keep_env = -1;
@@ -59125,7 +59298,7 @@ static bool layout_tree_keep(LayoutContext *ctx, HtmlDocument *doc, bool prune)
 
     /* The elements whose attributes, and whose children, changed: where a
      * style pass on the kept tree starts (layout_apply_stylesheet). */
-    ctx->attr_n = ctx->child_n = ctx->nsattr_n = 0;
+    ctx->attr_n = ctx->child_n = ctx->nsattr_n = ctx->lattr_n = 0;
     bool children = false;
     for (size_t k = 0; k < nch; k++) {
         if (ch[k].kind == HTML_MIRROR_CHILDREN) children = true;
@@ -59150,6 +59323,16 @@ static bool layout_tree_keep(LayoutContext *ctx, HtmlDocument *doc, bool prune)
                 ctx->nsattr_cap = nc;
             }
             ctx->nsattr_ids[ctx->nsattr_n++] = ch[k].id;
+            if (!attr_change_flow_neutral(&ch[k])) {
+                if (ctx->lattr_n == ctx->lattr_cap) {
+                    int nc = ctx->lattr_cap ? 2 * ctx->lattr_cap : 64;
+                    uint32_t *na = (uint32_t *)realloc(ctx->lattr_ids, (size_t)nc * sizeof(uint32_t));
+                    if (!na) { css_layout_tree_free(ctx); return false; }
+                    ctx->lattr_ids = na;
+                    ctx->lattr_cap = nc;
+                }
+                ctx->lattr_ids[ctx->lattr_n++] = ch[k].id;
+            }
         }
     }
     /* Children changed: the tree is built again, keeping what its boxes
@@ -59417,7 +59600,8 @@ again:
     double _tk0 = layout_now_ms();
     kept_tree = layout_tree_keep(ctx, doc, prune);
     g_sup_kept_ctx = kept_tree ? ctx : NULL;
-    g_sup_ok_pending = false;
+    ctx->sup_ok_pending = false;
+    if (!kept_tree) ctx->sup_ok_carried = false;
     if (kept_tree) g_tree_kept++;
     else if (layout_tree_build(ctx, doc, prune)) g_tree_built++;
     else return false;
@@ -59553,7 +59737,15 @@ again:
             if (cyber_getenv("CYBER_FLOW_WHY")) fprintf(stderr, "[layout] again, %s: container sizes\n", g_cq_selective ? "their elements restyled" : "all restyled");
             if (!g_cq_selective) saved_style_all = true;     /* (everything styled again, by these sizes) */
             lph_tree_prev = layout_now_ms() - _run_t0;
-            css_layout_tree_free(ctx);
+            /* (their elements alone: the tree kept, as after a layout, the style pass restyling those salted
+             * (g_cq_salt_new) and the flow reusing the rest; built again, a Gemini chat's second pass laid out
+             * all 14,000 boxes, ~110 ms. CYBER_CQ_KEEP=0: built again, as before) */
+            static int cq_keep_env = -1;
+            if (cq_keep_env < 0) { const char *e_ = cyber_getenv("CYBER_CQ_KEEP"); cq_keep_env = !(e_ && e_[0] == '0'); }
+            if (g_cq_selective && cq_keep_env && !saved_style_all) {
+                ctx->tree_keep = true;
+                ctx->tree_seq = seq;
+            } else css_layout_tree_free(ctx);
             goto again;
         }
     }
@@ -59574,8 +59766,9 @@ again:
     else {
         ctx->tree_keep = true;
         ctx->tree_seq = seq;
-        if (g_sup_ok_pending && g_sup_ok_ctx == ctx) { g_sup_ok_seq = seq; g_sup_ok_valid = true; }
-        g_sup_ok_pending = false;
+        if (ctx->sup_ok_pending) { ctx->sup_ok_seq = seq; ctx->sup_ok_valid = true; }
+        ctx->sup_ok_pending = false;
+        ctx->sup_ok_carried = false;
         static int verify_env = -1;
         if (verify_env < 0) verify_env = cyber_getenv("CYBER_LAYOUT_KEEP_VERIFY") ? 1 : 0;
         if (verify_env && kept_tree) layout_keep_verify(ctx, doc, sheet);
