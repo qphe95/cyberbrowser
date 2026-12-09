@@ -70,7 +70,24 @@ enum {
     TU_WANT_WEBGPU,     /* (empty): it needs its site's web-GPU process (passed on as UC_WEBGPU) */
     TU_SCROLL_BOXES,    /* TuScrollBoxes: where a wheel isn't the viewport's to move at once */
     TU_UI_CMD,          /* UTF-8 command from the browser's own UI page (PROTO_UI_PAGE_URL): heeded from a window's UI tab only */
+    TU_OPEN_POPUP,      /* TuPopup + URL: window.open: a popup tab, its opener this one (key: the opener's name for it) */
+    TU_POST,            /* TuPost + its strings: postMessage to popup `key` (0: to this one's opener) */
+    TU_POPUP_CLOSE,     /* TuPopup: close popup `key` (0: this one, a popup closing itself) */
 };
+
+/* Popups in tab processes of their own: their openers name them by key
+ * (1, 2, ...), the opener itself is key 0 to them; what they post goes
+ * through the UI, which checks the sender's origin is of its site. */
+typedef struct TuPopup {
+    uint32_t key;
+} TuPopup;
+
+#define PROTO_POST_MAX 15000     /* (the strings of a post, all three: under CHAN_MSG_MAX) */
+typedef struct TuPost {
+    uint32_t key;               /* TU_POST: to whom; UT_POST: from whom */
+    uint32_t target_len;        /* then target_len bytes: the target origin ("*" any) */
+    uint32_t source_len;        /* then source_len bytes: the sender's origin; the rest the message, as JSON */
+} TuPost;
 
 #define PROTO_SCROLL_BOXES 16
 typedef struct TuScrollBoxes {
@@ -117,6 +134,9 @@ enum {
     UT_MOUSE,           /* UtMouse: the mouse moved, or a button went down or up, over the content */
     UT_KEY,             /* UtKey: a key went down or up, or a character was typed */
     UT_UI_STATE,        /* UTF-8 JSON: the window's tabs and state, for the UI page's __cyberUiState */
+    UT_OPENER,          /* (empty): this tab is a popup with an opener (sent before its first UT_NAVIGATE) */
+    UT_POST,            /* TuPost + strings: a message from popup `key` (0: from this one's opener) */
+    UT_POPUP_GONE,      /* TuPopup: popup `key` closed (or was never opened) */
 };
 
 enum { UT_MOUSE_MOVE = 0, UT_MOUSE_DOWN, UT_MOUSE_UP };
@@ -585,6 +605,8 @@ typedef struct TgAnim {
     uint32_t pad;               /* 0 an animation; 1 a sticky group's layer, moved by the viewport's scroll: its samples
                                  * (scroll, shift, ...) points, ascending, its place in the page that shift down from (x, y);
                                  * 2 a layer at rest */
+    uint32_t fixed;             /* 1: in a viewport-fixed box: shown over the fixed layer (TG_LAYER), not under it, */
+    uint32_t fix_scroll;        /* where the viewport was when it was drawn (the compositor's scroll ahead doesn't move it) */
     double cycle_ms;            /* one cycle of the animation */
     double t0;                  /* when sample 0 is: ms on the performance counter (the GPU process's clock too) */
 } TgAnim;

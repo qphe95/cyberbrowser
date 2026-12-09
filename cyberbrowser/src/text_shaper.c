@@ -1186,6 +1186,11 @@ static bool ts_draw_glyph(DisplayList *dl, const TextShaper *o, int gi, float pe
                           float r, float g, float b, float a);
 /* (-webkit-text-stroke: the width the glyphs drawn now are strokes of, quarter pixels; 0 the glyphs themselves) */
 static __thread int t_stroke_q;
+static __thread float t_raster_scale = 1.0f;
+static __thread bool t_raster_snap;
+static __thread float t_raster_tx, t_raster_ty;
+void text_shaper_set_raster_offset(bool on, float tx, float ty) { t_raster_snap = on; t_raster_tx = tx; t_raster_ty = ty; }
+void text_shaper_set_raster_scale(float s) { t_raster_scale = s >= 0.5f && s <= 4.0f && fabsf(s - 1.0f) > 0.02f ? s : 1.0f; }
 void text_shaper_set_stroke(float width_px) { t_stroke_q = width_px > 0.0f ? (int)lroundf(width_px * 4.0f) : 0; if (width_px > 0.0f && t_stroke_q < 1) t_stroke_q = 1; if (t_stroke_q > 128) t_stroke_q = 128; }
 
 /* (glyph gi's color layers, if it has any: drawn; false: it's a plain glyph) */
@@ -1235,6 +1240,27 @@ static bool ts_draw_glyph(DisplayList *dl, const TextShaper *o, int gi, float pe
     }
     float px = o->size_pixels * scale;
     GaRect rc;
+    /* (under a scale transform: the glyph rasterized at the size it is shown, not a stretched bitmap --
+     * X's 1.15x Google button blurred; as Chrome rasters text at its final scale) */
+    if (t_raster_scale != 1.0f && t_stroke_q == 0) {
+        float R_ = t_raster_scale, dpx = px * R_;
+        if (dpx >= 4.0f && dpx <= 512.0f) {
+            Strike *k = ts_strike(o, ts_size_q(dpx), 0);
+            StrikeGlyph *sg = k ? strike_glyph_at(k, gi, 0) : NULL;
+            if (sg) {
+                bool placed = strike_place(k, sg, &rc);
+                float gx_ = pen_x + (float)sg->xoff / R_, gy_ = base_y + (float)sg->yoff / R_;
+                /* (on whole screen pixels: half way between, the sampler took slivers of the atlas's neighbours) */
+                if (t_raster_snap) {
+                    gx_ = (roundf(t_raster_tx + R_ * gx_) - t_raster_tx) / R_;
+                    gy_ = (roundf(t_raster_ty + R_ * gy_) - t_raster_ty) / R_;
+                }
+                if (placed || sg->bw == 0 || sg->bh == 0)
+                    return ts_add_glyph(dl, gx_, gy_, (float)sg->bw / R_,
+                                        (float)sg->bh / R_, placed ? &rc : NULL, gi, r, g, b, a);
+            }
+        }
+    }
     /* (the pen on the pixel grid and the quarter pixel past it the glyph is drawn at, as Skia's subpixel
      * positioning: a glyph's own place, not the nearest whole pixel -- the gaps between letters even, as
      * Chrome's; CYBER_GLYPH_PHASE=0: whole pixels) */

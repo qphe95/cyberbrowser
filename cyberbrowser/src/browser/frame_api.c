@@ -3291,11 +3291,84 @@ static bool feat_bool(const char *in, const char *want) {
     return strtol(v, NULL, 10) != 0;
 }
 
+/* Popups in tab processes of their own (proc/tab_main.c sets the hooks):
+ * window.open of a URL from the page's top-level window asks the UI for a
+ * popup tab, named here by a key; the window it returns is a stand-in
+ * (__cyberRemoteWindow, platform_api.js) that posts through the UI.
+ * g_tab_has_opener: this tab is such a popup, its opener key 0. */
+uint32_t (*g_tab_popup_hook)(uint32_t key, const char *url);
+void (*g_tab_post_hook)(uint32_t key, const char *target, const char *source, const char *json, size_t json_len);
+void (*g_tab_popup_close_hook)(uint32_t key);
+bool g_tab_has_opener;
+#define REMOTE_NAMES 16
+#define PROTO_POST_MAX_ENGINE 15000   /* (proto.h PROTO_POST_MAX) */
+static struct { char name[128]; uint32_t key; } g_remote_names[REMOTE_NAMES];   /* (named popups: opened again, the same one) */
+static uint32_t g_remote_next_key = 1;
+
+static GCValue remote_popup_open(JSContextHandle ctx, const char *to, const char *name, bool noopener) {
+    if (!g_tab_popup_hook || ctx != g_js_context) return JS_NULL;
+    bool named = name[0] && strcasecmp(name, "_blank") && !noopener && strlen(name) < sizeof g_remote_names[0].name;
+    uint32_t key = 0;
+    if (named) for (int i = 0; i < REMOTE_NAMES; i++) if (g_remote_names[i].key && !strcmp(g_remote_names[i].name, name)) key = g_remote_names[i].key;
+    bool fresh = !key;
+    if (fresh) key = g_remote_next_key++;
+    if (!g_tab_popup_hook(key, to)) return JS_NULL;
+    if (fresh && named) {
+        int slot = (int)(key % REMOTE_NAMES);
+        snprintf(g_remote_names[slot].name, sizeof g_remote_names[slot].name, "%s", name);
+        g_remote_names[slot].key = key;
+    }
+    if (noopener) return JS_NULL;
+    GCValue fn = JS_GetPropertyStr(ctx, JS_GetGlobalObject(ctx), "__cyberRemoteWindow");
+    if (!JS_IsFunction(ctx, fn)) return JS_NULL;
+    GCValue a = JS_NewInt32(ctx, (int32_t)key);
+    return JS_Call(ctx, fn, JS_UNDEFINED, 1, &a);
+}
+
+/* (a popup gone: its name free again) */
+void frame_api_remote_gone(uint32_t key) {
+    for (int i = 0; i < REMOTE_NAMES; i++) if (g_remote_names[i].key == key) g_remote_names[i].key = 0;
+}
+
+/* __cyberRemotePost(key, json, targetOrigin, sourceOrigin) */
+static GCValue js_remote_post(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    (void)this_val;
+    if (!g_tab_post_hook || ctx != g_js_context || argc < 4) return JS_FALSE;
+    uint32_t key = 0;
+    if (JS_ToUint32(ctx, &key, argv[0])) return JS_EXCEPTION;
+    size_t jn = 0;
+    const char *j = JS_ToCStringLen(ctx, &jn, argv[1]), *t = JS_ToCString(ctx, argv[2]), *s = JS_ToCString(ctx, argv[3]);
+    bool ok = j && t && s && jn + strlen(t) + strlen(s) <= PROTO_POST_MAX_ENGINE;
+    if (ok) g_tab_post_hook(key, t, s, j, jn);
+    if (j) JS_FreeCString(ctx, j);
+    if (t) JS_FreeCString(ctx, t);
+    if (s) JS_FreeCString(ctx, s);
+    if (!ok && j && t && s) return throw_dom_exception(ctx, "DataCloneError", "Failed to execute 'postMessage' on 'Window': The message is too large to send to another tab.");
+    return JS_NewBool(ctx, ok);
+}
+
+/* __cyberRemoteClose(key): close popup key (0: this tab, a popup its opener's script opened) */
+static GCValue js_remote_close(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    (void)this_val;
+    uint32_t key = 0;
+    if (argc > 0 && JS_ToUint32(ctx, &key, argv[0])) return JS_EXCEPTION;
+    if (!g_tab_popup_close_hook || ctx != g_js_context || (key == 0 && !g_tab_has_opener)) return JS_FALSE;
+    g_tab_popup_close_hook(key);
+    return JS_TRUE;
+}
+
+/* __cyberHasOpener(): this is a popup tab's top-level window, its opener in another tab */
+static GCValue js_has_opener(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    (void)this_val; (void)argc; (void)argv;
+    return JS_NewBool(ctx, g_tab_has_opener && ctx == g_js_context);
+}
+
 /* window.open: only an empty window, a browsing context with no element in
  * a document (a page with a URL for one gets none: as a blocked popup). */
 static GCValue js_window_open(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
     (void)this_val;
     char *to = NULL;
+    bool remote = false;
     if (argc > 0 && !JS_IsUndefined(argv[0])) {
         const char *u = JS_ToCString(ctx, argv[0]);
         if (!u) return JS_EXCEPTION;
@@ -3315,9 +3388,10 @@ static GCValue js_window_open(JSContextHandle ctx, GCValue this_val, int argc, G
                 }
             }
         }
-        /* (with a URL, only where popups are allowed: the tests' runs) */
+        /* (with a URL: a popup tab of its own (remote_popup_open), or in this process where the tests' runs allow it) */
         if (!blank) {
-            if (!cyber_getenv("CYBER_ALLOW_POPUPS")) { JS_FreeCString(ctx, u); return JS_NULL; }
+            remote = !cyber_getenv("CYBER_ALLOW_POPUPS");
+            if (remote && (!g_tab_popup_hook || ctx != g_js_context)) { JS_FreeCString(ctx, u); return JS_NULL; }
             char *base = realm_url(ctx);
             /* (its query in the document's encoding, URL parsing's encoding override) */
             char *lq = NULL;
@@ -3375,6 +3449,11 @@ static GCValue js_window_open(JSContextHandle ctx, GCValue this_val, int argc, G
             if (to) { snprintf(hit->url, sizeof(hit->url), "%s", to); frame_referrer_from(hit, ctx); hit->state = FRAME_PENDING; free(to); }
             return SAFE_VALID(hit->ctx) ? window_seen_from(ctx, hit->id) : JS_NULL;
         }
+    }
+    if (remote && to) {
+        GCValue r = remote_popup_open(ctx, to, tname, noopener);
+        free(to);
+        return r;
     }
     GCValue g = JS_GetGlobalObject(ctx), doc = JS_GetPropertyStr(ctx, g, "document");
     GCValue create = JS_IsObject(doc) ? JS_GetPropertyStr(ctx, doc, "createElement") : JS_UNDEFINED;
@@ -3848,6 +3927,9 @@ void frame_api_install(JSContextHandle ctx, GCValue global) {
     JS_DefinePropertyValueStr(ctx, global, "__cyberFrameHist", JS_NewCFunction(ctx, js_frame_hist, "__cyberFrameHist", 0), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, global, "__cyberFrameHistSet", JS_NewCFunction(ctx, js_frame_hist_set, "__cyberFrameHistSet", 4), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, global, "__cyberFrameClose", JS_NewCFunction(ctx, js_frame_close, "__cyberFrameClose", 0), JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, global, "__cyberRemotePost", JS_NewCFunction(ctx, js_remote_post, "__cyberRemotePost", 4), JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, global, "__cyberRemoteClose", JS_NewCFunction(ctx, js_remote_close, "__cyberRemoteClose", 1), JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, global, "__cyberHasOpener", JS_NewCFunction(ctx, js_has_opener, "__cyberHasOpener", 0), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, global, "__cyberFrameNavigate", JS_NewCFunction(ctx, js_frame_navigate_to, "__cyberFrameNavigate", 1), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, global, "__cyberInputInto", JS_NewCFunction(ctx, js_input_into, "__cyberInputInto", 6), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, global, "open", JS_NewCFunction(ctx, js_window_open, "open", 0),

@@ -1032,16 +1032,30 @@ static void mark_dirty(uint32_t tab) {
  * view_y: its animations, each where its samples have it, then what stays
  * put; how many. */
 static bool anim_table(Client *c, uint32_t f, float out[TG_ANIM_MAX][8]);
-static uint32_t overlays(Client *c, double t, int64_t view_y, GpuOverlay *ov, uint32_t cap) {
+static uint32_t overlays(Client *c, double t, int64_t view_y_, GpuOverlay *ov, uint32_t cap) {
     uint32_t n = 0;
     /* (each layer where the tab's compositor thread has it for this frame's showing: the table) */
     static int sample_env = -1;
     if (sample_env < 0) { const char *e_ = getenv("CYBER_GPU_ANIM_SAMPLE"); sample_env = e_ && e_[0] == '1'; }
     float tv_[TG_ANIM_MAX][8];
     bool tab_ = !sample_env && anim_table(c, c->at.frame, tv_);
+    /* (the page's animations, the fixed layer, then the animations in fixed boxes over it, where the
+     * viewport was when they were drawn) */
+    for (int pass = 0; pass < 2; pass++) {
+    if (pass == 1 && c->layer_shown && n < cap) {
+        GpuOverlay *o = &ov[n++];
+        memset(o, 0, sizeof(*o));
+        o->t = c->layer[c->layer_shown - 1];
+        o->xf[0] = o->xf[3] = 1.0f;
+        o->alpha = 1.0f;
+        o->bf = c->layer_bf[c->layer_shown - 1];
+        o->nbf = c->layer_nbf[c->layer_shown - 1];
+    }
     for (int k = 0; k < TG_ANIM_MAX && n < cap; k++) {
         struct AnimLayer *L = &c->anims[c->anim_cur][k];
         if (!L->live || !L->t) continue;
+        if ((L->a.fixed && c->layer_shown) != (pass == 1)) continue;
+        int64_t view_y = pass ? (int64_t)L->a.fix_scroll : view_y_;
         if (L->a.pad == 1) {
             /* (a sticky group: as far as the viewport's scroll shown pushes it,
              * through its samples' points: (scroll, shift), flat past the ends) */
@@ -1102,14 +1116,6 @@ static uint32_t overlays(Client *c, double t, int64_t view_y, GpuOverlay *ov, ui
         o->alpha = m[6] < 0 ? 0.0f : m[6] > 1 ? 1.0f : m[6];
         o->smooth = true;
     }
-    if (c->layer_shown && n < cap) {
-        GpuOverlay *o = &ov[n++];
-        memset(o, 0, sizeof(*o));
-        o->t = c->layer[c->layer_shown - 1];
-        o->xf[0] = o->xf[3] = 1.0f;
-        o->alpha = 1.0f;
-        o->bf = c->layer_bf[c->layer_shown - 1];
-        o->nbf = c->layer_nbf[c->layer_shown - 1];
     }
     return n;
 }

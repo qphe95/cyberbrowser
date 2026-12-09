@@ -25,6 +25,7 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'isSecureContext')) {
                 if (sc === 'blob') { try { u = new w.URL(u.slice(5)).href; sc = /^([a-z0-9+.-]*):/i.exec(u)[1]; } catch (e) { } }
                 if (sc === 'about' || sc === 'javascript') {
                     var op = w.parent !== w ? w.parent : w.opener;
+                    if (op && '__cyberRemoteKey' in op) op = null;   /* (an opener in another tab: none here) */
                     me = op && op !== w ? secureNow(op) : true;   /* (a setup's own about:blank: the snapshot's, its document's scheme to come) */
                 }
             }
@@ -530,6 +531,79 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
         var nav = global.navigator, NP = nav && Object.getPrototypeOf(nav);
         var tgt = NP && NP !== Object.prototype ? NP : nav;   /* (a plain-object navigator: on it, never on Object.prototype) */
         if (tgt && !Object.prototype.hasOwnProperty.call(tgt, 'userActivation')) Object.defineProperty(tgt, 'userActivation', { configurable: true, enumerable: true, get: function userActivation() { return ua; } });
+    })();
+    /* Windows in other tab processes: a popup this page opened (window.open, frame_api.c remote_popup_open) or this
+     * popup's opener.  What crosses: postMessage (its message as JSON: plain data, no transfers), close and closed;
+     * the UI process carries it and checks the sender's origin (proc/ui_main.c). */
+    (function () {
+        if (!global.addEventListener) return;
+        var remotes = {};
+        function originOf(u) { try { return new global.URL(u).origin; } catch (e) { return 'null'; } }
+        function myOrigin() { try { return global.location.origin; } catch (e) { return 'null'; } }
+        function remote(key) {
+            if (remotes[key]) return remotes[key];
+            var st = { closed: false };
+            var w = Object.create(null);
+            Object.defineProperty(w, '__cyberRemoteKey', { value: key });
+            w.postMessage = function postMessage(message, targetOrigin) {
+                var to = targetOrigin;
+                if (to && typeof to === 'object') to = to.targetOrigin;
+                to = to === undefined ? '/' : String(to);
+                if (to === '/') to = myOrigin();
+                else if (to !== '*') {
+                    var o = originOf(to);
+                    if (o === 'null') throw new global.DOMException("Failed to execute 'postMessage' on 'Window': Invalid target origin '" + to + "' in a call to 'postMessage'.", 'SyntaxError');
+                    to = o;
+                }
+                var json;
+                try { json = JSON.stringify(message === undefined ? { u: 1 } : { v: message }); }
+                catch (e) { throw new global.DOMException("Failed to execute 'postMessage' on 'Window': " + e.message, 'DataCloneError'); }
+                if (st.closed) return;
+                global.__cyberRemotePost(key, json, to, myOrigin());
+            };
+            w.close = function close() { if (key !== 0 && !st.closed) global.__cyberRemoteClose(key); };
+            w.focus = function focus() { };
+            w.blur = function blur() { };
+            Object.defineProperty(w, 'closed', { get: function () { return st.closed; }, enumerable: true });
+            w.window = w; w.self = w; w.frames = w; w.top = w; w.parent = w; w.length = 0; w.opener = null;
+            /* (another origin's location: nothing to read) */
+            w.location = Object.create(null);
+            Object.defineProperty(w, Symbol.toStringTag, { value: 'Window' });
+            remotes[key] = { w: w, st: st };
+            return remotes[key];
+        }
+        Object.defineProperty(global, '__cyberRemoteWindow', { configurable: true, value: function (key) {
+            var r = remote(key | 0);
+            r.st.closed = false;
+            return r.w;
+        } });
+        /* (from the tab: a message from window key, 0 the opener) */
+        Object.defineProperty(global, '__cyberRemoteMessage', { configurable: true, value: function (key, json, target, source) {
+            if (target !== '*' && target !== myOrigin()) return;
+            var d;
+            try { d = JSON.parse(json); } catch (e) { return; }
+            var src = remote(key | 0).w;
+            global.setTimeout(function () {
+                var init = { data: d && d.u ? undefined : d && d.v, origin: String(source) }, ev;
+                /* (its source the stand-in, which MessageEventInit takes for no window: put on the event) */
+                try { init.source = src; ev = new global.MessageEvent('message', init); }
+                catch (e) { delete init.source; ev = new global.MessageEvent('message', init); Object.defineProperty(ev, 'source', { value: src, configurable: true, enumerable: true }); }
+                global.dispatchEvent(ev);
+            }, 0);
+        } });
+        Object.defineProperty(global, '__cyberRemoteGone', { configurable: true, value: function (key) {
+            var r = remotes[key | 0];
+            if (r) r.st.closed = true;
+        } });
+        /* (window.opener of a popup tab, platform_api's WATTR getter asks; window.close of one: the UI closes the tab) */
+        Object.defineProperty(global, '__cyberRemoteOpener', { configurable: true, value: function () {
+            return typeof global.__cyberHasOpener === 'function' && global.__cyberHasOpener() ? remote(0).w : null;
+        } });
+        var close0 = global.close;
+        Object.defineProperty(global, 'close', { configurable: true, writable: true, enumerable: true, value: function close() {
+            if (typeof global.__cyberHasOpener === 'function' && global.__cyberHasOpener() && global.__cyberRemoteClose(0)) return;
+            if (typeof close0 === 'function') return close0.apply(this, arguments);
+        } });
     })();
     /* btoa / atob (HTML 8.3): binary strings, forgiving-base64 decoding */
     (function () {
@@ -12688,14 +12762,20 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
                 });
                 /* (values: replaceable ones a setter that puts a value in their place; name and opener kept; the rest only read) */
                 var WATTR = { self: 'r', frames: 'r', parent: 'r', name: 'w', opener: 'w', history: 'o', navigator: 'o', customElements: 'o', closed: 'o' };
+                var openerSet = false;
                 Object.keys(WATTR).forEach(function (k) {
                     var d = Object.getOwnPropertyDescriptor(global, k);
                     if (!d || !('value' in d) || !d.configurable) return;
                     var val = d.value, mode = WATTR[k];
-                    var g = { get: function () { if (!isWin(this)) throw new TypeError('Illegal invocation'); return val; } }.get;
+                    var g = { get: function () {
+                        if (!isWin(this)) throw new TypeError('Illegal invocation');
+                        /* (a popup tab's opener: in another tab, __cyberRemoteOpener) */
+                        if (k === 'opener' && val === null && !openerSet && typeof global.__cyberRemoteOpener === 'function') return global.__cyberRemoteOpener();
+                        return val;
+                    } }.get;
                     Object.defineProperty(g, 'name', { value: 'get ' + k });
                     var s;
-                    if (mode === 'w') s = { set: function (v) { if (!isWin(this)) throw new TypeError('Illegal invocation'); val = k === 'name' ? String(v) : v; } }.set;
+                    if (mode === 'w') s = { set: function (v) { if (!isWin(this)) throw new TypeError('Illegal invocation'); if (k === 'opener') openerSet = true; val = k === 'name' ? String(v) : v; } }.set;
                     else if (mode === 'r') s = { set: function (v) {
                         if (!isWin(this)) throw new TypeError('Illegal invocation');
                         Object.defineProperty(global, k, { value: v, writable: true, enumerable: true, configurable: true });

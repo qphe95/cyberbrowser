@@ -536,7 +536,10 @@ static void comp_extend(DisplayList *dl) {
 /* CYBER_LAYER_DEBUG=1: each frame's layers, what the sticky groups are sent as (tab log) */
 static bool layer_debug(void) { static int on = -1; if (on < 0) on = getenv("CYBER_LAYER_DEBUG") ? 1 : 0; return on; }
 static int g_nca_now;
+/* (by animation layer: whether what it has is in a fixed box, shown over the fixed layer then) */
+static unsigned char g_anim_fix[TG_ANIM_MAX + 1];
 static unsigned char split_layers(const DisplayList *dl) {
+    memset(g_anim_fix, 0, sizeof(g_anim_fix));
     if (g_comp_layers) comp_extend((DisplayList *)dl);
     {
         LayoutContext *lc_ = page_comp_layout();
@@ -578,7 +581,10 @@ static unsigned char split_layers(const DisplayList *dl) {
             ck = c->w > 0.0f && (c->x + c->w < gb[0] - 16.0f || c->x > gb[2] + 16.0f) ? 0 : ck - dl->stk_k0 + g_nca_now;
         }
         else if (ck > g_nca_now) ck = 0;   /* (an animation the page no longer has) */
-        unsigned char r = g_fixed_layers && c->fix ? 2 : g_comp_layers && ck > 0 && ck < TG_ANIM_MAX ? (unsigned char)(4u << (ck - 1)) : 1;
+        /* (an animation's in a fixed box: its own layer still, as before transformed fixed content joined the fixed one) */
+        bool anim_ = g_comp_layers && ck > 0 && ck < TG_ANIM_MAX;
+        unsigned char r = anim_ && c->comp && ck <= g_nca_now ? (unsigned char)(4u << (ck - 1)) : g_fixed_layers && c->fix ? 2 : anim_ ? (unsigned char)(4u << (ck - 1)) : 1;
+        if (r >= 4 && c->fix && g_fixed_layers && c->type != DL_XFORM) g_anim_fix[ck] = 1;
         any |= r & ~1u;
         g_route[i] = r;
         for (int k = 0; k < depth; k++) g_route[open[k]] |= r;
@@ -1037,7 +1043,10 @@ static DWORD WINAPI slot_thread(LPVOID u) {
         if (ra_ > 0.0) last_ra = ra_;
         /* (both banks: the frame shown and the one coming; one the GPU process has passed, not) */
         for (int bk = 0; bk < 2; bk++) {
-            if (!g_sc_n[bk]) continue;
+            /* (a bank of the compositor's animations only, no slots: written too, or a spinner froze where its frame left it) */
+            bool anims_ = false;
+            for (int k = 0; k < TG_ANIM_MAX && !anims_; k++) anims_ = g_ac[bk][k].on && g_ac[bk][k].pad != 1;
+            if (!g_sc_n[bk] && !anims_) continue;
             uint32_t d = g_sc_frame[bk] - shown;
             bool behind = shown && d != 0 && d >= 0x80000000u;
             if (behind) continue;
@@ -1805,11 +1814,14 @@ static uint32_t send_anim_layers(const DisplayList *dl, unsigned char layers, co
     for (int k = 1; k <= TG_ANIM_MAX; k++) {
         unsigned char bit = (unsigned char)(4u << (k - 1));
         bool on = (layers & bit) && g_al[k].ok;
+        g_al[k].ta.fixed = on && g_anim_fix[k];
+        g_al[k].ta.fix_scroll = g_al[k].ta.fixed ? g_scroll : 0;
         if (on) shift_frame(&g_anim_lists[k], dl, g_al[k].draw_x, g_al[k].draw_y, g_al[k].ta.h, bit);
         bool list_same = on ? same_list(&g_anim_sent[k], &g_anim_lists[k].dl) : true;
         const TgAnim *a = &g_al[k].ta, *b = &g_anim_sent_ta[k];
         if (on != g_anim_sent_on[k] || (on && (!list_same || a->x != b->x || a->y != b->y || a->w != b->w || a->h != b->h ||
                                                 a->n != b->n || a->cycle_ms != b->cycle_ms || a->pad != b->pad ||
+                                                a->fixed != b->fixed || a->fix_scroll != b->fix_scroll ||
                                                 (a->pad == 1 && memcmp(g_al[k].s, g_anim_sent_s[k], (size_t)a->n * sizeof(g_al[k].s[0]))))))
             same = false;
         if (!on) g_anim_sent[k].ok = false;
@@ -1823,8 +1835,16 @@ static uint32_t send_anim_layers(const DisplayList *dl, unsigned char layers, co
         ta->frame = hdr->frame;
         g_anim_sent_ta[k] = *ta;
         memcpy(g_anim_sent_s[k], g_al[k].s, (size_t)ta->n * sizeof(g_al[k].s[0]));
+        /* (in a fixed box: its samples are about where the box is in the viewport, its layer where it is in
+         * the page, fix_scroll further down: each sample taken there, T(0,s) M T(0,-s)) */
+        if (ta->fixed && ta->fix_scroll && ta->pad == 0)
+            for (uint32_t j = 0; j < ta->n && j < TG_ANIM_SAMPLES; j++) {
+                float *m = g_anim_sent_s[k][j], s = (float)ta->fix_scroll;
+                m[4] -= m[2] * s;
+                m[5] += s - m[3] * s;
+            }
         GpuFrame lh = { hdr->frame, ta->w, ta->h, 0, 0, (uint32_t)(ta->y < 0 ? 0 : ta->y), ta->h, 0, g_scroll_seq, g_content_height };
-        gpu_client_send_anim(ta, (const float (*)[7])g_al[k].s, &g_anim_lists[k].dl, &lh);
+        gpu_client_send_anim(ta, (const float (*)[7])g_anim_sent_s[k], &g_anim_lists[k].dl, &lh);
         trace("anim layer", (unsigned)g_anim_lists[k].dl.count);
         if (layer_debug())
             for (uint32_t j = 0; j < ta->n; j += ta->n / 4 ? ta->n / 4 : 1)
@@ -2256,6 +2276,72 @@ static void tab_navigate(const char *s) {
     }
 }
 
+/* Popups in tabs of their own (frame_api.c remote_popup_open): asked of the
+ * UI, posted to through it; what comes back goes to the page's
+ * __cyberRemoteMessage / __cyberRemoteGone (platform_api.js). */
+extern uint32_t (*g_tab_popup_hook)(uint32_t key, const char *url);
+extern void (*g_tab_post_hook)(uint32_t key, const char *target, const char *source, const char *json, size_t json_len);
+extern void (*g_tab_popup_close_hook)(uint32_t key);
+extern bool g_tab_has_opener;
+extern void frame_api_remote_gone(uint32_t key);
+
+static uint32_t tab_popup_open(uint32_t key, const char *url) {
+    size_t n = strlen(url);
+    if (!key || !n || n > PROTO_URL_MAX) return 0;
+    static uint8_t msg[sizeof(TuPopup) + PROTO_URL_MAX];
+    TuPopup p = { key };
+    memcpy(msg, &p, sizeof(p));
+    memcpy(msg + sizeof(p), url, n);
+    return chan_send(&g_chan, TU_OPEN_POPUP, msg, (uint32_t)(sizeof(p) + n), 1000) ? key : 0;
+}
+
+static void tab_post(uint32_t key, const char *target, const char *source, const char *json, size_t jn) {
+    size_t tn = strlen(target), sn = strlen(source);
+    if (tn + sn + jn > PROTO_POST_MAX) return;
+    static uint8_t msg[sizeof(TuPost) + PROTO_POST_MAX];
+    TuPost h = { key, (uint32_t)tn, (uint32_t)sn };
+    memcpy(msg, &h, sizeof(h));
+    memcpy(msg + sizeof(h), target, tn);
+    memcpy(msg + sizeof(h) + tn, source, sn);
+    memcpy(msg + sizeof(h) + tn + sn, json, jn);
+    chan_send(&g_chan, TU_POST, msg, (uint32_t)(sizeof(h) + tn + sn + jn), 1000);
+}
+
+static void tab_popup_close(uint32_t key) {
+    TuPopup p = { key };
+    chan_send(&g_chan, TU_POPUP_CLOSE, &p, sizeof(p), 1000);
+}
+
+static void remote_input(const ChanMsg *m) {
+    JSContextHandle ctx = page_engine_context();
+    if (!ctx) return;
+    GCValue g = JS_GetGlobalObject(ctx);
+    if (m->type == UT_POPUP_GONE) {
+        if (m->len != sizeof(TuPopup)) return;
+        TuPopup p;
+        memcpy(&p, m->data, sizeof(p));
+        frame_api_remote_gone(p.key);
+        GCValue fn = JS_GetPropertyStr(ctx, g, "__cyberRemoteGone");
+        if (!JS_IsFunction(ctx, fn)) return;
+        GCValue a = JS_NewInt32(ctx, (int32_t)p.key);
+        input_result(ctx, JS_Call(ctx, fn, JS_UNDEFINED, 1, &a));
+        return;
+    }
+    if (m->len < sizeof(TuPost)) return;
+    TuPost h;
+    memcpy(&h, m->data, sizeof(h));
+    uint32_t rest = m->len - (uint32_t)sizeof(h);
+    if (h.target_len > rest || h.source_len > rest - h.target_len) return;
+    const char *b = (const char *)m->data + sizeof(h);
+    GCValue fn = JS_GetPropertyStr(ctx, g, "__cyberRemoteMessage");
+    if (!JS_IsFunction(ctx, fn)) return;
+    GCValue a[4] = { JS_NewInt32(ctx, (int32_t)h.key),
+                     JS_NewStringLen(ctx, b + h.target_len + h.source_len, rest - h.target_len - h.source_len),
+                     JS_NewStringLen(ctx, b, h.target_len), JS_NewStringLen(ctx, b + h.target_len, h.source_len) };
+    input_result(ctx, JS_Call(ctx, fn, JS_UNDEFINED, 4, a));
+    g_need_paint = true;
+}
+
 static void handle(const ChanMsg *m) {
     if (m->type != UT_SCROLL) flush_scroll();
     switch (m->type) {
@@ -2347,6 +2433,13 @@ static void handle(const ChanMsg *m) {
     }
     case UT_UI_STATE:
         if (m->len > 0) ui_state_input(m->data, m->len);
+        return;
+    case UT_OPENER:
+        g_tab_has_opener = true;
+        return;
+    case UT_POST:
+    case UT_POPUP_GONE:
+        remote_input(m);
         return;
     }
 }
@@ -3206,6 +3299,9 @@ static LONG CALLBACK tab_heap_veh(EXCEPTION_POINTERS *ep) {
 
 int cb_tab_main(int argc, char **argv) {
     g_tab_navigate_hook = tab_navigate;
+    g_tab_popup_hook = tab_popup_open;
+    g_tab_post_hook = tab_post;
+    g_tab_popup_close_hook = tab_popup_close;
     SetUnhandledExceptionFilter(tab_crash_filter);
     signal(SIGABRT, tab_on_abort);
     AddVectoredExceptionHandler(0, tab_heap_veh);

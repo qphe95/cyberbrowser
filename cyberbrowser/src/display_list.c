@@ -1401,11 +1401,12 @@ static void dl_stk_note(DisplayList *dl, int from, const float *xf, unsigned cha
         if (!dl->cmds[q].comp) dl->cmds[q].comp = k;
 }
 
+/* (a viewport-fixed box's commands to the fixed layer, transformed or not: the layer
+ * moves its transforms as it moves the rest (shift_frame).  Left on the page's layer,
+ * one drawn under its fixed ancestors' backgrounds: X's scaled Google button) */
 static void dl_fix_note(DisplayList *dl, int from, const float *xf)
 {
-    if (xf && !(xf[0] == 1.0f && xf[1] == 0.0f && xf[2] == 0.0f && xf[3] == 1.0f && xf[4] == 0.0f && xf[5] == 0.0f)) return;
-    for (int k = from; k < dl->count; k++)
-        if (dl->cmds[k].type == DL_XFORM) return;
+    (void)xf;
     for (int k = from; k < dl->count; k++) dl->cmds[k].fix = 1;
 }
 
@@ -12390,6 +12391,7 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
     int hold_from = 0, hold_box = -1, hold_level = 0;
     float hold_xf[6];
     float range_xf[6] = { 1, 0, 0, 1, 0, 0 };
+    text_shaper_set_raster_scale(1.0f);
     float cur_xf[6] = { 1, 0, 0, 1, 0, 0 };
     enum { CBMAX = 256 };
     int cbt[CBMAX], cba[CBMAX], cbb[CBMAX], ncb = 0;   /* (collapsed cell borders waiting for their table's end) */
@@ -12529,6 +12531,12 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
             }
         }
         memcpy(range_xf, cur_xf, sizeof range_xf);
+        /* (its text rasterized at the scale it is shown at: the transform's, uniform enough) */
+        {
+            float sx_ = sqrtf(cur_xf[0] * cur_xf[0] + cur_xf[1] * cur_xf[1]), sy_ = sqrtf(cur_xf[2] * cur_xf[2] + cur_xf[3] * cur_xf[3]);
+            text_shaper_set_raster_scale(fabsf(sx_ - sy_) < 0.02f * sx_ ? sx_ : 1.0f);
+            text_shaper_set_raster_offset(cur_xf[1] == 0.0f && cur_xf[2] == 0.0f, cur_xf[4], cur_xf[5]);
+        }
         if (t_dlp_rec && t_dlp.ok) {
             DlpEnt *pe_ = dlp_push();
             if (pe_) {
@@ -15209,6 +15217,7 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
 
     }
     DLT_FINISH();
+    text_shaper_set_raster_scale(1.0f);
     #undef DLT_FINISH
     #undef DLT_STATE
     if (pending_box >= 0 && pending_hidden) { dl->count = pending_from; dl->mask_count = pending_mask; }

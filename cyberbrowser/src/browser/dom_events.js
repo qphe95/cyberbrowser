@@ -1304,7 +1304,12 @@
         if (el.localName === 'label') {
             var control = el.control !== undefined ? el.control
                 : (el.htmlFor ? (el.ownerDocument.getElementById(el.htmlFor)) : el.querySelector('input,button,select,textarea'));
-            if (control && control !== el && typeof control.click === 'function') { control.click(); return; }
+            /* (as Chrome: the control focused, then clicked; a text field under a floating label takes the typing) */
+            if (control && control !== el && typeof control.click === 'function') {
+                if (typeof control.focus === 'function') { try { control.focus(); } catch (e) { } }
+                control.click();
+                return;
+            }
             return false;
         }
         if (el.localName === 'summary') {
@@ -1526,7 +1531,7 @@
                 }
                 /* (a frame: a navigation of it with the POST, its document the response at the URL it went to) */
                 var fpost = null;
-                try { fpost = typeof w.__cyberFramePost === 'function' && (w.parent !== w || w.opener) ? w.__cyberFramePost : null; } catch (e) { fpost = null; }
+                try { fpost = typeof w.__cyberFramePost === 'function' && (w.parent !== w || (w.opener && !('__cyberRemoteKey' in w.opener))) ? w.__cyberFramePost : null; } catch (e) { fpost = null; }
                 if (fpost) {
                     Promise.resolve(body).then(function (b) {
                         var u8 = typeof b === 'string' ? new global.TextEncoder().encode(b) : b instanceof Uint8Array ? b : new Uint8Array(b);

@@ -87,6 +87,12 @@ typedef struct Tab {
     UiGesture gesture;          /* its process's last click, for opening a tab */
     int reuses;   /* (pages its process has loaded since it started) */
     bool spare;   /* (g_spare: a process for its site's next page, in no window) */
+    /* A popup a page opened (window.open, TU_OPEN_POPUP): its opener (g_tabs index + 1, 0 none)
+     * and the opener's key for it.  Each of its processes starts empty and is told it has an
+     * opener (UT_OPENER) before its page loads (opener_pending: then UT_NAVIGATE). */
+    int opener;
+    uint32_t opener_key;
+    bool opener_pending;
     /* Paint holding: the process of the page it left, kept until this one's
      * first frame is shown, its last frame on the screen meanwhile (0: none). */
     uint32_t hold_id;
@@ -316,6 +322,13 @@ static void start_process_as(Tab *t, uint16_t kind) {
 }
 
 static void start_process(Tab *t) { start_process_as(t, UC_OPEN_TAB); }
+
+/* A process for t's URL: a popup's empty first, told of its opener, then sent there (CU_TAB_STARTED). */
+static void start_for(Tab *t) {
+    if (!t->opener) { start_process(t); return; }
+    start_process_as(t, UC_OPEN_SPARE);
+    t->opener_pending = true;
+}
 
 /* The held page's process ended (its successor's frame is shown, or won't be). */
 static void hold_drop(Tab *t) {
@@ -555,6 +568,8 @@ static bool spare_take(Tab *t, const char *url) {
     g_spare = -1;
     resize_tab(t);          /* (its window's size now) */
     tell_visibility();      /* (it was told hidden, in no window) */
+    if (t->opener) chan_send(&t->chan, UT_OPENER, "", 0, 1000);
+    t->opener_pending = false;
     if (!chan_send(&t->chan, UT_NAVIGATE, url, (uint32_t)n, 1000)) return false;
     ui_log("[ui] tab %u takes the spare process for %s", t->id, url);
     return true;
@@ -585,7 +600,7 @@ static void navigate(Tab *t, const char *url) {
     hold_process(t);
     t->reuses = 0;
     snprintf(t->url, sizeof(t->url), "%s", url);
-    start_process(t);
+    start_for(t);
     update_tab(t);
 }
 
@@ -614,7 +629,7 @@ static void restart_hung_tabs(void) {
         t->nav_wait = false;
         end_process(t);
         t->reuses = 0;
-        start_process(t);
+        start_for(t);
         update_tab(t);
     }
 }
@@ -652,15 +667,33 @@ static void open_tab_in(int wi, const char *url) {
     update_chrome(&g_wins[wi]);
 }
 
+/* Tab ti goes: its opener told (UT_POPUP_GONE), its popups left with none. */
+static void popup_links_drop(int ti) {
+    Tab *t = &g_tabs[ti];
+    if (t->opener) {
+        Tab *o = &g_tabs[t->opener - 1];
+        TuPopup p = { t->opener_key };
+        if (o->used && o->started) chan_send(&o->chan, UT_POPUP_GONE, &p, sizeof(p), 100);
+    }
+    for (int i = 0; i < MAX_TABS; i++)
+        if (g_tabs[i].used && g_tabs[i].opener == ti + 1) g_tabs[i].opener = 0;
+}
+
 static void close_window(int wi);
 
 static void close_tab(int wi, int pos) {
     Win *w = &g_wins[wi];
     if (pos < 0 || pos >= w->n) return;
     int ti = w->order[pos];
+    int op = g_tabs[ti].opener;
+    bool was_active = pos == w->active;
+    popup_links_drop(ti);
     end_process(&g_tabs[ti]);
     remove_tab(ti);
     g_tabs[ti].used = false;
+    /* (a popup closed: back to its opener, as a popup window's closing shows it) */
+    if (op && was_active && g_tabs[op - 1].used && g_tabs[op - 1].win == wi)
+        for (int i = 0; i < w->n; i++) if (w->order[i] == op - 1) w->active = i;
     if (w->n == 0) {
         close_window(wi);
         return;
@@ -802,6 +835,7 @@ static void close_window(int wi) {
     if (!w->used) return;
     while (w->n) {
         int ti = w->order[w->n - 1];
+        popup_links_drop(ti);
         end_process(&g_tabs[ti]);
         g_tabs[ti].used = false;
         w->n--;
@@ -886,6 +920,11 @@ static void from_coord(const ChanMsg *m) {
         ui_log("[ui] tab %u started%s", t->id, t->ui ? " (the window's UI)" : "");
         if (t->win >= 0 && t->win < MAX_WINS) pointer_refresh(&g_wins[t->win]);
         resize_tab(t);          /* in case its window changed size since it was asked for */
+        if (t->opener_pending) {
+            t->opener_pending = false;
+            if (t->opener) chan_send(&t->chan, UT_OPENER, "", 0, 1000);
+            chan_send(&t->chan, UT_NAVIGATE, t->url, (uint32_t)strlen(t->url), 1000);
+        }
         return;
     }
     case CU_TAB_EXITED: {
@@ -954,6 +993,91 @@ static void from_coord(const ChanMsg *m) {
     }
 }
 
+/* Popup tab of g_tabs[ti] by its key, NULL none. */
+static Tab *popup_of(int ti, uint32_t key) {
+    for (int i = 0; i < MAX_TABS; i++)
+        if (g_tabs[i].used && g_tabs[i].opener == ti + 1 && g_tabs[i].opener_key == key) return &g_tabs[i];
+    return NULL;
+}
+
+static int tab_pos(const Tab *t) {
+    const Win *w = &g_wins[t->win];
+    for (int i = 0; i < w->n; i++) if (&g_tabs[w->order[i]] == t) return i;
+    return -1;
+}
+
+/* TU_OPEN_POPUP, TU_POST, TU_POPUP_CLOSE from tab t (not the UI page's). */
+static void popup_message(Tab *t, const ChanMsg *m) {
+    int ti = (int)(t - g_tabs);
+    if (m->type == TU_OPEN_POPUP) {
+        if (m->len <= sizeof(TuPopup) || m->len > sizeof(TuPopup) + PROTO_URL_MAX) return;
+        TuPopup p;
+        memcpy(&p, m->data, sizeof(p));
+        char url[PROTO_URL_MAX + 1];
+        uint32_t n = m->len - (uint32_t)sizeof(p);
+        memcpy(url, m->data + sizeof(p), n);
+        url[n] = 0;
+        if (!p.key || strlen(url) != n) return;
+        Tab *e = popup_of(ti, p.key);
+        if (e) {
+            /* (opened again by its name: that one goes there, shown) */
+            navigate(e, url);
+            int ep = tab_pos(e);
+            if (ep >= 0 && e->win == t->win) { g_wins[e->win].active = ep; update_chrome(&g_wins[e->win]); }
+            return;
+        }
+        bool web = !strncmp(url, "https://", 8) || !strncmp(url, "http://", 7);
+        int ni = web && ui_may_open_tab(&t->gesture, GetTickCount()) ? new_tab() : -1;
+        if (ni < 0) {
+            ui_log("[ui] tab %u may not open a popup now (no click): %s", t->id, url);
+            chan_send(&t->chan, UT_POPUP_GONE, &p, sizeof(p), 100);
+            return;
+        }
+        Tab *nt = &g_tabs[ni];
+        snprintf(nt->url, sizeof(nt->url), "%s", url);
+        nt->opener = ti + 1;
+        nt->opener_key = p.key;
+        int pos = tab_pos(t);
+        insert_tab(t->win, ni, pos < 0 ? -1 : pos + 1);
+        start_for(nt);
+        update_chrome(&g_wins[t->win]);
+        ui_log("[ui] tab %u opens a popup (key %u): %s", t->id, p.key, url);
+        return;
+    }
+    if (m->type == TU_POPUP_CLOSE) {
+        if (m->len != sizeof(TuPopup)) return;
+        TuPopup p;
+        memcpy(&p, m->data, sizeof(p));
+        Tab *c = p.key ? popup_of(ti, p.key) : t->opener ? t : NULL;
+        int cp = c ? tab_pos(c) : -1;
+        if (cp >= 0) close_tab(c->win, cp);
+        return;
+    }
+    /* TU_POST: from an origin of the sender's own site only (its process is that site's) */
+    if (m->len < sizeof(TuPost) || m->len > sizeof(TuPost) + PROTO_POST_MAX) return;
+    TuPost h;
+    memcpy(&h, m->data, sizeof(h));
+    uint32_t rest = m->len - (uint32_t)sizeof(h);
+    if (h.target_len > rest || h.source_len > rest - h.target_len || h.source_len >= 512) return;
+    char src[512], site[SITE_MAX];
+    memcpy(src, m->data + sizeof(h) + h.target_len, h.source_len);
+    src[h.source_len] = 0;
+    if (strlen(src) != h.source_len || !url_site(src, site) || strcmp(site, t->site)) {
+        ui_log("[ui] tab %u posts as %s, not of its site %s: dropped", t->id, src, t->site);
+        return;
+    }
+    Tab *to = NULL;
+    uint32_t from = 0;
+    if (h.key == 0) { if (t->opener) { to = &g_tabs[t->opener - 1]; from = t->opener_key; } }
+    else to = popup_of(ti, h.key);
+    if (!to || !to->used || !to->started) return;
+    static uint8_t buf[sizeof(TuPost) + PROTO_POST_MAX];
+    memcpy(buf, m->data, m->len);
+    h.key = from;
+    memcpy(buf, &h, sizeof(h));
+    chan_send(&to->chan, UT_POST, buf, m->len, 1000);
+}
+
 static void ui_command(int wi, const char *cmd);
 
 /* A tab's message, as ui_tab_message (proved) reads it. */
@@ -966,6 +1090,10 @@ static void from_tab(Tab *t, const ChanMsg *m) {
         memcpy(cmd, m->data, m->len);
         cmd[m->len] = 0;
         ui_command(t->win, cmd);
+        return;
+    }
+    if (m->type == TU_OPEN_POPUP || m->type == TU_POST || m->type == TU_POPUP_CLOSE) {
+        if (!t->ui) popup_message(t, m);
         return;
     }
     if (t->ui && m->type == TU_NAVIGATE) return;
