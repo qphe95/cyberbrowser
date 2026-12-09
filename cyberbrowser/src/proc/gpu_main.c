@@ -139,6 +139,11 @@ typedef struct Client {
     double slot_drawn_at;
     float slot_m[TG_SLOT_MAX][7];
     float slot_box[TG_SLOT_MAX][4];
+    /* (the shown frame's scrollers (proto.h TgPropBank ss_*): by slot, its scroller + 1, 0 none; each one's clip
+     * in the page) */
+    uint32_t ss_n, ss_want;   /* (ss_want: the frame arriving, its own read before it is shown) */
+    unsigned char ss_of[TG_SLOT_MAX + 1];
+    float ss_clip[TG_SSLOT_MAX][4];
     /* (vector images whose ops are slots' (an <svg>'s children): kept, to be made again as the table moves them) */
     struct VecSlotImg {
         uint32_t id, w, h, nlayers, nclips, nops, ntab;
@@ -1422,7 +1427,8 @@ static const DisplayList *window_list(const Client *c, int32_t dy, uint32_t h, u
         }
         q.y -= fy;
         bool bracket = q.type == DL_MASK_BEGIN || q.type == DL_MASK_END;
-        if (!bracket && (q.y + q.h < (float)from - 2.0f || q.y > (float)h)) continue;
+        bool moves = q.slot && c->ss_of[q.slot];   /* (a scroller's content: where it is drawn is the table's) */
+        if (!bracket && !moves && (q.y + q.h < (float)from - 2.0f || q.y > (float)h)) continue;
         if (q.type == DL_BORDER) q.u.border.y -= fy;
         g_win.cmds[n++] = q;
     }
@@ -1489,6 +1495,7 @@ static int32_t window_top(const Client *c, int64_t y, uint32_t h, int dir) {
 
 /* TG_FRAME: decode against this tab's namespace, draw, present, answer. */
 /* ---- The slots the tab drives (proto.h TG_SLOTS) ---- */
+bool display_list_clip_cmd(DisplayListCmd *cmd, const float c[4]);   /* (display_list.c) */
 
 static TgProps *props_of(Client *c) {
     uint32_t asz = 0;
@@ -1516,8 +1523,22 @@ static bool props_read(Client *c, uint32_t f, float out[TG_SLOT_MAX][7], float v
         if (fr != f || n != want || n > TG_SLOT_MAX) return false;
         for (uint32_t k = 0; k < n; k++) memcpy(out[k], (const void *)b->m[k], 7 * sizeof(float));
         if (vec) for (uint32_t k = 0; k < n; k++) memcpy(vec[k], (const void *)b->vec[k], 4 * sizeof(float));
+        uint32_t nss = b->nss, ssl[TG_SSLOT_MAX];
+        float ssc[TG_SSLOT_MAX][4];
+        if (nss > TG_SSLOT_MAX) nss = 0;
+        for (uint32_t j = 0; j < nss; j++) { ssl[j] = b->ss_slot[j]; memcpy(ssc[j], (const void *)b->ss_clip[j], sizeof(ssc[j])); }
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         if (__atomic_load_n(&b->seq, __ATOMIC_ACQUIRE) != s0) continue;
+        if (f == c->at.frame || f == c->ss_want) {
+            memset(c->ss_of, 0, sizeof(c->ss_of));
+            c->ss_n = 0;
+            for (uint32_t j = 0; j < nss; j++) {
+                if (!ssl[j] || ssl[j] > n) continue;
+                c->ss_of[ssl[j]] = (unsigned char)(j + 1);
+                memcpy(c->ss_clip[j], ssc[j], sizeof(ssc[j]));
+                c->ss_n = j + 1;
+            }
+        }
         for (uint32_t k = 0; k < n; k++)
             for (int q = 0; q < 7; q++) {
                 float v = out[k][q];
@@ -1619,6 +1640,27 @@ static const DisplayList *slotted(Client *c, const DisplayList *wl, int32_t dy) 
         }
         int k = q.slot;
         if (k > (int)sn) k = 0;
+        if (k && c->ss_of[k] && q.type != DL_MASK_BEGIN && q.type != DL_MASK_END) {
+            const float *sc = c->ss_clip[c->ss_of[k] - 1];
+            const float *t = sw[k - 1];
+            bool ident = cur[0] == 1.0f && cur[1] == 0.0f && cur[2] == 0.0f && cur[3] == 1.0f && cur[4] == 0.0f && cur[5] == 0.0f;
+            if (ident) {
+                /* (the clip where the command is before it is moved) */
+                float cc[4] = { sc[0] - t[4], sc[1] - D - t[5], sc[2] - t[4], sc[3] - D - t[5] };
+                if (!display_list_clip_cmd(&q, cc)) continue;
+            } else {
+                float bb[4] = { 1e30f, 1e30f, -1e30f, -1e30f }, m2[6];
+                aff_mul(m2, t, cur);
+                aff_box(bb, m2, q.x, q.y, q.x + q.w, q.y + q.h);
+                if (bb[2] < sc[0] || bb[0] > sc[2] || bb[3] < sc[1] - D || bb[1] > sc[3] - D) continue;
+                /* (scaled or moved, not turned: the clip in the command's own space, cut exactly; turned, whole) */
+                bool inside = bb[0] >= sc[0] && bb[2] <= sc[2] && bb[1] >= sc[1] - D && bb[3] <= sc[3] - D;
+                if (!inside && m2[1] == 0.0f && m2[2] == 0.0f && m2[0] > 1e-6f && m2[3] > 1e-6f) {
+                    float lc[4] = { (sc[0] - m2[4]) / m2[0], (sc[1] - D - m2[5]) / m2[3], (sc[2] - m2[4]) / m2[0], (sc[3] - D - m2[5]) / m2[3] };
+                    if (!display_list_clip_cmd(&q, lc)) continue;
+                }
+            }
+        }
         if (k != run) {
             DisplayListCmd x;
             memset(&x, 0, sizeof(x));
@@ -1695,6 +1737,12 @@ static bool slots_step(Client *c) {
         return true;
     }
     c->slot_drawn_at = now;
+    if (gpu_trace() && c->ss_n) {
+        int k_ = 0;
+        while (k_ < (int)sn && !(c->ss_of[k_ + 1] && c->ss_clip[c->ss_of[k_ + 1] - 1][2] - c->ss_clip[c->ss_of[k_ + 1] - 1][0] > 400.0f)) k_++;
+        if (k_ < (int)sn) fprintf(stderr, "[gpu] %.1f ss tab %u frame %u seq %u/%u slot %d t %.0f,%.0f (was %.0f) clip %.0f,%.0f-%.0f,%.0f\n", now, c->tab, c->at.frame, seq, c->slot_seq, k_ + 1, m[k_][4], m[k_][5], c->slot_m[k_][5],
+                                   c->ss_clip[c->ss_of[k_ + 1] - 1][0], c->ss_clip[c->ss_of[k_ + 1] - 1][1], c->ss_clip[c->ss_of[k_ + 1] - 1][2], c->ss_clip[c->ss_of[k_ + 1] - 1][3]);
+    }
     if (c->slot_have && c->slot_for == c->at.frame && seq == c->slot_seq) {
         if (!active) c->slots_live = false;
         return active != 0;
@@ -1706,6 +1754,15 @@ static bool slots_step(Client *c) {
     bool vec_ = c->nvsi && g_images && vec_slots_apply(c, (const float (*)[4])vv, sn, NULL);
     float D = (float)c->at.origin_y;
     for (uint32_t k = 0; k < sn; k++) {
+        if (c->ss_of[k + 1]) {
+            if (was && !memcmp(c->slot_m[k], m[k], sizeof(m[k]))) continue;
+            const float *sc = c->ss_clip[c->ss_of[k + 1] - 1];
+            if (sc[2] > sc[0] && sc[3] > sc[1]) {
+                float id_[6] = { 1, 0, 0, 1, 0, 0 };
+                aff_box(d, id_, sc[0], sc[1] - D, sc[2], sc[3] - D);
+            }
+            continue;
+        }
         const float *b = c->slot_box[k];
         if (b[2] < b[0]) continue;
         if (was && !memcmp(c->slot_m[k], m[k], sizeof(m[k]))) continue;
@@ -1851,6 +1908,9 @@ static void frame(Client *c, const uint8_t *m, uint32_t len) {
     double fk1_ = stat_now();
     /* (its slots: where the tab's table has them now) */
     c->slot_have = false;
+    c->ss_n = 0;
+    memset(c->ss_of, 0, sizeof(c->ss_of));
+    c->ss_want = f.frame;
     if (sl_n(c, f.frame)) {
         TgProps *pp_ = props_of(c);
         if (pp_) pp_->shown = f.frame;
@@ -2125,6 +2185,8 @@ static void client_message(Client *c) {
             TgSlotsOn so;
             memcpy(&so, c->rx.buf, sizeof(so));
             if (so.n <= TG_SLOT_MAX) { c->sl_frame[so.frame & 1] = so.frame; c->sl_n[so.frame & 1] = so.n; c->sl_latest = so.frame; }
+            /* (the frame shown's again: its table moving once more, a scroller's) */
+            if (so.n && so.frame == c->at.frame && c->kept_ok) c->slots_live = true;
         }
         break;
     case TG_IMAGE_SHM: { double t0 = stat_now(); upload_image_shm(c, c->rx.buf, c->rx.total); stat_add(ST_IMAGE, t0); if (gpu_trace()) fprintf(stderr, "[gpu] %.1f image in (arena)\n", stat_now()); break; }

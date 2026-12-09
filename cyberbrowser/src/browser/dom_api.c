@@ -88,6 +88,15 @@ void dom_request_layout(void) {
 }
 
 uint64_t g_dom_relayout_requests;
+/* (the requests that came from Web Animations style updates: they change no
+ * stylesheet, so the sheets memo (css_layout.c layout_sheets_key) leaves them out) */
+uint64_t g_dom_anim_relayouts;
+uint64_t g_dom_owner_epoch;   /* (bumped when a NodeIterator's root changes document: traversal.c's buckets) */
+
+void dom_request_relayout_anim(void) {
+    g_dom_anim_relayouts++;
+    dom_request_relayout();
+}
 
 void dom_request_relayout(void) {
     g_dom_relayout_requests++;
@@ -2606,6 +2615,7 @@ void dom_api_adopt(JSContextHandle ctx, NodeId node, NodeId doc) {
             GCValue args[2] = { dom_js(ctx, dom_id_of(g_dom.owner[s])), dom_js(ctx, doc) };
             js_cyber_ce_enqueue_callback_args(ctx, dom_js(ctx, dom_id_of(s)), "adoptedCallback", 2, args);
         }
+        if (g_dom.owner[s] != d && g_dom_pre_remove && traversal_is_iter_root(s)) g_dom_owner_epoch++;
         g_dom.owner[s] = d;
         if (g_dom.wrapper[s]) JS_DeleteProperty(ctx, dom_js(ctx, dom_id_of(s)), od, 0);
         if (g_dom.shadow[s]) dom_api_adopt(ctx, dom_id_of(g_dom.shadow[s]), doc);
@@ -3589,6 +3599,10 @@ void dom_node_set_owner_document(JSContextHandle ctx, GCValue node, GCValue doc)
     NodeId d = dom_node_of(doc);
     if (n && dom_kind(d) == DOM_K_DOCUMENT) {
         /* (Node.prototype's getter reads the store) */
+        if (g_dom_pre_remove) {
+            NodeId tc0 = dom_kind(n) == DOM_K_ELEMENT ? dom_template_content(n) : DOM_NULL;
+            if (traversal_is_iter_root(dom_slot(n)) || (tc0 && traversal_is_iter_root(dom_slot(tc0)))) g_dom_owner_epoch++;
+        }
         g_dom.owner[dom_slot(n)] = dom_slot(d);
         /* (a template's contents: the inert document's) */
         NodeId tc = dom_kind(n) == DOM_K_ELEMENT ? dom_template_content(n) : DOM_NULL;
@@ -5928,18 +5942,21 @@ static GCValue create_attr_obj(JSContextHandle ctx, GCValue owner_element,
     GCValue proto = global_proto(ctx, "Attr");
     GCValue attr = env && JS_IsObject(proto) ? JS_NewObjectProto(ctx, proto) : JS_NewObject(ctx);
     if (JS_IsException(attr)) return attr;
-    attr_set(ctx, attr, "name", JS_NewString(ctx, name ? name : ""));
-    JS_DefinePropertyValue(ctx, attr, attr_atom(ctx, ATTR_A_VALUE), JS_NewString(ctx, value ? value : ""),
-                           JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
-    attr_set(ctx, attr, "nodeName", JS_NewString(ctx, name ? name : ""));
-    attr_set(ctx, attr, "namespaceURI", JS_NULL);
-    attr_set(ctx, attr, "localName", JS_NewString(ctx, name ? name : ""));
-    attr_set(ctx, attr, "prefix", JS_NULL);
-    attr_set(ctx, attr, "nodeType", JS_NewInt32(ctx, 2));
-    attr_set(ctx, attr, "specified", JS_TRUE);
-    attr_set(ctx, attr, "ownerElement", owner_element);
-    attr_set(ctx, attr, "ownerDocument", JS_IsObject(owner_element) ? JS_NULL   /* (its element's, read when asked) */
-                                                                    : JS_GetPropertyStr(ctx, JS_GetGlobalObject(ctx), "document"));
+    /* (the fields by index, in attr_set's order (the shapes' transitions), the name's one string in all
+     * three: element.attributes over a Gemini reply makes tens of thousands) */
+    const int F = JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE;
+    GCValue nm = JS_NewString(ctx, name ? name : "");
+    JS_DefinePropertyValue(ctx, attr, attr_atom(ctx, 0), nm, F);                                   /* name */
+    JS_DefinePropertyValue(ctx, attr, attr_atom(ctx, ATTR_A_VALUE), JS_NewString(ctx, value ? value : ""), F);
+    JS_DefinePropertyValue(ctx, attr, attr_atom(ctx, 1), nm, F);                                   /* nodeName */
+    JS_DefinePropertyValue(ctx, attr, attr_atom(ctx, 2), JS_NULL, F);                              /* namespaceURI */
+    JS_DefinePropertyValue(ctx, attr, attr_atom(ctx, 3), nm, F);                                   /* localName */
+    JS_DefinePropertyValue(ctx, attr, attr_atom(ctx, 4), JS_NULL, F);                              /* prefix */
+    JS_DefinePropertyValue(ctx, attr, attr_atom(ctx, 5), JS_NewInt32(ctx, 2), F);                  /* nodeType */
+    JS_DefinePropertyValue(ctx, attr, attr_atom(ctx, 6), JS_TRUE, F);                              /* specified */
+    JS_DefinePropertyValue(ctx, attr, attr_atom(ctx, 7), owner_element, F);                        /* ownerElement */
+    JS_DefinePropertyValue(ctx, attr, attr_atom(ctx, 8), JS_IsObject(owner_element) ? JS_NULL   /* (its element's, read when asked) */
+                                                         : JS_GetPropertyStr(ctx, JS_GetGlobalObject(ctx), "document"), F);
     if (!env && JS_IsObject(proto)) JS_SetPrototype(ctx, attr, proto);
     return attr;
 }

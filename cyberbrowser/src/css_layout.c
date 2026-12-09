@@ -13176,6 +13176,7 @@ typedef struct StyleSetEntry {
      * rules) with more sheets; 0 when compiled from scratch. */
     uint64_t base_gen;
     int base_nrules;
+    bool scratch;   /* (compiled from scratch, not extended from a cached set) */
 } StyleSetEntry;
 static uint64_t g_styleset_gen;
 
@@ -13252,6 +13253,13 @@ static void sc_sheets_hold(uint64_t gen)
 }
 static bool sup_removed_unmatched(LayoutContext *ctx, uint64_t gen, SheetEntry *const *rm, int n,
                                   SheetEntry *const *all, int nall);
+typedef struct { uintptr_t rule; int order; } RuleOrd;
+static int rule_ord_cmp(const void *x, const void *y)
+{
+    const RuleOrd *a = x, *b = y;
+    return a->rule < b->rule ? -1 : a->rule > b->rule ? 1 : a->order - b->order;
+}
+
 static CssStyleSet *layout_styleset_get(LayoutStyleSheetList *list, double vw, double vh, bool *owned,
                                        uint64_t *gen, LayoutContext *ctx)
 {
@@ -13307,6 +13315,21 @@ static CssStyleSet *layout_styleset_get(LayoutStyleSheetList *list, double vw, d
         if (!g_styleset_cache[i].set) { victim = i; break; }
         if (g_styleset_cache[i].last_use < g_styleset_cache[victim].last_use) victim = i;
     }
+    /* (a set compiled from scratch outlives the sets extended from it: those cost ~2 ms to make again from a
+     * cached prefix, it ~25 ms.  Gemini's chats each return to the same 75-sheet app shell after a chain of
+     * extensions as a chat's components load (75, 82, 91, 93, 98, 99 sheets); plain LRU dropped the shell's
+     * set and each switch compiled it anew.  CYBER_STYLESET_KEEP_ROOT=0: plain LRU) */
+    static int keep_root_env = -1;
+    if (keep_root_env < 0) { const char *e_ = cyber_getenv("CYBER_STYLESET_KEEP_ROOT"); keep_root_env = !(e_ && e_[0] == '0'); }
+    if (keep_root_env && g_styleset_cache[victim].set && g_styleset_cache[victim].scratch) {
+        int v2 = -1;
+        for (int i = 0; i < STYLESET_CACHE_MAX; i++) {
+            const StyleSetEntry *c = &g_styleset_cache[i];
+            if (!c->set || c->scratch || c->last_use == g_layout_clock) continue;
+            if (v2 < 0 || c->last_use < g_styleset_cache[v2].last_use) v2 = i;
+        }
+        if (v2 >= 0) victim = v2;
+    }
     if (g_css_log > 1) {
         /* What changed against the most recently used set. */
         int last = -1;
@@ -13320,6 +13343,17 @@ static CssStyleSet *layout_styleset_get(LayoutStyleSheetList *list, double vw, d
                     if (o->sheets[m] == list->entries[k]) { same++; break; }
             fprintf(stderr, "[css] style set miss: %d sheets (was %d), %d kept, viewport %s\n",
                     list->count, o->n, same, o->vw != vw || o->vh != vh ? "changed" : "same");
+            for (int i = 0; i < STYLESET_CACHE_MAX; i++) {
+                const StyleSetEntry *e_ = &g_styleset_cache[i];
+                if (!e_->set) continue;
+                int in_ = 0;
+                for (int m = 0; m < e_->n; m++)
+                    for (int k = 0; k < list->count; k++)
+                        if (e_->sheets[m] == list->entries[k]) { in_++; break; }
+                fprintf(stderr, "[css]   cached %d: gen %llu, %d sheets (%d in the list), base %llu%s, used %llu%s\n", i,
+                        (unsigned long long)e_->gen, e_->n, in_, (unsigned long long)e_->base_gen,
+                        e_->scratch ? " (scratch)" : "", (unsigned long long)e_->last_use, i == victim ? " (to drop)" : "");
+            }
             for (int k = 0; k < list->count; k++) {
                 bool found = false;
                 for (int m = 0; m < o->n && !found; m++) found = o->sheets[m] == list->entries[k];
@@ -13354,6 +13388,40 @@ static CssStyleSet *layout_styleset_get(LayoutStyleSheetList *list, double vw, d
         if (!cand) break;
     }
     free(cand);
+    /* (a set whose sheets are all in the list, some of them moved: Angular appends a component's <style> again
+     * when it is used again, the same sheets in another order, which compiled the set anew, 23-33 ms of a
+     * Gemini chat switch.  A rule's place in the cascade is its sheet's position, which the remap gives
+     * whatever the order.  Each of the set's sheets once in the list.  CSS_EXTEND_MOVED=0: off) */
+    static int moved_env = -1;
+    if (moved_env < 0) { const char *e = getenv("CSS_EXTEND_MOVED"); moved_env = !(e && strcmp(e, "0") == 0); }
+    bool moved = false;
+    if (base < 0 && extend_env && moved_env && !g_styleset_scratch) {
+        int *pos = (int *)malloc(((size_t)list->count + 1) * sizeof(int));
+        for (int i = 0; pos && i < STYLESET_CACHE_MAX; i++) {
+            StyleSetEntry *c = &g_styleset_cache[i];
+            if (!c->set || c->n > list->count || c->vw != vw || c->vh != vh || c->scheme != css_media_color_scheme()) continue;
+            if (base >= 0 && c->n <= g_styleset_cache[base].n) continue;
+            bool ok = true;
+            for (int m = 0; m < c->n && ok; m++) {
+                int at = -1;
+                for (int q = 0; q < list->count; q++) {
+                    if (list->entries[q] != c->sheets[m]) continue;
+                    if (at >= 0) { ok = false; break; }
+                    at = q;
+                }
+                if (at < 0) ok = false;
+                pos[m] = at;
+            }
+            if (!ok) continue;
+            base = i;
+            free(remap);
+            remap = pos;
+            pos = (int *)malloc(((size_t)list->count + 1) * sizeof(int));
+        }
+        free(pos);
+        moved = base >= 0;
+        if (moved && g_css_log > 0) fprintf(stderr, "[css] style set extended with moved sheets\n");
+    }
     /* (the sheets the set is built of: the list's; or, extending a superset (a cached set some of whose sheets
      * the list no longer has, their rules matching nothing here), those too, each where it was) */
     CssStylesheet **xs = list->sheets, **mx = NULL;
@@ -13425,8 +13493,10 @@ static CssStyleSet *layout_styleset_get(LayoutStyleSheetList *list, double vw, d
         set = css_styleset_extend_map(from, xs, xn, vw, vh, remap);
         free(remap);
         remap = NULL;
-        base_gen = g_styleset_cache[base].gen;
-        base_nrules = css_styleset_rule_count(from);
+        /* (moved sheets: the base's rules in another cascade order, so not a set that only added rules to
+         * it, which is what the style cache's extension takes it for: styled as a set of its own) */
+        base_gen = moved ? 0 : g_styleset_cache[base].gen;
+        base_nrules = moved ? 0 : css_styleset_rule_count(from);
         if (g_css_log > 0)
             fprintf(stderr, "[css] style set extended: %d sheets on %d (%d rules on %d)\n", xn,
                     g_styleset_cache[base].n, css_styleset_rule_count(set), base_nrules);
@@ -13437,9 +13507,29 @@ static CssStyleSet *layout_styleset_get(LayoutStyleSheetList *list, double vw, d
             css_styleset_stats(full, &c2, &u2);
             bool same = c1 == c2 && u1 == u2 && css_styleset_rule_count(set) == css_styleset_rule_count(full) &&
                         css_style_reval_count(set) == css_style_reval_count(full);
-            for (int r = 0; same && r < css_styleset_rule_count(set); r++)
-                same = css_styleset_rule(set, r) == css_styleset_rule(full, r) &&
-                       css_styleset_rule_order(set, r) == css_styleset_rule_order(full, r);
+            /* (each rule with its cascade order, whatever slot it is in: a moved sheet's rules keep theirs) */
+            int nr_ = css_styleset_rule_count(set);
+            RuleOrd *ra = same ? (RuleOrd *)malloc(((size_t)nr_ + 1) * sizeof(RuleOrd)) : NULL;
+            RuleOrd *rb = same ? (RuleOrd *)malloc(((size_t)nr_ + 1) * sizeof(RuleOrd)) : NULL;
+            if (ra && rb) {
+                for (int r = 0; r < nr_; r++) {
+                    ra[r] = (RuleOrd){ (uintptr_t)css_styleset_rule(set, r), css_styleset_rule_order(set, r) };
+                    rb[r] = (RuleOrd){ (uintptr_t)css_styleset_rule(full, r), css_styleset_rule_order(full, r) };
+                }
+                qsort(ra, (size_t)nr_, sizeof(RuleOrd), rule_ord_cmp);
+                qsort(rb, (size_t)nr_, sizeof(RuleOrd), rule_ord_cmp);
+                int bad = -1;
+                for (int r = 0; r < nr_ && bad < 0; r++)
+                    if (ra[r].rule != rb[r].rule || ra[r].order != rb[r].order) bad = r;
+                same = bad < 0;
+                if (!same) fprintf(stderr, "[css]   first difference: rule %p order %d, full build rule %p order %d\n",
+                                   (void *)ra[bad].rule, ra[bad].order, (void *)rb[bad].rule, rb[bad].order);
+            }
+            free(ra);
+            free(rb);
+            if (!same) fprintf(stderr, "[css]   counts: chains %d/%d universal %d/%d rules %d/%d reval %d/%d\n", c1, c2, u1, u2,
+                               css_styleset_rule_count(set), css_styleset_rule_count(full),
+                               css_style_reval_count(set), css_style_reval_count(full));
             fprintf(stderr, "[css] style set extension %s a full build\n", same ? "matches" : "DIFFERS FROM");
             css_styleset_free(full);
         }
@@ -13450,7 +13540,7 @@ static CssStyleSet *layout_styleset_get(LayoutStyleSheetList *list, double vw, d
     /* The base was extended into this set: a page only adds sheets, so it
      * is not asked for again.  It goes rather than the least recently
      * used (it holds as many compiled rules, nearly). */
-    if (base >= 0) victim = base;
+    if (base >= 0 && !(keep_root_env && g_styleset_cache[base].scratch)) victim = base;
     /* Evicted only now: the base may be the least recently used. */
     styleset_cache_drop(victim);
     StyleSetEntry *c = &g_styleset_cache[victim];
@@ -13466,6 +13556,7 @@ static CssStyleSet *layout_styleset_get(LayoutStyleSheetList *list, double vw, d
     c->gen = ++g_styleset_gen;
     c->base_gen = base_gen;
     c->base_nrules = base_nrules;
+    c->scratch = base < 0;
     if (base_gen) styleset_hist_note(c->gen, base_gen, base_nrules);
     *gen = c->gen;
     if (sup_rm_n >= 0) {
@@ -14424,6 +14515,57 @@ static char *layout_cssom_sheet_text(LayoutContext *ctx, HtmlNode *node) {
 
 /* The sheets of the document subtree at `dom_idx` (the document, not the
  * layout tree: that may leave display:none subtrees out). */
+/* (a <style>'s text, as each layout's walk hands it over: its length to the first NUL and the at-rules it has, by
+ *  its text pointer and length (a sampled fingerprint besides).  Each Gemini layout ran strnlen, the @font-face
+ *  memo's hash, the @font-feature-values / @font-palette-values scans, the @import scan and five strstr over all
+ *  ~100 sheets' text: ~25 samples a chat switch.  CYBER_STY_MEMO=0: every text scanned each time) */
+enum { STY_IMPORT = 1, STY_MIXIN = 2, STY_APPLY = 4, STY_SCOPE = 8, STY_PROPERTY = 16, STY_FUNCTION = 32,
+       STY_COUNTER = 64, STY_FONT = 128 };
+typedef struct { const char *p; size_t tl, len; uint64_t fp; unsigned f; } StyMemo;
+static uint64_t sty_fp(const char *t, size_t len)
+{
+    uint64_t h = (uint64_t)len * 1099511628211ull;
+    size_t step = len > 64 ? len / 64 : 1;
+    for (size_t k = 0; k < len; k += step) { h ^= (unsigned char)t[k]; h *= 1099511628211ull; }
+    if (len) { h ^= (unsigned char)t[len - 1]; h *= 1099511628211ull; }
+    return h;
+}
+static unsigned sty_flags_scan(const char *t, size_t len)
+{
+    unsigned f = 0;
+    const char *e = t + len;
+    for (const char *q = t; q < e; q++) {
+        q = (const char *)memchr(q, '@', (size_t)(e - q));
+        if (!q) break;
+        size_t r = (size_t)(e - q);
+#define STY_AT(w, bit) if (r > sizeof(w) - 1 && !strncasecmp(q + 1, w, sizeof(w) - 1)) f |= bit
+        STY_AT("import", STY_IMPORT); STY_AT("mixin", STY_MIXIN); STY_AT("apply", STY_APPLY); STY_AT("scope", STY_SCOPE);
+        STY_AT("property", STY_PROPERTY); STY_AT("function", STY_FUNCTION); STY_AT("counter-style", STY_COUNTER);
+        STY_AT("font-face", STY_FONT); STY_AT("font-feature-values", STY_FONT); STY_AT("font-palette-values", STY_FONT);
+#undef STY_AT
+    }
+    return f;
+}
+static size_t sty_memo(const char *t, size_t tl, unsigned *flags)
+{
+    static int env = -1;
+    if (env < 0) { const char *e_ = cyber_getenv("CYBER_STY_MEMO"); env = !(e_ && e_[0] == '0'); }
+    if (!env) { *flags = ~0u; return tl ? strnlen(t, tl) : strlen(t); }
+    enum { STY_N = 1024 };
+    static __thread StyMemo *tab;
+    if (!tab) tab = (StyMemo *)calloc(STY_N, sizeof(StyMemo));
+    unsigned h = (unsigned)((((uintptr_t)t >> 4) ^ tl) * 2654435761u) >> 22;
+    if (tab) {
+        StyMemo *m = &tab[h & (STY_N - 1)];
+        if (m->p == t && m->tl == tl && m->fp == sty_fp(t, m->len)) { *flags = m->f; return m->len; }
+    }
+    size_t len = tl ? strnlen(t, tl) : strlen(t);
+    unsigned f = sty_flags_scan(t, len);
+    if (tab) { StyMemo *m = &tab[h & (STY_N - 1)]; m->p = t; m->tl = tl; m->len = len; m->fp = sty_fp(t, len); m->f = f; }
+    *flags = f;
+    return len;
+}
+
 static void layout_collect_stylesheets_recursive(LayoutContext *ctx, int dom_idx,
                                                   LayoutStyleSheetList *list,
                                                   const char *base_url) {
@@ -14481,10 +14623,11 @@ static void layout_collect_stylesheets_recursive(LayoutContext *ctx, int dom_idx
         /* If this <style> lives inside a stamped shadow root, scope :host,
          * ::slotted, etc. to the host custom element.  The text is borrowed:
          * the document outlives the sheet list. */
-        size_t len = node->text_len ? strnlen(node->text_content, node->text_len) : strlen(node->text_content);
+        unsigned sf_ = 0;
+        size_t len = sty_memo(node->text_content, node->text_len, &sf_);
         const char *host = by_node ? hsel : layout_find_host_tag(ctx, dom_idx);
         int n0 = list->nitems;
-        if (!host || by_node) layout_sheet_imports(list, node->text_content, len, base_url, layout_doc_meta_charset(ctx), 0);
+        if ((sf_ & STY_IMPORT) && (!host || by_node)) layout_sheet_imports(list, node->text_content, len, base_url, layout_doc_meta_charset(ctx), 0);
         /* (a shadow tree's imports: its host's too) */
         for (int k = n0; host && k < list->nitems; k++) if (!list->items[k].host) list->items[k].host = strdup(host);
         SheetItem *it = layout_sheet_item_new(list);
@@ -14492,12 +14635,12 @@ static void layout_collect_stylesheets_recursive(LayoutContext *ctx, int dom_idx
         it->len = len;
         it->host = host ? strdup(host) : NULL;
         /* (mixins: kept by name, and each @apply put in place) */
-        if (mx_mem(node->text_content, len, "@mixin", 6)) css_mx_scan_css(node->text_content, len);
-        char *mx = mx_mem(node->text_content, len, "@apply", 6) ? css_mx_expand(node->text_content, len) : NULL;
+        if ((sf_ & STY_MIXIN) && mx_mem(node->text_content, len, "@mixin", 6)) css_mx_scan_css(node->text_content, len);
+        char *mx = (sf_ & STY_APPLY) && mx_mem(node->text_content, len, "@apply", 6) ? css_mx_expand(node->text_content, len) : NULL;
         if (mx) { it->own_text = mx; it->text = mx; it->len = strlen(mx); }
         /* (right in a shadow root: an @scope with no start has the shadow root for its root, so all of that tree;
          * the sheet is that tree's already: the block read as an @media all's) */
-        if (host && node->store_id && dom_kind(dom_parent(node->store_id)) == DOM_K_FRAGMENT && mx_mem(it->text, it->len, "@scope", 6)) {
+        if (host && (mx || (sf_ & STY_SCOPE)) && node->store_id && dom_kind(dom_parent(node->store_id)) == DOM_K_FRAGMENT && mx_mem(it->text, it->len, "@scope", 6)) {
             size_t cap_ = it->len + 1;
             for (size_t i = 0; i + 6 <= it->len; i++) if (!memcmp(it->text + i, "@scope", 6)) cap_ += 5;
             char *nb = (char *)malloc(cap_);
@@ -14516,10 +14659,10 @@ static void layout_collect_stylesheets_recursive(LayoutContext *ctx, int dom_idx
                 it->own_text = nb; it->text = nb; it->len = o;
             }
         }
-        font_registry_scan_css(node->text_content, len, base_url);
-        if (strstr(node->text_content, "@property")) css_reg_scan_css(node->text_content, len);
-        if (strstr(node->text_content, "@function")) css_fn_scan_css(node->text_content, len);
-        if (strstr(node->text_content, "@counter-style")) { cstyle_set_scope(by_node ? hsel : ""); cstyle_scan_css(node->text_content, len); cstyle_set_scope(""); }
+        if (sf_ & STY_FONT) font_registry_scan_css(node->text_content, len, base_url);
+        if ((sf_ & STY_PROPERTY) && strstr(node->text_content, "@property")) css_reg_scan_css(node->text_content, len);
+        if ((sf_ & STY_FUNCTION) && strstr(node->text_content, "@function")) css_fn_scan_css(node->text_content, len);
+        if ((sf_ & STY_COUNTER) && strstr(node->text_content, "@counter-style")) { cstyle_set_scope(by_node ? hsel : ""); cstyle_scan_css(node->text_content, len); cstyle_set_scope(""); }
     } else if (strcasecmp(node->tag_name, "link") == 0) {
         const char *rel = NULL;
         const char *href = NULL;
@@ -18912,7 +19055,11 @@ static bool style_set_diff_targets(LayoutContext *ctx, SheetEntry *const *o, int
         const SheetEntry *d;
         if (j >= nn || (i < on && lcs[(i + 1) * w + j] >= lcs[i * w + j + 1])) d = o[i++];
         else d = n[j++];
-        if (++nd > 16) { if (g_css_log > 1) fprintf(stderr, "[css] style set diff: no, over 16 sheets\n"); ok = false; }
+        /* (Gemini's switch back from a long chat drops ~28 of its components' sheets at once: 16 restyled the
+         *  whole page.  CYBER_SET_DIFF_MAX=n) */
+        static int diff_max = -1;
+        if (diff_max < 0) { const char *e_ = cyber_getenv("CYBER_SET_DIFF_MAX"); diff_max = e_ ? atoi(e_) : 48; }
+        if (++nd > diff_max) { if (g_css_log > 1) fprintf(stderr, "[css] style set diff: no, over %d sheets\n", diff_max); ok = false; }
         else if (!sheet_diff_targets(d, t, sub, kfn, &nkf, kfs)) ok = false;
     }
     free(lcs);
@@ -19341,6 +19488,23 @@ static bool sup_el_ok(const StyleKeySet *t, const StyleKeySet *sub, const char *
     }
     return true;
 }
+/* (CSS_LOG=3: which removed rule's targets name the element) */
+static void sup_why(SheetEntry *const *rm, int n, HtmlNode *hn)
+{
+    if (g_css_log < 3 || !hn || hn->type != HTML_NODE_ELEMENT) return;
+    static StyleKeySet t1, s1;
+    for (int i = 0; i < n; i++) {
+        const CssStylesheet *sh = rm[i]->sheet;
+        for (int r = 0; sh && r < sh->rule_count; r++) {
+            keyset_clear(&t1); keyset_clear(&s1);
+            if (!rule_targets(&sh->rules[r], &t1, &s1)) continue;
+            if (ctx_targets_match(&t1, hn) || (s1.n && ctx_targets_match(&s1, hn)))
+                fprintf(stderr, "[css] superset why: <%s class=%.80s> by %s: %.160s\n", hn->tag_name ? hn->tag_name : "?",
+                        layout_node_attribute(hn, "class") ? layout_node_attribute(hn, "class") : "-", ctx_targets_match(&t1, hn) ? "self" : "sub",
+                        sh->rules[r].selector_text ? sh->rules[r].selector_text : "-");
+        }
+    }
+}
 static bool sup_removed_unmatched(LayoutContext *ctx, uint64_t gen, SheetEntry *const *rm, int n,
                                   SheetEntry *const *all, int nall)
 {
@@ -19446,7 +19610,7 @@ static bool sup_removed_unmatched(LayoutContext *ctx, uint64_t gen, SheetEntry *
     }
     if (!inc) {
         for (int idx = 0; idx < ctx->tree.count; idx++)
-            if (!sup_el_ok(&t, &sub, kfn, nkf, layout_node_dom(ctx, ctx->tree.nodes[idx].dom_node_idx))) { ctx->sup_ok_valid = false; return false; }
+            if (!sup_el_ok(&t, &sub, kfn, nkf, layout_node_dom(ctx, ctx->tree.nodes[idx].dom_node_idx))) { sup_why(rm, n, layout_node_dom(ctx, ctx->tree.nodes[idx].dom_node_idx)); ctx->sup_ok_valid = false; return false; }
     }
     ctx->sup_ok_sig = h;
     ctx->sup_ok_pending = true;
@@ -24312,7 +24476,9 @@ static uint64_t layout_sheets_key(LayoutContext *ctx)
 {
     HtmlDocument *doc = ctx->doc;
     if (!doc || !doc->sheets_tracked || !doc->serial) return 0;
-    uint64_t v[4] = { doc->serial, doc->sheet_gen, g_dom_relayout_requests, layout_adopted_fingerprint(ctx) };
+    /* (an animation's request changes no sheet: Gemini's Angular animations asked dozens a switch, each
+     * a 2.8 ms collect of 107 sheets) */
+    uint64_t v[4] = { doc->serial, doc->sheet_gen, g_dom_relayout_requests - g_dom_anim_relayouts, layout_adopted_fingerprint(ctx) };
     uint64_t h = style_mix(1469598103934665603ull, v, sizeof(v));
     h = style_mix(h, ctx->base_url, strlen(ctx->base_url));
     return h ? h : 1;
@@ -30877,9 +31043,15 @@ static void layout_resolve_fonts(LayoutContext *ctx)
     }
     layout_resolve_fonts_pass(ctx);
     if (font_registry_load_pending() > 0) {
-        if (cyber_getenv("CYBER_FLOW_WHY")) fprintf(stderr, "[flow] fonts loaded during layout: every record dropped\n");
         layout_resolve_fonts_pass(ctx);
-        css_layout_retained_invalidate();   /* (text measures differently) */
+        /* (text measures differently, only where a box's family names a face that came: the flow pass
+         * finds those by font_registry_list_settled_since. CYBER_FONT_FLOW_ALL=1: every record dropped) */
+        static int font_all_ = -1;
+        if (font_all_ < 0) { const char *e_ = cyber_getenv("CYBER_FONT_FLOW_ALL"); font_all_ = e_ && e_[0] == '1'; }
+        if (font_all_) {
+            if (cyber_getenv("CYBER_FLOW_WHY")) fprintf(stderr, "[flow] fonts loaded during layout: every record dropped\n");
+            css_layout_retained_invalidate();
+        }
         if (g_unit_font_stale) {
             extern void dom_request_layout(void);
             bool salted = !g_ufs_over && g_ufs_n > 0 && cq_salt_on() && ufs_salt_on();
@@ -51611,20 +51783,25 @@ static bool po_inset_move(LayoutContext *ctx, int bi, int ax, const char *va, co
     if (ax == 0) {
         if ((s->positioned_sides & LAYOUT_SIDE_RIGHT) || (s->inset_pct_bits & 8) || fabs(box->left - a) > 0.01) return false;
         if (!(s->width_set || s->width_percent > 0.0) || s->width_keyword) return false;
-    } else {
+    } else if (ax == 1) {
         if ((s->positioned_sides & LAYOUT_SIDE_BOTTOM) || (s->inset_pct_bits & 1) || fabs(box->top - a) > 0.01) return false;
+    } else {
+        /* (bottom, with top auto: its height its own, the box moved up by as much as bottom grows.  Gemini's input
+         *  area, its bottom animated from 50vh to 0 as a chat opens: a layout of the page each frame) */
+        if ((s->positioned_sides & LAYOUT_SIDE_TOP) || (s->inset_pct_bits & 4) || fabs(box->bottom - a) > 0.01) return false;
     }
     if (!po_transform_clipped(ctx, bi)) return false;
-    /* (what is inside: a few boxes, none fixed or sticky) */
-    int stack[64], sn = 0, seen = 0;
+    /* (what is inside: some boxes, none fixed or sticky) */
+    enum { PO_MV_MAX = 512 };
+    int stack[PO_MV_MAX], sn = 0, seen = 0;
     stack[sn++] = bi;
     while (sn > 0) {
         int c = stack[--sn];
-        if (++seen > 64) return false;
+        if (++seen > PO_MV_MAX) return false;
         const LayoutStyle *cs = ctx->boxes[c].s;
         if (c != bi && cs && (cs->position == CSS_POSITION_FIXED || cs->position == CSS_POSITION_STICKY)) return false;
         for (int ch = ctx->tree.nodes[c].first_child_idx; ch >= 0; ch = ctx->tree.nodes[ch].next_sibling_idx) {
-            if (sn >= 64) return false;
+            if (sn >= PO_MV_MAX) return false;
             stack[sn++] = ch;
         }
     }
@@ -51696,7 +51873,7 @@ bool css_layout_paint_only(LayoutContext *ctx, HtmlDocument *doc, double vw, dou
     PoWrite *w = (PoWrite *)calloc(nch * 3, sizeof(PoWrite));
     if (!w) return false;
     int nw = 0;
-    struct { int box; double v[2]; int has; } mvs_[8];   /* (left/top moves, po_inset_move) */
+    struct { int box; double v[3]; int has; } mvs_[8];   /* (left/top/bottom moves, po_inset_move) */
     int nmv_ = 0;
     bool skipped_ = false;   /* (attributes no rule reads changed: the display list made again, not patched) */
     bool baked_ = false;     /* (a translation in the boxes' places moved them: the list made again too) */
@@ -51772,8 +51949,8 @@ bool css_layout_paint_only(LayoutContext *ctx, HtmlDocument *doc, double vw, dou
                     if (ext_env_ && po_chain_viewport(ctx, bi)) ext_chk = true;
                     else { PO_WHY("transform", nch, c->id); ok = false; }
                 }
-                if (k < 0 && !moved_ && (!strcasecmp(p, "left") || !strcasecmp(p, "top"))) {
-                    int ax_ = !strcasecmp(p, "left") ? 0 : 1;
+                if (k < 0 && !moved_ && (!strcasecmp(p, "left") || !strcasecmp(p, "top") || !strcasecmp(p, "bottom"))) {
+                    int ax_ = !strcasecmp(p, "left") ? 0 : !strcasecmp(p, "top") ? 1 : 2;
                     double nv_ = 0.0;
                     if (po_inset_move(ctx, bi, ax_, va, vb, &nv_)) {
                         if (nmv_ < 8) {
@@ -51911,6 +52088,7 @@ bool css_layout_paint_only(LayoutContext *ctx, HtmlDocument *doc, double vw, dou
             double dx = 0.0, dy = 0.0;
             if (mvs_[i].has & 1) { dx = mvs_[i].v[0] - box->left; st->left = mvs_[i].v[0]; box->left = mvs_[i].v[0]; }
             if (mvs_[i].has & 2) { dy = mvs_[i].v[1] - box->top; st->top = mvs_[i].v[1]; box->top = mvs_[i].v[1]; }
+            if (mvs_[i].has & 4) { dy = box->bottom - mvs_[i].v[2]; st->bottom = mvs_[i].v[2]; box->bottom = mvs_[i].v[2]; }
             box->x += dx;
             box->y += dy;
             if (cyber_getenv("CYBER_PAINT_ONLY_LOG")) {
@@ -53969,6 +54147,7 @@ typedef struct LayoutFlow {
     LayoutFlowBuf rec, cur;     /* the last layout's record, this one's */
     bool rec_valid;
     uint64_t epoch;
+    uint64_t font_seq, font_seq_cur;   /* (the web faces settled when the record's text was measured; this layout's) */
     double vw, vh;
     unsigned char pass;         /* calls recorded in: 1 flow, 2 absolute positioning (0: none) */
     bool reuse;                 /* rec is good for this layout */
@@ -54240,6 +54419,7 @@ static void layout_flow_begin(LayoutContext *ctx)
     memset(F->skip, 0, (size_t)n);
     F->cur.n = n;
     F->pass = 1;
+    F->font_seq_cur = font_registry_settle_seq();   /* (fonts are resolved and loaded before this pass) */
     /* Images size boxes from outside the document: one whose natural size
      * became known (or changed) since the record is not as recorded. */
     /* (the last layout's, where nothing that sizes it moved: no image's size, no attribute of its element,
@@ -54347,6 +54527,25 @@ static void layout_flow_begin(LayoutContext *ctx)
     const LayoutFlowBuf *R = &F->rec;
     uint8_t *clean = F->clean;
     memset(clean, 1, (size_t)n);
+    /* (web faces settled since the record: the boxes whose font-family names one measure differently,
+     * the rest as before (each box's style has the inherited list, text boxes their parent's); every
+     * record was dropped at each load before, twice in a Gemini chat with KaTeX, ~65 ms each) */
+    if (F->font_seq != F->font_seq_cur) {
+        enum { FM_N = 256 };
+        const char *fm_k[FM_N];
+        unsigned char fm_v[FM_N];
+        memset(fm_k, 0, sizeof fm_k);
+        int fdirty_ = 0;
+        for (int i = 0; i < n; i++) {
+            const LayoutStyle *s_ = ctx->boxes[i].s;
+            const char *ff_ = s_ ? s_->font_family : NULL;
+            if (!ff_) continue;
+            unsigned h_ = (unsigned)(((uintptr_t)ff_ >> 3) * 2654435761u) & (FM_N - 1);
+            if (fm_k[h_] != ff_) { fm_k[h_] = ff_; fm_v[h_] = font_registry_list_settled_since(ff_, F->font_seq); }
+            if (fm_v[h_]) { clean[i] = 0; fdirty_++; }
+        }
+        if (cyber_getenv("CYBER_FLOW_WHY")) fprintf(stderr, "[flow] web faces settled since the record: %d boxes not clean\n", fdirty_);
+    }
     for (int i = 0; i < n; i++) {
         int oi = ctx->flow_old ? ctx->flow_old[i] : i;
         if (oi >= 0 && R->img[oi] != F->cur.img[i]) clean[i] = 0;
@@ -54862,6 +55061,7 @@ static void layout_flow_end(LayoutContext *ctx)
     F->rec_base = ctx->base_count;
     F->rec_pn = ctx->pseudo_nodes_n;
     F->epoch = g_flow_epoch;
+    F->font_seq = F->font_seq_cur;
     F->vw = ctx->viewport_width;
     F->vh = ctx->viewport_height;
 }

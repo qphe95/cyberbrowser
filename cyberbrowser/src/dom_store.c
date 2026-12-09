@@ -70,12 +70,25 @@ bool dom_scroll_get(NodeId id, float *x, float *y) {
 
 bool css_layout_colmark_moved(uint32_t id, float x);
 uint64_t g_dom_scroll_version;   /* (each scroll offset set: IntersectionObserver's "something moved") */
+static void dom_scroll_store(NodeId id, float x, float y);
+/* (the tab's: a scroller whose content the GPU process moves, moved there; true: no list for it) */
+bool (*g_scroll_slot_hook)(NodeId id, float x, float y);
 void dom_scroll_set(NodeId id, float x, float y) {
     DomScrolls *s = &g_dom_scrolls;
     g_dom_scroll_version++;
     /* (column markers: another column current, made again) */
     if (css_layout_colmark_moved(id, x)) dom_mark_dirty(id, DOMF_DIRTY_ATTR);
-    if (dom_kind(id) != DOM_K_DOCUMENT || s->fixed) s->paint = true;
+    bool doc_ = dom_kind(id) == DOM_K_DOCUMENT;
+    float ox_ = 0.0f, oy_ = 0.0f;
+    dom_scroll_get(id, &ox_, &oy_);
+    bool same_ = ox_ == x && oy_ == y;
+    dom_scroll_store(id, x, y);
+    /* (after it is stored: the hook looks at where sticky boxes go at the new offset) */
+    if ((!doc_ || s->fixed) && !same_ && !(!doc_ && g_scroll_slot_hook && g_scroll_slot_hook(id, x, y))) s->paint = true;
+}
+
+static void dom_scroll_store(NodeId id, float x, float y) {
+    DomScrolls *s = &g_dom_scrolls;
     uint32_t i = 0;
     while (i < s->n) {
         /* (the rows of nodes gone go with any change) */
@@ -1346,9 +1359,12 @@ void dom_note_mutation(uint32_t s, uint16_t bits) {
     if (s && g_dom.kind[s] != DOM_K_FREE) dom_mark_dirty(dom_id_of(s), bits);
     /* (content changed: a dir=auto element over it may change direction; restyled) */
     if (s && g_dom.kind[s] != DOM_K_FREE && !(bits & DOMF_DIRTY_ATTR)) {
+        /* (the name's atom once: by string, each ancestor of each node a parse put in looked it up) */
+        static CssAtom dir_atom;
+        if (!dir_atom) dir_atom = css_atom_intern("dir", 3);
         for (uint32_t p = s; p; p = g_dom.parent[p]) {
-            if (g_dom.kind[p] != DOM_K_ELEMENT) continue;
-            const char *d = dom_get_attr_str(dom_id_of(p), "dir");
+            if (g_dom.kind[p] != DOM_K_ELEMENT || !g_dom.attrs[p].n) continue;
+            const char *d = dom_get_attr(dom_id_of(p), dir_atom, NULL);
             if (!d) continue;
             if (strcasecmp(d, "auto")) break;
             dom_mark_dirty(dom_id_of(p), DOMF_DIRTY_ATTR);

@@ -67,6 +67,11 @@ uint32_t font_registry_face_generation(void);
 /* Fetch and decode the web fonts queued by font_registry_resolve (in
  * parallel).  Returns how many became usable. */
 int font_registry_load_pending(void);
+/* A count of web faces settled (loaded or failed), each with the count it was given: a layout that
+ * measured text at count c measures differently now only where a family list names a face settled
+ * since (css_layout.c: the flow record keeps the rest). */
+uint64_t font_registry_settle_seq(void);
+bool font_registry_list_settled_since(const char *family_list, uint64_t seq);
 /* Web faces asked for and not loaded yet. */
 int font_registry_queued_count(void);
 

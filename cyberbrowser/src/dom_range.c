@@ -199,15 +199,29 @@ void dom_range_inserted(NodeId parent, uint32_t index, uint32_t count)
  * between collections, many at the same few containers -- the last answers kept, keyed by container, for
  * one removal; Gemini's chat switches walked ancestor chains for each before.) */
 typedef struct { NodeId x; bool in; } RangeDescMemo;
+/* (256 answers, by node: every node a walk passes is kept, so boundaries under the same ancestors stop at the
+ * first one answered -- hundreds of a Gemini reply's ranges each walked to the root before, ~6% of what a chat
+ * click runs after it) */
+#define RANGE_MEMO_N 256
 static bool inclusive_descendant(NodeId x, NodeId node, NodeId parent, RangeDescMemo *m)
 {
-    RangeDescMemo *e = &m[(x * 0x9E3779B1u) >> 28];
-    if (e->x == x && x) return e->in;
-    bool in = false;
-    for (NodeId y = x; y && y != parent; y = dom_parent(y))
-        if (y == node) { in = true; break; }
-    e->x = x;
-    e->in = in;
+    if (!x) return false;
+    NodeId path[64];
+    int np = 0;
+    bool in = false, known = false;
+    NodeId y = x;
+    for (; y && y != parent; y = dom_parent(y)) {
+        RangeDescMemo *e = &m[(y * 0x9E3779B1u) >> 24];
+        if (e->x == y) { in = e->in; known = true; break; }
+        if (y == node) { in = true; known = true; break; }
+        if (np < 64) path[np++] = y;
+    }
+    (void)known;
+    for (int k = 0; k < np; k++) {
+        RangeDescMemo *e = &m[(path[k] * 0x9E3779B1u) >> 24];
+        e->x = path[k];
+        e->in = in;
+    }
     return in;
 }
 
@@ -225,7 +239,7 @@ bool dom_range_removal_matters(NodeId parent, NodeId node)
         if (h_count(dom_id_of(k))) { any = true; break; }
     }
     if (walked) return any;
-    RangeDescMemo m[16];
+    RangeDescMemo m[RANGE_MEMO_N];
     memset(m, 0, sizeof m);
     for (uint32_t i = 0; i < H.cap; i++)
         if (H.k[i] && H.c[i] && inclusive_descendant(H.k[i], node, parent, m)) return true;
@@ -235,7 +249,7 @@ bool dom_range_removal_matters(NodeId parent, NodeId node)
 void dom_range_removed(NodeId parent, uint32_t index, NodeId node)
 {
     if (!g_dom_ranges_live) return;
-    RangeDescMemo m[16];
+    RangeDescMemo m[RANGE_MEMO_N];
     memset(m, 0, sizeof m);
     /* (no boundary at the parent nor in what left: nothing moves) */
     if (!h_count(parent)) {

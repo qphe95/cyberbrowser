@@ -225,6 +225,17 @@ static GCValue lookup_as(JSContextHandle ctx, const char *src, size_t len, const
     }
     char key[33];
     key_of(sha, key);
+    {   /* (CYBER_CC_DUMP=dir: each script's source saved as dir/<length>_<key>.js, to map a JS profile's
+         *  "<cached>@offset" frames to code) */
+        static const char *dd = (const char *)1;
+        if (dd == (const char *)1) dd = getenv("CYBER_CC_DUMP");
+        if (dd) {
+            char pth[1024];
+            snprintf(pth, sizeof pth, "%s/%zu_%s.js", dd, len, key);
+            FILE *df = fopen(pth, "wb");
+            if (df) { fwrite(src, 1, len, df); fclose(df); }
+        }
+    }
     double t1 = now_ms();
     g_stats.hash_ms += t1 - t0;
     uint8_t *data = NULL;

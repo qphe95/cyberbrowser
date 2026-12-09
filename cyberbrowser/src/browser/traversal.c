@@ -27,6 +27,8 @@ typedef struct Trav {
     NodeId walk;                /* NodeIterator: where a traversal is, while filtering */
     bool active, before;        /* before: NodeIterator's pointerBeforeReferenceNode */
     bool walk_before;
+    uint32_t own;               /* NodeIterator: its root's document's slot, the bucket it is in */
+    uint32_t root_slot;         /* NodeIterator: its root's slot, in g_roots */
 } Trav;
 
 typedef struct Cell { Trav *t; } Cell;
@@ -48,6 +50,120 @@ static Trav *trav_of(JSContextHandle ctx, GCValue obj, JSClassID *which) {
 
 static struct { Trav **t; uint32_t n, cap; } g_iters;
 
+/* The live iterators by their root's document (a removed node's subtree is
+ * all of its document, a position the pre-removing steps move is in its
+ * iterator's root's subtree): a removal looks at its own document's only.
+ * A sanitizer's iterators over its parsing documents stay until collected,
+ * hundreds of them on Gemini, and every node a page moves was a removal over
+ * all of them.  (Made again after a node changes document.) */
+typedef struct { uint32_t own, n, cap; Trav **t; } IterBucket;
+static IterBucket *g_bk;
+static uint32_t g_bk_cap, g_bk_used;   /* (g_bk_cap a power of two; own 0 empty) */
+static uint64_t g_bk_epoch;
+
+static uint32_t own_of(NodeId n) { return n && dom_valid(n) ? g_dom.owner[dom_slot(n)] : 0; }
+
+/* The slots of the live iterators' roots, with how many have each: adopting
+ * one into another document makes the buckets again, adopting anything
+ * else doesn't. */
+static struct { uint32_t slot, n; } *g_roots;
+static uint32_t g_roots_cap, g_roots_used;
+
+static uint32_t *roots_at(uint32_t slot, bool make) {
+    if (!slot) return NULL;
+    if (!g_roots_cap) {
+        if (!make) return NULL;
+        g_roots_cap = 64;
+        g_roots = calloc(g_roots_cap, sizeof *g_roots);
+    }
+    uint32_t m = g_roots_cap - 1, i = (slot * 2654435761u) & m;
+    for (; g_roots[i].slot; i = (i + 1) & m)
+        if (g_roots[i].slot == slot) return &g_roots[i].n;
+    if (!make) return NULL;
+    if ((g_roots_used + 1) * 2 > g_roots_cap) {
+        uint32_t oc = g_roots_cap;
+        void *old = g_roots;
+        struct { uint32_t slot, n; } *o = old;
+        g_roots_cap *= 2;
+        g_roots = calloc(g_roots_cap, sizeof *g_roots);
+        m = g_roots_cap - 1;
+        for (uint32_t k = 0; k < oc; k++) {
+            if (!o[k].slot) continue;
+            uint32_t j = (o[k].slot * 2654435761u) & m;
+            while (g_roots[j].slot) j = (j + 1) & m;
+            g_roots[j].slot = o[k].slot;
+            g_roots[j].n = o[k].n;
+        }
+        free(old);
+        for (i = (slot * 2654435761u) & m; g_roots[i].slot; i = (i + 1) & m) {}
+    }
+    g_roots[i].slot = slot;
+    g_roots_used++;
+    return &g_roots[i].n;
+}
+
+bool traversal_is_iter_root(uint32_t slot) {
+    uint32_t *n = roots_at(slot, false);
+    return n && *n;
+}
+
+static IterBucket *bucket_find(uint32_t own, bool make) {
+    if (!g_bk_cap) {
+        if (!make) return NULL;
+        g_bk_cap = 64;
+        g_bk = calloc(g_bk_cap, sizeof *g_bk);
+    }
+    uint32_t m = g_bk_cap - 1, i = (own * 2654435761u) & m;
+    for (; g_bk[i].own; i = (i + 1) & m)
+        if (g_bk[i].own == own) return &g_bk[i];
+    if (!make) return NULL;
+    if ((g_bk_used + 1) * 2 > g_bk_cap) {
+        IterBucket *old = g_bk;
+        uint32_t oc = g_bk_cap;
+        g_bk_cap *= 2;
+        g_bk = calloc(g_bk_cap, sizeof *g_bk);
+        m = g_bk_cap - 1;
+        for (uint32_t k = 0; k < oc; k++) {
+            if (!old[k].own) continue;
+            uint32_t j = (old[k].own * 2654435761u) & m;
+            while (g_bk[j].own) j = (j + 1) & m;
+            g_bk[j] = old[k];
+        }
+        free(old);
+        for (i = (own * 2654435761u) & m; g_bk[i].own; i = (i + 1) & m) {}
+    }
+    g_bk[i].own = own;
+    g_bk_used++;
+    return &g_bk[i];
+}
+
+static void bucket_put(Trav *t) {
+    IterBucket *b = bucket_find(t->own, true);
+    if (!b) return;
+    if (b->n == b->cap) {
+        b->cap = b->cap ? b->cap * 2 : 4;
+        b->t = realloc(b->t, b->cap * sizeof *b->t);
+    }
+    b->t[b->n++] = t;
+}
+
+static void buckets_rebuild(void) {
+    /* (the buckets emptied, kept for their documents again; all dropped once
+     * most are of documents no iterator is of now) */
+    if (g_bk_used > 2 * g_iters.n + 64) {
+        for (uint32_t k = 0; k < g_bk_cap; k++) free(g_bk[k].t);
+        memset(g_bk, 0, g_bk_cap * sizeof *g_bk);
+        g_bk_used = 0;
+    } else {
+        for (uint32_t k = 0; k < g_bk_cap; k++) g_bk[k].n = 0;
+    }
+    for (uint32_t i = 0; i < g_iters.n; i++) {
+        g_iters.t[i]->own = own_of(g_iters.t[i]->root);
+        bucket_put(g_iters.t[i]);
+    }
+    g_bk_epoch = g_dom_owner_epoch;
+}
+
 static void iter_pre_remove(NodeId node);
 
 static void iters_add(Trav *t) {
@@ -56,12 +172,23 @@ static void iters_add(Trav *t) {
         g_iters.t = realloc(g_iters.t, g_iters.cap * sizeof *g_iters.t);
     }
     g_iters.t[g_iters.n++] = t;
+    if (g_bk_epoch != g_dom_owner_epoch) buckets_rebuild();
+    t->own = own_of(t->root);
+    bucket_put(t);
+    t->root_slot = t->root && dom_valid(t->root) ? dom_slot(t->root) : 0;
+    uint32_t *rn = roots_at(t->root_slot, true);
+    if (rn) (*rn)++;
     g_dom_pre_remove = iter_pre_remove;
 }
 
 static void iters_drop(Trav *t) {
     for (uint32_t i = 0; i < g_iters.n; i++)
         if (g_iters.t[i] == t) { g_iters.t[i] = g_iters.t[--g_iters.n]; break; }
+    IterBucket *b = bucket_find(t->own, false);
+    for (uint32_t i = 0; b && i < b->n; i++)
+        if (b->t[i] == t) { b->t[i] = b->t[--b->n]; break; }
+    uint32_t *rn = roots_at(t->root_slot, false);
+    if (rn && *rn) (*rn)--;   /* (the slot itself stays in the table: a key with 0, reused if it is a root again) */
     if (!g_iters.n) g_dom_pre_remove = NULL;
 }
 
@@ -390,11 +517,32 @@ static void retarget(uint32_t r, uint32_t root, NodeId *pos, bool *before) {
 static void iter_pre_remove(NodeId node) {
     uint32_t r = S(node);
     if (!r) return;
-    for (uint32_t i = 0; i < g_iters.n; i++) {
-        Trav *t = g_iters.t[i];
+    /* (a position in r's subtree is of r's document: one in another, as most
+     * are -- a sanitizer's iterators over its parsing documents stay until
+     * collected, hundreds on Gemini -- isn't walked up for r) */
+    uint32_t ro = g_dom.owner[r];
+    /* (CYBER_ITER_BUCKETS=0: every live iterator looked at, as before) */
+    static int env = -1;
+    if (env < 0) { const char *e = getenv("CYBER_ITER_BUCKETS"); env = !(e && e[0] == '0'); }
+    if (!env) {
+        for (uint32_t i = 0; i < g_iters.n; i++) {
+            Trav *t = g_iters.t[i];
+            uint32_t root = S(t->root);
+            retarget(r, root, &t->cur, &t->before);
+            if (t->active) retarget(r, root, &t->walk, &t->walk_before);
+        }
+        return;
+    }
+    if (g_bk_epoch != g_dom_owner_epoch) buckets_rebuild();
+    IterBucket *b = bucket_find(ro, false);
+    for (uint32_t i = 0; b && i < b->n; i++) {
+        Trav *t = b->t[i];
+        uint32_t at = S(t->cur), wk = t->active ? S(t->walk) : 0;
+        bool cur_in = at && g_dom.owner[at] == ro, walk_in = wk && g_dom.owner[wk] == ro;
+        if (!cur_in && !walk_in) continue;
         uint32_t root = S(t->root);
-        retarget(r, root, &t->cur, &t->before);
-        if (t->active) retarget(r, root, &t->walk, &t->walk_before);
+        if (cur_in) retarget(r, root, &t->cur, &t->before);
+        if (walk_in) retarget(r, root, &t->walk, &t->walk_before);
     }
 }
 

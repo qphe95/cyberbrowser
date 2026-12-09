@@ -51,6 +51,7 @@
 static void anims_table_note(void);
 #include "dom_store.h"
 #include "browser/canvas2d.h"
+#include "display_list.h"
 #include "image_cache.h"
 /* (an image the GPU draws, its pixels back from the GPU process: image_cache_set_reader) */
 static bool tab_read_image(int handle, int *w, int *h, uint8_t **rgba) { return gpu_client_read_image(handle, w, h, rgba, 5000); }
@@ -466,7 +467,10 @@ static void shift_frame(Shifted *o, const DisplayList *dl, float dx, float dy, u
         c.y -= dy;
         c.x -= dx;
         bool bracket = c.type == DL_MASK_BEGIN || c.type == DL_MASK_END;
-        if (!bracket && (c.y + c.h < 0 || c.y > (float)h)) continue;
+        /* (a scroller's content the GPU process moves: all that was painted of it, wherever its rows) */
+        bool moves_ = g_dl_sslots.n && c.slot > g_dl_sslots.n_anim && c.slot <= g_dl_sslots.n_anim + g_dl_sslots.n;
+        if (moves_ && !bracket && (c.w <= 0.0f || c.h <= 0.0f)) continue;
+        if (!bracket && !moves_ && (c.y + c.h < 0 || c.y > (float)h)) continue;
         if (c.type == DL_BORDER) { c.u.border.y -= dy; c.u.border.x -= dx; }
         out->cmds[n++] = c;
     }
@@ -885,6 +889,14 @@ static AnimCurve g_ac[2][TG_ANIM_MAX];
 static AnimCurve g_ac_next[TG_ANIM_MAX];   /* (the frame being sent's, slots_prepare's to put in its bank) */
 static void anims_table_note(void);
 
+/* (scrollers the GPU process moves, by bank: scroll_slot_hook below) */
+typedef struct SsBank {
+    uint32_t n, base;
+    uint32_t el[DL_SSLOT_MAX];
+    float bx[DL_SSLOT_MAX], by[DL_SSLOT_MAX], clip[DL_SSLOT_MAX][4], margin[DL_SSLOT_MAX];
+} SsBank;
+static SsBank g_ss[2];
+
 static void slot_at(const SlotCurve *c, double q, float out[7]) {
     double x = c->span > 0.0 ? (q - c->q0) / c->span : 1.0;
     uint32_t i0, i1;
@@ -918,6 +930,11 @@ static bool slots_write(int bk, double q) {
     bool active = false;
     b->frame = g_sc_frame[bk];
     b->n = g_sc_n[bk];
+    b->nss = g_ss[bk].n;
+    for (uint32_t j = 0; j < g_ss[bk].n && j < TG_SSLOT_MAX; j++) {
+        b->ss_slot[j] = g_ss[bk].base + j + 1;
+        memcpy(b->ss_clip[j], g_ss[bk].clip[j], sizeof(b->ss_clip[j]));
+    }
     for (uint32_t k = 0; k < g_sc_n[bk]; k++) {
         float v[7];
         slot_at(&g_sc[bk][k], q, v);
@@ -1137,6 +1154,62 @@ static bool slot_curve_keep(LayoutContext *lc, int k, const LayoutSlot *a, const
     return true;
 }
 
+/* ---- Scrollers the GPU process moves (display_list.h DlScrollSlots) ----
+ * Each bank's frame's: its scrollers' slots (from base + 1), where their content was painted (bx, by), how
+ * far it was painted past them; a scroll's step moves the slot (scroll_slot_hook), no list built for it. */
+static double g_ss_upd;
+static bool g_ss_took;      /* (a step moved a slot: flush_scroll's frame not needed for it) */
+static int g_ss_log = -1;
+static bool scroll_slot_hook(NodeId el, float x, float y) {
+    if (!g_sc_on || !g_slots_env || !el) return false;
+    int bk = (int)(g_frame_no & 1);
+    if (g_sc_frame[bk] != g_frame_no) return false;
+    int j = -1;
+    for (uint32_t k = 0; k < g_ss[bk].n; k++) if (g_ss[bk].el[k] == el) j = (int)k;
+    if (j < 0) return false;
+    float tx = g_ss[bk].bx[j] - x, ty = g_ss[bk].by[j] - y, M = g_ss[bk].margin[j];
+    /* (past what was painted: a list now; half way there: one at the next turn, the slot moved meanwhile) */
+    if (!(M > 0.0f) || fabsf(tx) > M || fabsf(ty) > M) {
+        if (g_ss_log > 0) fprintf(stderr, "[sslot] %u past its paint (%.0f, %.0f of %.0f)\n", (unsigned)el, tx, ty, M);
+        return false;
+    }
+    /* (a sticky box in it stuck or come loose: a list now) */
+    if (!display_list_sslot_still(el)) {
+        if (g_ss_log > 0) fprintf(stderr, "[sslot] %u: a sticky box in it changed\n", (unsigned)el);
+        return false;
+    }
+    if (fabsf(tx) > M * 0.5f || fabsf(ty) > M * 0.5f) g_dom_scrolls.paint = true;
+    double now = qpc_ms();
+    EnterCriticalSection(&g_sc_cs);
+    for (int b2 = 0; b2 < 2; b2++) {
+        const SsBank *s2 = &g_ss[b2];
+        int j2 = b2 == bk ? j : -1;
+        if (b2 != bk) for (uint32_t k = 0; k < s2->n; k++) if (s2->el[k] == el) j2 = (int)k;
+        if (j2 < 0 || s2->base + (uint32_t)j2 >= g_sc_n[b2]) continue;
+        SlotCurve *c = &g_sc[b2][s2->base + j2];
+        float v[7] = { 1, 0, 0, 1, s2->bx[j2] - x, s2->by[j2] - y, 1 };
+        memcpy(c->s[0], v, sizeof(v));
+        memcpy(c->s[1], v, sizeof(v));
+        c->ns = 2;
+        c->loop = false;
+        c->valid = false;
+        c->q0 = now;
+        c->span = 300.0;   /* (written on for a while: the GPU process looks at the table while it is) */
+        slots_write(b2, now);
+    }
+    LeaveCriticalSection(&g_sc_cs);
+    SetEvent(g_sc_wake);
+    /* (the GPU process stopped looking at the table, the slots still: told to again) */
+    if (now - g_ss_upd > 200.0) {
+        TgSlotsOn so = { g_sc_frame[bk], g_sc_n[bk] };
+        gpu_client_send_slots(&so);
+    }
+    g_ss_upd = now;
+    g_ss_took = true;
+    if (g_ss_log > 1) fprintf(stderr, "[sslot] %u moved %.0f, %.0f\n", (unsigned)el, tx, ty);
+    return true;
+}
+
 static void slots_prepare(const DisplayList *dl, unsigned char layers, uint32_t frame) {
     {
         static bool hooked;
@@ -1146,6 +1219,10 @@ static void slots_prepare(const DisplayList *dl, unsigned char layers, uint32_t 
             g_slots_env = !(e_ && e_[0] == '0');
             extern bool (*g_inline_slot_hook)(NodeId el, const char *old, const char *now);
             if (g_slots_env && !getenv("CYBER_INLINE_SLOTS_OFF")) g_inline_slot_hook = inline_slot_hook;
+            extern bool (*g_scroll_slot_hook)(NodeId id, float x, float y);
+            if (g_slots_env) g_scroll_slot_hook = scroll_slot_hook;
+            const char *l_ = getenv("CYBER_SSLOT_LOG");
+            g_ss_log = l_ ? atoi(l_) : 0;
         }
     }
     inline_slots_expire();
@@ -1153,10 +1230,18 @@ static void slots_prepare(const DisplayList *dl, unsigned char layers, uint32_t 
     const LayoutSlot *sl;
     int n = lc ? css_layout_slots(lc, &sl) : 0;
     if (n > TG_SLOT_MAX) n = TG_SLOT_MAX;
+    int nss = 0;
+    if (lc && g_slots_env && g_dl_sslots.ctx == (const void *)lc && g_dl_sslots.n_anim == n && n + g_dl_sslots.n <= TG_SLOT_MAX) nss = g_dl_sslots.n;
+    if (nss > TG_SSLOT_MAX) nss = TG_SSLOT_MAX;
+    /* (a list whose scrollers this frame can't have: made again without them) */
+    if (lc && !nss && g_dl_sslots.ctx == (const void *)lc && g_dl_sslots.n) {
+        for (int j = 0; j < g_dl_sslots.n; j++) display_list_sslot_block(g_dl_sslots.el[j]);
+        g_dom_scrolls.paint = true;
+    }
     bool anims_ = false;
     for (int k = 0; k < TG_ANIM_MAX; k++) anims_ = anims_ || (g_ac_next[k].on && g_ac_next[k].pad != 1);
     if (!g_sc_on) {
-        if (!n && !anims_) return;
+        if (!n && !nss && !anims_) return;
         InitializeCriticalSection(&g_sc_cs);
         g_sc_wake = CreateEventW(NULL, FALSE, FALSE, NULL);
         HANDLE th = g_sc_wake ? CreateThread(NULL, 0, slot_thread, NULL, 0, NULL) : NULL;
@@ -1170,7 +1255,7 @@ static void slots_prepare(const DisplayList *dl, unsigned char layers, uint32_t 
     if (layers && g_route)
         for (int i = 0; i < dl->count; i++) {
             int k = dl->cmds[i].slot;
-            if (k && k <= n && g_route[i] != 1) bad[k] = true;
+            if (k && k <= n + nss && g_route[i] != 1) bad[k] = true;
         }
     static int dbg = -1;
     if (dbg < 0) dbg = getenv("CYBER_SLOT_LOG") ? 1 : 0;
@@ -1254,11 +1339,49 @@ static void slots_prepare(const DisplayList *dl, unsigned char layers, uint32_t 
             if (dbg) { const char *rc_ = dom_get_attr_str(a->el, "class"); fprintf(stderr, "[slots] slot %d refused (%s) <%.60s> ps %d script %d inl %d\n", k + 1, bad[k + 1] ? "in a layer" : "no values", rc_ ? rc_ : "", a->ps, (int)a->script, (int)a->inl); }
         }
     }
-    g_sc_n[bk] = (uint32_t)n;
+    /* (the scrollers': each moved by its offset's change since its content was painted) */
+    g_ss[bk].n = (uint32_t)nss;
+    g_ss[bk].base = (uint32_t)n;
+    for (int j = 0; j < nss; j++) {
+        uint32_t el = g_dl_sslots.el[j];
+        float cx = 0.0f, cy = 0.0f;
+        dom_scroll_get(el, &cx, &cy);
+        g_ss[bk].el[j] = el;
+        g_ss[bk].bx[j] = g_dl_sslots.bx[j];
+        g_ss[bk].by[j] = g_dl_sslots.by[j];
+        memcpy(g_ss[bk].clip[j], g_dl_sslots.clip[j], sizeof(g_ss[bk].clip[j]));
+        g_ss[bk].margin[j] = g_dl_sslots.margin[j];
+        SlotCurve *c = &g_sc[bk][n + j];
+        float v[7] = { 1, 0, 0, 1, g_dl_sslots.bx[j] - cx, g_dl_sslots.by[j] - cy, 1 };
+        memcpy(c->s[0], v, sizeof(v));
+        memcpy(c->s[1], v, sizeof(v));
+        c->ns = 2;
+        c->loop = false;
+        c->valid = false;
+        c->q0 = q0;
+        c->span = 1.0;
+        /* (some of it in another layer: not one again, the list made again without it) */
+        if (bad[n + j + 1]) {
+            display_list_sslot_block(el);
+            g_dom_scrolls.paint = true;
+            if (g_ss_log > 0) fprintf(stderr, "[sslot] %u refused: in another layer\n", (unsigned)el);
+        }
+    }
+    if (dbg && nss) fprintf(stderr, "[slots] frame %u: %d scrollers\n", frame, nss);
+    if (g_ss_log > 0 && nss) {
+        static uint32_t said_gen;
+        if (said_gen != g_dl_sslots.gen) {
+            said_gen = g_dl_sslots.gen;
+            for (int j = 0; j < nss; j++)
+                fprintf(stderr, "[sslot] frame %u slot %d: el %u at %.0f,%.0f clip %.0f,%.0f-%.0f,%.0f margin %.0f\n", frame, n + j + 1, (unsigned)g_ss[bk].el[j],
+                        g_ss[bk].bx[j], g_ss[bk].by[j], g_ss[bk].clip[j][0], g_ss[bk].clip[j][1], g_ss[bk].clip[j][2], g_ss[bk].clip[j][3], g_ss[bk].margin[j]);
+        }
+    }
+    g_sc_n[bk] = (uint32_t)(n + nss);
     g_sc_frame[bk] = frame;
     g_sc_hash[bk] = css_layout_slots_hash();
     memcpy(g_ac[bk], g_ac_next, sizeof(g_ac_next));
-    if (n || anims_) slots_write(bk, q0);
+    if (n || nss || anims_) slots_write(bk, q0);
     LeaveCriticalSection(&g_sc_cs);
     if (dbg && n) fprintf(stderr, "[slots] frame %u: %d slots, %d samples in %.1f ms (kept %d, script %d)\n", frame, n, nsamp, qpc_ms() - tw, nkept, nscript);
     if (dbg > 0 && n)
@@ -1266,10 +1389,10 @@ static void slots_prepare(const DisplayList *dl, unsigned char layers, uint32_t 
             const char *cls = dom_get_attr_str(sl[k].el, "class");
             fprintf(stderr, "[slots]   %d <%s.%.40s> %s span %.0f\n", k + 1, dom_tag_name(sl[k].el), cls ? cls : "", sl[k].loop ? "loop" : "ends", sl[k].span);
         }
-    if (!n && !anims_) return;
+    if (!n && !nss && !anims_) return;
     SetEvent(g_sc_wake);
-    if (!n) return;
-    TgSlotsOn so = { frame, (uint32_t)n };
+    if (!n && !nss) return;
+    TgSlotsOn so = { frame, (uint32_t)(n + nss) };
     gpu_client_send_slots(&so);
 }
 
@@ -1869,7 +1992,12 @@ static void flush_scroll(void) {
     /* (at a place: the page's to act on, scrolling itself as it goes) */
     if (sc.x >= 0) {
         g_scroll_seq = sc.seq;
+        g_ss_took = false;
+        bool painted_ = g_dom_scrolls.paint;
+        uint32_t was_y_ = g_scroll;
         page_wheel((double)sc.x, (double)sc.y, sc.dy);
+        /* (all of it a scroller's the GPU process moves: no frame for it) */
+        if (g_ss_took && !g_dom_scrolls.paint && !painted_ && page_viewport_scroll() == was_y_) return;
         /* (where the page's scroll is now, in the next frame with this seq: the
          * GPU process takes the frame as having the steps up to it) */
         uint32_t page_y = page_viewport_scroll();
@@ -2116,6 +2244,7 @@ static void handle(const ChanMsg *m) {
         trace("click in", (unsigned)p.y);
         click(p.x, p.y);
         trace("click out", (unsigned)p.y);
+        cyber_sampler_mark("@@clickout");   /* (CYBER_SAMPLE_FROM=@@clickout: what comes after a click) */
         return;
     }
     case UT_MOUSE: {

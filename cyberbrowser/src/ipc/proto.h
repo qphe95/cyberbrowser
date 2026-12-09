@@ -333,6 +333,7 @@ enum {
  * message per frame (TG_SLOTS) says the frame has n of them. */
 #define TG_SLOT_MAX 64
 #define TG_ANIM_MAX 6                   /* (as below, with TG_ANIM) */
+#define TG_SSLOT_MAX 8                  /* (scrollers the GPU process moves, below) */
 #define TG_PROPS_BYTES 8192u           /* (the table: the arena's last bytes, out of the images' use) */
 typedef struct TgSlotsOn {
     uint32_t frame, n;
@@ -352,6 +353,12 @@ typedef struct TgPropBank {
     /* (a slot of an <svg>'s child, k - 1: its ops' move in the vector image's own pixels, dx dy, and
      * opacity, [3] 1 when written: the tab's sum of the element's move and its parent's matrix) */
     float vec[TG_SLOT_MAX][4];
+    /* (scrollers the GPU process moves (display_list.h DlScrollSlots): slot ss_slot[j]'s commands are a
+     * scroller's content, painted cut only far outside it; the process cuts them to ss_clip[j] (the page's
+     * x0 y0 x1 y1) after moving them by the slot's translation) */
+    uint32_t nss;
+    uint32_t ss_slot[TG_SSLOT_MAX];
+    float ss_clip[TG_SSLOT_MAX][4];
 } TgPropBank;
 typedef struct TgProps {
     TgPropBank bank[2];

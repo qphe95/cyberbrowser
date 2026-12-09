@@ -9,6 +9,7 @@
 
 #include <ctype.h>
 #include <stdatomic.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1893,13 +1894,23 @@ static void bucket_free(BucketMap *m)
     free(m->slots); free(m->items); free(m->universal);
 }
 
-/* Key of a chain's rightmost compound; false = universal bucket. */
+/* Key of a chain's rightmost compound; false = universal bucket.  A type's namespace test ("-cb-ns", which every
+ * element has while a rule uses one) keys last: "m|mo" by its tag, "m|*" universal.  Keyed by it, the user agent's
+ * MathML rules (129 chains) were tested on every element: 80% of a Gemini chat switch's 6.6M selector tests.
+ * CYBER_NS_KEY=0: by it, as before */
 static bool chain_key(const CssStyleSet *S, const CChain *ch, uint64_t *key)
 {
+    static int env = -1;
+    static CssAtom ns_atom;
+    if (env < 0) { const char *e_ = getenv("CYBER_NS_KEY"); ns_atom = atom_cstr("-cb-ns"); env = !(e_ && e_[0] == '0'); }
     const CComp *c = &S->comps[ch->first + ch->n - 1];
     if (c->id) { *key = ((uint64_t)K_ID << 32) | c->id; return true; }
     if (c->cls_n) { *key = ((uint64_t)K_CLS << 32) | S->atoms[c->cls_off]; return true; }
-    if (c->attr_n) { *key = ((uint64_t)K_ATTR << 32) | S->atoms[c->attr_off]; return true; }
+    if (c->attr_n) {
+        if (!env) { *key = ((uint64_t)K_ATTR << 32) | S->atoms[c->attr_off]; return true; }
+        for (uint32_t k = 0; k < c->attr_n; k++)
+            if (S->atoms[c->attr_off + k] != ns_atom) { *key = ((uint64_t)K_ATTR << 32) | S->atoms[c->attr_off + k]; return true; }
+    }
     if (c->tag) { *key = ((uint64_t)K_TAG << 32) | c->tag; return true; }
     if (c->root) { *key = ((uint64_t)K_TAG << 32) | S->atom_html; return true; }
     return false;
@@ -2555,10 +2566,85 @@ int css_styleset_rule_order(const CssStyleSet *S, int g)
     return (int)((uint32_t)S->rules[g].sheet * 1000000u + (uint32_t)S->rules[g].index * 1000u);
 }
 
+static int g_cprof_on;
+typedef struct { const void *set; size_t n; uint32_t *t, *h; } CprofTab;
+static CprofTab g_cprof_tab[16];
+static CprofTab *cprof_tab(const CssStyleSet *S, bool make)
+{
+    for (int i = 0; i < 16; i++) if (g_cprof_tab[i].set == S && g_cprof_tab[i].n == S->nchains) return &g_cprof_tab[i];
+    if (!make) return NULL;
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    static int next;
+    pthread_mutex_lock(&mu);
+    CprofTab *r = NULL;
+    for (int i = 0; i < 16 && !r; i++) if (g_cprof_tab[i].set == S && g_cprof_tab[i].n == S->nchains) r = &g_cprof_tab[i];
+    if (!r) {
+        r = &g_cprof_tab[next++ & 15];
+        r->set = NULL;
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        r->t = (uint32_t *)calloc(S->nchains + 1, 4); r->h = (uint32_t *)calloc(S->nchains + 1, 4);   /* (old leaked: debug) */
+        r->n = S->nchains;
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        r->set = S;
+    }
+    pthread_mutex_unlock(&mu);
+    return r;
+}
 void css_styleset_stats(const CssStyleSet *S, int *chains, int *universal)
 {
     if (chains) *chains = (int)S->nchains;
     if (universal) *universal = (int)S->rule_buckets.universal_n;
+    if (g_cprof_on > 0) for (int q = 0; q < 16; q++) if (g_cprof_tab[q].set) { uint64_t sm = 0; for (size_t ci = 0; ci < g_cprof_tab[q].n; ci++) sm += g_cprof_tab[q].t[ci]; fprintf(stderr, "[cprof] table %d set %p (%s) chains %zu tests %llu\n", q, g_cprof_tab[q].set, g_cprof_tab[q].set == (const void *)S ? "this" : "other", g_cprof_tab[q].n, (unsigned long long)sm); }
+    CprofTab *ct = g_cprof_on > 0 ? cprof_tab(S, false) : NULL;
+    if (ct) {
+        uint32_t *g_cprof = ct->t, *g_cprof_hit = ct->h;
+        size_t g_cprof_n = ct->n;
+        /* (by bucket key: the top 15, tests, hits, chains) */
+        {
+            typedef struct { uint64_t key; uint64_t t, h; uint32_t c; } KA;
+            KA *ka = (KA *)malloc(g_cprof_n * sizeof(KA) + sizeof(KA));
+            size_t kn = 0;
+            for (size_t ci = 0; ka && ci < g_cprof_n; ci++) {
+                if (!g_cprof[ci]) continue;
+                uint64_t key = 0;
+                if (!chain_key(S, &S->chains[ci], &key)) key = 0;
+                ka[kn].key = key; ka[kn].t = g_cprof[ci]; ka[kn].h = g_cprof_hit[ci]; ka[kn].c = 1; kn++;
+            }
+            if (ka) {
+                for (size_t i = 1; i < kn; i++) { KA x = ka[i]; size_t j = i; while (j > 0 && ka[j - 1].key > x.key) { ka[j] = ka[j - 1]; j--; } ka[j] = x; }
+                size_t m = 0;
+                for (size_t i = 0; i < kn; i++) {
+                    if (m && ka[m - 1].key == ka[i].key) { ka[m - 1].t += ka[i].t; ka[m - 1].h += ka[i].h; ka[m - 1].c++; }
+                    else ka[m++] = ka[i];
+                }
+                for (int r = 0; r < 15; r++) {
+                    size_t bi = 0; uint64_t best = 0;
+                    for (size_t i = 0; i < m; i++) if (ka[i].t > best) { best = ka[i].t; bi = i; }
+                    if (!best) break;
+                    int kind = (int)(ka[bi].key >> 32);
+                    const char *nm = kind ? css_atom_str((CssAtom)(uint32_t)ka[bi].key) : "(universal)";
+                    fprintf(stderr, "[ckey] %7llu tests %6llu hits %5u chains k%d %.80s\n", (unsigned long long)ka[bi].t,
+                            (unsigned long long)ka[bi].h, ka[bi].c, kind, nm ? nm : "?");
+                    ka[bi].t = 0;
+                }
+                free(ka);
+            }
+        }
+        for (int r = 0; r < 0; r++) {
+            uint32_t best = 0; size_t bi = 0;
+            for (size_t ci = 0; ci < g_cprof_n; ci++) if (g_cprof[ci] > best) { best = g_cprof[ci]; bi = ci; }
+            if (!best) break;
+            const CChain *ch = &S->chains[bi];
+            uint64_t key = 0;
+            int kind = chain_key(S, ch, &key) ? (int)(key >> 32) : 0;
+            const CssRule *ru = ch->owner >= 0 && ch->owner < (int32_t)S->nrules ? S->rules[ch->owner].rule : NULL;
+            fprintf(stderr, "[cprof] %6u tests %6u hits k%d %.160s\n", best, g_cprof_hit[bi], kind,
+                    ru && ru->selector_text ? ru->selector_text : "?");
+            g_cprof[bi] = 0;
+        }
+        memset(g_cprof, 0, g_cprof_n * 4);
+        memset(g_cprof_hit, 0, g_cprof_n * 4);
+    }
 }
 
 bool css_style_rule_has_aspect_base(const CssStyleSet *S, int g)
@@ -2710,6 +2796,17 @@ static inline bool chain_match_cand(const CssStyleSet *S, const CssStyleDoc *D, 
     }
     return chain_match(S, D, ch, n);
 }
+/* CYBER_CAND_PROF=1: full tests (and matches) per chain, printed by css_styleset_stats (the top ones) and reset */
+static inline void cprof_note(const CssStyleSet *S, uint32_t ci, bool hit)
+{
+    if (g_cprof_on == 0) { const char *e_ = getenv("CYBER_CAND_PROF"); g_cprof_on = e_ && e_[0] == '1' ? 1 : -1; }
+    if (g_cprof_on < 0) return;
+    CprofTab *ct = cprof_tab(S, true);
+    if (ct && ci < ct->n) {
+        __atomic_fetch_add(&ct->t[ci], 1, __ATOMIC_RELAXED);
+        if (hit) __atomic_fetch_add(&ct->h[ci], 1, __ATOMIC_RELAXED);
+    }
+}
 static void for_candidates(const CssStyleSet *S, const CssStyleDoc *D, const BucketMap *m,
                            int n, CssStyleScratch *t, int dom, CandFn fn)
 {
@@ -2722,7 +2819,8 @@ static void for_candidates(const CssStyleSet *S, const CssStyleDoc *D, const Buc
             const CChain *ch = &S->chains[ci]; t->stats.candidates++; \
             if (!bloom_ok(t, ch)) { t->stats.bloom_rejects++; continue; } \
             t->stats.full_matches++; \
-            if (chain_match_cand(S, D, ch, ci, n)) fn(t, ch, (int32_t)ci); } } } while (0)
+            bool _h = chain_match_cand(S, D, ch, ci, n); cprof_note(S, ci, _h); \
+            if (_h) fn(t, ch, (int32_t)ci); } } } while (0)
     if (D->id[n]) VISIT_SLOT(bucket_find(m, K_ID, D->id[n]));
     const CssAtom *cls = D->pool + D->cls_off[n];
     for (uint32_t i = 0; i < D->cls_n[n]; i++) {
@@ -2744,7 +2842,9 @@ static void for_candidates(const CssStyleSet *S, const CssStyleDoc *D, const Buc
         t->stats.candidates++;
         if (!bloom_ok(t, ch)) { t->stats.bloom_rejects++; continue; }
         t->stats.full_matches++;
-        if (chain_match_cand(S, D, ch, ci, n)) fn(t, ch, (int32_t)ci);
+        bool h_ = chain_match_cand(S, D, ch, ci, n);
+        cprof_note(S, ci, h_);
+        if (h_) fn(t, ch, (int32_t)ci);
     }
 #undef VISIT_SLOT
     t_vis_link = vis_held;

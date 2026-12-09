@@ -232,6 +232,29 @@ void display_list_patch_target(const LayoutContext *ctx);
  * was, when it must be built again. */
 bool display_list_patch(LayoutContext *ctx, DisplayList *dl, const int *bx, int nb);
 
+/* Scrollers whose content the GPU process moves as they scroll (the page's layout only, CYBER_SCROLL_SLOTS=0
+ * none): each one's content is slot n_anim + j + 1 of its list (proto.h TG_SLOTS), painted where it was at
+ * scroll offset (bx, by) and cut only to clip grown by margin; the tab moves the slot by the offset's change
+ * and the GPU process cuts it to clip.  Of the last list built of ctx's. */
+#define DL_SSLOT_MAX 8
+typedef struct DlScrollSlots {
+    const void *ctx;
+    int n_anim, n;
+    uint32_t el[DL_SSLOT_MAX];
+    float bx[DL_SSLOT_MAX], by[DL_SSLOT_MAX];
+    float clip[DL_SSLOT_MAX][4];
+    float margin[DL_SSLOT_MAX];
+    uint32_t gen;
+} DlScrollSlots;
+extern DlScrollSlots g_dl_sslots;
+/* (whether the scroller el's sticky boxes are as its list has them at its offset now: stuck ones still stuck
+ * where they are, the others still moving with the content) */
+bool display_list_sslot_still(uint32_t el);
+/* (a scroller that can't be one: its content in another layer) */
+void display_list_sslot_block(uint32_t el);
+/* (one command cut to c, x0 y0 x1 y1, as an overflow clip cuts: false when nothing is left) */
+bool display_list_clip_cmd(DisplayListCmd *cmd, const float c[4]);
+
 /* The display list of the frame in an <iframe> (its node store id), kept (a copy) for
  * the parent's list to splice in; NULL drops it.  display_list_frames_clear drops all. */
 void display_list_frame_set(uint32_t node, const DisplayList *dl, float sx, float sy, float zoom);

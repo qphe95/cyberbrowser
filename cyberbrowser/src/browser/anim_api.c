@@ -249,7 +249,7 @@ static GCValue js_anim_style(JSContextHandle ctx, GCValue this_val, int argc, GC
         free(both);
         if (text) JS_FreeCString(ctx, text);
         dom_mark_dirty(el, DOMF_DIRTY_ATTR);
-        dom_request_relayout();
+        dom_request_relayout_anim();
         return JS_UNDEFINED;
     }
     uint32_t i = 0;
@@ -274,6 +274,8 @@ static GCValue js_anim_style(JSContextHandle ctx, GCValue this_val, int argc, GC
         }
         g_web_styles.text[i] = strdup(text);
     }
+    { static int lg_ = -1; if (lg_ < 0) lg_ = getenv("CYBER_ANIM_STYLE_LOG") ? 1 : 0;
+      if (lg_) fprintf(stderr, "[anim-style] el %u key %x slotted %d has %d: %.120s\n", (unsigned)el, (unsigned)key, (int)script_slotted(el), (int)anim_has(el, 0), text ? text : "(none)"); }
     dom_mark_dirty(el, DOMF_DIRTY_ATTR);
     /* (one the tab's compositor moves: no frame for it, the next one the page has takes it in) */
     if (key == el && script_slotted(el)) return JS_UNDEFINED;
@@ -283,7 +285,7 @@ static GCValue js_anim_style(JSContextHandle ctx, GCValue this_val, int argc, GC
      * or marker's the layout reads itself, and so what CSS animations and
      * transitions of its own come to, canceled or seeked with it) */
     if (key == el && !anim_has(el, 0)) dom_request_layout();
-    else dom_request_relayout();
+    else dom_request_relayout_anim();
     return JS_UNDEFINED;
 }
 
@@ -323,7 +325,7 @@ static GCValue js_anim_row(JSContextHandle ctx, GCValue this_val, int argc, GCVa
     else if (op == 4) anim_row_pause(r, (uint32_t)g, now, false);
     else if (op >= 5 && op <= 7) anim_row_set_timing(r, (uint32_t)g, op - 5, v);   /* (5 duration, 6 delay, 7 iterations) */
     g_anim_frame++;
-    dom_request_relayout();
+    dom_request_relayout_anim();
     timer_anim_wake(ctx);
     return JS_UNDEFINED;
 }

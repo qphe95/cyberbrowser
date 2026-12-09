@@ -20351,6 +20351,18 @@ static inline __attribute__((always_inline)) uint8_t *js_stack_alloc(size_t tota
     return mem;
 }
 
+/* A frame header cleared with 8-byte stores: memset of its ~90 bytes became rep stos inside JS_CallInternal,
+ * whose start-up cost was most of a call's frame set-up (call microbenchmark: ~60% of the in-loop call's
+ * time).  The empty asm keeps gcc from making the loop a memset again. */
+static inline __attribute__((always_inline)) void js_frame_header_clear(void *p)
+{
+    uint64_t *q = (uint64_t *)p;
+    for (size_t i = 0; i < (sizeof(JSStackFrame) + 7) / 8; i++) {
+        q[i] = 0;
+        __asm__("" ::: "memory");
+    }
+}
+
 /* js_bc_frame_enter_pooled's work on the JS stack.  NULL, having changed
  * nothing, when the frame does not fit (or the stack cannot be made). */
 static inline __attribute__((always_inline))
@@ -20377,7 +20389,7 @@ JSStackFrame *js_stack_frame_enter_core(JSRuntimeHandle rt, GCHandle var_refs_ha
     stack_buf = var_buf + var_count;
     F->pool_depth = JS_POOL_STACK;
 
-    memset(sf, 0, sizeof(JSStackFrame));
+    js_frame_header_clear(sf);
     /* The collector marks the whole operand stack of a frame on the chain:
      * the last frame's values there are stale (as in a pooled frame). */
     for (i = 0; i < stack_size; i++) {
@@ -20477,7 +20489,7 @@ JSStackFrame *js_bc_frame_enter_pooled(JSRuntimeHandle rt, JSObjectHandle p, JSF
     g_bc_frame_depth = depth + 1;
 
     /* As js_alloc_bytecode_frame for a reused frame. */
-    memset(sf, 0, frame_size);
+    js_frame_header_clear(sf);
     /* Inline (the stack is a few values): memset is a call out of the
      * image.  The empty asm keeps gcc from making the loop that call. */
     for (i = 0; i < stack_size; i++) {
@@ -21024,6 +21036,9 @@ typedef struct JSFeedback {
 } JSFeedback;
 #define JS_FEEDBACK_NO_SITE 0xffff
 #define JIT_IC_GETTER 0x80000000u   /* a getter way's slot (js_feedback_get_field) */
+const GCValue *js_interp_get_field(const GCValue *objv, JSAtom atom, GCHandle *getter);
+int js_interp_put_field(JSContextHandle ctx, GCValue obj, JSAtom atom, GCValue val);
+static int g_ipc_on = -1;
 #define JS_FEEDBACK_THRESHOLD_DEFAULT 800   /* about 8 calls */
 static int32_t g_feedback_threshold = -1;   /* <= 0: off (QJS_FEEDBACK=0) */
 #define JS_HOTNESS_MAX (1 << 30)
@@ -21101,6 +21116,7 @@ static int js_jit_mode_init(void)
     }
     if (getenv("QJS_JIT_LOG") && mode != JS_JIT_OFF)
         atexit(js_jit_exit_stats);
+    { const char *ie_ = getenv("QJS_IPC"); g_ipc_on = !(ie_ && ie_[0] == '0'); }
     g_jit_mode = mode;
     return g_jit_mode;
 }
@@ -21546,6 +21562,11 @@ static GCValue JS_CallInternal(JSContextHandle caller_ctx, GCValue func_obj,
                                GCValue this_obj, GCValue new_target,
                                int argc, GCValue *argv, int flags)
 {
+    /* (the env switches once a call: they never change once read, and each get_field and get_var checked them,
+     *  an atomic load apiece; ~1% of Gemini's cold-code interpreter time) */
+    const uint32_t envf_ = cyber_env_flags();
+#undef CYBER_ENV
+#define CYBER_ENV(bit) ((envf_ & (uint32_t)(bit)) != 0)
     JSRuntimeHandle rt = (JSRuntimeHandle)(SAFE_GET_OR(caller_ctx, JSContextHandle, rt_handle, GC_HANDLE_NULL));
     JSContextHandle ctx = GC_HANDLE_NULL;
     JSObjectHandle p = GC_HANDLE_NULL;
@@ -23293,6 +23314,22 @@ static GCValue JS_CallInternal(JSContextHandle caller_ctx, GCValue func_obj,
                         } else {                                        \
                             goto name ## _slow_path;                    \
                         }                                               \
+                    } else if (likely(g_ipc_on > 0)) {                  \
+                        /* (no feedback yet, or a megamorphic site: the  \
+                           interpreter's global cache, js_interp_get_field) */ \
+                        const GCValue *v_;                              \
+                        GCHandle getter_;                               \
+                        if ((v_ = js_interp_get_field(&obj, atom, &getter_))) { \
+                            val = *v_;                                  \
+                        } else if (getter_ != GC_HANDLE_NULL) {         \
+                            JS_SF_SET_PC(sf, pc);                       \
+                            val = JS_CallFree(ctx, GC_MKHANDLE(JS_TAG_OBJECT, getter_), \
+                                              obj, 0, NULL);            \
+                            if (unlikely(JS_IsException(val)))          \
+                                goto exception;                         \
+                        } else {                                        \
+                            goto name ## _slow_path;                    \
+                        }                                               \
                     } else                                              \
                     for(;;) {                                           \
                         prs = find_own_property(&pr, p, atom);          \
@@ -23370,6 +23407,19 @@ static GCValue JS_CallInternal(JSContextHandle caller_ctx, GCValue func_obj,
                     if (fb && (ic = js_feedback_site(fb, (uint32_t)(pc - 5 - fb_bc)))) {
                         JS_SF_SET_PC(sf, pc);
                         ret = js_feedback_put_field(ctx, ic, obj, atom, sp[-1]);
+                        if (unlikely(ret <= 0)) {
+                            if (ret == 0)
+                                goto put_field_slow_path;
+                            sp -= 2;
+                            goto exception;
+                        }
+                        sp -= 2;
+                        BREAK;
+                    }
+                    if (likely(g_ipc_on > 0)) {
+                        /* (no feedback yet: the interpreter's global cache, js_interp_put_field) */
+                        JS_SF_SET_PC(sf, pc);
+                        ret = js_interp_put_field(ctx, obj, atom, sp[-1]);
                         if (unlikely(ret <= 0)) {
                             if (ret == 0)
                                 goto put_field_slow_path;
@@ -24810,6 +24860,8 @@ static GCValue JS_CallInternal(JSContextHandle caller_ctx, GCValue func_obj,
         return ret_val;
     }
 }
+#undef CYBER_ENV
+#define CYBER_ENV(bit) ((cyber_env_flags() & (uint32_t)(bit)) != 0)
 
 #define JSOP_HELPER __attribute__((noinline))
 #include "quickjs_jsops.inc"
@@ -25349,6 +25401,189 @@ static JSProperty *js_feedback_private_field(JitIC *ic, JSObjectHandle p, JSAtom
     return pr;
 }
 
+/* The interpreter's global property cache: get_field at a site with no feedback vector yet (most reads of code
+ * that runs once: Gemini's chat switch runs ~70% of its reads so) or a megamorphic one, direct-mapped by
+ * (receiver shape, atom), each entry a feedback way (own slot, or holder + slot under the atom's prototype
+ * epoch, or a getter).  Held weakly as the feedback ways are: js_feedback_clear_dead drops entries naming
+ * objects a collection condemned.  V8 has the same for its cold code (the megamorphic stub cache).
+ * QJS_IPC=0: such reads walk the chain each time */
+#define IPC_SIZE 8192
+static JitMegaEntry g_ipc[IPC_SIZE];
+static JitMegaEntry g_ipp[IPC_SIZE];
+static uint32_t g_ipc_epoch;      /* (the heap its entries are of: g_gc_epoch) */
+const GCValue *js_interp_get_field(const GCValue *objv, JSAtom atom, GCHandle *getter)
+{
+    JSObjectHandle p0 = (JSObjectHandle)GC_VALUE_GET_HANDLE(*objv), p;
+    JSObject *o = GC_DEREF_H(p0, JSObjectHandle);
+    const GCValue *v;
+    GCHandle sh, holder;
+    JSProperty *pr;
+    JSShapeProperty *prs;
+    uint32_t slot;
+
+    *getter = GC_HANDLE_NULL;
+    if (!o)
+        return NULL;
+    if (unlikely(g_ipc_epoch != g_gc_epoch)) {
+        memset(g_ipc, 0, sizeof g_ipc);
+        memset(g_ipp, 0, sizeof g_ipp);
+        g_ipc_epoch = g_gc_epoch;
+    }
+    sh = o->shape_handle;
+    JitMegaEntry *e = &g_ipc[((sh * 0x9e3779b1u) ^ (atom * 0x85ebca6bu)) >> 19 & (IPC_SIZE - 1)];
+    if (e->shape == sh && e->atom == atom && sh != GC_HANDLE_NULL) {
+        if (likely(!(e->slot & JIT_IC_GETTER)) || e->slot == JIT_IC_ABSENT) {
+            if ((v = jit_ic_way_value(o, atom, e->holder, e->slot, e->epoch))) {
+                CC_INC(ic_hit_mega);
+                return v;
+            }
+        } else if (e->holder == GC_HANDLE_NULL || (e->epoch == jit_proto_epoch(atom) && !o->is_exotic)) {
+            JSObject *h = e->holder == GC_HANDLE_NULL ? o : GC_DEREF_H((JSObjectHandle)e->holder, JSObjectHandle);
+            *getter = js_obj_props_of(h)[e->slot & ~JIT_IC_GETTER].u.getset.getter_handle;
+            if (*getter != GC_HANDLE_NULL) {
+                CC_INC(ic_hit_mega);
+                return NULL;
+            }
+        }
+    }
+    /* A miss: the interpreter's walk, noting where the property is. */
+    for (p = p0;;) {
+        prs = find_own_property(&pr, p, atom);
+        if (prs) {
+            if (unlikely(prs->flags & JS_PROP_TMASK)) {
+                if ((prs->flags & JS_PROP_TMASK) != JS_PROP_GETSET || pr->u.getset.getter_handle == GC_HANDLE_NULL)
+                    return NULL;
+                *getter = pr->u.getset.getter_handle;
+                v = NULL;
+            } else {
+                v = &pr->u.value;
+            }
+            holder = p == p0 ? GC_HANDLE_NULL : SAFE_HANDLE(p);
+            slot = (uint32_t)(pr - js_obj_props_of(GC_DEREF_H(p, JSObjectHandle)));
+            if (!v)
+                slot |= JIT_IC_GETTER;
+            break;
+        }
+        if (unlikely(SAFE_GET_OR(p, JSObjectHandle, is_exotic, false)))
+            return NULL;
+        GCHandle proto_handle = js_object_get_proto_handle_atomic(p);
+        if (proto_handle == GC_HANDLE_NULL || !SAFE_VALID((JSObjectHandle)proto_handle)) {
+            holder = sh;        /* not the receiver's own; never dereferenced */
+            slot = JIT_IC_ABSENT;
+            v = &jit_undefined_value;
+            break;
+        }
+        p = (JSObjectHandle)proto_handle;
+    }
+    /* Filled as a feedback way is: a private receiver shape only for its own properties (JSShape.ic_cached). */
+    if (!SAFE_GET_OR((JSShapeHandle)sh, JSShapeHandle, is_hashed, 0)) {
+        if (holder != GC_HANDLE_NULL)
+            return v;
+        SAFE_SET((JSShapeHandle)sh, JSShapeHandle, ic_cached, 1);
+    }
+    e->shape = sh;
+    e->atom = atom;
+    e->holder = holder;
+    e->slot = slot;
+    e->epoch = jit_proto_epoch(atom);
+    return v;
+}
+/* put_field's, at a site with no feedback vector: as js_feedback_put_field with one way, direct-mapped by
+ * (receiver shape, atom) over every such site (g_ipp): a writable own slot, or JIT_IC_ADD under the atom's
+ * prototype epoch (a hashed shape only).  1 done, 0 the slow path (nothing changed), -1 thrown */
+int js_interp_put_field(JSContextHandle ctx, GCValue obj, JSAtom atom, GCValue val)
+{
+    JSObjectHandle p = JS_VALUE_GET_OBJ(obj), p1;
+    JSObject *o = GC_DEREF_H(p, JSObjectHandle);
+    JSProperty *pr;
+    JSShapeProperty *prs;
+    GCHandle sh;
+
+    if (!o)
+        return 0;
+    if (unlikely(g_ipc_epoch != g_gc_epoch)) {
+        memset(g_ipc, 0, sizeof g_ipc);
+        memset(g_ipp, 0, sizeof g_ipp);
+        g_ipc_epoch = g_gc_epoch;
+    }
+    sh = o->shape_handle;
+    JitMegaEntry *e = &g_ipp[((sh * 0x9e3779b1u) ^ (atom * 0x85ebca6bu)) >> 19 & (IPC_SIZE - 1)];
+    if (e->shape == sh && e->atom == atom && sh != GC_HANDLE_NULL) {
+        if (e->slot != JIT_IC_ADD) {
+            JS_NOTE_WATCHED_WRITE(p);
+            set_value(ctx, &js_obj_props_of(o)[e->slot].u.value, val);
+            gc_write_barrier(GC_VALUE_GET_HANDLE(obj), GC_VALUE_GET_HANDLE(val));
+            CC_INC(ic_hit_mega);
+            return 1;
+        }
+        if (e->epoch == jit_proto_epoch(atom) && o->extensible) {
+            CC_INC(ic_hit_mega);
+            goto add;
+        }
+    }
+    prs = find_own_property(&pr, p, atom);
+    if (prs) {
+        if ((prs->flags & (JS_PROP_TMASK | JS_PROP_WRITABLE | JS_PROP_LENGTH)) != JS_PROP_WRITABLE)
+            return 0;
+        JS_NOTE_WATCHED_WRITE(p);
+        set_value(ctx, &pr->u.value, val);
+        gc_write_barrier(GC_VALUE_GET_HANDLE(obj), GC_VALUE_GET_HANDLE(val));
+        if (!SAFE_GET_OR((JSShapeHandle)sh, JSShapeHandle, is_hashed, 0))
+            SAFE_SET((JSShapeHandle)sh, JSShapeHandle, ic_cached, 1);
+        e->shape = sh;
+        e->atom = atom;
+        e->holder = GC_HANDLE_NULL;
+        e->slot = (uint32_t)(pr - js_obj_props_of(o));
+        e->epoch = 0;
+        return 1;
+    }
+    if (o->is_exotic || !o->extensible || o->class_id == JS_CLASS_GLOBAL_OBJECT)
+        return 0;
+    for (p1 = (JSObjectHandle)js_object_get_proto_handle_atomic(p); p1 != GC_HANDLE_NULL;
+         p1 = (JSObjectHandle)js_object_get_proto_handle_atomic(p1)) {
+        if (!SAFE_VALID(p1) || SAFE_GET_OR(p1, JSObjectHandle, is_exotic, true))
+            return 0;
+        prs = find_own_property(&pr, p1, atom);
+        if (prs) {
+            if ((prs->flags & JS_PROP_TMASK) != JS_PROP_NORMAL || !(prs->flags & JS_PROP_WRITABLE))
+                return 0;
+            break;
+        }
+    }
+    /* (an add entry only for a hashed shape: a private one changes in place) */
+    if (SAFE_GET_OR((JSShapeHandle)sh, JSShapeHandle, is_hashed, 0)) {
+        e->shape = sh;
+        e->atom = atom;
+        e->holder = GC_HANDLE_NULL;
+        e->slot = JIT_IC_ADD;
+        e->epoch = jit_proto_epoch(atom);
+    }
+ add:
+    pr = add_property(ctx, p, atom, JS_PROP_C_W_E);
+    if (unlikely(!pr))
+        return -1;
+    gc_set_heap_value(&pr->u.value, val);
+    gc_write_barrier(GC_VALUE_GET_HANDLE(obj), GC_VALUE_GET_HANDLE(val));
+    return 1;
+}
+
+static void js_ipc_clear_dead(void)
+{
+    if (g_ipc_epoch != g_gc_epoch)
+        return;
+    for (uint32_t i = 0; i < IPC_SIZE; i++) {
+        JitMegaEntry *e = &g_ipc[i];
+        if (e->shape == GC_HANDLE_NULL)
+            continue;
+        if (gc_object_is_dead(e->shape) ||
+            (e->holder != GC_HANDLE_NULL && e->slot != JIT_IC_ABSENT && gc_object_is_dead(e->holder)))
+            memset(e, 0, sizeof *e);
+    }
+    for (uint32_t i = 0; i < IPC_SIZE; i++)
+        if (g_ipp[i].shape != GC_HANDLE_NULL && gc_object_is_dead(g_ipp[i].shape))
+            memset(&g_ipp[i], 0, sizeof g_ipp[i]);
+}
+
 /* Every feedback vector made, for js_feedback_clear_dead (plain memory). */
 static GCHandle *g_feedback_all;
 static uint32_t g_feedback_all_n, g_feedback_all_cap, g_feedback_all_epoch;
@@ -25379,6 +25614,7 @@ static int js_feedback_register(GCHandle h)
 static void js_feedback_clear_dead(void)
 {
     uint32_t i, j = 0;
+    js_ipc_clear_dead();
     if (g_feedback_all_epoch != g_gc_epoch)
         return;
     for (i = 0; i < g_feedback_all_n; i++) {

@@ -399,6 +399,8 @@ void dom_unlink(NodeId child);
 /* Called with a node about to be unlinked from its parent (NodeIterator's
  * pre-removing steps: traversal.c sets it while there are iterators). */
 extern void (*g_dom_pre_remove)(NodeId child);
+extern uint64_t g_dom_owner_epoch;
+bool traversal_is_iter_root(uint32_t slot);   /* (a live NodeIterator's root, or a slot once one's) */
 /* Free a detached subtree (and the shadow roots and template contents that
  * hang off it).  The caller guarantees no wrapper refers to any of it. */
 void dom_free_subtree(NodeId root);

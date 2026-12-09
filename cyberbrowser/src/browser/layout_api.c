@@ -2614,6 +2614,31 @@ static GCValue js_box_map(JSContextHandle ctx, GCValue this_val, int argc, GCVal
     return a;
 }
 
+/* What the last layout made of el, without laying out again: "w x h | font
+ * size | line height", or null when it had no rendered box for it.  (A key
+ * for values worked out against the box: an animation's sample asks each
+ * frame, and the frame lays out anyway.)  With a second argument true: its
+ * offsetWidth and offsetHeight as they were, [w, h]. */
+static GCValue js_laid_box(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv)
+{
+    (void)this_val;
+    if (argc < 1) return JS_NULL;
+    int idx = lq_box_index(dom_node_of(argv[0]));
+    if (idx < 0 || idx >= g_lq_layout.tree.count || !lq_rendered(idx)) return JS_NULL;
+    const LayoutBox *b = &g_lq_layout.boxes[idx];
+    if (argc > 1 && JS_ToBool(ctx, argv[1]) > 0) {
+        double mz = b->s->zoom > 0.0f ? (double)b->s->zoom : 1.0;
+        bool inl = b->s->display == CSS_DISPLAY_INLINE;
+        GCValue a = JS_NewArray(ctx);
+        JS_SetPropertyUint32(ctx, a, 0, inl ? JS_NewInt32(ctx, 0) : lq_int(ctx, b->width / mz));
+        JS_SetPropertyUint32(ctx, a, 1, inl ? JS_NewInt32(ctx, 0) : lq_int(ctx, b->height / mz));
+        return a;
+    }
+    char buf[128];
+    snprintf(buf, sizeof buf, "%.3fx%.3f|%.3f|%.3f", b->width, b->height, b->s->font_size, b->s->line_height);
+    return JS_NewString(ctx, buf);
+}
+
 /* (a smooth scroll under way: scrollend waits for its end) */
 void layout_scroll_hold(JSContextHandle ctx, bool hold);
 static GCValue js_scroll_hold(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv)
@@ -4040,6 +4065,7 @@ void layout_api_install(JSContextHandle ctx, GCValue element_proto)
     {
         GCValue glob = JS_GetGlobalObject(ctx);
         JS_SetPropertyStr(ctx, glob, "__cyberBoxMap", JS_NewCFunction(ctx, js_box_map, "__cyberBoxMap", 1));
+        JS_SetPropertyStr(ctx, glob, "__cyberLaidBox", JS_NewCFunction(ctx, js_laid_box, "__cyberLaidBox", 1));
         JS_SetPropertyStr(ctx, glob, "__cyberHasSnap", JS_NewCFunction(ctx, js_has_snap, "__cyberHasSnap", 0));
         JS_SetPropertyStr(ctx, glob, "__cyberScrollHold", JS_NewCFunction(ctx, js_scroll_hold, "__cyberScrollHold", 1));
     }

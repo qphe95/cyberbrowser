@@ -365,6 +365,8 @@ void dom_request_layout(void);
  * adopted sheets, an image that loaded.  Bumps g_dom_relayout_requests as
  * well (layout_api never keeps a layout across one). */
 extern uint64_t g_dom_relayout_requests;
+extern uint64_t g_dom_anim_relayouts;
+void dom_request_relayout_anim(void);   /* (the same, from an animation: no sheet changed) */
 /* Layouts of the frame shown (page_engine.c): what rendering steps go by, so
  * that they force no layouts of their own. */
 extern uint64_t g_frame_layouts;

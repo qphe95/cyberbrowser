@@ -2033,7 +2033,13 @@ bool anim_spec_may_transition(const char *spec, const char *prop)
         if (!cov && p >= ANIM_LEFT && p <= ANIM_BOTTOM)
             cov = !strcasecmp(nm, "inset") || (!strcasecmp(nm, "inset-block") && (p == ANIM_TOP || p == ANIM_BOTTOM)) ||
                   (!strcasecmp(nm, "inset-inline") && (p == ANIM_LEFT || p == ANIM_RIGHT));
-        if (!cov && strcasecmp(nm, "none") && anim_prop_of(nm) < 0 && strcasecmp(nm, "inset") && strncasecmp(nm, "inset-", 6)) cov = true;   /* (a shorthand not known here: it may) */
+        /* (a shorthand not known here: it may.  Not a longhand the property table knows, nor a custom property: each
+         *  only itself; Gemini's input area, "transition: opacity, visibility", had its animated bottom refused the
+         *  paint-only path every frame, visibility unknown here) */
+        if (!cov && strcasecmp(nm, "none") && anim_prop_of(nm) < 0 && strcasecmp(nm, "inset") && strncasecmp(nm, "inset-", 6)) {
+            const CssPropDef *pd_ = nm[0] == '-' && nm[1] == '-' ? NULL : css_prop_find(nm, strlen(nm));
+            cov = !(nm[0] == '-' && nm[1] == '-') && !(pd_ && !pd_->longhands);
+        }
         if (!cov) continue;
         char b2[64];
         double dur = parse_time(list_item(&L[ANIM_F_TDUR], j, "0s", b2, sizeof b2));

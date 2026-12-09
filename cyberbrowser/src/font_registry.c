@@ -69,6 +69,7 @@ typedef struct {
     bool has_ov;                  /* (any of them given) */
     float sa;                     /* (size-adjust, 1 none) */
     uint32_t used_gen;            /* the face generation a page last asked for it in */
+    uint64_t settle_seq;          /* (g_web_settle_seq when it loaded or failed; 0 not yet) */
 } WebFace;
 
 /* The slot drawing a variable web face at `weight` (clamped to the face's
@@ -245,6 +246,7 @@ static uint32_t g_face_generation;
 static SysFace *g_sys;
 static int g_nsys, g_capsys;
 static WebFace *g_web;
+static uint64_t g_web_settle_seq;
 static int g_nweb, g_capweb;
 static ResolveEntry g_cache[RESOLVE_CACHE];
 
@@ -1947,6 +1949,7 @@ int font_registry_load_pending(void)
             g_web[i].bytes = g_web[j].bytes;
             g_web[i].used_gen = g_face_generation;
             g_web[i].state = WEB_READY;
+            g_web[i].settle_seq = ++g_web_settle_seq;
             shared++;
             break;
         }
@@ -2026,6 +2029,7 @@ int font_registry_load_pending(void)
             w->slot = s ? add_web_slot_locked(s) : -1;
         }
         w->state = w->slot >= 0 ? WEB_READY : WEB_FAILED;
+        w->settle_seq = ++g_web_settle_seq;
         if (w->state == WEB_READY) ready++;
         if (getenv("CYBER_FONT_LOG"))
             fprintf(stderr, "[fonts] at %lu %s %s %d-%d%s%s from %.100s\n", (unsigned long)GetTickCount(), w->state == WEB_READY ? "loaded" : "FAILED",
@@ -2040,6 +2044,47 @@ int font_registry_load_pending(void)
     free(jobs);
     free(which);
     return ready;
+}
+
+uint64_t font_registry_settle_seq(void)
+{
+    pthread_mutex_lock(&g_mu);
+    uint64_t s = g_web_settle_seq;
+    pthread_mutex_unlock(&g_mu);
+    return s;
+}
+
+/* Does the list name (as font_registry_resolve_chain reads it) a web face settled after seq? */
+bool font_registry_list_settled_since(const char *family_list, uint64_t seq)
+{
+    bool hit = false;
+    pthread_mutex_lock(&g_mu);
+    for (const char *p = g_web_settle_seq > seq && family_list ? family_list : ""; *p && !hit;) {
+        while (*p == ',' || isspace((unsigned char)*p)) p++;
+        if (!*p) break;
+        const char *st = p, *en;
+        if (*p == '"' || *p == '\'') {
+            char q = *p++;
+            st = p;
+            while (*p && *p != q) { if (*p == '\\' && p[1]) p++; p++; }
+            en = p;
+            if (*p) p++;
+        } else {
+            while (*p && *p != ',') p++;
+            en = p;
+            while (en > st && isspace((unsigned char)en[-1])) en--;
+        }
+        char name[FAMILY_MAX];
+        lower_copy(name, sizeof(name), st, (size_t)(en - st));
+        for (int i = 0; i < g_nweb && !hit; i++) hit = g_web[i].settle_seq > seq && !strcmp(g_web[i].family, name);
+        /* (an @font-face family standing for a local() font: the name it stands for too) */
+        for (int l = 0; l < g_nlocal && !hit; l++)
+            if (!strcmp(g_local[l].family, name))
+                for (int i = 0; i < g_nweb && !hit; i++) hit = g_web[i].settle_seq > seq && !strcmp(g_web[i].family, g_local[l].local);
+        while (*p && *p != ',') p++;
+    }
+    pthread_mutex_unlock(&g_mu);
+    return hit;
 }
 
 bool font_registry_family_file(const char *family, char *path, size_t cap, int *face_index)

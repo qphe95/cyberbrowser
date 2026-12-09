@@ -5942,6 +5942,11 @@ static bool dl_clip_cmd(DisplayListCmd *cmd, const float c[4])
     return true;
 }
 
+bool display_list_clip_cmd(DisplayListCmd *cmd, const float c[4])
+{
+    return dl_clip_cmd(cmd, c);
+}
+
 /* Gap decorations (CSS Gaps 1): the value of a rule list for gap gi of N
  * (n values, a repeat(auto, ...) run at [as, as + an): the values before it
  * the first gaps', those after it the last gaps', it the ones between;
@@ -9793,6 +9798,146 @@ static bool dl_abs_cb(const LayoutContext *ctx, int p)
 }
 static void dl_scroll_range(DisplayList *dl, int from, int mask_from, const float o[2]);
 
+/* ---- Scrollers the GPU process moves (display_list.h DlScrollSlots) ----
+ * As Chrome's compositor scrolls a scroller's layer: its content painted
+ * past what shows, a slot of the frame's, the tab moving it at each step of
+ * a scroll and the GPU process cutting it to the scroller, no list built
+ * again for the step (a long Gemini chat's was 20 ms, the scroll 23 fps). */
+DlScrollSlots g_dl_sslots;
+static uint32_t g_dl_ss_block[16];
+static int g_dl_ss_nblock;
+void display_list_sslot_block(uint32_t el)
+{
+    for (int k = 0; k < g_dl_ss_nblock; k++) if (g_dl_ss_block[k] == el) return;
+    if (g_dl_ss_nblock < 16) g_dl_ss_block[g_dl_ss_nblock++] = el;
+}
+static int dl_sslot_env(void)
+{
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("CYBER_SCROLL_SLOTS"); v = !(e && e[0] == '0'); }
+    return v;
+}
+/* (the scrollers of ctx that can be: scrolling down, a scroller's size, outermost, nothing in them that
+ * paints apart from their content (fixed, sticky, anchored, the top layer, positioned against what is
+ * outside them, an animation's slot or layer); their boxes in out, how many) */
+static int dl_sslots_pick(LayoutContext *ctx, const LayoutSlot *sl, int na, const int *cord, int *out, int **an_out)
+{
+    int n = ctx->tree.count, m = 0;
+    *an_out = NULL;
+    if (!dl_sslot_env() || !cord || na < 0 || na + 1 > 64) return 0;
+    for (int i = 0; i < n && m < DL_SSLOT_MAX && na + m < 64; i++) {
+        const LayoutBox *b = &ctx->boxes[i];
+        if (!b->s || b->s->display == CSS_DISPLAY_NONE || i == ctx->tree.root_idx || ctx->tree.nodes[i].parent_idx < 0) continue;
+        int oy = b->s->ovf_axv ? b->s->ovf_axv >> 4 : b->s->overflow_clip ? 4 : b->s->overflow;
+        if ((oy != 2 && oy != 3) || b->height < 100.0 || b->width < 100.0 || b->mc_n > 0) continue;
+        if (!css_layout_box_scrolls(ctx, i)) continue;
+        double mx_, my_;
+        css_layout_box_max(ctx, i, &mx_, &my_);
+        { static int lg0 = -1; if (lg0 < 0) { const char *e_ = getenv("CYBER_SSLOT_LOG"); lg0 = e_ ? atoi(e_) : 0; } if (lg0 > 1) fprintf(stderr, "[sslot] candidate box %d %.0fx%.0f max %.0f\n", i, b->width, b->height, my_); }
+        if (!(my_ > 0.0)) continue;
+        const HtmlNode *hn = css_layout_box_node(ctx, i);
+        if (!hn || hn->type != HTML_NODE_ELEMENT || !hn->store_id || !hn->tag_name || !strcasecmp(hn->tag_name, "html") || !strcasecmp(hn->tag_name, "body")) continue;
+        bool blk = false;
+        for (int k = 0; k < g_dl_ss_nblock; k++) blk = blk || g_dl_ss_block[k] == hn->store_id;
+        if (blk) continue;
+        out[m++] = i;
+    }
+    if (!m) return 0;
+    int *isS = (int *)malloc(((size_t)n + 1) * sizeof(int)), *an = (int *)malloc(((size_t)n + 1) * sizeof(int));
+    if (!isS || !an) { free(isS); free(an); return 0; }
+    for (int q = 0; q < n; q++) { isS[q] = -1; an[q] = -1; }
+    for (int j = 0; j < m; j++) isS[out[j]] = j;
+    for (int oi = 0; oi < n; oi++) {
+        int q = cord[oi], p = ctx->tree.nodes[q].parent_idx;
+        an[q] = p < 0 || p >= n ? -1 : isS[p] >= 0 ? isS[p] : an[p];
+    }
+    bool bad[DL_SSLOT_MAX];
+    static int lg = -1;
+    if (lg < 0) { const char *e_ = getenv("CYBER_SSLOT_LOG"); lg = e_ ? atoi(e_) : 0; }
+    for (int j = 0; j < m; j++) bad[j] = an[out[j]] >= 0;   /* (in another: the outer one moves it) */
+    for (int q = 0; q < n; q++) {
+        int j = an[q];
+        if (j < 0 || bad[j]) continue;
+        const LayoutStyle *s = ctx->boxes[q].s;
+        if (!s) continue;
+        if (s->position == CSS_POSITION_FIXED || ctx->boxes[q].anc_used || dl_top_layer_box(ctx, q)) {
+            bad[j] = true;
+            if (lg) { const HtmlNode *qn = css_layout_box_node(ctx, q); fprintf(stderr, "[sslot] box %d refused: <%s> pos %d anc %d\n", out[j], qn && qn->tag_name ? qn->tag_name : "?", (int)s->position, ctx->boxes[q].anc_used); }
+            continue;
+        }
+        if (s->position == CSS_POSITION_ABSOLUTE) {
+            bool ok = false;
+            for (int p = ctx->tree.nodes[q].parent_idx, d = 0; p >= 0 && d < 1024; p = ctx->tree.nodes[p].parent_idx, d++) {
+                const LayoutBox *pb = &ctx->boxes[p];
+                if (pb->s->position != CSS_POSITION_STATIC || dl_abs_cb(ctx, p) || dl_paint_contained(pb)) { ok = true; break; }
+                if (p == out[j]) break;
+            }
+            if (!ok) { bad[j] = true; if (lg) fprintf(stderr, "[sslot] box %d refused: absolute box %d placed outside it\n", out[j], q); }
+        }
+    }
+    for (int k = 0; k < na; k++) {
+        int bx = sl[k].box;
+        if (bx < 0 || bx >= n) continue;
+        if (an[bx] >= 0) bad[an[bx]] = true;
+        if (isS[bx] >= 0) bad[isS[bx]] = true;
+    }
+    const LayoutCompAnim *ca;
+    int nca = css_layout_comp_anims(ctx, &ca);
+    for (int k = 0; k < nca; k++) {
+        int bx = ca[k].box;
+        if (bx < 0 || bx >= n) continue;
+        if (an[bx] >= 0) bad[an[bx]] = true;
+        if (isS[bx] >= 0) bad[isS[bx]] = true;
+    }
+    free(isS);
+    int w = 0, remap[DL_SSLOT_MAX];
+    for (int j = 0; j < m; j++) {
+        if (lg) { const HtmlNode *qn = css_layout_box_node(ctx, out[j]); const char *cl = qn && qn->store_id ? dom_get_attr_str(qn->store_id, "class") : NULL; fprintf(stderr, "[sslot] box %d <%s.%.40s> %s\n", out[j], qn && qn->tag_name ? qn->tag_name : "?", cl ? cl : "", bad[j] ? "refused" : "picked"); }
+        remap[j] = bad[j] ? -1 : w;
+        if (!bad[j]) out[w++] = out[j];
+    }
+    /* (by box: the picked scroller it is in, -1 none) */
+    for (int q = 0; q < n; q++) an[q] = an[q] >= 0 ? remap[an[q]] : -1;
+    if (w) *an_out = an;
+    else free(an);
+    return w;
+}
+
+/* (the sticky boxes in the picked scrollers, as the last list of the page's had them: where scrolling
+ * pushed each; mode 1: stuck, drawn where it is whatever the scroller's offset (dy - the offset the same),
+ * else moving with the content (dy the same); over: more than these) */
+static struct { int box, j; float dx, dy; unsigned char mode; } g_dl_ss_stk[64];
+static int g_dl_ss_nstk;
+static bool g_dl_ss_stk_over;
+static void dl_viewport_scroll(LayoutContext *ctx, float *x, float *y);
+static void dl_sticky_shift(LayoutContext *ctx, int a, float vx, float vy, float *ox, float *oy);
+bool display_list_sslot_still(uint32_t el)
+{
+    int j = -1;
+    for (int k = 0; k < g_dl_sslots.n; k++) if (g_dl_sslots.el[k] == el) j = k;
+    if (j < 0 || !g_dl_sslots.ctx) return false;
+    if (g_dl_ss_stk_over) return false;
+    LayoutContext *ctx = (LayoutContext *)g_dl_sslots.ctx;
+    float vx = 0.0f, vy = 0.0f, sx = 0.0f, sy = 0.0f;
+    bool any = false;
+    for (int k = 0; k < g_dl_ss_nstk; k++) {
+        if (g_dl_ss_stk[k].j != j) continue;
+        if (!any) {
+            any = true;
+            dl_viewport_scroll(ctx, &vx, &vy);
+            dom_scroll_get(el, &sx, &sy);
+        }
+        int bx = g_dl_ss_stk[k].box;
+        if (bx < 0 || bx >= ctx->tree.count) return false;
+        float dx = 0.0f, dy = 0.0f;
+        dl_sticky_shift(ctx, bx, vx, vy, &dx, &dy);
+        float ex = dx - g_dl_ss_stk[k].dx, ey = dy - g_dl_ss_stk[k].dy;
+        if (g_dl_ss_stk[k].mode) { ex -= sx - g_dl_sslots.bx[j]; ey -= sy - g_dl_sslots.by[j]; }
+        if (fabsf(ex) > 0.5f || fabsf(ey) > 0.5f) return false;
+    }
+    return true;
+}
+
 /* The viewport's scroll of box idx's document. */
 static void dl_viewport_scroll(LayoutContext *ctx, float *x, float *y)
 {
@@ -10187,9 +10332,10 @@ static bool build_display_list_once(LayoutContext *ctx, DisplayList *dl)
     free(t_slot);
     t_slot = NULL;
     t_slot_n = 0;
+    const LayoutSlot *ss_sl = NULL;
+    int ss_na = css_layout_slots(ctx, &ss_sl);
     {
-        const LayoutSlot *sl_;
-        if (css_layout_slots(ctx, &sl_) > 0 && (t_slot = (unsigned char *)malloc((size_t)n + 1))) {
+        if (ss_na > 0 && (t_slot = (unsigned char *)malloc((size_t)n + 1))) {
             t_slot_n = n;
             memset(t_slot, 0xff, (size_t)n + 1);
         }
@@ -10219,10 +10365,32 @@ static bool build_display_list_once(LayoutContext *ctx, DisplayList *dl)
         for (int r = 0; r < n && m < n; r++) if (!cdone[r]) { cdone[r] = 1; cord[m++] = r; }
         memset(cdone, 0, (size_t)n + 1);
     } else { free(cord); free(cdone); cord = NULL; cdone = NULL; }
+    /* (scrollers the GPU process moves: their content a slot each, after the animations') */
+    int *ss_of = NULL, ss_n = 0, ss_box[DL_SSLOT_MAX], *ss_in = NULL;
+    unsigned char *ss_st = NULL;   /* (by box: drawn where it is, a stuck sticky box's subtree) */
+    bool ss_have[DL_SSLOT_MAX];
+    float ss_clip[DL_SSLOT_MAX][4], ss_m[DL_SSLOT_MAX];
+    if (ctx == css_layout_comp_target_get()) { g_dl_ss_nstk = 0; g_dl_ss_stk_over = false; }
+    if (clip && cord && ctx == css_layout_comp_target_get()) ss_n = dl_sslots_pick(ctx, ss_sl, ss_na, cord, ss_box, &ss_in);
+    if (ss_n && !(ss_st = (unsigned char *)calloc((size_t)n + 1, 1))) ss_n = 0;
+    if (ss_n && !t_slot && (t_slot = (unsigned char *)malloc((size_t)n + 1))) {
+        t_slot_n = n;
+        memset(t_slot, 0xff, (size_t)n + 1);
+    }
+    if (ss_n && t_slot && (ss_of = (int *)malloc(((size_t)n + 1) * sizeof(int)))) {
+        for (int q = 0; q < n; q++) ss_of[q] = -1;
+        for (int j = 0; j < ss_n; j++) { ss_of[ss_box[j]] = j; ss_have[j] = false; ss_m[j] = 0.0f; }
+        for (int q = 0; q < n; q++) {
+            int p = ctx->tree.nodes[q].parent_idx;
+            if (p >= 0 && p < n && ss_of[p] >= 0) t_slot[q] = (unsigned char)(ss_na + ss_of[p] + 1);
+        }
+    } else ss_n = 0;
+    if (!ss_n) { free(ss_in); ss_in = NULL; free(ss_st); ss_st = NULL; }
     if (clip) {
         for (int oi = 0; oi < n; oi++) {
             int i = cord ? cord[oi] : oi;
             if (cdone) cdone[i] = 1;
+            if (ss_st) { int tp_ = ctx->tree.nodes[i].parent_idx; ss_st[i] = tp_ >= 0 && tp_ < n ? ss_st[tp_] : 0; }
 #define CDONE(q) (cdone ? ((q) < n && cdone[q] != 0) : (q) < i)
             int p = ctx->tree.nodes[i].parent_idx;
             LayoutBox *b = &ctx->boxes[i];
@@ -10331,6 +10499,20 @@ static bool build_display_list_once(LayoutContext *ctx, DisplayList *dl)
                     if (px1 < c[2]) c[2] = px1;
                     if (py1 < c[3]) c[3] = py1;
                 }
+                /* (a scroller the GPU process moves: its content cut by the GPU process to it, here only far
+                 * outside it, what the steps until the next list can bring in kept) */
+                if (ss_of && ss_of[p] >= 0) {
+                    int j_ = ss_of[p];
+                    if (!ss_have[j_]) {
+                        memcpy(ss_clip[j_], c, sizeof(c));
+                        ss_have[j_] = true;
+                        float h_ = c[3] - c[1];
+                        ss_m[j_] = (h_ > 0.0f && h_ < 4000.0f ? 2.0f * h_ : 2000.0f) + 1000.0f;
+                    }
+                    float M_ = ss_m[j_];
+                    c[0] = ss_clip[j_][0] - M_; c[1] = ss_clip[j_][1] - M_;
+                    c[2] = ss_clip[j_][2] + M_; c[3] = ss_clip[j_][3] + M_;
+                }
             }
             /* (turned or scaled: its commands are in its own space, the clip from outside mapped into it) */
             if (flt_tf && !b->s->skipped && (b->s->tf_text || b->s->tf_rotate || b->s->tf_scale || b->s->op_kind) && c[0] <= c[2] && (c[0] > -1e29f || c[1] > -1e29f || c[2] < 1e29f || c[3] < 1e29f)) {
@@ -10358,6 +10540,29 @@ static bool build_display_list_once(LayoutContext *ctx, DisplayList *dl)
                 bool held_ = t_sticky_held_top;
                 off[i][0] -= dx;
                 off[i][1] -= dy;
+                /* (in a scroller the GPU process moves: stuck, drawn where it is (no slot), cut to the scroller here;
+                 * else moving with the content; the tab asks at each step whether either is still so) */
+                if (ss_in && ss_in[i] >= 0) {
+                    int j_ = ss_in[i];
+                    bool self_ = dx != 0.0f || dy != 0.0f || held_;
+                    unsigned char mode_ = self_ && !ss_st[i];
+                    if (g_dl_ss_nstk < 64) {
+                        g_dl_ss_stk[g_dl_ss_nstk].box = i; g_dl_ss_stk[g_dl_ss_nstk].j = j_;
+                        g_dl_ss_stk[g_dl_ss_nstk].dx = dx; g_dl_ss_stk[g_dl_ss_nstk].dy = dy;
+                        g_dl_ss_stk[g_dl_ss_nstk].mode = mode_;
+                        g_dl_ss_nstk++;
+                    } else g_dl_ss_stk_over = true;
+                    if (mode_) {
+                        ss_st[i] = 1;
+                        if (t_slot && i < t_slot_n) t_slot[i] = 0;
+                        if (ss_have[j_]) {
+                            if (ss_clip[j_][0] > c[0]) c[0] = ss_clip[j_][0];
+                            if (ss_clip[j_][1] > c[1]) c[1] = ss_clip[j_][1];
+                            if (ss_clip[j_][2] < c[2]) c[2] = ss_clip[j_][2];
+                            if (ss_clip[j_][3] < c[3]) c[3] = ss_clip[j_][3];
+                        }
+                    }
+                }
                 /* (a browser's tab: on the viewport, not in another sticky box or
                  * a fixed one, a layer the compositor moves with the scroll) */
                 unsigned char g_ = 0;
@@ -10488,6 +10693,27 @@ static bool build_display_list_once(LayoutContext *ctx, DisplayList *dl)
     free(cord);
     free(cdone);
     g_dom_scrolls.fixed = fixed;
+    if (ctx == css_layout_comp_target_get()) {
+        g_dl_sslots.ctx = ctx;
+        g_dl_sslots.n_anim = ss_na;
+        g_dl_sslots.n = 0;
+        g_dl_sslots.gen++;
+        for (int j = 0; j < ss_n; j++) {
+            const HtmlNode *hn = css_layout_box_node(ctx, ss_box[j]);
+            float bx = 0.0f, by = 0.0f;
+            css_layout_box_offset(ctx, ss_box[j], &bx, &by);
+            g_dl_sslots.el[j] = hn ? hn->store_id : 0;
+            g_dl_sslots.bx[j] = bx;
+            g_dl_sslots.by[j] = by;
+            if (ss_have[j]) memcpy(g_dl_sslots.clip[j], ss_clip[j], sizeof(ss_clip[j]));
+            else { g_dl_sslots.clip[j][0] = g_dl_sslots.clip[j][1] = 0.0f; g_dl_sslots.clip[j][2] = g_dl_sslots.clip[j][3] = 0.0f; }
+            g_dl_sslots.margin[j] = ss_have[j] ? ss_m[j] : 0.0f;
+        }
+        g_dl_sslots.n = ss_n;
+    }
+    free(ss_of);
+    free(ss_in);
+    free(ss_st);
     /* (print mode: as many pages as the content, what is out of flow too, takes) */
     if (g_css_print.on && ctx->tree.root_idx >= 0) {
         LayoutBox *rb = &ctx->boxes[ctx->tree.root_idx];

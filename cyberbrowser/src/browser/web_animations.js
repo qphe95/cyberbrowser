@@ -216,9 +216,16 @@
      * Matrices are column-major, as matrix3d's arguments are. ---- */
     var tfEl = null;
     var nowShift = 0;   /* (__cyberWebAnimSampleAt: the document timeline read that far ahead) */
+    /* (inside the frame's update: what is sampled there may go by the last
+     * layout's boxes, the frame lays out after it) */
+    var inTick = 0;
     function tfBox(ta, tb) {
         var w = 0, h = 0;
-        if (tfEl && (ta === undefined || String(ta).indexOf('%') >= 0 || String(tb).indexOf('%') >= 0)) { try { w = tfEl.offsetWidth || 0; h = tfEl.offsetHeight || 0; } catch (e) { /* (not laid out) */ } }
+        if (tfEl && (ta === undefined || String(ta).indexOf('%') >= 0 || String(tb).indexOf('%') >= 0)) {
+            var laid = inTick && global.__cyberLaidBox ? global.__cyberLaidBox(tfEl, true) : null;
+            if (laid) return { w: laid[0], h: laid[1] };
+            try { w = tfEl.offsetWidth || 0; h = tfEl.offsetHeight || 0; } catch (e) { /* (not laid out) */ }
+        }
         return { w: w, h: h };
     }
     var DEG = Math.PI / 180;
@@ -3161,8 +3168,14 @@
         var key = prop + ':' + value, read = effect._values.read;
         /* (relative to its font or its box: what those are now part of it) */
         if (/\d(r?em|ex|ch|r?lh|cap|ic)\b|%/.test(String(value))) {
-            var cs_ = global.getComputedStyle(el);
-            key += '|' + cs_.fontSize + '|' + cs_.lineHeight + '|' + el.offsetWidth + 'x' + el.offsetHeight;
+            /* (as the last layout had them: a sample each frame needn't lay out
+             * again for its key, and the frame's layout brings a change in) */
+            var laid = inTick && global.__cyberLaidBox ? global.__cyberLaidBox(el) : null;
+            if (laid !== null) key += '|' + laid;
+            else {
+                var cs_ = global.getComputedStyle(el);
+                key += '|' + cs_.fontSize + '|' + cs_.lineHeight + '|' + el.offsetWidth + 'x' + el.offsetHeight;
+            }
         }
         /* (currentcolor: the element's color now; inherit: the parent's value now) */
         if (/currentcolor/i.test(String(value))) key += '|c:' + global.__cyberComputedValue(el, 'color', false, true);
@@ -3199,11 +3212,18 @@
         if (!e || e._pseudo || a._rate !== 1 || a._hold !== null || a._start === null || !a._timeline || a._timeline._progress) return null;
         if (a._timeline !== global.document.timeline) return null;
         var props = 0, ok = true;
-        var byProp = {};
+        var byProp = {}, still = {};
+        /* (another property the same in every keyframe: nothing of it moves, the element laid out with it as it
+         *  is.  Angular's response entry, opacity 0 to 1 with height "0" to "0px", ran on the main thread, a
+         *  layout each frame.  CYBER: __cyberSlotStill = false, not) */
+        var stillOk = global.__cyberSlotStill !== false;
+        function norm(v) { v = String(v).trim().toLowerCase(); return /^[-+]?0+(\.0*)?(px|em|rem|%|vh|vw)?$/.test(v) ? '0' : v; }
         (e._frames || []).forEach(function (fr) {
             var long = frameLonghands(fr);
             Object.keys(long).forEach(function (p) {
-                if (p === 'transform') props |= 1; else if (p === 'opacity') props |= 2; else ok = false;
+                if (p === 'transform') props |= 1; else if (p === 'opacity') props |= 2;
+                else if (!stillOk) ok = false;
+                else { var nv = norm(long[p]); if (!(p in still)) still[p] = nv; else if (still[p] !== nv) ok = false; }
                 var comp = fr.composite === 'auto' || fr.composite === undefined ? e._composite : fr.composite;
                 if (comp && comp !== 'replace') ok = false;
                 (byProp[p] = byProp[p] || []).push(fr.computed);
@@ -4450,7 +4470,8 @@
         /* (what finished in this update: its finished promise resolved in this update's microtask checkpoint) */
         settleEnds();
         removeReplaced();
-        applyDirty();
+        inTick++;
+        try { applyDirty(); } finally { inTick--; }
         return running.size > 0 || events.length > 0 || awaitingEnd.size > 0 || progressLinked.size > 0;
     } });
     /* (the update's rest, after its microtask checkpoint (anim_api.c): the events due dispatched, replaced animations

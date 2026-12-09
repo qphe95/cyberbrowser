@@ -597,6 +597,41 @@ generators and the collector need to find them.
 - **A call cache per site.** This is part of the feedback vector (5.4). It records the
   callee's bytecode and compiled entry, so a monomorphic call skips the class checks and the
   bytecode load.
+- **Calls without C recursion (first step for cold code, 2026-12-08).** An interpreted call to
+  a bytecode function now re-enters `JS_CallInternal` on the C stack. That's a function of
+  about 3,000 lines with a large frame, so each call pays its whole prologue and epilogue,
+  `js_check_stack_overflow`, the runtime and context loads, and the class and parse-state
+  checks. Gemini's chat 1 makes millions of these calls in run-once Angular code, too cold for
+  T1 or T2 (6.8). Ignition handles a JS-to-JS call inside its dispatch loop. The plan is to do
+  the same here: on `OP_call*` to a parsed, non-generator bytecode function, save the caller's
+  `pc`/`sp`/`b`/`fb`/`var_refs` into its `JSStackFrame`, which is already on the GC heap and
+  linked in the chain, set up the callee's frame from the pool, and continue dispatching. On
+  `OP_return*`, restore the caller and push the value. A depth counter replaces the C stack
+  check. Exceptions unwind frame by frame within the loop until they reach a catch offset or
+  the frame the loop was entered with. Generators, async functions, natives, `JIT_CONTINUE` and
+  calls from C keep the recursive path.
+  - Measure: `call_bytecode_interpreted` split into in-loop and recursive (counters), the
+    chat 1 window from `[SWD]1` to `[SW]resp1` (prelude `swseq_d.js`), and the JIT tests in
+    every mode.
+  - Expected: about 20–30% off interpreted call-heavy code. On chat 1 that is roughly
+    40–60 ms of the ~180 ms interpreter time after the data arrives.
+  - **Result: slower, backed out (2026-12-08).** Built for `OP_call` and `OP_call_method`
+    (a static array of saved `JSInterpFrame`s plus `fb`, `op` and `argc`; the callee entered
+    at the label after the frame set-up; `done:` popping back to the caller and dispatching).
+    It passed the JIT differential tests in every mode, and a test262 subset of 3,560 tests
+    matched exactly. But with QJS_JIT=0, 3M calls took 115 ms in the loop against 83 ms
+    recursive, method calls 111 against 76, and 150k × 20-deep recursion 93 against 65. Gemini
+    switches were no faster (chat 1 about 1,090 ms against 1,030). Two fixes didn't close the
+    gap: returning straight to dispatch with the saved `fb`, and moving the save area out of
+    emulated TLS. Line-level profiles put the extra time in saving and restoring about 25
+    locals and in dependent loads (`rt->current_frame`, the class and parse-state checks done
+    twice), spread over many lines. The recursive call is already cheap on this compiler:
+    gcc keeps the hot locals in registers per invocation, and `ret` is perfectly predicted.
+    A C-level change here won't pay. What would is fewer instructions per op on cold code
+    (the handle `gc_deref`s, feedback-site lookups) or a different dispatch design.
+  - Kept from the attempt: the frame header is cleared with 8-byte stores
+    (`js_frame_header_clear`), not `memset`. gcc made that a `rep stos`, whose start-up was
+    the single hottest line of frame set-up.
 
 **As built (N2): a JS stack.** After N1's pool fix, frames were no longer allocated, so what
 a stack frame could save was the pool's bookkeeping: a heap frame's dirty marks, its handle
@@ -1441,6 +1476,41 @@ calls (4.4M, frame setup each), natives, closures, property misses and the colle
 can still move the replays is cheaper calls (by call-site target, without the generic
 path), inlining small callees and allocation sinking (6.3), values across blocks, and loop
 entry (6.2).
+
+### 6.8 Gemini chat switch, 2026-12-08: how much the JIT can still give
+
+Measured on the Gemini chat-switch test (`swm2.ps1`, five switches; chat 3 is the slow one,
+about 0.5 s of server waits plus about 3 s of local work).
+
+- **Interpreter share.** The sampler over the chat-3 window puts the interpreter loop
+  (`JS_CallInternal` and its dispatch) at about 12% of the switch. Runtime calls, DOM natives,
+  style and layout take the rest. 12% is the ceiling of anything done inside the JIT.
+- **Hot set.** 641 functions take 92% of calls. 90% of T2 call sites see one callee object.
+- **Call cache (committed, dc7ec80).** A 4096-entry callee cache in front of `t2_call`
+  skips `jit_call_prepare_kind`. The call microbenchmark went 23 → 19.5 ns per call; switch
+  times did not move. Per-site caches were tried and reverted: the miss load moved into the
+  site slot.
+- **Compact exits.** Each exit stores a descriptor (pc, state, value locations) and jumps to
+  one shared stub per function, which saves all registers and calls `t2_exit_run` to box and
+  store values in C. T2 code went from 36.5× to 18.5× bytecode size (exits 61% of code before,
+  1.05 MB for 47,616 exits after). JIT tests pass in t2 and t2stress. Switch times are
+  unchanged: chat 3 at 3.17 s compact, 3.12 s with the old exits, 3.05 s interpreted,
+  inside the ±0.5 s run-to-run noise. `QJS_T2_COMPACT_EXITS=0` restores the old exits.
+- **What is left in code size.** `GET_FIELD` sites are 153 B each (2.0 MB in all), `CALL`
+  122 B, `TRUTH` 97 B.
+
+Conclusion: for this workload, further T2 work (inlining, allocation sinking) can win at most
+a fraction of 12%. The switch's remaining local time is in runtime natives, DOM and layout.
+
+- **Chat 1, from the conversation data to the reply.** Chat 1 is the short switch: about 1.0 s
+  here against Chrome's 0.78 s. Its conversation request ends at about 430 ms, close to
+  Chrome's. The time after that is ours: about 535 ms, against roughly 250 ms in Chrome
+  (prelude `swseq_d.js` logs `[SWD]1` when the data arrives; sample from there to `[SW]resp1`).
+  In that window the interpreter loop is 181 of 556 samples (33%). Layout is 73, of which
+  style is 63. The interpreter time is spread over 158 functions, at most 6 samples each:
+  Angular code run a few times per switch, too cold for T1 or T2 to compile. What would pay
+  here is a faster interpreter on cold code (dispatch, `GET_FIELD` / `PUT_FIELD` inline
+  caches on first execution, cheaper frame setup), not a better optimizer.
 
 ## 7. Milestones
 

@@ -1532,6 +1532,8 @@ typedef struct T2Gen {
     uint32_t frame;         /* bytes below the saved registers */
     uint32_t prolog_len;
     int saved[T2_N_SAVED], n_saved;     /* the callee-saved registers it uses, in push order */
+    int exit_stub;          /* label: the shared exit (compact exits), -1: none yet */
+    int32_t save_disp;      /* [rsp + save_disp]: where the shared exit saves the registers */
     uint8_t prolog_at[T2_N_SAVED + 1];  /* offset after each push, then after sub */
 } T2Gen;
 
@@ -2639,6 +2641,150 @@ static unsigned t2_regs_used(T2Gen *G)
 /* The exits, out of line: store the slots the graph held, boxed, set
  * F->sp and F->pc to the instruction's start, tell t2_deopt what failed,
  * and continue in the interpreter. */
+/* Compact exits.  An exit's code was its own: each value of its frame
+ * state boxed and stored, then the frame's pc and sp set and t2_deopt
+ * called, ~200 bytes an exit and 60% of all T2 code (13 MB for Gemini's
+ * chat switch, more than the caches hold: the calls and loads of the code
+ * around it missed).  Now an exit is a descriptor (where each value is:
+ * a register, the native frame, a constant) and `mov rdx, desc; jmp stub`;
+ * the function's one stub saves every register in its frame and calls
+ * t2_exit_run, which does the same work from the descriptor.
+ * QJS_T2_COMPACT_EXITS=0: the per-exit code. */
+enum { T2L_CONST, T2L_REG, T2L_MEM };
+typedef struct T2ExitLoc {
+    int32_t slot;
+    uint8_t kind, rep, reg;
+    int32_t disp;           /* T2L_MEM: [rsp + disp] */
+    uint64_t imm;           /* T2L_CONST: the tagged value's bits */
+} T2ExitLoc;
+typedef struct T2ExitDesc {
+    const uint8_t *pc;
+    uint8_t *state;
+    int32_t depth, opnd[2];
+    int32_t arg_count, var_count;
+    uint32_t n;
+    uint8_t is_throw;
+    T2ExitLoc loc[];
+} T2ExitDesc;
+
+static int g_t2_compact = -1;
+static int t2_compact_exits(void)
+{
+    if (g_t2_compact < 0) {
+        const char *e = getenv("QJS_T2_COMPACT_EXITS");
+        g_t2_compact = !(e && e[0] == '0');
+    }
+    return g_t2_compact;
+}
+
+/* A constant node's value, tagged (as t2_get_boxed makes it). */
+static uint64_t t2_const_bits(const T2Node *N)
+{
+    GCValue v;
+    if (N->rep == T2R_I32) v = JS_MKVAL(JS_TAG_INT, (int32_t)(uint32_t)N->imm);
+    else if (N->rep == T2R_BOOL) v = JS_MKVAL(JS_TAG_BOOL, N->imm != 0);
+    else if (N->rep == T2R_F64) { double d; memcpy(&d, &N->imm, 8); v = GC_NewFloat64(d); }
+    else memcpy(&v, &N->imm, 8);
+    return t2_bits(v);
+}
+
+/* Raw bits in representation rep, tagged as t2_box_rax makes them. */
+static uint64_t t2_exit_box(uint64_t bits, int rep)
+{
+    switch (rep) {
+    case T2R_I32:
+        return (uint32_t)bits;
+    case T2R_BOOL:
+        return (uint32_t)bits | ((uint64_t)(uint32_t)JS_TAG_BOOL << 32);
+    case T2R_F64: {
+        double d;
+        int32_t ci;
+        memcpy(&d, &bits, 8);
+        ci = d >= -2147483648.0 && d < 2147483648.0 ? (int32_t)d : INT32_MIN;
+        if ((double)ci == d && (ci != 0 || !(bits >> 63)))
+            return (uint32_t)ci;
+        if ((bits & ~(1ull << 63)) > 0x7ff0000000000000ull)
+            bits = 0x7ff8000000000000ull;
+        return bits - T2_F64_ADDEND;
+    }
+    default:
+        return bits;
+    }
+}
+
+static GCValue *t2_exit_cell(JSInterpFrame *F, const T2ExitDesc *d, int slot)
+{
+    if (slot < d->arg_count) return &F->arg_buf[slot];
+    if (slot < d->arg_count + d->var_count) return &F->var_buf[slot - d->arg_count];
+    return &F->stack_buf[slot - d->arg_count - d->var_count];
+}
+
+/* The shared exit: regs[r] is register r as the exit found it, rsp the
+ * function's. */
+int t2_exit_run(JSInterpFrame *F, const T2ExitDesc *d, const uint64_t *regs, const uint8_t *rsp)
+{
+    for (uint32_t k = 0; k < d->n; k++) {
+        const T2ExitLoc *L = &d->loc[k];
+        uint64_t bits;
+        if (L->kind == T2L_CONST) bits = L->imm;
+        else if (L->kind == T2L_REG) bits = regs[L->reg];
+        else memcpy(&bits, rsp + L->disp, 8);
+        bits = t2_exit_box(bits, L->rep);
+        memcpy(t2_exit_cell(F, d, L->slot), &bits, 8);
+    }
+    F->sp = F->stack_buf + d->depth;
+    F->pc = (void *)d->pc;
+    if (d->is_throw)
+        return JSOP_EXCEPTION;
+    t2_deopt(F, d->state, d->opnd[0] >= 0 ? t2_exit_cell(F, d, d->opnd[0]) : NULL,
+             d->opnd[1] >= 0 ? t2_exit_cell(F, d, d->opnd[1]) : NULL);
+    return JSOP_NEXT;
+}
+
+static T2ExitDesc *t2_exit_desc(T2Gen *G, const T2Exit *E, int is_throw)
+{
+    T2Builder *B = G->B;
+    uint32_t n = (uint32_t)(E->homed_n > 0 ? E->homed_n : 0) + (uint32_t)E->n;
+    T2ExitDesc *d = calloc(1, sizeof(T2ExitDesc) + n * sizeof(T2ExitLoc));
+    T2ExitLoc *L;
+    if (!d) return NULL;
+    d->pc = B->src->bc + E->pc + (is_throw ? 1 : 0);
+    d->state = E->state;
+    d->depth = E->depth;
+    d->opnd[0] = E->opnd[0];
+    d->opnd[1] = E->opnd[1];
+    d->arg_count = B->src->arg_count;
+    d->var_count = B->src->var_count;
+    d->n = n;
+    d->is_throw = (uint8_t)is_throw;
+    L = d->loc;
+    for (int k = 0; k < E->homed_n; k++, L++) {     /* the homes first (t2_emit_flush) */
+        int s = B->homed[k];
+        L->slot = s;
+        L->rep = B->crep[s];
+        if (G->home_reg[s] >= 0) { L->kind = T2L_REG; L->reg = (uint8_t)G->home_reg[s]; }
+        else { L->kind = T2L_MEM; L->disp = t2_home_disp(G, s); }
+    }
+    for (int k = 0; k < E->n; k++, L++) {           /* then the entries, which supersede them */
+        const T2Entry *en = &B->entries[E->first + k];
+        const T2Node *N = &B->nodes[en->node];
+        L->slot = en->slot;
+        if (N->op == T2N_CONST) { L->kind = T2L_CONST; L->rep = T2R_TAGGED; L->imm = t2_const_bits(N); }
+        else if (N->reg >= 0) { L->kind = T2L_REG; L->reg = (uint8_t)N->reg; L->rep = N->rep; }
+        else { L->kind = T2L_MEM; L->disp = 32 + N->spill * 8; L->rep = N->rep; }
+    }
+    return d;
+}
+
+/* `mov rdx, d; jmp stub` */
+static void t2_emit_compact_exit(T2Gen *G, const T2ExitDesc *d)
+{
+    XAsm *a = &G->a;
+    if (G->exit_stub < 0) G->exit_stub = x_new_label(a);
+    x_mov_ri(a, X_RDX, (uint64_t)(uintptr_t)d);
+    x_jmp(a, G->exit_stub);
+}
+
 static void t2_emit_exits(T2Gen *G)
 {
     T2Builder *B = G->B;
@@ -2647,6 +2793,17 @@ static void t2_emit_exits(T2Gen *G)
         T2Exit *E = &B->exits[x];
         int base;
         int32_t disp;
+        if (t2_compact_exits()) {
+            T2ExitDesc *dt = E->throw_label >= 0 ? t2_exit_desc(G, E, 1) : NULL;
+            T2ExitDesc *dn = E->label >= 0 ? t2_exit_desc(G, E, 0) : NULL;
+            if ((E->throw_label < 0 || dt) && (E->label < 0 || dn)) {
+                if (dt) { x_bind(a, E->throw_label); t2_emit_compact_exit(G, dt); }
+                if (dn) { x_bind(a, E->label); t2_emit_compact_exit(G, dn); }
+                continue;
+            }
+            free(dt);
+            free(dn);
+        }
         if (E->throw_label >= 0) {
             x_bind(a, E->throw_label);
             t2_emit_flush(G, E->homed_n);
@@ -2687,6 +2844,18 @@ static void t2_emit_exits(T2Gen *G)
         x_mov_rr(a, X_R10, X_RAX);
         t2_emit_flush(G, k);
         x_mov_rr(a, X_RAX, X_R10);
+        x_jmp(a, G->epilogue);
+    }
+    /* the shared exit (rdx: the descriptor): every register to the save
+     * area, then t2_exit_run(F, d, regs, rsp), whose result is the code's */
+    if (G->exit_stub >= 0) {
+        x_bind(a, G->exit_stub);
+        for (int r = 0; r < 16; r++)
+            if (r != X_RSP) x_store(a, X_RSP, G->save_disp + 8 * r, r);
+        x_mov_rr(a, X_RCX, T2_F);
+        x_lea(a, X_R8, X_RSP, G->save_disp);
+        x_mov_rr(a, X_R9, X_RSP);
+        x_call_abs(a, (const void *)t2_exit_run);
         x_jmp(a, G->epilogue);
     }
 }
@@ -2853,7 +3022,9 @@ T2Code *t2_compile(const T2Source *src)
      * calls see a 16-byte aligned rsp: the return address and n pushes
      * leave rsp at 8 - 8n mod 16. */
     G.n_spills = n_spills;
-    G.frame = ((32 + (n_spills + (uint32_t)B.n_carried) * 8 + 15) & ~15u) + (G.n_saved % 2 ? 0 : 8);
+    G.save_disp = (int32_t)(32 + (n_spills + (uint32_t)B.n_carried) * 8);
+    G.exit_stub = -1;
+    G.frame = (((uint32_t)G.save_disp + (t2_compact_exits() ? 16 * 8 : 0) + 15) & ~15u) + (G.n_saved % 2 ? 0 : 8);
     if (G.frame > T2_MAX_FRAME) { B.why = "too many values"; goto fail; }
     G.flush_label = malloc(sizeof(int) * (B.n_carried + 1));
     if (!G.flush_label) goto fail;
