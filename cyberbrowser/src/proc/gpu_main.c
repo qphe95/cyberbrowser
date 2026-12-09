@@ -2448,6 +2448,7 @@ static bool gpu_aud_fill(float *out, int frames, double lead_ms, void *ud) {
         if (!p) continue;
         AudioRing *a = &p->audio;
         a->lead_ms = lead_ms;
+        a->rate = (uint32_t)audio_out_rate();
         uint64_t wr = __atomic_load_n(&a->wr, __ATOMIC_ACQUIRE), rd = a->rd, skip = a->skip_to;
         if (skip > rd) rd = skip;
         if (rd > wr || wr - rd > AUDIO_RING_FRAMES) rd = wr;   /* (nonsense: none) */
@@ -2460,6 +2461,17 @@ static bool gpu_aud_fill(float *out, int frames, double lead_ms, void *ud) {
         }
         __atomic_store_n(&a->rd, rd + n, __ATOMIC_RELEASE);
         if (n) any = true;
+        /* (a tab playing that had less than asked for: a gap heard; told, at most one line each 5 s) */
+        static DWORD gap_told_;
+        static long gaps_;
+        if (n && n < (uint64_t)frames && wr == rd + n) {
+            gaps_++;
+            if (GetTickCount() - gap_told_ > 5000) {
+                fprintf(stderr, "[gpu audio] a tab's sound ran out %ld times (%d frames short now)\n", gaps_, frames - (int)n);
+                gap_told_ = GetTickCount();
+                gaps_ = 0;
+            }
+        }
     }
     LeaveCriticalSection(&g_aud_cs);
     if (any) for (int s = 0; s < frames * 2; s++) out[s] = out[s] > 1.0f ? 1.0f : out[s] < -1.0f ? -1.0f : out[s];

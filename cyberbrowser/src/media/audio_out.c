@@ -17,7 +17,12 @@ static const GUID k_float_fmt = { 0x00000003, 0x0000, 0x0010, { 0x80, 0x00, 0x00
  * win32k calls disabled (the tab's, the network's) failed to start with it in the executable's imports) */
 typedef HRESULT(WINAPI *CoInitFn)(LPVOID, DWORD);
 typedef HRESULT(WINAPI *CoCreateFn)(REFCLSID, LPUNKNOWN, DWORD, REFIID, LPVOID *);
+typedef void(WINAPI *CoFreeFn)(LPVOID);
 static CoCreateFn g_co_create;
+static CoFreeFn g_co_free;
+
+static volatile LONG g_rate = AUDIO_OUT_RATE;
+int audio_out_rate(void) { return (int)g_rate; }
 
 static AudioOutFill g_fill;
 static void *g_ud;
@@ -52,14 +57,21 @@ static bool out_open(Out *o) {
     if (FAILED(hr)) { fprintf(stderr, "[audio] no output device: %lx\n", (unsigned long)hr); return false; }
     hr = IMMDevice_Activate(o->dev, &k_client_iid, CLSCTX_ALL, NULL, (void **)&o->client);
     if (FAILED(hr)) { fprintf(stderr, "[audio] activate: %lx\n", (unsigned long)hr); out_close(o); return false; }
+    /* (at the device's mix rate: Windows' own conversion is a plain one) */
+    DWORD rate = AUDIO_OUT_RATE;
+    WAVEFORMATEX *mix = NULL;
+    if (SUCCEEDED(IAudioClient_GetMixFormat(o->client, &mix)) && mix) {
+        if (mix->nSamplesPerSec >= 8000 && mix->nSamplesPerSec <= 384000) rate = mix->nSamplesPerSec;
+        if (g_co_free) g_co_free(mix);
+    }
     WAVEFORMATEXTENSIBLE wf;
     memset(&wf, 0, sizeof wf);
     wf.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
     wf.Format.nChannels = 2;
-    wf.Format.nSamplesPerSec = AUDIO_OUT_RATE;
+    wf.Format.nSamplesPerSec = rate;
     wf.Format.wBitsPerSample = 32;
     wf.Format.nBlockAlign = 8;
-    wf.Format.nAvgBytesPerSec = AUDIO_OUT_RATE * 8;
+    wf.Format.nAvgBytesPerSec = rate * 8;
     wf.Format.cbSize = sizeof wf - sizeof wf.Format;
     wf.Samples.wValidBitsPerSample = 32;
     wf.dwChannelMask = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT;
@@ -68,6 +80,8 @@ static bool out_open(Out *o) {
     DWORD flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
     hr = IAudioClient_Initialize(o->client, AUDCLNT_SHAREMODE_SHARED, flags, 400000, 0, (WAVEFORMATEX *)&wf, NULL);
     if (FAILED(hr)) { fprintf(stderr, "[audio] initialize: %lx\n", (unsigned long)hr); out_close(o); return false; }
+    if (g_rate != (LONG)rate) fprintf(stderr, "[audio] device at %lu Hz\n", (unsigned long)rate);
+    InterlockedExchange(&g_rate, (LONG)rate);
     o->ev = CreateEventW(NULL, FALSE, FALSE, NULL);
     if (!o->ev || FAILED(IAudioClient_SetEventHandle(o->client, o->ev)) || FAILED(IAudioClient_GetBufferSize(o->client, &o->frames)) ||
         FAILED(IAudioClient_GetService(o->client, &k_render_iid, (void **)&o->render))) {
@@ -88,7 +102,7 @@ static bool out_fill(Out *o, bool *any) {
     BYTE *buf = NULL;
     hr = IAudioRenderClient_GetBuffer(o->render, n, &buf);
     if (FAILED(hr)) return false;
-    bool played = g_fill((float *)buf, (int)n, pad * 1000.0 / AUDIO_OUT_RATE, g_ud);
+    bool played = g_fill((float *)buf, (int)n, pad * 1000.0 / g_rate, g_ud);
     if (played) *any = true;
     hr = IAudioRenderClient_ReleaseBuffer(o->render, n, played ? 0 : AUDCLNT_BUFFERFLAGS_SILENT);
     return SUCCEEDED(hr);
@@ -99,6 +113,7 @@ static DWORD WINAPI out_thread(LPVOID unused) {
     HMODULE ole = LoadLibraryW(L"ole32.dll");
     CoInitFn co_init = ole ? (CoInitFn)(void *)GetProcAddress(ole, "CoInitializeEx") : NULL;
     g_co_create = ole ? (CoCreateFn)(void *)GetProcAddress(ole, "CoCreateInstance") : NULL;
+    g_co_free = ole ? (CoFreeFn)(void *)GetProcAddress(ole, "CoTaskMemFree") : NULL;
     if (!co_init || !g_co_create) { fprintf(stderr, "[audio] no ole32\n"); return 0; }
     co_init(NULL, COINIT_MULTITHREADED);
     HMODULE av = LoadLibraryW(L"avrt.dll");

@@ -43,6 +43,11 @@ bool media_type_supported(const char *mime)
     if (!strncasecmp(mime, "audio/wav", 9) || !strncasecmp(mime, "audio/x-wav", 11) || !strncasecmp(mime, "audio/wave", 10) ||
         !strncasecmp(mime, "audio/vnd.wave", 14)) return true;
     if (!webm && !mp4) return false;
+    const char *chs = strstr(mime, "channels=");
+    if (chs) {
+        long n = strtol(chs + 9, NULL, 10);
+        if (n < 1 || n > 32) return false;
+    }
     const char *codecs = strstr(mime, "codecs=");
     if (!codecs) return true;
     codecs += 7;
@@ -85,7 +90,7 @@ int media_codec_decode(MediaCodec *c, const uint8_t *d, size_t n, int64_t pts, i
 void media_codec_frame_free(MediaCodecFrame *f) { (void)f; }
 void media_codec_close(MediaCodec *c) { (void)c; }
 MediaAudio *media_audio_open(MediaBuffer *mb) { (void)mb; return NULL; }
-int media_audio_read(MediaAudio *a, double t, float *out, int frames) { (void)a; (void)t; memset(out, 0, (size_t)frames * 2 * sizeof(float)); return 0; }
+int media_audio_read(MediaAudio *a, double t, float *out, int frames, int rate) { (void)a; (void)t; (void)rate; memset(out, 0, (size_t)frames * 2 * sizeof(float)); return 0; }
 void media_audio_close(MediaAudio *a) { (void)a; }
 
 #else
@@ -1435,6 +1440,7 @@ struct MediaAudio {
     int qn, qcap;
     double q_t;                 /* media time of q[0]; < -1e8: none yet */
     double next_t;              /* where the last read ended; NAN: none */
+    int rate;                   /* the output's, Hz */
     double feed_pts;            /* pts of the next sample to decode; NAN: none left / reset */
     bool feed_end;              /* every sample there is fed */
 };
@@ -1465,6 +1471,7 @@ MediaAudio *media_audio_open(MediaBuffer *mb)
     a->next_t = NAN;
     a->feed_pts = NAN;
     a->q_t = -1e9;
+    a->rate = 48000;
     return a;
 }
 
@@ -1489,7 +1496,7 @@ static void audio_take(MediaAudio *a, AVFrame *f)
         if (a->swr_on) av_channel_layout_uninit(&a->swr_layout);
         a->swr_on = false;
         AVChannelLayout st = AV_CHANNEL_LAYOUT_STEREO;
-        if (swr_alloc_set_opts2(&a->swr, &st, AV_SAMPLE_FMT_FLT, 48000, &f->ch_layout, (enum AVSampleFormat)f->format, f->sample_rate, 0, NULL) < 0 ||
+        if (swr_alloc_set_opts2(&a->swr, &st, AV_SAMPLE_FMT_FLT, a->rate, &f->ch_layout, (enum AVSampleFormat)f->format, f->sample_rate, 0, NULL) < 0 ||
             swr_init(a->swr) < 0) { swr_free(&a->swr); return; }
         av_channel_layout_copy(&a->swr_layout, &f->ch_layout);
         a->swr_rate = f->sample_rate;
@@ -1505,7 +1512,7 @@ static void audio_take(MediaAudio *a, AVFrame *f)
         a->q = q;
         a->qcap = nc;
     }
-    if (a->qn == 0 && f->pts != AV_NOPTS_VALUE) a->q_t = (double)f->pts / US;
+    if (a->qn == 0 && f->pts != AV_NOPTS_VALUE) a->q_t = (double)f->pts / US - swr_get_delay(a->swr, a->rate) / (double)a->rate;
     uint8_t *outp = (uint8_t *)(a->q + (size_t)a->qn * 2);
     int got = swr_convert(a->swr, &outp, out_n, (const uint8_t **)f->extended_data, f->nb_samples);
     if (got > 0) a->qn += got;
@@ -1543,14 +1550,29 @@ static bool audio_feed(MediaAudio *a)
     return true;
 }
 
-int media_audio_read(MediaAudio *a, double t, float *out, int frames)
+int media_audio_read(MediaAudio *a, double t, float *out, int frames, int rate)
 {
     memset(out, 0, (size_t)frames * 2 * sizeof(float));
     if (!a || frames <= 0) return 0;
+    /* (another output rate: the converter made again, and the stream read again from t) */
+    if (rate >= 8000 && rate != a->rate) {
+        a->rate = rate;
+        swr_free(&a->swr);
+        if (a->swr_on) av_channel_layout_uninit(&a->swr_layout);
+        a->swr_on = false;
+        a->next_t = NAN;
+    }
+    const double R = a->rate;
     /* (where the last read ended, give or take the two clocks' drift: on from there; anywhere else: from the
      * sample at t, the decoder's state forgotten) */
     if (a->next_t == a->next_t && fabs(t - a->next_t) <= 0.06) t = a->next_t;
     else {
+        /* (each one, but a stream's first: always told, at most one a second (a seek, the clocks apart, a gap)) */
+        static double told_;
+        if (a->next_t == a->next_t && (fabs(t - told_) > 1.0 || getenv("CYBER_AUDIO_LOG"))) {
+            fprintf(stderr, "[audio] read again from %.3f s (the last read ended at %.3f)\n", t, a->next_t);
+            told_ = t;
+        }
         avcodec_flush_buffers(a->dec);
         if (a->swr) swr_init(a->swr);
         a->qn = 0;
@@ -1563,21 +1585,21 @@ int media_audio_read(MediaAudio *a, double t, float *out, int frames)
             if (mb->s[k].pts + mb->s[k].dur > t) { a->feed_pts = mb->s[k > 0 ? k - 1 : 0].pts; break; }
         pthread_mutex_unlock(&mb->mu);
     }
-    a->next_t = t + frames / 48000.0;
+    a->next_t = t + frames / R;
     double end = a->next_t;
     for (int guard = 0; guard < 64; guard++) {
-        if (a->qn && a->q_t + a->qn / 48000.0 >= end) break;
+        if (a->qn && a->q_t + a->qn / R >= end) break;
         if (!audio_feed(a)) break;
     }
     if (!a->qn) return 0;
     /* (the queue placed at t: what is before t dropped, silence where it starts later) */
-    long skip = lround((t - a->q_t) * 48000.0);
+    long skip = lround((t - a->q_t) * R);
     int at = 0;
     if (skip > 0) {
-        if (skip >= a->qn) { a->q_t += a->qn / 48000.0; a->qn = 0; return 0; }
+        if (skip >= a->qn) { a->q_t += a->qn / R; a->qn = 0; return 0; }
         memmove(a->q, a->q + (size_t)skip * 2, (size_t)(a->qn - skip) * 2 * sizeof(float));
         a->qn -= (int)skip;
-        a->q_t += skip / 48000.0;
+        a->q_t += skip / R;
     } else if (skip < 0) {
         at = (int)(-skip < frames ? -skip : frames);
     }
@@ -1586,7 +1608,7 @@ int media_audio_read(MediaAudio *a, double t, float *out, int frames)
     memcpy(out + (size_t)at * 2, a->q, (size_t)n * 2 * sizeof(float));
     memmove(a->q, a->q + (size_t)n * 2, (size_t)(a->qn - n) * 2 * sizeof(float));
     a->qn -= n;
-    a->q_t += n / 48000.0;
+    a->q_t += n / R;
     return at + n;
 }
 

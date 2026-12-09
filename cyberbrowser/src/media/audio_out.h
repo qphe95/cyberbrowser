@@ -12,6 +12,9 @@
 
 typedef bool (*AudioOutFill)(float *out, int frames, double lead_ms, void *ud);
 void audio_out_play(AudioOutFill fill, void *ud);
+/* The rate fill's frames are at: the device's own mix rate once it is open (no conversion in Windows, whose
+ * is a poorer one than ffmpeg's), AUDIO_OUT_RATE until then. */
+int audio_out_rate(void);
 
 /* A tab's sound on its way to the GPU process, which plays it (the tab's sandbox opens no sound device): a
  * ring of 48 kHz stereo float in memory both map (proto.h TgProps), the tab writing ahead of what the process
@@ -22,6 +25,8 @@ void audio_out_play(AudioOutFill fill, void *ud);
 typedef struct AudioRing {
     volatile uint64_t wr, rd, skip_to;
     volatile double lead_ms;
+    volatile uint32_t rate;     /* (the process's: the device's rate, what the tab writes at; 0 not known) */
+    uint32_t pad_;
     float pcm[AUDIO_RING_FRAMES][2];
 } AudioRing;
 

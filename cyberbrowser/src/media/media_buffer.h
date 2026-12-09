@@ -113,12 +113,12 @@ int media_codec_decode(MediaCodec *c, const uint8_t *d, size_t n, int64_t pts, i
 void media_codec_frame_free(MediaCodecFrame *f);
 void media_codec_close(MediaCodec *c);
 
-/* An audio buffer read as 48 kHz interleaved stereo float, from media time t on (a player's output): frames
+/* An audio buffer read as interleaved stereo float at rate (Hz), from media time t on (a player's output): frames
  * written to out (silence where there is no sound), the count of them with sound. Reads continuing where the last
  * ended decode on; any other t starts again there. Any one thread; the buffer outlives it. */
 typedef struct MediaAudio MediaAudio;
 MediaAudio *media_audio_open(MediaBuffer *mb);
-int media_audio_read(MediaAudio *a, double t, float *out, int frames);
+int media_audio_read(MediaAudio *a, double t, float *out, int frames, int rate);
 void media_audio_close(MediaAudio *a);
 
 #endif

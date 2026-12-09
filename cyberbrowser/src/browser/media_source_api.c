@@ -1653,6 +1653,7 @@ static pthread_mutex_t g_aud_busy = PTHREAD_MUTEX_INITIALIZER;
 /* (the device thread's decoders, one per buffer it reads) */
 static struct { MediaBuffer *mb; MediaAudio *a; int idle; } g_aud_dec[AUD_MAX];
 static float g_aud_tmp[2 * 4800 * 4];
+static volatile LONG g_aud_rate = AUDIO_OUT_RATE;   /* (what aud_fill's frames are at: the device's) */
 
 static void aud_forget(MediaBuffer *mb) {
     pthread_mutex_lock(&g_aud_busy);
@@ -1691,7 +1692,7 @@ static bool aud_fill(float *out, int frames, double lead_ms, void *ud) {
         }
         g_aud_dec[k].idle = 0;
         double t = e->t0 + (now - (double)e->wall0) / 1000.0 * e->rate;
-        if (media_audio_read(g_aud_dec[k].a, t, g_aud_tmp, frames) <= 0) continue;
+        if (media_audio_read(g_aud_dec[k].a, t, g_aud_tmp, frames, (int)g_aud_rate) <= 0) continue;
         any = true;
         for (int s = 0; s < frames * 2; s++) out[s] += g_aud_tmp[s] * e->vol;
     }
@@ -1741,16 +1742,20 @@ static void *aud_pump(void *arg) {
         if (!g_naud) continue;      /* (nothing playing: a read without the lock is enough to wait on) */
         AudioRing *a = g_audio_ring();
         if (!a) continue;
+        uint32_t rate = a->rate >= 8000 && a->rate <= 384000 ? a->rate : AUDIO_OUT_RATE;
+        if ((LONG)rate != g_aud_rate) InterlockedExchange(&g_aud_rate, (LONG)rate);
         uint64_t wr = a->wr, rd = __atomic_load_n(&a->rd, __ATOMIC_ACQUIRE);
         LONG sk = g_aud_skip;
         if (sk != skip_seen) { skip_seen = sk; __atomic_store_n(&a->skip_to, wr, __ATOMIC_RELEASE); }
         uint64_t from = rd > a->skip_to ? rd : a->skip_to;
         uint64_t ahead = wr > from ? wr - from : 0;
-        /* (60 ms written ahead of the device's reads, the device's own lead on top) */
-        const uint64_t want = AUDIO_OUT_RATE * 60 / 1000;
+        /* (100 ms written ahead of the device's reads, the device's own lead on top: the thread waits on the
+         * buffers' locks behind appends now and then) */
+        const uint64_t want = (uint64_t)rate / 10;
         if (ahead >= want) continue;
         int n = (int)(want - ahead);
-        double lead = a->lead_ms + ahead * 1000.0 / AUDIO_OUT_RATE;
+        if (n > AUDIO_RING_FRAMES / 2) n = AUDIO_RING_FRAMES / 2;
+        double lead = a->lead_ms + ahead * 1000.0 / rate;
         if (!aud_fill(g_aud_pump_buf, n, lead, NULL)) continue;
         for (int k = 0; k < n; k++) {
             float *d = a->pcm[(wr + (uint64_t)k) % AUDIO_RING_FRAMES];
@@ -1919,8 +1924,9 @@ static void media_audio_sync(void) {
     g_naud = n;
     pthread_mutex_unlock(&g_aud_mu);
     if (skip) InterlockedIncrement(&g_aud_skip);
+    if (skip && cyber_getenv("CYBER_AUDIO_LOG")) fprintf(stderr, "[audio] ahead dropped\n");
     if (!n) return;
-    if (!g_audio_ring) { audio_out_play(aud_fill, NULL); return; }
+    if (!g_audio_ring) { g_aud_rate = audio_out_rate(); audio_out_play(aud_fill, NULL); return; }
     static bool pump_on;
     if (!pump_on) {
         pthread_t th;
