@@ -59,6 +59,7 @@ typedef struct Res {
 
 /* A smooth scroll's steps a tab hasn't seen, kept (eight seconds of them). */
 #define GPU_MAX_STEPS 1024
+#define GPU_MAX_BOX_STEPS 1024   /* (a scroller's wheel steps come every couple of ms: a busy tab's two seconds of them kept) */
 
 typedef struct Client {
     uint32_t tab;
@@ -144,6 +145,12 @@ typedef struct Client {
     uint32_t ss_n, ss_want;   /* (ss_want: the frame arriving, its own read before it is shown) */
     unsigned char ss_of[TG_SLOT_MAX + 1];
     float ss_clip[TG_SSLOT_MAX][4];
+    /* (the wheel's steps over a scroller the tab hasn't taken, moved here: TgPropBank.ss_latch) */
+    uint32_t ss_seq, ss_latch, ss_slot_j[TG_SSLOT_MAX];
+    float ss_lim[TG_SSLOT_MAX][2];
+    struct { uint32_t seq; int32_t dy, x, y; } bs[GPU_MAX_BOX_STEPS];
+    int nbs;
+    float bs_shown;           /* (the steps' move drawn last) */
     /* (vector images whose ops are slots' (an <svg>'s children): kept, to be made again as the table moves them) */
     struct VecSlotImg {
         uint32_t id, w, h, nlayers, nclips, nops, ntab;
@@ -1496,6 +1503,12 @@ static int32_t window_top(const Client *c, int64_t y, uint32_t h, int dir) {
 /* TG_FRAME: decode against this tab's namespace, draw, present, answer. */
 /* ---- The slots the tab drives (proto.h TG_SLOTS) ---- */
 bool display_list_clip_cmd(DisplayListCmd *cmd, const float c[4]);   /* (display_list.c) */
+/* (CYBER_SSLOT_GPU=0: a scroller's wheel steps shown only once the tab has taken them) */
+static bool gpu_ss_off(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("CYBER_SSLOT_GPU"); v = e && e[0] == '0'; }
+    return v != 0;
+}
 
 static TgProps *props_of(Client *c) {
     uint32_t asz = 0;
@@ -1523,21 +1536,30 @@ static bool props_read(Client *c, uint32_t f, float out[TG_SLOT_MAX][7], float v
         if (fr != f || n != want || n > TG_SLOT_MAX) return false;
         for (uint32_t k = 0; k < n; k++) memcpy(out[k], (const void *)b->m[k], 7 * sizeof(float));
         if (vec) for (uint32_t k = 0; k < n; k++) memcpy(vec[k], (const void *)b->vec[k], 4 * sizeof(float));
-        uint32_t nss = b->nss, ssl[TG_SSLOT_MAX];
-        float ssc[TG_SSLOT_MAX][4];
+        uint32_t nss = b->nss, ssl[TG_SSLOT_MAX], sseq = b->ss_seq, slat = b->ss_latch;
+        float ssc[TG_SSLOT_MAX][4], sslim[TG_SSLOT_MAX][2];
         if (nss > TG_SSLOT_MAX) nss = 0;
-        for (uint32_t j = 0; j < nss; j++) { ssl[j] = b->ss_slot[j]; memcpy(ssc[j], (const void *)b->ss_clip[j], sizeof(ssc[j])); }
+        for (uint32_t j = 0; j < nss; j++) {
+            ssl[j] = b->ss_slot[j];
+            memcpy(ssc[j], (const void *)b->ss_clip[j], sizeof(ssc[j]));
+            memcpy(sslim[j], (const void *)b->ss_lim[j], sizeof(sslim[j]));
+        }
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         if (__atomic_load_n(&b->seq, __ATOMIC_ACQUIRE) != s0) continue;
         if (f == c->at.frame || f == c->ss_want) {
             memset(c->ss_of, 0, sizeof(c->ss_of));
             c->ss_n = 0;
+            c->ss_latch = 0;
             for (uint32_t j = 0; j < nss; j++) {
                 if (!ssl[j] || ssl[j] > n) continue;
                 c->ss_of[ssl[j]] = (unsigned char)(j + 1);
+                c->ss_slot_j[j] = ssl[j];
                 memcpy(c->ss_clip[j], ssc[j], sizeof(ssc[j]));
+                memcpy(c->ss_lim[j], sslim[j], sizeof(sslim[j]));
                 c->ss_n = j + 1;
+                if (slat == j + 1) c->ss_latch = slat;
             }
+            c->ss_seq = sseq;
         }
         for (uint32_t k = 0; k < n; k++)
             for (int q = 0; q < 7; q++) {
@@ -1737,16 +1759,45 @@ static bool slots_step(Client *c) {
         return true;
     }
     c->slot_drawn_at = now;
+    /* (the wheel's steps the tab hasn't taken: its scroller moved by them here, in its range) */
+    float bs_move = 0.0f;
+    {
+        int w_ = 0;
+        for (int i = 0; i < c->nbs; i++)
+            if ((int32_t)(c->bs[i].seq - c->ss_seq) > 0) c->bs[w_++] = c->bs[i];
+        c->nbs = w_;
+        uint32_t j = c->ss_latch;
+        if (j && j <= c->ss_n && c->nbs && !gpu_ss_off()) {
+            const float *sc = c->ss_clip[j - 1];
+            int64_t sum = 0;
+            for (int i = 0; i < c->nbs; i++) {
+                float px = (float)c->bs[i].x, py = (float)c->bs[i].y + (float)c->at.scroll_y;
+                if (px >= sc[0] && px < sc[2] && py >= sc[1] && py < sc[3]) sum += c->bs[i].dy;
+            }
+            uint32_t k = c->ss_slot_j[j - 1];
+            if (sum && k && k <= sn) {
+                float t0 = m[k - 1][5], t1 = t0 - (float)sum;
+                const float *lim = c->ss_lim[j - 1];
+                if (t1 < lim[0]) t1 = lim[0];
+                if (t1 > lim[1]) t1 = lim[1];
+                if ((t1 - t0) * (float)-sum < 0.0f) t1 = t0;   /* (never back past where the tab has it) */
+                m[k - 1][5] = t1;
+                bs_move = t1 - t0;
+            }
+        }
+        if (c->nbs) active = 1;
+    }
     if (gpu_trace() && c->ss_n) {
         int k_ = 0;
         while (k_ < (int)sn && !(c->ss_of[k_ + 1] && c->ss_clip[c->ss_of[k_ + 1] - 1][2] - c->ss_clip[c->ss_of[k_ + 1] - 1][0] > 400.0f)) k_++;
         if (k_ < (int)sn) fprintf(stderr, "[gpu] %.1f ss tab %u frame %u seq %u/%u slot %d t %.0f,%.0f (was %.0f) clip %.0f,%.0f-%.0f,%.0f\n", now, c->tab, c->at.frame, seq, c->slot_seq, k_ + 1, m[k_][4], m[k_][5], c->slot_m[k_][5],
                                    c->ss_clip[c->ss_of[k_ + 1] - 1][0], c->ss_clip[c->ss_of[k_ + 1] - 1][1], c->ss_clip[c->ss_of[k_ + 1] - 1][2], c->ss_clip[c->ss_of[k_ + 1] - 1][3]);
     }
-    if (c->slot_have && c->slot_for == c->at.frame && seq == c->slot_seq) {
+    if (c->slot_have && c->slot_for == c->at.frame && seq == c->slot_seq && bs_move == c->bs_shown) {
         if (!active) c->slots_live = false;
         return active != 0;
     }
+    c->bs_shown = bs_move;
     slot_boxes(c);
     float d[4] = { 1e30f, 1e30f, -1e30f, -1e30f };
     bool was = c->slot_have && c->slot_for == c->at.frame;
@@ -2259,6 +2310,17 @@ static void ui_message(void) {
         memcpy(&q, g_ui_rx.buf, sizeof(q));
         Client *c = client_of(q.tab);
         if (!c) return;
+        if (q.anim == 2) {
+            /* (over a box: its scroller's, if the tab moved one by the wheel last; the next draw shows it) */
+            if (c->nbs == GPU_MAX_BOX_STEPS) { memmove(&c->bs[0], &c->bs[1], (GPU_MAX_BOX_STEPS - 1) * sizeof(c->bs[0])); c->nbs--; }
+            c->bs[c->nbs].seq = q.seq;
+            c->bs[c->nbs].dy = q.dy;
+            c->bs[c->nbs].x = (int32_t)(q.cum >> 32);
+            c->bs[c->nbs].y = (int32_t)(uint32_t)q.cum;
+            c->nbs++;
+            if (c->ss_latch && sl_n(c, c->at.frame) && c->kept_ok) c->slots_live = true;
+            return;
+        }
         if (q.anim) {
             /* (a step of the smooth scroll: the curve moves the content; it
              * says how far along it the tab will be once it has it) */

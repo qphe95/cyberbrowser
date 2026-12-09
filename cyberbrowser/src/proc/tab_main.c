@@ -893,8 +893,10 @@ static void anims_table_note(void);
 typedef struct SsBank {
     uint32_t n, base;
     uint32_t el[DL_SSLOT_MAX];
-    float bx[DL_SSLOT_MAX], by[DL_SSLOT_MAX], clip[DL_SSLOT_MAX][4], margin[DL_SSLOT_MAX];
+    float bx[DL_SSLOT_MAX], by[DL_SSLOT_MAX], clip[DL_SSLOT_MAX][4], margin[DL_SSLOT_MAX], maxy[DL_SSLOT_MAX];
 } SsBank;
+static uint32_t g_ss_latch_el;   /* (the scroller a wheel step moved last, 0 another or none: TgPropBank.ss_latch) */
+static uint32_t g_scroll_seq_taken;   /* (the last UtScroll taken: TgPropBank.ss_seq) */
 static SsBank g_ss[2];
 
 static void slot_at(const SlotCurve *c, double q, float out[7]) {
@@ -931,9 +933,17 @@ static bool slots_write(int bk, double q) {
     b->frame = g_sc_frame[bk];
     b->n = g_sc_n[bk];
     b->nss = g_ss[bk].n;
+    b->ss_seq = g_scroll_seq_taken;
+    b->ss_latch = 0;
     for (uint32_t j = 0; j < g_ss[bk].n && j < TG_SSLOT_MAX; j++) {
         b->ss_slot[j] = g_ss[bk].base + j + 1;
         memcpy(b->ss_clip[j], g_ss[bk].clip[j], sizeof(b->ss_clip[j]));
+        /* (the translation y while what was painted covers the box and the scroll is in its range) */
+        float by = g_ss[bk].by[j], M = g_ss[bk].margin[j], mx = g_ss[bk].maxy[j];
+        float lo = by + M < mx ? by + M : mx, hi = by - M > 0.0f ? by - M : 0.0f;
+        b->ss_lim[j][0] = by - lo;
+        b->ss_lim[j][1] = by - hi;
+        if (g_ss_latch_el && g_ss[bk].el[j] == g_ss_latch_el) b->ss_latch = j + 1;
     }
     for (uint32_t k = 0; k < g_sc_n[bk]; k++) {
         float v[7];
@@ -1159,6 +1169,7 @@ static bool slot_curve_keep(LayoutContext *lc, int k, const LayoutSlot *a, const
  * far it was painted past them; a scroll's step moves the slot (scroll_slot_hook), no list built for it. */
 static double g_ss_upd;
 static bool g_ss_took;      /* (a step moved a slot: flush_scroll's frame not needed for it) */
+static bool g_in_wheel;     /* (in flush_scroll's page_wheel: what the hook sees is the wheel's) */
 static int g_ss_log = -1;
 static bool scroll_slot_hook(NodeId el, float x, float y) {
     if (!g_sc_on || !g_slots_env || !el) return false;
@@ -1166,7 +1177,17 @@ static bool scroll_slot_hook(NodeId el, float x, float y) {
     if (g_sc_frame[bk] != g_frame_no) return false;
     int j = -1;
     for (uint32_t k = 0; k < g_ss[bk].n; k++) if (g_ss[bk].el[k] == el) j = (int)k;
-    if (j < 0) return false;
+    if (j < 0) {
+        /* (a wheel moved another scroller: the GPU process moves this one's no more) */
+        if (g_in_wheel && g_ss_latch_el) {
+            g_ss_latch_el = 0;
+            EnterCriticalSection(&g_sc_cs);
+            for (int b2 = 0; b2 < 2; b2++) if (g_sc_frame[b2]) slots_write(b2, qpc_ms());
+            LeaveCriticalSection(&g_sc_cs);
+        }
+        return false;
+    }
+    if (g_in_wheel) g_ss_latch_el = el;
     float tx = g_ss[bk].bx[j] - x, ty = g_ss[bk].by[j] - y, M = g_ss[bk].margin[j];
     /* (past what was painted: a list now; half way there: one at the next turn, the slot moved meanwhile) */
     if (!(M > 0.0f) || fabsf(tx) > M || fabsf(ty) > M) {
@@ -1351,6 +1372,7 @@ static void slots_prepare(const DisplayList *dl, unsigned char layers, uint32_t 
         g_ss[bk].by[j] = g_dl_sslots.by[j];
         memcpy(g_ss[bk].clip[j], g_dl_sslots.clip[j], sizeof(g_ss[bk].clip[j]));
         g_ss[bk].margin[j] = g_dl_sslots.margin[j];
+        g_ss[bk].maxy[j] = g_dl_sslots.maxy[j];
         SlotCurve *c = &g_sc[bk][n + j];
         float v[7] = { 1, 0, 0, 1, g_dl_sslots.bx[j] - cx, g_dl_sslots.by[j] - cy, 1 };
         memcpy(c->s[0], v, sizeof(v));
@@ -1811,12 +1833,24 @@ static void anims_table_note(void) {
 }
 
 /* Where a wheel is a box's, when that's changed. */
+static TuScrollBoxes g_boxes_sent;   /* (the UI's: a wheel elsewhere it moves the page by in the GPU process too) */
 static void send_scroll_boxes(void) {
-    static TuScrollBoxes last, now;
+    static TuScrollBoxes now;
     memset(&now, 0, sizeof(now));
     now.n = page_wheel_boxes(now.box, PROTO_SCROLL_BOXES);
-    if (memcmp(&now, &last, sizeof(now)) == 0) return;
-    if (chan_send(&g_chan, TU_SCROLL_BOXES, &now, sizeof(now), 1000)) last = now;
+    if (memcmp(&now, &g_boxes_sent, sizeof(now)) == 0) return;
+    if (chan_send(&g_chan, TU_SCROLL_BOXES, &now, sizeof(now), 1000)) g_boxes_sent = now;
+}
+
+/* Whether the UI took a wheel at (x, y) of the content as a box's (ui_main.c scroll_at): else the GPU
+ * process moved the page for it, and only a frame says the page didn't move. */
+static bool wheel_over_box(int32_t x, int32_t y) {
+    int64_t py = (int64_t)y + g_scroll;
+    for (uint32_t i = 0; i < g_boxes_sent.n && i < PROTO_SCROLL_BOXES; i++) {
+        const int32_t *b = g_boxes_sent.box[i];
+        if (x >= b[0] && x < b[2] && py >= b[1] && py < b[3]) return true;
+    }
+    return false;
 }
 
 static void send_title(void) {
@@ -1992,12 +2026,21 @@ static void flush_scroll(void) {
     /* (at a place: the page's to act on, scrolling itself as it goes) */
     if (sc.x >= 0) {
         g_scroll_seq = sc.seq;
+        g_scroll_seq_taken = sc.seq;
         g_ss_took = false;
         bool painted_ = g_dom_scrolls.paint;
         uint32_t was_y_ = g_scroll;
+        g_in_wheel = true;
         page_wheel((double)sc.x, (double)sc.y, sc.dy);
+        g_in_wheel = false;
+        /* (none moved a scroller, the GPU process still showing its steps for one: the table says they're taken) */
+        if (!g_ss_took && g_ss_latch_el) {
+            EnterCriticalSection(&g_sc_cs);
+            for (int b2 = 0; b2 < 2; b2++) if (g_sc_frame[b2]) slots_write(b2, qpc_ms());
+            LeaveCriticalSection(&g_sc_cs);
+        }
         /* (all of it a scroller's the GPU process moves: no frame for it) */
-        if (g_ss_took && !g_dom_scrolls.paint && !painted_ && page_viewport_scroll() == was_y_) return;
+        if (g_ss_took && !g_dom_scrolls.paint && !painted_ && page_viewport_scroll() == was_y_ && wheel_over_box(sc.x, sc.y)) return;
         /* (where the page's scroll is now, in the next frame with this seq: the
          * GPU process takes the frame as having the steps up to it) */
         uint32_t page_y = page_viewport_scroll();
@@ -2014,6 +2057,7 @@ static void flush_scroll(void) {
     clamp_scroll();
     page_viewport_scroll_to(g_scroll);
     g_scroll_seq = sc.seq;
+    g_scroll_seq_taken = sc.seq;
     g_need_paint = true;
 }
 

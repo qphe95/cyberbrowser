@@ -1240,7 +1240,12 @@ static void scroll_at(Win *w, int dy, int x, int y) {
         int64_t py = (int64_t)y + t->frame.scroll_y;
         for (uint32_t i = 0; i < t->scroll_boxes.n; i++) {
             const int32_t *b = t->scroll_boxes.box[i];
-            if (x >= b[0] && x < b[2] && py >= b[1] && py < b[3]) return;
+            if (x >= b[0] && x < b[2] && py >= b[1] && py < b[3]) {
+                /* (a scroller's the GPU process moves until the tab takes it, if the tab said so) */
+                UgScroll g = { t->id, s.seq, dy, 2, ((int64_t)x << 32) | (uint32_t)y };
+                if (g_have_gpu) big_send(&g_gpu, UG_SCROLL, &g, sizeof(g), NULL, 0, NULL, 0, 100);
+                return;
+            }
         }
     }
     UgScroll g = { t->id, s.seq, dy };
@@ -1273,7 +1278,11 @@ static void smooth_send(Tab *t, int64_t step) {
     t->sc_ring[t->sc_rn % 64].seq = s.seq;
     t->sc_ring[t->sc_rn % 64].cum = t->sc_sent;
     t->sc_rn++;
-    if (t->sc_box) return;
+    if (t->sc_box) {
+        UgScroll g = { t->id, s.seq, dy, 2, ((int64_t)t->sc_x << 32) | (uint32_t)t->sc_y };
+        if (g_have_gpu) big_send(&g_gpu, UG_SCROLL, &g, sizeof(g), NULL, 0, NULL, 0, 100);
+        return;
+    }
     UgScroll g = { t->id, s.seq, dy, 1, t->sc_sent };
     if (g_have_gpu) big_send(&g_gpu, UG_SCROLL, &g, sizeof(g), NULL, 0, NULL, 0, 100);
 }

@@ -10708,6 +10708,9 @@ static bool build_display_list_once(LayoutContext *ctx, DisplayList *dl)
             if (ss_have[j]) memcpy(g_dl_sslots.clip[j], ss_clip[j], sizeof(ss_clip[j]));
             else { g_dl_sslots.clip[j][0] = g_dl_sslots.clip[j][1] = 0.0f; g_dl_sslots.clip[j][2] = g_dl_sslots.clip[j][3] = 0.0f; }
             g_dl_sslots.margin[j] = ss_have[j] ? ss_m[j] : 0.0f;
+            double mx_ = 0.0, my_ = 0.0;
+            css_layout_box_max(ctx, ss_box[j], &mx_, &my_);
+            g_dl_sslots.maxy[j] = (float)my_;
         }
         g_dl_sslots.n = ss_n;
     }

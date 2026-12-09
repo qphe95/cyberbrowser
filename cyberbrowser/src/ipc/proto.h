@@ -359,6 +359,11 @@ typedef struct TgPropBank {
     uint32_t nss;
     uint32_t ss_slot[TG_SSLOT_MAX];
     float ss_clip[TG_SSLOT_MAX][4];
+    /* (the wheel's steps over them, UgScroll.anim 2, that the tab has not taken yet move ss_latch's (j + 1; 0
+     * none) here at once, its translation y kept in ss_lim[j]: the tab's main thread may be busy for a while.
+     * ss_seq: the last UtScroll the tab took; later ones are the process's to show until it takes them) */
+    uint32_t ss_seq, ss_latch;
+    float ss_lim[TG_SSLOT_MAX][2];
 } TgPropBank;
 typedef struct TgProps {
     TgPropBank bank[2];
@@ -709,8 +714,11 @@ typedef struct UgScroll {
     uint32_t seq;               /* as in the UtScroll the tab gets */
     int32_t dy;
     uint32_t anim;              /* 1: a step of its smooth scroll (UG_SCROLL_CURVE), not moved by here: the
-                                 * curve moves the content, the step says how far along it the tab will be */
-    int64_t cum;                /* (anim) the curve's offset once the tab has it */
+                                 * curve moves the content, the step says how far along it the tab will be;
+                                 * 2: a step over a box of the page (TuScrollBoxes), for the scroller the
+                                 * tab moved last (TgPropBank.ss_latch) until the tab takes it */
+    int64_t cum;                /* (anim 1) the curve's offset once the tab has it; (anim 2) x << 32 | y, the
+                                 * content window's place */
 } UgScroll;
 
 /* A smooth scroll of a tab's viewport: where it is at each moment (the

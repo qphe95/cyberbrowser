@@ -244,6 +244,7 @@ typedef struct DlScrollSlots {
     float bx[DL_SSLOT_MAX], by[DL_SSLOT_MAX];
     float clip[DL_SSLOT_MAX][4];
     float margin[DL_SSLOT_MAX];
+    float maxy[DL_SSLOT_MAX];   /* (its scroll's furthest y) */
     uint32_t gen;
 } DlScrollSlots;
 extern DlScrollSlots g_dl_sslots;
