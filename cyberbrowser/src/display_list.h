@@ -251,6 +251,9 @@ extern DlScrollSlots g_dl_sslots;
 /* (whether the scroller el's sticky boxes are as its list has them at its offset now: stuck ones still stuck
  * where they are, the others still moving with the content) */
 bool display_list_sslot_still(uint32_t el);
+/* (how many scrollers are kept out of slots now; all let in again: the tab's, after a while) */
+int display_list_sslot_blocked(void);
+void display_list_sslot_unblock_all(void);
 /* (a scroller that can't be one: its content in another layer) */
 void display_list_sslot_block(uint32_t el);
 /* (one command cut to c, x0 y0 x1 y1, as an overflow clip cuts: false when nothing is left) */

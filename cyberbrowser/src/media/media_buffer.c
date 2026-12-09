@@ -84,6 +84,9 @@ int media_codec_decode(MediaCodec *c, const uint8_t *d, size_t n, int64_t pts, i
 { (void)c; (void)d; (void)n; (void)pts; (void)dur; (void)out; (void)max; return -1; }
 void media_codec_frame_free(MediaCodecFrame *f) { (void)f; }
 void media_codec_close(MediaCodec *c) { (void)c; }
+MediaAudio *media_audio_open(MediaBuffer *mb) { (void)mb; return NULL; }
+int media_audio_read(MediaAudio *a, double t, float *out, int frames) { (void)a; (void)t; memset(out, 0, (size_t)frames * 2 * sizeof(float)); return 0; }
+void media_audio_close(MediaAudio *a) { (void)a; }
 
 #else
 
@@ -1412,6 +1415,179 @@ int media_codec_decode(MediaCodec *c, const uint8_t *d, size_t n, int64_t pts, i
     }
     if (!d) avcodec_flush_buffers(c->ctx);      /* (drained: ready for a key frame again) */
     return k;
+}
+
+/* ---- An audio buffer's sound, for a player's output (media_source_api.c's audio thread) ----
+ * Its samples decoded in order from where it is read, made 48 kHz stereo float, kept until read; a read
+ * not where the last one ended starts again from the sample at that time. */
+#include <libswresample/swresample.h>
+#include <libavutil/channel_layout.h>
+struct MediaAudio {
+    MediaBuffer *mb;
+    AVCodecContext *dec;
+    AVPacket *pkt;
+    AVFrame *frm;
+    SwrContext *swr;
+    int swr_rate, swr_fmt;
+    AVChannelLayout swr_layout;
+    bool swr_on;
+    float *q;                   /* decoded, interleaved stereo, from q_t on */
+    int qn, qcap;
+    double q_t;                 /* media time of q[0]; < -1e8: none yet */
+    double next_t;              /* where the last read ended; NAN: none */
+    double feed_pts;            /* pts of the next sample to decode; NAN: none left / reset */
+    bool feed_end;              /* every sample there is fed */
+};
+
+MediaAudio *media_audio_open(MediaBuffer *mb)
+{
+    if (!mb || mb->kind != MEDIA_KIND_AUDIO) return NULL;
+    pthread_mutex_lock(&mb->mu);
+    AVCodecParameters *par = mb->par ? avcodec_parameters_alloc() : NULL;
+    if (par && avcodec_parameters_copy(par, mb->par) < 0) avcodec_parameters_free(&par);
+    pthread_mutex_unlock(&mb->mu);
+    if (!par) return NULL;
+    const AVCodec *codec = avcodec_find_decoder(par->codec_id);
+    MediaAudio *a = codec ? (MediaAudio *)calloc(1, sizeof *a) : NULL;
+    if (!a) { avcodec_parameters_free(&par); return NULL; }
+    a->mb = mb;
+    a->dec = avcodec_alloc_context3(codec);
+    a->pkt = av_packet_alloc();
+    a->frm = av_frame_alloc();
+    bool ok = a->dec && a->pkt && a->frm && avcodec_parameters_to_context(a->dec, par) >= 0;
+    avcodec_parameters_free(&par);
+    if (ok) {
+        a->dec->pkt_timebase = (AVRational){ 1, 1000000 };
+        a->dec->thread_count = 1;
+        ok = avcodec_open2(a->dec, codec, NULL) >= 0;
+    }
+    if (!ok) { media_audio_close(a); return NULL; }
+    a->next_t = NAN;
+    a->feed_pts = NAN;
+    a->q_t = -1e9;
+    return a;
+}
+
+void media_audio_close(MediaAudio *a)
+{
+    if (!a) return;
+    swr_free(&a->swr);
+    if (a->swr_on) av_channel_layout_uninit(&a->swr_layout);
+    av_frame_free(&a->frm);
+    av_packet_free(&a->pkt);
+    avcodec_free_context(&a->dec);
+    free(a->q);
+    free(a);
+}
+
+/* (the decoder's frame onto the queue, made 48 kHz stereo float) */
+static void audio_take(MediaAudio *a, AVFrame *f)
+{
+    if (f->nb_samples <= 0 || f->sample_rate <= 0) return;
+    if (!a->swr_on || a->swr_rate != f->sample_rate || a->swr_fmt != f->format || av_channel_layout_compare(&a->swr_layout, &f->ch_layout)) {
+        swr_free(&a->swr);
+        if (a->swr_on) av_channel_layout_uninit(&a->swr_layout);
+        a->swr_on = false;
+        AVChannelLayout st = AV_CHANNEL_LAYOUT_STEREO;
+        if (swr_alloc_set_opts2(&a->swr, &st, AV_SAMPLE_FMT_FLT, 48000, &f->ch_layout, (enum AVSampleFormat)f->format, f->sample_rate, 0, NULL) < 0 ||
+            swr_init(a->swr) < 0) { swr_free(&a->swr); return; }
+        av_channel_layout_copy(&a->swr_layout, &f->ch_layout);
+        a->swr_rate = f->sample_rate;
+        a->swr_fmt = f->format;
+        a->swr_on = true;
+    }
+    int out_n = swr_get_out_samples(a->swr, f->nb_samples) + 32;
+    if (a->qn + out_n > a->qcap) {
+        int nc = a->qcap ? a->qcap : 8192;
+        while (nc < a->qn + out_n) nc *= 2;
+        float *q = (float *)realloc(a->q, (size_t)nc * 2 * sizeof(float));
+        if (!q) return;
+        a->q = q;
+        a->qcap = nc;
+    }
+    if (a->qn == 0 && f->pts != AV_NOPTS_VALUE) a->q_t = (double)f->pts / US;
+    uint8_t *outp = (uint8_t *)(a->q + (size_t)a->qn * 2);
+    int got = swr_convert(a->swr, &outp, out_n, (const uint8_t **)f->extended_data, f->nb_samples);
+    if (got > 0) a->qn += got;
+}
+
+/* (the next sample to decode into the decoder, its frames onto the queue: false when there is none now) */
+static bool audio_feed(MediaAudio *a)
+{
+    MediaBuffer *mb = a->mb;
+    pthread_mutex_lock(&mb->mu);
+    int i = -1;
+    if (a->feed_pts == a->feed_pts)
+        for (int k = 0; k < mb->n; k++) if (mb->s[k].pts >= a->feed_pts - 1e-7) { i = k; break; }
+    bool have = i >= 0 && mb->s[i].size > 0;
+    if (have) {
+        av_packet_unref(a->pkt);
+        if (av_new_packet(a->pkt, mb->s[i].size) < 0) have = false;
+        else {
+            memcpy(a->pkt->data, mb->s[i].data, (size_t)mb->s[i].size);
+            a->pkt->pts = (int64_t)llround(mb->s[i].pts * US);
+            a->pkt->dts = a->pkt->pts;
+            a->pkt->duration = (int64_t)llround(mb->s[i].dur * US);
+            a->feed_pts = i + 1 < mb->n ? mb->s[i + 1].pts : NAN;
+            if (i + 1 < mb->n && mb->s[i + 1].pts <= mb->s[i].pts) a->feed_pts = mb->s[i].pts + 1e-6;
+        }
+    }
+    pthread_mutex_unlock(&mb->mu);
+    if (!have) return false;
+    if (avcodec_send_packet(a->dec, a->pkt) < 0) { av_packet_unref(a->pkt); return true; }
+    av_packet_unref(a->pkt);
+    while (avcodec_receive_frame(a->dec, a->frm) >= 0) {
+        audio_take(a, a->frm);
+        av_frame_unref(a->frm);
+    }
+    return true;
+}
+
+int media_audio_read(MediaAudio *a, double t, float *out, int frames)
+{
+    memset(out, 0, (size_t)frames * 2 * sizeof(float));
+    if (!a || frames <= 0) return 0;
+    /* (where the last read ended, give or take the two clocks' drift: on from there; anywhere else: from the
+     * sample at t, the decoder's state forgotten) */
+    if (a->next_t == a->next_t && fabs(t - a->next_t) <= 0.06) t = a->next_t;
+    else {
+        avcodec_flush_buffers(a->dec);
+        if (a->swr) swr_init(a->swr);
+        a->qn = 0;
+        a->q_t = -1e9;
+        MediaBuffer *mb = a->mb;
+        pthread_mutex_lock(&mb->mu);
+        a->feed_pts = NAN;
+        /* (a sample before it too: AAC's and Opus's first frame out of a fresh decoder is its priming) */
+        for (int k = 0; k < mb->n; k++)
+            if (mb->s[k].pts + mb->s[k].dur > t) { a->feed_pts = mb->s[k > 0 ? k - 1 : 0].pts; break; }
+        pthread_mutex_unlock(&mb->mu);
+    }
+    a->next_t = t + frames / 48000.0;
+    double end = a->next_t;
+    for (int guard = 0; guard < 64; guard++) {
+        if (a->qn && a->q_t + a->qn / 48000.0 >= end) break;
+        if (!audio_feed(a)) break;
+    }
+    if (!a->qn) return 0;
+    /* (the queue placed at t: what is before t dropped, silence where it starts later) */
+    long skip = lround((t - a->q_t) * 48000.0);
+    int at = 0;
+    if (skip > 0) {
+        if (skip >= a->qn) { a->q_t += a->qn / 48000.0; a->qn = 0; return 0; }
+        memmove(a->q, a->q + (size_t)skip * 2, (size_t)(a->qn - skip) * 2 * sizeof(float));
+        a->qn -= (int)skip;
+        a->q_t += skip / 48000.0;
+    } else if (skip < 0) {
+        at = (int)(-skip < frames ? -skip : frames);
+    }
+    int n = a->qn < frames - at ? a->qn : frames - at;
+    if (n <= 0) return 0;
+    memcpy(out + (size_t)at * 2, a->q, (size_t)n * 2 * sizeof(float));
+    memmove(a->q, a->q + (size_t)n * 2, (size_t)(a->qn - n) * 2 * sizeof(float));
+    a->qn -= n;
+    a->q_t += n / 48000.0;
+    return at + n;
 }
 
 #endif /* CYBER_HAVE_FFMPEG */

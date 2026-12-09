@@ -39,6 +39,7 @@ bool gpu_client_send_keep(const TgKeep *k);
 /* The slots' table the tab's compositor thread writes (proto.h TG_SLOTS), NULL none;
  * TG_SLOTS before a frame that has them. */
 TgProps *gpu_client_props(void);
+AudioRing *gpu_client_audio_ring(void);
 bool gpu_client_send_slots(const TgSlotsOn *s);
 /* Just before a frame: an animation the compositor runs (TG_ANIM, then its
  * layer's list, TG_ANIM_LIST). */

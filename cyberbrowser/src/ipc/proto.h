@@ -331,10 +331,11 @@ enum {
  * milliseconds apart, with no message; the GPU process reads it at each
  * vsync while the frame is shown and draws again only what moved.  One
  * message per frame (TG_SLOTS) says the frame has n of them. */
+#include "../media/audio_out.h"
 #define TG_SLOT_MAX 64
 #define TG_ANIM_MAX 6                   /* (as below, with TG_ANIM) */
 #define TG_SSLOT_MAX 8                  /* (scrollers the GPU process moves, below) */
-#define TG_PROPS_BYTES 8192u           /* (the table: the arena's last bytes, out of the images' use) */
+#define TG_PROPS_BYTES (80u << 10)     /* (the table: the arena's last bytes, out of the images' use) */
 typedef struct TgSlotsOn {
     uint32_t frame, n;
 } TgSlotsOn;
@@ -374,6 +375,7 @@ typedef struct TgProps {
      * for read_show, as Chrome's renderer compositor draws at the display compositor's BeginFrame) */
     volatile double read_at, read_show;
     volatile double period;     /* the GPU process's: the display's refresh, ms (0: not known); the page's frames are paced to it */
+    AudioRing audio;            /* (the tab's sound, which the GPU process plays: media/audio_out.h) */
 } TgProps;
 _Static_assert(sizeof(TgProps) <= TG_PROPS_BYTES, "the props table fits its arena bytes");
 typedef struct TgRedraw {

@@ -1170,6 +1170,18 @@ static bool slot_curve_keep(LayoutContext *lc, int k, const LayoutSlot *a, const
 static double g_ss_upd;
 static bool g_ss_took;      /* (a step moved a slot: flush_scroll's frame not needed for it) */
 static bool g_in_wheel;     /* (in flush_scroll's page_wheel: what the hook sees is the wheel's) */
+/* (a scroller kept out of slots (some of it in another layer for a while: a reply's fade-in on a chat
+ * switch) is tried again at a wheel this long after, longer each time it is kept out again soon after;
+ * once for good, every scroll after a Gemini chat switch built the list again at each step) */
+static double g_ss_blk_at, g_ss_unblk_at, g_ss_blk_wait = 1500.0;
+static double qpc_ms(void);
+static void ss_block(uint32_t el) {
+    display_list_sslot_block(el);
+    double now = qpc_ms();
+    if (g_ss_unblk_at && now - g_ss_unblk_at < 3000.0) { g_ss_blk_wait *= 2.0; if (g_ss_blk_wait > 30000.0) g_ss_blk_wait = 30000.0; }
+    else g_ss_blk_wait = 1500.0;
+    g_ss_blk_at = now;
+}
 static int g_ss_log = -1;
 static bool scroll_slot_hook(NodeId el, float x, float y) {
     if (!g_sc_on || !g_slots_env || !el) return false;
@@ -1232,6 +1244,14 @@ static bool scroll_slot_hook(NodeId el, float x, float y) {
 }
 
 static void slots_prepare(const DisplayList *dl, unsigned char layers, uint32_t frame) {
+    /* (scrollers kept out while some of their content was in an animation's layer: a frame with no such
+     * layers lets them in again, the next list theirs) */
+    if (!(layers & ~3u) && display_list_sslot_blocked() && qpc_ms() - g_ss_blk_at > 300.0 && qpc_ms() - g_ss_blk_at > g_ss_blk_wait - 1200.0) {
+        display_list_sslot_unblock_all();
+        g_ss_unblk_at = qpc_ms();
+        g_dom_scrolls.paint = true;
+        if (g_ss_log > 0) fprintf(stderr, "[sslot] scrollers let in again: no animation layers\n");
+    }
     {
         static bool hooked;
         if (!hooked) {
@@ -1256,7 +1276,7 @@ static void slots_prepare(const DisplayList *dl, unsigned char layers, uint32_t 
     if (nss > TG_SSLOT_MAX) nss = TG_SSLOT_MAX;
     /* (a list whose scrollers this frame can't have: made again without them) */
     if (lc && !nss && g_dl_sslots.ctx == (const void *)lc && g_dl_sslots.n) {
-        for (int j = 0; j < g_dl_sslots.n; j++) display_list_sslot_block(g_dl_sslots.el[j]);
+        for (int j = 0; j < g_dl_sslots.n; j++) ss_block(g_dl_sslots.el[j]);
         g_dom_scrolls.paint = true;
     }
     bool anims_ = false;
@@ -1384,7 +1404,7 @@ static void slots_prepare(const DisplayList *dl, unsigned char layers, uint32_t 
         c->span = 1.0;
         /* (some of it in another layer: not one again, the list made again without it) */
         if (bad[n + j + 1]) {
-            display_list_sslot_block(el);
+            ss_block(el);
             g_dom_scrolls.paint = true;
             if (g_ss_log > 0) fprintf(stderr, "[sslot] %u refused: in another layer\n", (unsigned)el);
         }
@@ -2030,6 +2050,12 @@ static void flush_scroll(void) {
         g_ss_took = false;
         bool painted_ = g_dom_scrolls.paint;
         uint32_t was_y_ = g_scroll;
+        if (display_list_sslot_blocked() && qpc_ms() - g_ss_blk_at > g_ss_blk_wait) {
+            display_list_sslot_unblock_all();
+            g_ss_unblk_at = qpc_ms();
+            g_dom_scrolls.paint = true;   /* (the next list picks them again) */
+            if (g_ss_log > 0) fprintf(stderr, "[sslot] scrollers let in again (waited %.0f ms)\n", g_ss_blk_wait);
+        }
         g_in_wheel = true;
         page_wheel((double)sc.x, (double)sc.y, sc.dy);
         g_in_wheel = false;
@@ -3279,6 +3305,7 @@ int cb_tab_main(int argc, char **argv) {
     page_set_frame_image_wait(getenv("CYBER_FRAME_IMAGE_WAIT") != NULL);
     { extern bool g_io_per_frame; g_io_per_frame = !(getenv("CYBER_IO_PER_FRAME") && getenv("CYBER_IO_PER_FRAME")[0] == '0'); }   /* (intersection observers once a frame, misc_api.c) */
     { extern bool (*g_video_sink)(ImageCache *, const char *, int, int, const uint8_t *); g_video_sink = gpu_client_video_frame; }
+    { extern AudioRing *(*g_audio_ring)(void); g_audio_ring = gpu_client_audio_ring; }
     { extern bool (*g_webgpu_canvas_sink)(ImageCache *, int, int, int, const uint8_t *); g_webgpu_canvas_sink = canvas_sink; }
     { extern void (*g_preload_canvas_hook)(void); g_preload_canvas_hook = webgpu_prewarm; }
     { extern bool (*g_video_sink_yuv)(ImageCache *, const char *, const struct MediaYuv *); g_video_sink_yuv = gpu_client_video_frame_yuv; }   /* (playing videos' frames from a thread, media_source_api.c) */

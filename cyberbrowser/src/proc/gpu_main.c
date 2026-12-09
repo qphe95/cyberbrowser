@@ -2430,6 +2430,77 @@ static void ui_message(void) {
 
 /* ---- the coordinator's grants ------------------------------------------------------ */
 
+/* ---- the tabs' sound (media/audio_out.h AudioRing): the device's thread reads each tab's ring; a client
+ * goes under g_aud_cs. CYBER_AUDIO=0: none. ---- */
+static CRITICAL_SECTION g_aud_cs;
+static bool g_aud_cs_on;
+static void aud_lock(void) {
+    if (!g_aud_cs_on) { InitializeCriticalSection(&g_aud_cs); g_aud_cs_on = true; }
+    EnterCriticalSection(&g_aud_cs);
+}
+static bool gpu_aud_fill(float *out, int frames, double lead_ms, void *ud) {
+    (void)ud;
+    memset(out, 0, (size_t)frames * 2 * sizeof(float));
+    bool any = false;
+    EnterCriticalSection(&g_aud_cs);
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        TgProps *p = g_clients[i] ? props_of(g_clients[i]) : NULL;
+        if (!p) continue;
+        AudioRing *a = &p->audio;
+        a->lead_ms = lead_ms;
+        uint64_t wr = __atomic_load_n(&a->wr, __ATOMIC_ACQUIRE), rd = a->rd, skip = a->skip_to;
+        if (skip > rd) rd = skip;
+        if (rd > wr || wr - rd > AUDIO_RING_FRAMES) rd = wr;   /* (nonsense: none) */
+        uint64_t n = wr - rd;
+        if (n > (uint64_t)frames) n = (uint64_t)frames;
+        for (uint64_t k = 0; k < n; k++) {
+            const float *s = a->pcm[(rd + k) % AUDIO_RING_FRAMES];
+            out[k * 2] += s[0];
+            out[k * 2 + 1] += s[1];
+        }
+        __atomic_store_n(&a->rd, rd + n, __ATOMIC_RELEASE);
+        if (n) any = true;
+    }
+    LeaveCriticalSection(&g_aud_cs);
+    if (any) for (int s = 0; s < frames * 2; s++) out[s] = out[s] > 1.0f ? 1.0f : out[s] < -1.0f ? -1.0f : out[s];
+    /* (CYBER_AUDIO_LOG=1: each second, the frames asked for and how many of them the tabs had none for) */
+    static int log_ = -1;
+    if (log_ < 0) { const char *e = getenv("CYBER_AUDIO_LOG"); log_ = e && e[0] == '1'; }
+    if (log_) {
+        static long asked_, short_;
+        static DWORD last_;
+        static int filled_;
+        asked_ += frames;
+        int got = 0;
+        for (int s = frames - 1; s >= 0 && !got; s--) if (out[s * 2] != 0.0f || out[s * 2 + 1] != 0.0f) got = s + 1;
+        if (any && got < frames) short_ += frames - got;
+        filled_ += any;
+        if (GetTickCount() - last_ > 1000) {
+            fprintf(stderr, "[gpu audio] %ld frames asked, %ld short, %d fills with sound, lead %.1f ms\n", asked_, short_, filled_, lead_ms);
+            asked_ = short_ = 0;
+            filled_ = 0;
+            last_ = GetTickCount();
+        }
+    }
+    return any;
+}
+/* (each turn: a tab with sound to play starts the device) */
+static void gpu_audio_poll(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("CYBER_AUDIO"); on = !(e && e[0] == '0'); }
+    if (!on) return;
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        TgProps *p = g_clients[i] ? props_of(g_clients[i]) : NULL;
+        if (!p) continue;
+        uint64_t wr = __atomic_load_n(&p->audio.wr, __ATOMIC_ACQUIRE);
+        if (wr > p->audio.rd && wr > p->audio.skip_to) {
+            if (!g_aud_cs_on) { InitializeCriticalSection(&g_aud_cs); g_aud_cs_on = true; }
+            audio_out_play(gpu_aud_fill, NULL);
+            return;
+        }
+    }
+}
+
 static void client_free(Client *c) {
     for (int i = 0; i < GPU_FONT_SLOTS; i++) res_free(&c->atlas[i]);
     for (int i = 0; c->images && i < GPU_MAX_IMAGES; i++)
@@ -2487,7 +2558,9 @@ static void revoke(uint32_t tab) {
     for (int i = 0; i < MAX_CLIENTS; i++) {
         Client *c = g_clients[i];
         if (!c || c->tab != tab) continue;
+        aud_lock();
         g_clients[i] = NULL;
+        LeaveCriticalSection(&g_aud_cs);
         client_free(c);
     }
 }
@@ -2654,6 +2727,7 @@ int cb_gpu_main(int argc, char **argv) {
     static ChanMsg m;
     for (;;) {
         int r;
+        gpu_audio_poll();
         while ((r = chan_recv(&g_ctl, &m)) > 0) {
             if (m.type == CS_GRANT && m.len == sizeof(CsGrant)) {
                 CsGrant g;

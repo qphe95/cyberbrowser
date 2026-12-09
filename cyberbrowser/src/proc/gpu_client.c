@@ -379,6 +379,11 @@ TgProps *gpu_client_props(void) {
     if (!ar || asz < 2 * TG_PROPS_BYTES) return NULL;
     return (TgProps *)(ar + asz - TG_PROPS_BYTES);
 }
+/* The ring the tab's sound goes to the GPU process in (media/audio_out.h); NULL none. */
+AudioRing *gpu_client_audio_ring(void) {
+    TgProps *p = gpu_client_props();
+    return p ? &p->audio : NULL;
+}
 bool gpu_client_send_slots(const TgSlotsOn *s) {
     return g_attached && gsend(TG_SLOTS, s, sizeof(*s), NULL, 0, NULL, 0, 1000);
 }

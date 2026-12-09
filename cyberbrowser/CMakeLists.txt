@@ -95,6 +95,7 @@ set(BE_SOURCES
     src/browser/misc_api.c
     src/browser/media_source_api.c
     src/media/media_buffer.c
+    src/media/audio_out.c
     src/svg_render.c
     src/browser/url_api.c
     src/browser/platform_api.c

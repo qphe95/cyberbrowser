@@ -32,6 +32,7 @@
 #include "platform.h"
 #include "dom_wrap.h"
 #include "media/media_buffer.h"
+#include "media/audio_out.h"
 #include "js_quickjs.h"
 #include <pthread.h>
 #include <windows.h>
@@ -1635,7 +1636,140 @@ static pthread_mutex_t g_vid_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_vid_busy = PTHREAD_MUTEX_INITIALIZER;
 static bool g_vid_started;
 
+/* ---- Sound: each playing, unmuted player's audio buffer, read by the sound device's thread (audio_out.c) at
+ * the player's clock, as the video thread reads frames. CYBER_AUDIO=0: none. ---- */
+enum { AUD_MAX = 8 };
+typedef struct AudEntry {
+    MediaBuffer *mb;
+    double t0, rate;
+    unsigned long long wall0;
+    float vol;
+} AudEntry;
+static AudEntry g_aud[AUD_MAX];
+static int g_naud;
+static pthread_mutex_t g_aud_mu = PTHREAD_MUTEX_INITIALIZER;
+/* (held while the device's thread reads buffers: a buffer forgotten waits for it) */
+static pthread_mutex_t g_aud_busy = PTHREAD_MUTEX_INITIALIZER;
+/* (the device thread's decoders, one per buffer it reads) */
+static struct { MediaBuffer *mb; MediaAudio *a; int idle; } g_aud_dec[AUD_MAX];
+static float g_aud_tmp[2 * 4800 * 4];
+
+static void aud_forget(MediaBuffer *mb) {
+    pthread_mutex_lock(&g_aud_busy);
+    pthread_mutex_lock(&g_aud_mu);
+    for (int i = 0; i < g_naud; i++)
+        if (g_aud[i].mb == mb) { g_aud[i] = g_aud[--g_naud]; i--; }
+    pthread_mutex_unlock(&g_aud_mu);
+    for (int k = 0; k < AUD_MAX; k++)
+        if (g_aud_dec[k].mb == mb) { media_audio_close(g_aud_dec[k].a); g_aud_dec[k].mb = NULL; g_aud_dec[k].a = NULL; }
+    pthread_mutex_unlock(&g_aud_busy);
+}
+
+static bool aud_fill(float *out, int frames, double lead_ms, void *ud) {
+    (void)ud;
+    memset(out, 0, (size_t)frames * 2 * sizeof(float));
+    if (frames > 4800 * 4) frames = 4800 * 4;
+    pthread_mutex_lock(&g_aud_busy);
+    pthread_mutex_lock(&g_aud_mu);
+    double now = page_clock_now_ms() + lead_ms;
+    AudEntry snap[AUD_MAX];
+    int ns = 0;
+    for (int i = 0; i < g_naud; i++) if (g_aud[i].rate > 0.0 && g_aud[i].vol > 0.0f) snap[ns++] = g_aud[i];
+    pthread_mutex_unlock(&g_aud_mu);
+    bool any = false;
+    for (int k = 0; k < AUD_MAX; k++) if (g_aud_dec[k].mb) g_aud_dec[k].idle++;
+    for (int i = 0; i < ns; i++) {
+        AudEntry *e = &snap[i];
+        int k = -1;
+        for (int j = 0; j < AUD_MAX && k < 0; j++) if (g_aud_dec[j].mb == e->mb) k = j;
+        if (k < 0) {
+            for (int j = 0; j < AUD_MAX && k < 0; j++) if (!g_aud_dec[j].mb) k = j;
+            if (k < 0) continue;
+            g_aud_dec[k].a = media_audio_open(e->mb);
+            if (!g_aud_dec[k].a) continue;
+            g_aud_dec[k].mb = e->mb;
+        }
+        g_aud_dec[k].idle = 0;
+        double t = e->t0 + (now - (double)e->wall0) / 1000.0 * e->rate;
+        if (media_audio_read(g_aud_dec[k].a, t, g_aud_tmp, frames) <= 0) continue;
+        any = true;
+        for (int s = 0; s < frames * 2; s++) out[s] += g_aud_tmp[s] * e->vol;
+    }
+    /* (a buffer not read for a while: its decoder closed, a later read starts again where it is then) */
+    for (int k = 0; k < AUD_MAX; k++)
+        if (g_aud_dec[k].mb && g_aud_dec[k].idle > 50) { media_audio_close(g_aud_dec[k].a); g_aud_dec[k].mb = NULL; g_aud_dec[k].a = NULL; }
+    pthread_mutex_unlock(&g_aud_busy);
+    if (any) for (int s = 0; s < frames * 2; s++) out[s] = out[s] > 1.0f ? 1.0f : out[s] < -1.0f ? -1.0f : out[s];
+    /* (CYBER_AUDIO_LOG=1: each second, frames given, those with sound, their loudness, the first stream's time) */
+    static int log_ = -1;
+    if (log_ < 0) { const char *e = cyber_getenv("CYBER_AUDIO_LOG"); log_ = e && e[0] == '1'; }
+    if (log_) {
+        static double sum_, last_;
+        static long given_, loud_;
+        given_ += frames;
+        if (any) { loud_ += frames; for (int s = 0; s < frames * 2; s++) sum_ += (double)out[s] * out[s]; }
+        if (now - last_ > 1000.0) {
+            double t0 = ns ? snap[0].t0 + (now - (double)snap[0].wall0) / 1000.0 * snap[0].rate : -1;
+            fprintf(stderr, "[audio] %ld frames, %ld with sound, rms %.4f, lead %.1f ms, streams %d, t %.3f\n", given_, loud_,
+                    loud_ ? sqrt(sum_ / (loud_ * 2.0)) : 0.0, lead_ms, ns, t0);
+            given_ = loud_ = 0;
+            sum_ = 0;
+            last_ = now;
+        }
+    }
+    return any;
+}
+
+/* The ring the tab's sound goes to the GPU process in (the tab's, set by tab_main.c; NULL: played here) */
+AudioRing *(*g_audio_ring)(void);
+static volatile LONG g_aud_skip;     /* (bumped by the main thread: what the ring has ahead is dropped) */
+static float g_aud_pump_buf[2 * AUDIO_RING_FRAMES];
+static void *aud_pump(void *arg) {
+    (void)arg;
+    HANDLE tm = CreateWaitableTimerExW(NULL, NULL, 0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
+    LONG skip_seen = 0;
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    for (;;) {
+        if (tm) {
+            LARGE_INTEGER due;
+            due.QuadPart = -50000;      /* (5 ms) */
+            SetWaitableTimer(tm, &due, 0, NULL, NULL, FALSE);
+            WaitForSingleObject(tm, 30);
+        } else {
+            Sleep(5);
+        }
+        if (!g_naud) continue;      /* (nothing playing: a read without the lock is enough to wait on) */
+        AudioRing *a = g_audio_ring();
+        if (!a) continue;
+        uint64_t wr = a->wr, rd = __atomic_load_n(&a->rd, __ATOMIC_ACQUIRE);
+        LONG sk = g_aud_skip;
+        if (sk != skip_seen) { skip_seen = sk; __atomic_store_n(&a->skip_to, wr, __ATOMIC_RELEASE); }
+        uint64_t from = rd > a->skip_to ? rd : a->skip_to;
+        uint64_t ahead = wr > from ? wr - from : 0;
+        /* (60 ms written ahead of the device's reads, the device's own lead on top) */
+        const uint64_t want = AUDIO_OUT_RATE * 60 / 1000;
+        if (ahead >= want) continue;
+        int n = (int)(want - ahead);
+        double lead = a->lead_ms + ahead * 1000.0 / AUDIO_OUT_RATE;
+        if (!aud_fill(g_aud_pump_buf, n, lead, NULL)) continue;
+        for (int k = 0; k < n; k++) {
+            float *d = a->pcm[(wr + (uint64_t)k) % AUDIO_RING_FRAMES];
+            d[0] = g_aud_pump_buf[k * 2];
+            d[1] = g_aud_pump_buf[k * 2 + 1];
+        }
+        __atomic_store_n(&a->wr, wr + (uint64_t)n, __ATOMIC_RELEASE);
+    }
+    return NULL;
+}
+
+static bool aud_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = cyber_getenv("CYBER_AUDIO"); on = !(e && e[0] == '0'); }
+    return on && g_video_sink && !page_clock_virtual();
+}
+
 static void vid_forget(MediaBuffer *mb) {
+    aud_forget(mb);
     pthread_mutex_lock(&g_vid_busy);
     pthread_mutex_lock(&g_vid_mu);
     for (int i = 0; i < g_nvid; i++)
@@ -1742,8 +1876,61 @@ bool media_video_thread_has(NodeId node) {
     return false;
 }
 
+/* Each turn: the playing players' sound, for the sound device. */
+static void media_audio_sync(void) {
+    if (!aud_on()) return;
+    unsigned long long now = (unsigned long long)page_clock_now_ms();
+    AudEntry ne[AUD_MAX];
+    int n = 0;
+    for (int i = 0; i < g_nplayers && n < AUD_MAX; i++) {
+        MediaPlayer *p = g_players[i];
+        if (!p->node || p->ready < HAVE_FUTURE_DATA || p->paused || p->waiting || p->seeking || p->ended) continue;
+        if (dom_element_state(p->node) & DOM_ST_MUTED) continue;
+        HTMLVideoElementHandle vh = JS_GetOpaqueHandle2(g_media_ctx, p->video, js_video_class_id);
+        double vol = SAFE_IS_NULL(vh) ? 1.0 : SAFE_GET_OR(vh, HTMLVideoElementHandle, volume, 1.0);
+        if (!(vol > 0.0)) continue;
+        MediaBuffer *mbs[8];
+        int nb = player_buffers(g_media_ctx, p, mbs, 8);
+        for (int b = 0; b < nb && n < AUD_MAX; b++) {
+            if (media_buffer_kind(mbs[b]) != MEDIA_KIND_AUDIO || !media_buffer_has_init(mbs[b])) continue;
+            AudEntry *e = &ne[n++];
+            e->mb = mbs[b];
+            e->t0 = player_time_at(p, now);
+            e->wall0 = now;
+            e->rate = p->rate > 0.0 ? p->rate : 0.0;
+            e->vol = (float)vol;
+        }
+    }
+    if (!n && !g_naud) return;
+    if (!g_media_buffer_destroy_hook) g_media_buffer_destroy_hook = vid_forget;
+    pthread_mutex_lock(&g_aud_mu);
+    /* (a stream gone, paused or moved off its clock (a seek): the sound written ahead for it dropped) */
+    bool skip = false;
+    for (int i = 0; i < g_naud && !skip; i++) {
+        bool kept = false;
+        for (int j = 0; j < n; j++) {
+            if (ne[j].mb != g_aud[i].mb) continue;
+            double was = g_aud[i].t0 + ((double)now - (double)g_aud[i].wall0) / 1000.0 * g_aud[i].rate;
+            kept = fabs(was - ne[j].t0) < 0.1 && fabs(ne[j].vol - g_aud[i].vol) < 0.2f;
+        }
+        if (!kept && g_aud[i].rate > 0.0) skip = true;
+    }
+    memcpy(g_aud, ne, sizeof ne);
+    g_naud = n;
+    pthread_mutex_unlock(&g_aud_mu);
+    if (skip) InterlockedIncrement(&g_aud_skip);
+    if (!n) return;
+    if (!g_audio_ring) { audio_out_play(aud_fill, NULL); return; }
+    static bool pump_on;
+    if (!pump_on) {
+        pthread_t th;
+        if (pthread_create(&th, NULL, aud_pump, NULL) == 0) { pthread_detach(th); pump_on = true; }
+    }
+}
+
 /* Each turn, on the main thread: the playing videos' clocks, for the thread. */
 void media_video_thread_sync(void) {
+    media_audio_sync();
     g_nvid_main = 0;
     if (!vid_on() || !g_vid_cache) return;
     if (!g_vid_started) {

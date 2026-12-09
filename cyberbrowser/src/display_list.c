@@ -9811,6 +9811,8 @@ void display_list_sslot_block(uint32_t el)
     for (int k = 0; k < g_dl_ss_nblock; k++) if (g_dl_ss_block[k] == el) return;
     if (g_dl_ss_nblock < 16) g_dl_ss_block[g_dl_ss_nblock++] = el;
 }
+int display_list_sslot_blocked(void) { return g_dl_ss_nblock; }
+void display_list_sslot_unblock_all(void) { g_dl_ss_nblock = 0; }
 static int dl_sslot_env(void)
 {
     static int v = -1;
