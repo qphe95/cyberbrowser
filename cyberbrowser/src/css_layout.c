@@ -52516,6 +52516,26 @@ static int g_layer_blocked_n;
 /* (the slots: animations the GPU process draws in the page's own list, tab_main.c) */
 static LayoutSlot g_slot[LAYOUT_SLOT_MAX];
 static int g_slot_n;
+/* (whether el (pseudo ps) would be a slot inside another, or have one inside it: a command is marked with
+ * one slot, its nearest one's, dl_slot_note, so an inner one's moves were lost -- YouTube's red play bar,
+ * painted at rest full width and narrowed by its own slot, drawn full width while the progress list around
+ * it ran a transition of its own.  Slots never nest: the first one taken stays one.  CYBER_SLOT_NEST=1: they
+ * may, as before) */
+static bool slot_nests(NodeId el, int ps)
+{
+    static int nest_env = -1;
+    if (nest_env < 0) { const char *e = cyber_getenv("CYBER_SLOT_NEST"); nest_env = e && e[0] == '1'; }
+    if (nest_env) return false;
+    for (int k = 0; k < g_slot_n; k++) {
+        NodeId o = g_slot[k].el;
+        if (o == el) { if (g_slot[k].ps != ps && (ps == 0 || g_slot[k].ps == 0)) return true; continue; }
+        int d = 0;
+        for (NodeId u = dom_parent(el); u && d < 512; u = dom_parent(u), d++) if (u == o) return true;
+        d = 0;
+        for (NodeId u = dom_parent(o); u && d < 512; u = dom_parent(u), d++) if (u == el) return true;
+    }
+    return false;
+}
 static unsigned char *g_slot_marks;     /* (by box: its slot, k + 1) */
 static int g_slot_marks_n;
 static bool g_slots_on = true;
@@ -53084,7 +53104,8 @@ static void layout_animate(LayoutContext *ctx, const CssStyleSet *set)
             bool in_svg_ = dom_ns(dom_parent(el)) == DOM_NS_SVG;
             /* (inside one: its own element, no transform attribute (a CSS transform replaces it, painted at rest it stays)) */
             bool svg_ok_ = !in_svg_ || (ps == 0 && !dom_get_attr_str(el, "transform"));
-            if (!blocked_ && svg_ok_ && !box->s->tf_rotate && !box->s->tf_scale && !box->s->op_kind && anim_slottable(el, ps, now, &span_, &loop_)) {
+            if (!blocked_ && svg_ok_ && !box->s->tf_rotate && !box->s->tf_scale && !box->s->op_kind && !slot_nests(el, ps) &&
+                anim_slottable(el, ps, now, &span_, &loop_)) {
                 if (set_p[ANIM_TRANSFORM]) { memset(&cur[ANIM_TRANSFORM], 0, sizeof(AnimVal)); cur[ANIM_TRANSFORM].ok = 1; }
                 if (set_p[ANIM_OPACITY]) { memset(&cur[ANIM_OPACITY], 0, sizeof(AnimVal)); cur[ANIM_OPACITY].x = 1.0f; cur[ANIM_OPACITY].ok = 1; }
                 LayoutSlot *sl = &g_slot[g_slot_n++];
@@ -53168,7 +53189,7 @@ static void layout_animate(LayoutContext *ctx, const CssStyleSet *set)
             double span_ = 0.0;
             bool loop_ = false;
             int props_ = 0;
-            if (hid_ || blocked_ || !anim_api_script_slot(el, now, &span_, &loop_, &props_)) continue;
+            if (hid_ || blocked_ || slot_nests(el, 0) || !anim_api_script_slot(el, now, &span_, &loop_, &props_)) continue;
             layout_style_own(ctx, box, true);
             AnimVal rest_;
             if (props_ & 1) { memset(&rest_, 0, sizeof(rest_)); rest_.ok = 1; layout_anim_write(box->s, ANIM_TRANSFORM, &rest_); }
@@ -53202,7 +53223,7 @@ static void layout_animate(LayoutContext *ctx, const CssStyleSet *set)
         for (int up = ctx->tree.nodes[i].parent_idx; up >= 0 && !hid_; up = ctx->tree.nodes[up].parent_idx)
             hid_ = ctx->boxes[up].s->display == CSS_DISPLAY_NONE;
         for (int k = 0; k < g_comp_blocked_n; k++) blocked_ = blocked_ || g_comp_blocked[k] == el;
-        if (hid_ || blocked_) continue;
+        if (hid_ || blocked_ || slot_nests(el, 0)) continue;
         /* (what its inline style sets of the two, at rest) */
         const char *st_ = dom_get_attr_str(el, "style");
         int nd_ = 0;

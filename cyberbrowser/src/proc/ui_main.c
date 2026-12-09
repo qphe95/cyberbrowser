@@ -119,6 +119,9 @@ typedef struct Win {
     uint64_t chrome;            /* what its UI page was last told (chrome_key) */
     bool pressed;               /* a button went down on the content: its moves and release are the page's */
     int last_mx, last_my;       /* (the last move sent) */
+    bool ptr_in;                /* the mouse was last seen over the window, at ptr_x, ptr_y */
+    int ptr_x, ptr_y;
+    uint64_t ptr_key;           /* (which page last had it: pointer_refresh) */
     /* The UI page: in its tab (g_tabs index, -1 none), over the window's top (CONTENT_Y), or the whole
      * window while no page is shown (full: it shows the new tab, loading or failed screen there). */
     int uitab;
@@ -212,6 +215,8 @@ static void release(Tab *t) {
 /* Tell the GPU process what window w's content window shows (its active tab
  * once that has a frame), and show the content window once that's presented. */
 static void resize_tab(Tab *t);
+static void pointer_refresh(Win *w);
+
 static void show_content(Win *w) {
     if (!w->used) return;
     Tab *t = active_tab(w);
@@ -240,6 +245,7 @@ static void show_content(Win *w) {
     bool ui_vis = v.tab && ut->shown;
     if (w->ui && ui_vis != (IsWindowVisible(w->ui) != 0)) ShowWindow(w->ui, ui_vis ? SW_SHOWNA : SW_HIDE);
     if (!visible && IsWindowVisible(w->content)) ShowWindow(w->content, SW_HIDE);
+    pointer_refresh(w);
 }
 
 /* Milliseconds on the performance counter (load timing). */
@@ -878,6 +884,7 @@ static void from_coord(const ChanMsg *m) {
         if (!chan_attach(&t->chan, hs, h0, h1, 0)) { t->state = ST_FAILED; return; }
         t->started = true;
         ui_log("[ui] tab %u started%s", t->id, t->ui ? " (the window's UI)" : "");
+        if (t->win >= 0 && t->win < MAX_WINS) pointer_refresh(&g_wins[t->win]);
         resize_tab(t);          /* in case its window changed size since it was asked for */
         return;
     }
@@ -1578,8 +1585,27 @@ static void mouse_down(int wi, int x, int y, uint32_t button) {
 
 static bool g_ui_hover[MAX_WINS];   /* (the mouse was last over the UI page, not the content) */
 
+/* A page newly under a mouse that has not moved (a new tab process, the
+ * loading screen gone, another tab chosen): told where it is, as a move, so
+ * what is under it hovers without waiting for the next move (Chrome does
+ * the same).  Once per page shown. */
+static void pointer_refresh(Win *w) {
+    if (!w->used || !w->ptr_in || w->pressed || w->ui_pressed) return;
+    Tab *t = active_tab(w);
+    bool page = !w->full && t && t->started && !t->ui && w->ptr_y >= CONTENT_Y;
+    uint64_t key = page ? ((uint64_t)t->id << 1) | 1 : 0;
+    if (key == w->ptr_key) return;
+    w->ptr_key = key;
+    if (!page) return;
+    int wi = (int)(w - g_wins);
+    if (g_ui_hover[wi]) { g_ui_hover[wi] = false; mouse_to_ui(w, UT_MOUSE_MOVE, -10000, -10000, 0); }
+    w->last_mx = w->last_my = -100000;   /* (sent even where the last page had it) */
+    mouse_to_page(w, UT_MOUSE_MOVE, w->ptr_x, w->ptr_y, 0);
+}
+
 static void mouse_move(int wi, int x, int y) {
     Win *w = &g_wins[wi];
+    w->ptr_in = true; w->ptr_x = x; w->ptr_y = y;
     if (w->ui_pressed) { mouse_to_ui(w, UT_MOUSE_MOVE, x, y, 0); return; }
     if (w->pressed) { mouse_to_page(w, UT_MOUSE_MOVE, x, y, 0); return; }
     if (in_ui(w, y)) {
@@ -1993,7 +2019,7 @@ static bool script_command(void) {
         return true;
     }
     /* (the mouse moved to x,y of the page, no button: a script's pointer moves, a drag's trail) */
-    if (sscanf(g_cmd, "move %d %d", &a, &b) == 2) { mouse_to_page(w, UT_MOUSE_MOVE, a, b + CONTENT_Y, 0); return true; }
+    if (sscanf(g_cmd, "move %d %d", &a, &b) == 2) { w->ptr_in = true; w->ptr_x = a; w->ptr_y = b + CONTENT_Y; mouse_to_page(w, UT_MOUSE_MOVE, a, b + CONTENT_Y, 0); return true; }
     /* (the left button pressed / released at x,y of the page: a drag is down, moves, up) */
     if (sscanf(g_cmd, "down %d %d", &a, &b) == 2) { mouse_to_page(w, UT_MOUSE_DOWN, a, b + CONTENT_Y, 0); return true; }
     if (sscanf(g_cmd, "up %d %d", &a, &b) == 2) { mouse_to_page(w, UT_MOUSE_UP, a, b + CONTENT_Y, 0); return true; }

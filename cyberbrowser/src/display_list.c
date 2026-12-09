@@ -5775,27 +5775,6 @@ static void dl_text_decorations(DisplayList *dl, const LayoutContext *ctx, int i
     }
 }
 
-/* Return true if the document is in a dark theme.
- * This is used to make default-black text visible on dark backgrounds. */
-static bool document_is_dark_mode(LayoutContext *ctx)
-{
-    if (!ctx || !ctx->doc) return false;
-    for (size_t i = 0; i < ctx->doc->array.count; i++) {
-        HtmlNode *node = (HtmlNode *)po_array_payload(&ctx->doc->array, i);
-        if (!node || node->type != HTML_NODE_ELEMENT) continue;
-        if (strcasecmp(node->tag_name, "html") == 0 ||
-            strcasecmp(node->tag_name, "body") == 0) {
-            /* Only the exact `dark` attribute marks YouTube's dark theme.  The
-             * legacy `darker-dark-theme` attribute is present on the light
-             * theme as well (deprecated), so it must not be used here. */
-            if (node_attribute_value(node, "dark") != NULL) return true;
-            static const char *dark_needles[] = {"dark-mode", "theme-dark", NULL};
-            if (node_class_contains_any(node, dark_needles)) return true;
-        }
-    }
-    return false;
-}
-
 /* Clip the commands [from, dl->count) to rect c (x0,y0,x1,y1): quads are
  * cropped (texture coordinates follow), fully clipped ones collapse. */
 /* (a glyph or image cut from (x0, y0, w, h) to (nx0, ny0)-(nx1, ny1): its part of the texture, turned or not) */
@@ -12165,7 +12144,6 @@ static uint64_t dlt_key(const LayoutContext *ctx, int i, const HtmlNode *node, f
 
 static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (*clip)[4], float (*off)[2])
 {
-    bool dark_mode = document_is_dark_mode(ctx);
     TextShaper *default_font = display_list_get_default_font();
     int pending_box = -1, pending_from = 0, pending_mask = 0;
     t_caret_box = -1;   /* (nothing of another page's caret) */
@@ -13901,11 +13879,6 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
                             }
                             break;
                         }
-                    /* In dark mode, default-black text is invisible on dark
-                     * backgrounds.  Render it white so labels are readable. */
-                    if (dark_mode && tr < 0.1f && tg < 0.1f && tb < 0.1f) {
-                        tr = 1.0f; tg = 1.0f; tb = 1.0f;
-                    }
                     /* Scale glyph metrics for the box's font size; the shaper
                      * itself was loaded at 16px. */
                     double fs = box->s->font_size > 0.0 ? box->s->font_size : 16.0;
