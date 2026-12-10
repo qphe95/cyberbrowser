@@ -1447,7 +1447,9 @@ static const DisplayList *window_list(const Client *c, int32_t dy, uint32_t h, u
     }
     for (int i = 0; i < dl->mask_count; i++) {
         DisplayMask mk = dl->masks[i];
-        if (!xf_keep[i]) { mk.y -= fy; mk.iy -= fy; }
+        /* (a filter's ix, iy: its drop-shadow's offsets, not a place: moving them took Amazon's
+         * filtered product cards hundreds of rows off their window) */
+        if (!xf_keep[i]) { mk.y -= fy; if (mk.kind != 9) mk.iy -= fy; dl_mask_move_clip(&mk, 0.0f, -fy); }
         g_win.masks[i] = mk;
     }
     g_win.count = n;

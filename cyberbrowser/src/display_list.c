@@ -1850,6 +1850,7 @@ static void dl_ref_filter_end(LayoutContext *ctx, DisplayList *dl, int box_i, in
                 for (int k = 0; k < dl->mask_count; k++) {
                     mcopy[k].x -= (float)ax; mcopy[k].y -= (float)ay;
                     if (mcopy[k].kind == 1 || mcopy[k].iw > 0.0f) { mcopy[k].ix -= (float)ax; mcopy[k].iy -= (float)ay; }
+                    dl_mask_move_clip(&mcopy[k], -(float)ax, -(float)ay);
                 }
             }
             DisplayList tmp = *dl;
@@ -5173,6 +5174,7 @@ static void dl_emit_frame_zoomed(DisplayList *dl, const LayoutBox *box, const Dl
         DisplayMask m = e->dl.masks[k];
         m.x += ox; m.y += oy;
         if (m.kind == 1 || m.iw > 0.0f) { m.ix += ox; m.iy += oy; }
+        dl_mask_move_clip(&m, ox, oy);
         dl_add_mask(dl, &m);
     }
     if (!display_list_reserve(dl, e->dl.count + 2)) return;
@@ -5214,6 +5216,7 @@ static void dl_emit_frame(DisplayList *dl, const LayoutBox *box, uint32_t node)
         DisplayMask m = e->dl.masks[k];
         m.x += ox; m.y += oy;
         if (m.kind == 1 || m.iw > 0.0f) { m.ix += ox; m.iy += oy; }
+        dl_mask_move_clip(&m, ox, oy);
         dl_add_mask(dl, &m);
     }
     if (!display_list_reserve(dl, e->dl.count)) return;
@@ -6682,6 +6685,7 @@ static int dl_mask_moved(DisplayList *dl, int mi, float dx, float dy)
         m.x += dx;
         m.y += dy;
         if (m.kind != 9) { m.ix += dx; m.iy += dy; }   /* (a filter's: a drop-shadow's offsets) */
+        dl_mask_move_clip(&m, dx, dy);
         int ni = dl_add_mask(dl, &m);
         if (ni < 0) return -1;
         if (!k) first = ni;
@@ -11995,8 +11999,8 @@ static void dl_scroll_range(DisplayList *dl, int from, int mask_from, const floa
         DisplayMask *m = &dl->masks[k];
         m->x -= o[0];
         m->y -= o[1];
-        m->ix -= o[0];
-        m->iy -= o[1];
+        if (m->kind != 9) { m->ix -= o[0]; m->iy -= o[1]; }   /* (a filter's: a drop-shadow's offsets) */
+        dl_mask_move_clip(m, -o[0], -o[1]);
     }
 }
 

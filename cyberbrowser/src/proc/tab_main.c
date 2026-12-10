@@ -354,6 +354,10 @@ static void send_state(uint32_t state) {
 static uint32_t frame_extent(const DisplayList *dl) {
     float bottom = 0;
     for (int i = 0; i < dl->count; i++) {
+        /* (what draws: a mask's or a transform's own rect paints nothing, and
+         * Amazon's clip of 200000 rows made the page scroll to row 100000) */
+        int ty = (int)dl->cmds[i].type;
+        if (ty == DL_MASK_BEGIN || ty == DL_MASK_END || ty == DL_XFORM) continue;
         float b = dl->cmds[i].y + dl->cmds[i].h;
         if (b > bottom) bottom = b;
     }
@@ -478,9 +482,9 @@ static void shift_frame(Shifted *o, const DisplayList *dl, float dx, float dy, u
         DisplayMask m = dl->masks[i];
         if (!(xf_keep && xf_keep[i])) {
             m.y -= dy;
-            m.iy -= dy;
             m.x -= dx;
-            m.ix -= dx;
+            if (m.kind != 9) { m.iy -= dy; m.ix -= dx; }   /* (a filter's: a drop-shadow's offsets) */
+            dl_mask_move_clip(&m, -dx, -dy);
         }
         out->masks[i] = m;
     }

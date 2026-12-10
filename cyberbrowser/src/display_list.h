@@ -69,6 +69,19 @@ typedef struct {
     float ex_rx[4], ex_ry[4];  /* shadow: radii of the box it is cut out of (ix..ih) */
 } DisplayMask;
 
+/* (a mask moved by dx, dy: a filter's (9) or backdrop-filter's (10) clip past
+ * it, ex_rx as x0, y0, x1, y1 where it is set, with it; the rest of the mask is
+ * for the caller to move, which fields being places differing by kind.  Not
+ * moved, a filter group drawn anywhere but where its list began put its whole
+ * output outside that clip: Amazon's product carousels blank once scrolled) */
+static inline void dl_mask_move_clip(DisplayMask *m, float dx, float dy)
+{
+    if ((m->kind == 9 || m->kind == 10) && (m->ex_rx[2] > m->ex_rx[0] || m->ex_rx[3] > m->ex_rx[1])) {
+        m->ex_rx[0] += dx; m->ex_rx[2] += dx;
+        m->ex_rx[1] += dy; m->ex_rx[3] += dy;
+    }
+}
+
 typedef struct {
     float x, y, w, h;
     float thickness;
