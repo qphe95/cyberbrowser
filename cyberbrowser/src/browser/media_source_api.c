@@ -723,6 +723,10 @@ typedef struct MediaPlayer {
     bool stalled, stalled_sent;
     uintptr_t load_id;          /* the current fetch's: a stale one is ignored */
     unsigned long long fetch_ms;
+    /* (when a plain resource's bytes came, page_time_ms: what it makes ready waits for the timers already due then,
+     * HTML's readyState changes being tasks queued behind them.  Amazon's hero videos: Video.js's 1 ms ready timer ran
+     * after a video that loaded while it waited was already ready to play, and its play() was lost) */
+    unsigned long long data_at;
     double default_start;       /* a seek before there was anything to seek in */
     int error;                  /* MediaError code, 0 = none */
     int source_next;            /* the <source> child to try next */
@@ -901,6 +905,11 @@ static void player_update(JSContextHandle ctx, MediaPlayer *p) {
             if (r) JS_FreeCString(ctx, r);
         }
         if (done) { p->lazy_wait = false; if (p->defer_fetch) player_fetch(p); }
+    }
+    if (p->plain && p->data_at) {
+        extern bool timer_due_by(unsigned long long t);
+        if (timer_due_by(p->data_at)) return;
+        p->data_at = 0;
     }
     if (p->plain && !p->mb) {
         /* (loading, or nothing to do) */
@@ -1157,6 +1166,8 @@ static void media_fetch_done(JSContextHandle ctx, void *user, const char *url, b
     if (!p->mb) { player_try_next(ctx, p); return; }
     p->complete = true;
     p->net = NET_IDLE;
+    p->data_at = page_time_ms();
+    if (!p->data_at) p->data_at = 1;
     media_queue_event(p->video, "progress", false);
     media_queue_event(p->video, "suspend", false);
 }
@@ -1241,6 +1252,7 @@ void media_element_load(JSContextHandle ctx, GCValue video) {
     if (p->t != 0.0) media_queue_event(video, "timeupdate", false);
     player_queue_settle(p, "", SETTLE_ABORT);
     p->fetching = p->complete = p->defer_fetch = false;
+    p->data_at = 0;
     p->lazy_wait = false;
     p->load_id = 0;
     p->paused = true;

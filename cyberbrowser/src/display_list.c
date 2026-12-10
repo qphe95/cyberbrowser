@@ -5386,6 +5386,22 @@ void display_list_set_media_viewport(double vw, double vh)
 static __thread NodeId t_pic_source;   /* (the <source> display_list_picture_srcset last chose) */
 /* (an <img>'s chosen <source> in its <picture>, or 0) */
 NodeId display_list_picture_source(uint32_t img) { return display_list_picture_srcset(img) ? t_pic_source : DOM_NULL; }
+/* (a <source> type= this engine can decode: its MIME essence, parameters dropped.  AVIF only with an AV1
+ * decoder linked (avif_decode.c): without one Amazon's <picture> would pick its AVIF source over the JPEG one) */
+#include "avif_decode.h"
+static bool pic_type_decodable(const char *type)
+{
+    static const char *const ok[] = { "image/png", "image/jpeg", "image/jpg", "image/pjpeg", "image/gif", "image/webp", "image/svg+xml",
+                                      "image/bmp", "image/x-icon", "image/vnd.microsoft.icon", "image/apng", "image/x-png", NULL };
+    char ess[64];
+    size_t k = 0;
+    for (const char *p = type; *p && *p != ';' && !srcset_ws(*p) && k + 1 < sizeof ess; p++) ess[k++] = (char)tolower((unsigned char)*p);
+    ess[k] = 0;
+    for (int i = 0; ok[i]; i++) if (!strcmp(ok[i], ess)) return true;
+    if (!strcmp(ess, "image/avif")) return avif_decoder_available();
+    return false;
+}
+
 const char *display_list_picture_srcset(uint32_t img)
 {
     t_pic_source = DOM_NULL;
@@ -5401,7 +5417,7 @@ const char *display_list_picture_srcset(uint32_t img)
                                                                     : css_media_query_matches(media, g_media_vw, g_media_vh))) continue;
         const char *type = dom_get_attr_str(c, "type");
         while (type && srcset_ws(*type)) type++;
-        if (type && type[0] && strncasecmp(type, "image/", 6)) continue;
+        if (type && type[0] && !pic_type_decodable(type)) continue;
         t_pic_source = c;
         return ss;
     }
@@ -11004,6 +11020,11 @@ static void paint_input_text(LayoutContext *ctx, DisplayList *dl, int i, HtmlNod
     if (!btn) {
         double ti_ = (double)s->text_indent + (double)s->text_indent_pct / 100.0 * cw;
         if (ti_ != 0.0 && s->direction == 0 && s->text_align != CSS_TEXT_ALIGN_RIGHT && s->text_align != CSS_TEXT_ALIGN_CENTER) { cx += ti_; cw -= ti_; }
+    } else {
+        /* (a button's label: its line's start indented, the label centred in what is left -- Amazon's search
+         * button hides its "Go" with text-indent: -1000px, the magnifier its background) */
+        double ti_ = (double)s->text_indent + (double)s->text_indent_pct / 100.0 * cw;
+        if (ti_ != 0.0) { if (s->direction == 1) cw -= ti_; else { cx += ti_; cw -= ti_; } }
     }
     x = cx;
     /* (cut short: an overflowing line, at its start whatever its alignment) */

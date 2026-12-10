@@ -1964,8 +1964,8 @@ static bool http_request_net(const char *url, const char *method,
              "%s"
              "Connection: keep-alive\r\n",
              method, path, host_hdr,
-             own_ua ? "" : "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36\r\n",
-             own_accept ? "" : "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/apng,image/*,*/*;q=0.8\r\n",
+             own_ua ? "" : "User-Agent: " CYBER_USER_AGENT "\r\n",
+             own_accept ? "" : "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,image/*,*/*;q=0.8\r\n",
              own_lang ? "" : "Accept-Language: en-US,en;q=0.9\r\n",
              own_coding ? "" : want_coding ? (dict_hdrs_[0] ? "Accept-Encoding: gzip, deflate, br, dcb\r\n" : "Accept-Encoding: gzip, deflate, br\r\n") : "Accept-Encoding: identity\r\n");
     if (dict_hdrs_[0]) req_len += snprintf(request + req_len, sizeof(request) - req_len, "%s", dict_hdrs_);

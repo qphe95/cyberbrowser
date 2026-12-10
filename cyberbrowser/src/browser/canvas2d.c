@@ -1362,9 +1362,17 @@ static GCValue js_c2d_measure(JSContextHandle ctx, GCValue this_val, int argc, G
     double adv = 0, asc = 0, desc = 0;
     int32_t rtl = 0;
     if (argc > 5) JS_ToInt32(ctx, &rtl, argv[5]);
+    /* (the ink's bounds grown as the outline is walked: no path text printed and parsed back) */
+    extern _Thread_local double *text_shaper_outline_bbox;
+    double bb[4] = { 1e300, 1e300, -1e300, -1e300 };
+    bool raw_ = t_text_want_raw;
+    t_text_want_raw = false;
+    text_shaper_outline_bbox = bb;
     bool ok = c2d_text_path(ctx, argv, p, &adv, &asc, &desc, rtl);
+    text_shaper_outline_bbox = NULL;
+    t_text_want_raw = raw_;
     plutovg_rect_t ext = { 0, 0, 0, 0 };
-    if (ok) plutovg_path_extents(p, &ext, true);
+    if (ok && bb[0] <= bb[2]) { ext.x = (float)bb[0]; ext.y = (float)bb[1]; ext.w = (float)(bb[2] - bb[0]); ext.h = (float)(bb[3] - bb[1]); }
     plutovg_path_destroy(p);
     if (!ok) return JS_NULL;
     GCValue r = JS_NewArray(ctx);

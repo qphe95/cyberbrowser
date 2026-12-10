@@ -661,7 +661,10 @@ if (typeof global.NavigatorUAData !== 'function') {
     var major = function () { var m = /Chrome\/(\d+)/.exec(ua()); return m ? m[1] : '0'; };
     var full = function () { var m = /Chrome\/([\d.]+)/.exec(ua()); return m ? m[1] : '0.0.0.0'; };
     var plat = function () { var u = ua(); return /Windows/.test(u) ? 'Windows' : /Mac OS X/.test(u) ? 'macOS' : /Android/.test(u) ? 'Android' : /Linux/.test(u) ? 'Linux' : ''; };
-    var brandList = function (ver) { return [{ brand: 'Not.A/Brand', version: ver ? '99.0.0.0' : '99' }, { brand: 'Chromium', version: ver || major() }, { brand: 'Google Chrome', version: ver || major() }]; };
+    /* (as the sec-ch-ua header the document's request sends, page_engine.c: the same brands, order and GREASE brand) */
+    /* (the browser's own brand, from its token in the user agent, then the engine compatibility it claims) */
+    var own = function () { var m = /CyberBrowser\/([\d.]+)/.exec(ua()); return m ? m[1] : '0'; };
+    var brandList = function (ver) { return [{ brand: 'CyberBrowser', version: ver ? own() : own().split('.')[0] }, { brand: 'Chromium', version: ver || major() }, { brand: 'Not.A/Brand', version: ver ? '24.0.0.0' : '24' }]; };
     var frozen = null;
     var brandsFrozen = function () {
         if (!frozen) frozen = Object.freeze(brandList().map(function (b) { return Object.freeze(b); }));
@@ -678,7 +681,7 @@ if (typeof global.NavigatorUAData !== 'function') {
             if (hints === null || typeof hints !== 'object' || typeof hints[Symbol.iterator] !== 'function') throw TE("Failed to execute 'getHighEntropyValues' on 'NavigatorUAData': The provided value cannot be converted to a sequence.");
             var list = Array.from(hints, String), o = { brands: brandList(), mobile: this.mobile, platform: plat() };
             var vals = { architecture: 'x86', bitness: '64', formFactors: ['Desktop'], fullVersionList: brandList(full()), model: '',
-                         platformVersion: '10.0.0', uaFullVersion: full(), wow64: false };
+                         platformVersion: plat() === 'Windows' ? '10.0.0' : '', uaFullVersion: full(), wow64: false };
             list.forEach(function (h) { if (Object.prototype.hasOwnProperty.call(vals, h)) o[h] = vals[h]; });
             return P.resolve(o);
         } catch (e) { return P.reject(e); }

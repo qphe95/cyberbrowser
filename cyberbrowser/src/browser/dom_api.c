@@ -2338,7 +2338,7 @@ static bool preload_type_ok(const char *as, const char *type) {
     if (!ess[0]) return true;
     const char *sl = strchr(ess, '/');
     if (!sl || sl == ess || !sl[1]) return false;
-    static const char *const images[] = { "image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp", "image/svg+xml", "image/avif",
+    static const char *const images[] = { "image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp", "image/svg+xml",
         "image/bmp", "image/x-icon", "image/vnd.microsoft.icon", "image/apng", NULL };
     static const char *const fonts[] = { "font/ttf", "font/otf", "font/woff", "font/woff2", "font/collection", "font/sfnt",
         "application/font-woff", "application/x-font-ttf", "application/font-sfnt", NULL };
@@ -2351,6 +2351,7 @@ static bool preload_type_ok(const char *as, const char *type) {
                               !strcasecmp(as, "style") ? styles : !strcasecmp(as, "track") ? tracks : NULL;
     if (!list) return true;
     for (int i = 0; list[i]; i++) if (!strcmp(list[i], ess)) return true;
+    if (list == images && !strcmp(ess, "image/avif")) { extern bool avif_decoder_available(void); return avif_decoder_available(); }
     return false;
 }
 static void dom_maybe_load_stylesheet(JSContextHandle ctx, GCValue node) {

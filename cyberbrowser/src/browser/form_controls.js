@@ -1409,14 +1409,30 @@
             var opts = optionsOf(sel), i = selectedIndexOf(sel, opts);
             return { opts: opts, idx: i, opt: i >= 0 ? opts[i] : null };
         }
-        function render(sel) {
+        /* (what render reads of a select's style, read for every select before any is rendered: each read after the
+         * one before had changed the tree was a layout of its own, 46 of them on Amazon's home page) */
+        var SNAP_PROPS = ['appearance', 'fontStyle', 'fontWeight', 'fontSize', 'fontFamily', 'textTransform', 'contain', 'boxSizing',
+            'borderTopWidth', 'borderBottomWidth', 'paddingTop', 'paddingBottom', 'writingMode'];
+        function snapStyle(el) {
+            var cs = global.getComputedStyle(el), o = {};
+            for (var i = 0; i < SNAP_PROPS.length; i++) o[SNAP_PROPS[i]] = cs[SNAP_PROPS[i]];
+            var wm = cs.getPropertyValue('writing-mode');
+            o.getPropertyValue = function (n) { return n === 'writing-mode' ? wm : cs.getPropertyValue(n); };
+            return o;
+        }
+        /* (a drop-down's widest label, by its font and labels: measured again only when they change) */
+        var mwCache = new Map();
+        function render(sel, snap) {
             var root = sel[UA];
             if (!sel.isConnected) return;
             var cs;
-            try { cs = global.getComputedStyle(sel); } catch (e) { return; }
+            try { cs = snap || global.getComputedStyle(sel); } catch (e) { return; }
             var base = cs.appearance === 'base-select' || cs.appearance === 'base';   /* (base: the same opt-in, its newer name) */
             /* (the UA sheet's options-in-a-picker rules go by this) */
-            if (base !== sel.hasAttribute('data-cyber-base')) { if (base) sel.setAttribute('data-cyber-base', ''); else sel.removeAttribute('data-cyber-base'); }
+            if (base !== sel.hasAttribute('data-cyber-base')) {
+                if (base) sel.setAttribute('data-cyber-base', ''); else sel.removeAttribute('data-cyber-base');
+                if (snap) { try { cs = global.getComputedStyle(sel); } catch (e) { return; } }   /* (the UA sheet's rules for it changed: read again) */
+            }
             var size = parseInt(sel.getAttribute('size'), 10);
             var listbox = !base && ((sel.multiple && size !== 1) || size > 1);   /* (multiple with a size of 1: a drop-down, whatwg/html 8189) */
             var so = selectedOf(sel);
@@ -1578,15 +1594,23 @@
                 /* (as wide as its widest label) */
                 var mw = 0;
                 try {
-                    if (!measureCtx) measureCtx = global.document.createElement('canvas').getContext('2d');
-                    measureCtx.font = cs.fontStyle + ' ' + cs.fontWeight + ' ' + cs.fontSize + ' ' + cs.fontFamily;
+                    var mfont = cs.fontStyle + ' ' + cs.fontWeight + ' ' + cs.fontSize + ' ' + cs.fontFamily;
                     var tt = cs.textTransform;
-                    labels.forEach(function (t) {
-                        if (tt === 'uppercase') t = t.toUpperCase();
-                        else if (tt === 'lowercase') t = t.toLowerCase();
-                        else if (tt === 'capitalize') t = t.replace(/(^|\s)(\S)/g, function (m, a, b) { return a + b.toUpperCase(); });
-                        var w = measureCtx.measureText(t).width; if (w > mw) mw = w;
-                    });
+                    var mk = mfont + '\u0002' + tt + '\u0002' + labels.join('\u0001');
+                    var mc = mwCache.get(mk);
+                    if (mc !== undefined) mw = mc;
+                    else {
+                        if (!measureCtx) measureCtx = global.document.createElement('canvas').getContext('2d');
+                        measureCtx.font = mfont;
+                        labels.forEach(function (t) {
+                            if (tt === 'uppercase') t = t.toUpperCase();
+                            else if (tt === 'lowercase') t = t.toLowerCase();
+                            else if (tt === 'capitalize') t = t.replace(/(^|\s)(\S)/g, function (m, a, b) { return a + b.toUpperCase(); });
+                            var w = measureCtx.measureText(t).width; if (w > mw) mw = w;
+                        });
+                        if (mwCache.size >= 256) mwCache.clear();
+                        mwCache.set(mk, mw);
+                    }
                 } catch (e) { }
                 key += '|' + mw;
                 key += "|" + sizeContained;
@@ -1662,7 +1686,15 @@
             /* (only a change that reaches what it renders: a select, details, datalist or permission element, one inside
              * it or holding it, or one added; YouTube's scrubbing changed styles and text dozens of times a second, each a
              * run over the document's controls) */
-            if (!headsAll && recs && !mutationsReach(recs)) return;
+            if (recs && !mutationsReach(recs)) {
+                /* (a tree change that reaches no control: only the headings' levels to look at again, and nothing to look
+                 * at in a document without headingoffset -- any node added anywhere re-rendered every select, each
+                 * reading its style through a layout: Amazon's home page, which adds nodes all through its load,
+                 * spent most of its main thread there) */
+                var hd_ = global.document;
+                if (!headsAll) return;
+                if (!hd_ || !(hd_.querySelector('[headingoffset], [headingreset]') || hd_.querySelector('[data-cyber-hl]'))) { headsAll = false; return; }
+            }
             pending = true;
             Promise.resolve().then(renderAll);
         }
@@ -1671,16 +1703,14 @@
         function mutationsReach(recs) {
             var doc = global.document;
             if (!doc) return true;
-            var w = [];
-            var tags = WATCH_TAGS.concat(PERM_TAGS);
-            for (var t = 0; t < tags.length; t++) {
-                var l = listOf(doc, tags[t]);
-                for (var i = 0; i < l.length; i++) { if (w.length >= 32) return true; w.push(l[i]); }
-            }
-            var touches = function (n) {
-                if (!n) return false;
-                for (var k = 0; k < w.length; k++) if (w[k] === n || w[k].contains(n) || n.contains(w[k])) return true;
-                return false;
+            /* (a change in a control or to one, or an attribute of one holding a control: by the tree, not a list of the
+             * controls -- past 32 of them every change counted, and Amazon's home page has 46 selects in its dialogs,
+             * each re-rendered through a layout at every node the page added) */
+            var touches = function (n, attr) {
+                var e = n && (n.nodeType === 1 ? n : n.parentElement);
+                if (!e) return false;
+                if (e.closest(WATCH_SEL)) return true;
+                return !!attr && !!e.querySelector(WATCH_SEL);
             };
             for (var r = 0; r < recs.length; r++) {
                 var rec = recs[r];
@@ -1691,7 +1721,7 @@
                         if (an.nodeType === 1 && (an.matches(WATCH_SEL) || an.querySelector(WATCH_SEL))) return true;
                     }
                 }
-                if (touches(rec.target)) return true;
+                if (touches(rec.target, rec.type === 'attributes')) return true;
             }
             return false;
         }
@@ -1708,8 +1738,13 @@
             }
             var heads = headsAll || listsDoc !== doc;
             headsAll = false;
-            var sels = listOf(doc, 'select');
-            for (var i = 0; i < sels.length; i++) { if (sels[i].namespaceURI !== 'http://www.w3.org/1999/xhtml') continue; try { render(sels[i]); } catch (e) { } }
+            var sels = listOf(doc, 'select'), rl = [], rs = [];
+            for (var i = 0; i < sels.length; i++) {
+                if (sels[i].namespaceURI !== 'http://www.w3.org/1999/xhtml' || !sels[i].isConnected) continue;
+                rl.push(sels[i]);
+                try { rs.push(snapStyle(sels[i])); } catch (e) { rs.push(null); }
+            }
+            for (var ri = 0; ri < rl.length; ri++) { try { render(rl[ri], rs[ri]); } catch (e) { } }
             /* (headings whose level headingoffset moves: that level, for :heading() and the UA sheet) */
             if (heads && (doc.querySelector('[headingoffset], [headingreset]') || doc.querySelector('[data-cyber-hl]'))) {
                 var hs = doc.querySelectorAll('h1, h2, h3, h4, h5, h6');

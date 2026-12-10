@@ -2061,6 +2061,8 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
     } });
     /* (for idl_shape.c: a script-made accessor checks its this, as a native one does) */
     var fnText = Function.prototype.toString;
+    /* (made in script, not native: the engine's own say "[native code]" to a page now, Function.prototype.toString) */
+    var scripted = typeof global.__cyberFnScripted === 'function' ? global.__cyberFnScripted : function (f) { return fnText.call(f).indexOf('[native code]') < 0; };
     var BRANDED = typeof Symbol === 'function' ? Symbol.for('cyber.branded') : '__cyberBranded';
     Object.defineProperty(global, '__cyberBrandAccessors', { configurable: true, value: function (C, req, ops) {
         var proto = C.prototype;
@@ -2071,7 +2073,7 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             if (!d || !d.configurable) return;
             /* (an operation made in script: its this an instance; its required arguments there) */
             if (false && ops && req && typeof d.value === 'function' && k !== 'constructor' && Object.prototype.hasOwnProperty.call(req, k) && req[k] >= 0 &&
-                !d.value[BRANDED] && fnText.call(d.value).indexOf('[native code]') < 0) {
+                !d.value[BRANDED] && scripted(d.value)) {
                 var f = d.value, need = req[k] | 0;
                 var w = function () {
                     if (!(this instanceof C) && this != null && this !== global) throw new TypeError("Failed to execute '" + k + "' on '" + C.name + "': Illegal invocation");
@@ -2087,7 +2089,7 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             /* (the cheap tests first: a realm runs this over every interface) */
             if (!d.get || d.get[BRANDED]) return;
             if (ops && req && !Object.prototype.hasOwnProperty.call(req, k)) return;
-            if (fnText.call(d.get).indexOf('[native code]') >= 0) return;
+            if (!scripted(d.get)) return;
             var g = d.get, s = d.set;
             var get = function () { if (!(this instanceof C)) throw new TypeError('Illegal invocation'); return g.call(this); };
             var set = s && function (v) { if (!(this instanceof C)) throw new TypeError('Illegal invocation'); return s.call(this, v); };

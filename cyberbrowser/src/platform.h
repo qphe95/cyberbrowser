@@ -16,6 +16,39 @@
 #include "win32_compat.h"
 #endif
 
+/* The browser's one user agent: what every request's User-Agent and client hints say and what navigator says, for the
+ * OS this build runs on.  (They had been three: requests Windows Chrome 120, the document's Windows Chrome 125, script
+ * Linux Chrome 120; a server that compares them, a bot check's, saw a client that wasn't what it said) */
+#define CYBER_CHROME_MAJOR "125"
+/* (the browser's own name, after the Chrome token sites look for, as Edge and Opera do: Chrome-compatible, not Chrome) */
+#define CYBER_BROWSER_NAME "CyberBrowser"
+#define CYBER_BROWSER_MAJOR "0"
+#define CYBER_BROWSER_VERSION "0.1"
+#if defined(_WIN32)
+#define CYBER_UA_OS "Windows NT 10.0; Win64; x64"
+#define CYBER_NAV_PLATFORM "Win32"
+#define CYBER_CH_PLATFORM "Windows"
+#define CYBER_UA_MOBILE ""
+#elif defined(__ANDROID__)
+#define CYBER_UA_OS "Linux; Android 10; K"
+#define CYBER_NAV_PLATFORM "Linux armv8l"
+#define CYBER_CH_PLATFORM "Android"
+#define CYBER_UA_MOBILE "Mobile "
+#elif defined(__APPLE__)
+#define CYBER_UA_OS "Macintosh; Intel Mac OS X 10_15_7"
+#define CYBER_NAV_PLATFORM "MacIntel"
+#define CYBER_CH_PLATFORM "macOS"
+#define CYBER_UA_MOBILE ""
+#else
+#define CYBER_UA_OS "X11; Linux x86_64"
+#define CYBER_NAV_PLATFORM "Linux x86_64"
+#define CYBER_CH_PLATFORM "Linux"
+#define CYBER_UA_MOBILE ""
+#endif
+#define CYBER_UA_TAIL "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" CYBER_CHROME_MAJOR ".0.0.0 " CYBER_UA_MOBILE "Safari/537.36 " CYBER_BROWSER_NAME "/" CYBER_BROWSER_VERSION
+#define CYBER_USER_AGENT "Mozilla/5.0 (" CYBER_UA_OS ") " CYBER_UA_TAIL
+#define CYBER_SEC_CH_UA "\"" CYBER_BROWSER_NAME "\";v=\"" CYBER_BROWSER_MAJOR "\", \"Chromium\";v=\"" CYBER_CHROME_MAJOR "\", \"Not.A/Brand\";v=\"24\""
+
 #ifdef __cplusplus
 extern "C" {
 #endif

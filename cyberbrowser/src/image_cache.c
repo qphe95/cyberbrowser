@@ -48,6 +48,7 @@ bool dom_store_on_owner_thread(void);   /* (dom_store.c) */
 #include "turbojpeg.h"
 #include "webp/decode.h"
 #include "webp/demux.h"
+#include "avif_decode.h"
 
 #include "http_download.h"
 #include "platform.h"
@@ -115,7 +116,7 @@ static void big_give(uint8_t *p, size_t n)
 
 static _Atomic uint64_t g_pixels_gen;
 
-typedef enum { FMT_UNKNOWN = 0, FMT_JPEG, FMT_PNG, FMT_GIF, FMT_WEBP, FMT_BMP, FMT_SVG } ImageFormat;
+typedef enum { FMT_UNKNOWN = 0, FMT_JPEG, FMT_PNG, FMT_GIF, FMT_WEBP, FMT_BMP, FMT_SVG, FMT_AVIF } ImageFormat;
 
 static _Atomic uint64_t g_size_generation;
 static _Atomic uint64_t g_shape_gen;   /* (an image's first pixels, or pixels of another size: image_cache_shape_generation) */
@@ -380,6 +381,10 @@ static ImageFormat sniff(const uint8_t *d, size_t n, int *w, int *h, unsigned *d
             *h = (int)rd24le(d + 27) + 1;
         }
         return FMT_WEBP;
+    }
+    {
+        int aw = 0, ah = 0;
+        if (avif_probe(d, n, &aw, &ah)) { *w = aw; *h = ah; return FMT_AVIF; }
     }
     if (d[0] == 0xFF && d[1] == 0xD8) {
         /* Walk the markers to the first SOFn. */
@@ -944,6 +949,14 @@ static ImagePixels *decode_bytes(ImageEntry *e, int ww, int wh)
     switch (e->fmt) {
     case FMT_JPEG: px = decode_jpeg(e->bytes, e->nbytes, ww, wh); break;
     case FMT_WEBP: px = decode_webp(e->bytes, e->nbytes, ww, wh); break;
+    case FMT_AVIF: {
+        /* (at its own size: the AV1 decoder has no scaled decode) */
+        int aw = 0, ah = 0;
+        uint8_t *rgba = avif_decode_rgba(e->bytes, e->nbytes, &aw, &ah);
+        if (rgba && (px = (ImagePixels *)calloc(1, sizeof(ImagePixels))) != NULL) { px->width = aw; px->height = ah; px->data = rgba; }
+        else free(rgba);
+        break;
+    }
     case FMT_SVG:
         /* (pixels here when they'll be changed here: a p3 one, an orientation, a filter() of it) */
         t_svg_p3 = e->p3;
@@ -956,7 +969,7 @@ static ImagePixels *decode_bytes(ImageEntry *e, int ww, int wh)
     t_icc_p3 = e->p3;
     t_icc_done = 0;
     bool via_stb = false;
-    if (!px && e->fmt != FMT_SVG && e->fmt != FMT_WEBP) { px = decode_stb(e->bytes, e->nbytes); via_stb = px != NULL; }
+    if (!px && e->fmt != FMT_SVG && e->fmt != FMT_WEBP && e->fmt != FMT_AVIF) { px = decode_stb(e->bytes, e->nbytes); via_stb = px != NULL; }
     /* (a p3 decode: the profile's colors in P3, else sRGB's; the other decoders' pixels get the profile here) */
     if (px && px->data && e->p3 && !t_icc_done) {
         if (!via_stb) icc_convert(e->bytes, e->nbytes, px->data, (size_t)px->width * (size_t)px->height);

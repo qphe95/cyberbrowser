@@ -2230,6 +2230,16 @@
                 crossNav(k === 'replace' ? 'replace' : 'push', v, function () { if (!leave(v)) orig.call(loc, v); });
             });
         });
+        /* (reload: the document loaded again from its URL, the tab process doing it as for href; it was the native's
+         * no-op, so a page that reloads itself (a bot check's token stored, a sign-in done: AWS WAF's on Amazon) stayed) */
+        (function () {
+            var origReload = loc.reload;
+            define(loc, 'reload', function reload() {
+                var go = function () { if (!leave(getHref()) && typeof origReload === 'function') origReload.call(loc); };
+                if (!navHook || navInternal || global.__cyberLocationInit) { go(); return; }
+                navHook('reload', getHref(), null, { hashChange: false, sameDocument: false, away: go });
+            });
+        })();
 
         /* ---- the Navigation API (HTML 7.2), over this session history; only
          * this document's entries are known ---- */
@@ -2654,7 +2664,7 @@
         } });
         define(Navigation.prototype, 'reload', function reload(options) {
             var o = options || {}, url = getHref();
-            return navigateSteps('reload', url, o.state, o.info, function () {}, function () { loc.reload(); });
+            return navigateSteps('reload', url, o.state, o.info, function () {}, function () { navInternal++; try { loc.reload(); } finally { navInternal--; } });
         });
         var traverseBy = function (delta, info) {
             seed();

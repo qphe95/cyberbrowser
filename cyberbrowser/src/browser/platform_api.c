@@ -259,6 +259,7 @@ static void platform_api_report(JSContextHandle ctx, const char *name)
  * page_engine_reset) rather than parsed again. */
 GCValue builtin_eval(JSContextHandle ctx, const char *src, const char *name)
 {
+    JS_MarkBuiltinScript(name);
     static struct { const char *src; uint8_t *bc; size_t len; } cache[48];
     static int n;
     size_t slen = strlen(src);
@@ -308,6 +309,14 @@ GCValue builtin_eval(JSContextHandle ctx, const char *src, const char *name)
         }
     }
     return JS_EvalFunction(ctx, fn);
+}
+
+/* (__cyberFnScripted(f): f made from script, the engine's or the page's, not a C function: platform_api.js's
+ * accessor checks, which had told them apart by "[native code]" in their text) */
+static GCValue js_fn_scripted(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv)
+{
+    (void)ctx; (void)this_val;
+    return JS_NewBool(ctx, argc > 0 && JS_FunctionHasBytecode(argv[0]));
 }
 
 static void platform_api_run(JSContextHandle ctx, const char *src, const char *name,
@@ -896,6 +905,15 @@ void platform_api_install(JSContextHandle ctx, GCValue global, GCValue window)
     platform_shared_install(ctx, global);
     js_host_can_compile = csp_can_compile;
     js_host_code_like = tt_code_like;
+    /* (the engine's own scripts compiled outside builtin_eval: built-ins too, Function.prototype.toString) */
+    {
+        static const char *const own_[] = { "<frame_window>", "<dom_methods>", "<event-helpers>", "<ce_upgrade>", "<document-all>",
+            "<intersection-observer-entry>", "<promise-rejection-event>", "<cross_window>", "<lifecycle>", "<frame_lifecycle>",
+            "<object_shown>", "<object_load>", "<ensure_body>", "<fetch-polyfill>", "<image_api>", "<event_path>", "<frame>",
+            "<page_transition>", "<wrap_ce>", "<dom_normalize>", "<csp_uir>", "<lq>", "<extract_expr>", "<diag_populated>" };
+        for (size_t i_ = 0; i_ < sizeof own_ / sizeof own_[0]; i_++) JS_MarkBuiltinScript(own_[i_]);
+    }
+    JS_DefinePropertyValueStr(ctx, global, "__cyberFnScripted", JS_NewCFunction(ctx, js_fn_scripted, "__cyberFnScripted", 1), JS_PROP_CONFIGURABLE);
     platform_api_run(ctx, platform_api_js, "<platform_api>", global, window);
     platform_api_run(ctx, streams_js, "<streams>", global, window);
     live_list_install(ctx, global);

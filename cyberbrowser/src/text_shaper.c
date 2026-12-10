@@ -1910,6 +1910,52 @@ static void ts_path_put(char **out, size_t *len, size_t *cap, const char *fmt, d
     *len += (size_t)w;
 }
 
+/* (set: no path text, only the outline's tight bounds [min x, min y, max x, max y] grown here -- a canvas's
+ * measureText, which printed and parsed back every point: a page measuring a string in many fonts spent
+ * its time in snprintf) */
+_Thread_local double *text_shaper_outline_bbox = NULL;
+static void ts_bb_pt(double *b, double x, double y)
+{
+    if (x < b[0]) b[0] = x;
+    if (y < b[1]) b[1] = y;
+    if (x > b[2]) b[2] = x;
+    if (y > b[3]) b[3] = y;
+}
+/* (a quadratic's or cubic's extremes along one axis: where its derivative is 0 within (0, 1)) */
+static void ts_bb_quad(double *b, double x0, double y0, double x1, double y1, double x2, double y2)
+{
+    ts_bb_pt(b, x2, y2);
+    for (int ax = 0; ax < 2; ax++) {
+        double p0 = ax ? y0 : x0, p1 = ax ? y1 : x1, p2 = ax ? y2 : x2, den = p0 - 2.0 * p1 + p2;
+        if (den == 0.0) continue;
+        double t = (p0 - p1) / den;
+        if (!(t > 0.0 && t < 1.0)) continue;
+        double u = 1.0 - t;
+        ts_bb_pt(b, u * u * x0 + 2 * u * t * x1 + t * t * x2, u * u * y0 + 2 * u * t * y1 + t * t * y2);
+    }
+}
+static void ts_bb_cubic(double *b, double x0, double y0, double x1, double y1, double x2, double y2, double x3, double y3)
+{
+    ts_bb_pt(b, x3, y3);
+    for (int ax = 0; ax < 2; ax++) {
+        double p0 = ax ? y0 : x0, p1 = ax ? y1 : x1, p2 = ax ? y2 : x2, p3 = ax ? y3 : x3;
+        double qa = -p0 + 3 * p1 - 3 * p2 + p3, qb = 2 * (p0 - 2 * p1 + p2), qc = p1 - p0;   /* (the derivative / 3) */
+        double ts[2];
+        int nt = 0;
+        if (fabs(qa) < 1e-12) { if (fabs(qb) > 1e-12) ts[nt++] = -qc / qb; }
+        else {
+            double disc = qb * qb - 4 * qa * qc;
+            if (disc >= 0.0) { double r = sqrt(disc); ts[nt++] = (-qb + r) / (2 * qa); ts[nt++] = (-qb - r) / (2 * qa); }
+        }
+        for (int i = 0; i < nt; i++) {
+            double t = ts[i];
+            if (!(t > 0.0 && t < 1.0)) continue;
+            double u = 1.0 - t, c0 = u * u * u, c1 = 3 * u * u * t, c2 = 3 * u * t * t, c3 = t * t * t;
+            ts_bb_pt(b, c0 * x0 + c1 * x1 + c2 * x2 + c3 * x3, c0 * y0 + c1 * y1 + c2 * y2 + c3 * y3);
+        }
+    }
+}
+
 _Thread_local double text_shaper_outline_cull = -1.0;
 _Thread_local bool text_shaper_outline_glyph_sep = false;
 _Thread_local bool text_shaper_outline_no_kern = false;   /* (font-kerning: none, a canvas's) */   /* (a '|' after each glyph's outline: drawn one by one) */
@@ -1940,8 +1986,19 @@ double text_shaper_outline_path(const TextShaper *s, const char *utf8, size_t n,
         double k = (double)gs->scale * px / (double)(gs->size_pixels > 0.0f ? gs->size_pixels : s->size_pixels);
         stbtt_vertex *v = NULL;
         int nv = gi > 0 && !(text_shaper_outline_cull >= 0.0 && pen >= text_shaper_outline_cull) ? stbtt_GetGlyphShape(&gs->font, gi, &v) : 0;
+        int nv_ = nv;
         bool open = false;
-        for (int q = 0; q < nv; q++) {
+        double *bb_ = text_shaper_outline_bbox;
+        double lx_ = 0.0, ly_ = 0.0;
+        for (int q = 0; bb_ && q < nv; q++) {
+            double vx = pen + v[q].x * k, vy = y - v[q].y * k;
+            if (v[q].type == STBTT_vmove || v[q].type == STBTT_vline) ts_bb_pt(bb_, vx, vy);
+            else if (v[q].type == STBTT_vcurve) ts_bb_quad(bb_, lx_, ly_, pen + v[q].cx * k, y - v[q].cy * k, vx, vy);
+            else if (v[q].type == STBTT_vcubic) ts_bb_cubic(bb_, lx_, ly_, pen + v[q].cx * k, y - v[q].cy * k, pen + v[q].cx1 * k, y - v[q].cy1 * k, vx, vy);
+            lx_ = vx; ly_ = vy;
+        }
+        if (bb_) nv_ = 0;
+        for (int q = 0; q < nv_; q++) {
             double vx = pen + v[q].x * k, vy = y - v[q].y * k;
             if (v[q].type == STBTT_vmove) { if (open) ts_path_put(out, len, cap, "Z", 0, 0, 0, 0, 0, 0, 0); ts_path_put(out, len, cap, "M%.2f %.2f", vx, vy, 0, 0, 0, 0, 2); open = true; }
             else if (v[q].type == STBTT_vline) ts_path_put(out, len, cap, "L%.2f %.2f", vx, vy, 0, 0, 0, 0, 2);

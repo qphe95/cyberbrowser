@@ -1227,7 +1227,7 @@ function validConfig(name, c, what) {
     }
 }
 /* ================================================================ ImageDecoder (still images, through createImageBitmap) */
-var DECODABLE = ['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/bmp', 'image/x-icon', 'image/vnd.microsoft.icon'];
+var DECODABLE = ['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/avif', 'image/bmp', 'image/x-icon', 'image/vnd.microsoft.icon'];
 var ID = new WeakMap(), ITS = new WeakMap(), ITL = new WeakMap();
 function ImageTrack() { throw TE("Failed to construct 'ImageTrack': Illegal constructor"); }
 getters(ImageTrack.prototype, {

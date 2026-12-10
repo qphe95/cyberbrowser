@@ -3047,6 +3047,7 @@ static bool css_image_set_pick(const char *v, char *url, size_t cap, double *res
                                                    "image/bmp", "image/x-icon", "image/vnd.microsoft.icon", NULL };
                 bool known = false;
                 for (int i = 0; sup[i]; i++) if (!strcasecmp(ty, sup[i])) known = true;
+                if (!known && !strcasecmp(ty, "image/avif")) { extern bool avif_decoder_available(void); known = avif_decoder_available(); }
                 if (!known) ok = false;
                 t = e ? e + 1 : t + strlen(t);
                 continue;
@@ -8250,7 +8251,9 @@ static void layout_apply_declaration_in(LayoutBox *box, const CssDeclaration *de
          * ignore the rest (position/repeat/size/attachment/origin).  Parse
          * colors into temporaries: css_parse_color clobbers on failure. */
         const char *p = value;
-        char token[1024];
+        size_t tcap_ = strlen(value) + 1;
+        char *token = (char *)malloc(tcap_ < 64 ? 64 : tcap_);   /* (as long as the value: a data: image runs to tens of KB) */
+        if (!token) return;
         /* The shorthand resets omitted longhands: transparent, no image. */
         box->s->background_color_r = box->s->background_color_g = box->s->background_color_b = 0.0;
         box->s->background_color_a = 0.0;
@@ -8302,7 +8305,7 @@ static void layout_apply_declaration_in(LayoutBox *box, const CssDeclaration *de
                 else if (p[tl] == ')' && depth > 0) depth--;
                 tl++;
             }
-            if (tl >= sizeof(token)) tl = sizeof(token) - 1;
+            if (tl >= tcap_) tl = tcap_ - 1;
             memcpy(token, p, tl);
             token[tl] = '\0';
             p += tl;
@@ -8318,8 +8321,8 @@ static void layout_apply_declaration_in(LayoutBox *box, const CssDeclaration *de
                     }
                 }
             } else if (strncasecmp(token, "url(", 4) == 0) {
-                char url[1024];
-                if (css_parse_url_value(token, url, sizeof(url)) && url[0]) {
+                char *url = (char *)malloc(tl + 8);
+                if (url && css_parse_url_value(token, url, tl + 8) && url[0]) {
                     char *abs = layout_resolve_url(base_url, url);
                     if (abs) {
                         box->s->bg_res = 0.0f;
@@ -8327,6 +8330,7 @@ static void layout_apply_declaration_in(LayoutBox *box, const CssDeclaration *de
                         free(abs);
                     }
                 }
+                free(url);
             } else {
                 double cr, cg, cb, ca;
                 if (css_parse_color(token, &cr, &cg, &cb, &ca)) {
@@ -8335,6 +8339,7 @@ static void layout_apply_declaration_in(LayoutBox *box, const CssDeclaration *de
                 }
             }
         }
+        free(token);
     } else if (PK(79)) {
         char toks[4][64];
         int n = bg_tokens(value, toks, 4), axis = 0;
@@ -8364,17 +8369,20 @@ static void layout_apply_declaration_in(LayoutBox *box, const CssDeclaration *de
         /* (1 fixed, 2 local: with the scrolled content) */
         box->s->bg_fixed = strncasecmp(value, "fixed", 5) == 0 ? 1 : strncasecmp(value, "local", 5) == 0 ? 2 : 0;
     } else if (PK(85)) {
-        char url[1024];
+        size_t ucap_ = strlen(value) + 8;
+        char *url = (char *)malloc(ucap_ < 1024 ? 1024 : ucap_);   /* (a data: image: as long as it is) */
+        if (!url) return;
+        if (ucap_ < 1024) ucap_ = 1024;
         const char *iv = value;
         while (isspace((unsigned char)*iv)) iv++;
         double rs = 1.0;
-        if ((!strncasecmp(iv, "image-set(", 10) || !strncasecmp(iv, "-webkit-image-set(", 18)) && css_image_set_pick(iv, url, sizeof url, &rs)) {
+        if ((!strncasecmp(iv, "image-set(", 10) || !strncasecmp(iv, "-webkit-image-set(", 18)) && css_image_set_pick(iv, url, ucap_, &rs)) {
             char *abs = layout_resolve_url(base_url, url);
             box->s->bg_res = (float)rs;
             box->s->background_image_url = abs ? layout_intern_or_empty(abs, strlen(abs)) : "";
             layout_url_mods_note(iv, abs, base_url);
             free(abs);
-        } else if (css_parse_url_value(value, url, sizeof(url)) && url[0]) {
+        } else if (css_parse_url_value(value, url, ucap_) && url[0]) {
             char *abs = layout_resolve_url(base_url, url);
             box->s->bg_res = 0.0f;
             if (abs) {
@@ -8385,6 +8393,7 @@ static void layout_apply_declaration_in(LayoutBox *box, const CssDeclaration *de
         } else {
             box->s->background_image_url = "";
         }
+        free(url);
     } else if (PK(86) || PK(87) ||
                PK(88) || PK(89)) {
         bool shorthand = PK(88) || PK(89);
@@ -9304,18 +9313,28 @@ bool css_layout_bg_layer(const LayoutContext *ctx, const LayoutBox *box, int k, 
     out->bg_grad = NULL;
     LayoutBox tb = *box;
     tb.s = out;
-    char item[4096];
+    char item_[4096], *item = item_;   /* (a longer list, a data: image in it: one as long as it) */
+    size_t icap = sizeof item_;
     for (int p = 0; p < 8; p++) {
         if (!s->bg_raw[p]) continue;
         int m = bg_list_count(s->bg_raw[p]);
         if (p == 0 && k >= m) continue;
-        if (!bg_list_item(s->bg_raw[p], k % m, item, sizeof item)) continue;
+        size_t rl_ = strlen(s->bg_raw[p]) + 1;
+        if (rl_ > icap) {
+            char *ni = (char *)malloc(rl_);
+            if (!ni) continue;
+            if (item != item_) free(item);
+            item = ni;
+            icap = rl_;
+        }
+        if (!bg_list_item(s->bg_raw[p], k % m, item, icap)) continue;
         CssDeclaration d;
         memset(&d, 0, sizeof d);
         d.property = (char *)k_bg_names[p];
         d.value = item;
         layout_apply_declaration_in(&tb, &d, ctx->viewport_width, ctx->viewport_width, ctx->base_url);
     }
+    if (item != item_) free(item);
     return true;
 }
 

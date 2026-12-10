@@ -371,6 +371,19 @@ int find_due_timer(unsigned long long current_time) {
     return due_id;
 }
 
+/* (a timer, not an animation frame, that was due by t and has not run: media_source_api.c) */
+bool timer_due_by(unsigned long long t) {
+    timer_state_ensure_initialized();
+    pthread_mutex_lock(&g_timer_state.mutex);
+    bool due = false;
+    for (int i = 0; i < g_timer_hw && !due; i++) {
+        Timer *tm = &g_timer_state.timers[i];
+        if (tm->id > 0 && tm->type != TIMER_TYPE_RAF && !timer_waits(tm) && tm->trigger_time <= t) due = true;
+    }
+    pthread_mutex_unlock(&g_timer_state.mutex);
+    return due;
+}
+
 /* Return the trigger_time of the earliest pending timer, or (unsigned long long)-1
  * if none is pending.  The event loop uses this to wait for delayed timers
  * instead of dropping them when nothing is immediately due. */

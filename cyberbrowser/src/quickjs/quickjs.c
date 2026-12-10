@@ -54902,6 +54902,39 @@ static GCValue js_function_bind(JSContextHandle ctx, GCValue this_val,
     return JS_EXCEPTION;
 }
 
+/* (the engine's own scripts, builtin_eval's and the like: the functions they make are, to a page, the platform's
+ * built-in functions, so Function.prototype.toString gives them the NativeFunction form, ECMA-262 20.2.3.5, as a
+ * browser's own C++ ones are; their text had been shown, an engine that wasn't the browser it said it was) */
+#define JS_BUILTIN_SCRIPTS_MAX 192
+static const char *js_builtin_scripts[JS_BUILTIN_SCRIPTS_MAX];
+static _Atomic int js_builtin_scripts_n;
+void JS_MarkBuiltinScript(const char *static_name)
+{
+    if (!static_name) return;
+    int n = atomic_load(&js_builtin_scripts_n);
+    if (n > JS_BUILTIN_SCRIPTS_MAX) n = JS_BUILTIN_SCRIPTS_MAX;
+    for (int i = 0; i < n; i++) if (js_builtin_scripts[i] && !strcmp(js_builtin_scripts[i], static_name)) return;
+    int i = atomic_fetch_add(&js_builtin_scripts_n, 1);
+    if (i < JS_BUILTIN_SCRIPTS_MAX) js_builtin_scripts[i] = static_name;
+}
+static BOOL js_builtin_script_atom(JSContextHandle ctx, JSAtom a)
+{
+    if (a == JS_ATOM_NULL) return FALSE;
+    char buf[64];
+    const char *s = JS_AtomGetStr(ctx, buf, sizeof buf, a);
+    if (!s || s[0] != '<') return FALSE;
+    int n = atomic_load(&js_builtin_scripts_n);
+    if (n > JS_BUILTIN_SCRIPTS_MAX) n = JS_BUILTIN_SCRIPTS_MAX;
+    for (int i = 0; i < n; i++) if (js_builtin_scripts[i] && !strcmp(js_builtin_scripts[i], s)) return TRUE;
+    return FALSE;
+}
+int JS_FunctionHasBytecode(GCValue v)
+{
+    if (JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT) return 0;
+    JSObjectHandle p = JS_VALUE_GET_OBJ(v);
+    return js_class_has_bytecode(SAFE_GET_OR(p, JSObjectHandle, class_id, 0)) ? 1 : 0;
+}
+
 static GCValue js_function_toString(JSContextHandle ctx, GCValue this_val,
                                     int argc, GCValue *argv)
 {
@@ -54914,7 +54947,8 @@ static GCValue js_function_toString(JSContextHandle ctx, GCValue this_val,
     p = JS_VALUE_GET_OBJ(this_val);
     if (js_class_has_bytecode(SAFE_GET_OR(p, JSObjectHandle, class_id, 0))) {
         JSFunctionBytecodeHandle b = (JSFunctionBytecodeHandle)(SAFE_GET_OR(p, JSObjectHandle, u.func.function_bytecode_handle, GC_HANDLE_NULL));
-        if (SAFE_GET_OR(b, JSFunctionBytecodeHandle, has_debug, 0) && ((char*)gc_deref(SAFE_GET_OR(b, JSFunctionBytecodeHandle, debug.source_handle, GC_HANDLE_NULL)))) {
+        if (SAFE_GET_OR(b, JSFunctionBytecodeHandle, has_debug, 0) && ((char*)gc_deref(SAFE_GET_OR(b, JSFunctionBytecodeHandle, debug.source_handle, GC_HANDLE_NULL))) &&
+            !js_builtin_script_atom(ctx, SAFE_GET_OR(b, JSFunctionBytecodeHandle, debug.filename, 0))) {
             return JS_NewStringLen(ctx, ((char*)gc_deref(SAFE_GET_OR(b, JSFunctionBytecodeHandle, debug.source_handle, GC_HANDLE_NULL))) +
                                    SAFE_GET_OR(b, JSFunctionBytecodeHandle, debug.source_offset, 0),
                                    SAFE_GET_OR(b, JSFunctionBytecodeHandle, debug.source_len, 0));

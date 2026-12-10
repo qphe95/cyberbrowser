@@ -46,11 +46,11 @@ GCValue js_user_agent_data_get_high_entropy_values(JSContextHandle ctx, GCValue 
     GCValue result = JS_NewObject(ctx);
     if (JS_IsException(result)) return JS_EXCEPTION;
 
-    JS_SetPropertyStr(ctx, result, "platform", JS_NewString(ctx, "Linux x86_64"));
+    JS_SetPropertyStr(ctx, result, "platform", JS_NewString(ctx, CYBER_CH_PLATFORM));
     JS_SetPropertyStr(ctx, result, "platformVersion", JS_NewString(ctx, ""));
     JS_SetPropertyStr(ctx, result, "architecture", JS_NewString(ctx, "x86"));
     JS_SetPropertyStr(ctx, result, "model", JS_NewString(ctx, ""));
-    JS_SetPropertyStr(ctx, result, "uaFullVersion", JS_NewString(ctx, "120.0.0.0"));
+    JS_SetPropertyStr(ctx, result, "uaFullVersion", JS_NewString(ctx, CYBER_CHROME_MAJOR ".0.0.0"));
 
     /* navigator.userAgentData.getHighEntropyValues() is async and returns a
      * Promise.  YouTube's bundle (ov4) does `.getHighEntropyValues(z).then(...)`,

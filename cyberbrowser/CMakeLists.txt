@@ -145,6 +145,7 @@ set(BE_SOURCES
     src/font_instance.c
     src/font_registry.c
     src/image_cache.c
+    src/avif_decode.c
     src/lockfree_hash_table.c
     src/url_analyzer.c
     src/cyber_profile.c

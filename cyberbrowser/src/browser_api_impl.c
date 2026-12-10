@@ -2687,11 +2687,11 @@ void init_browser_api_impl(JSContextHandle ctx, GCValue global) {
     
     // ===== Navigator =====
     GCValue navigator = JS_NewObject(ctx);
-    DEF_PROP_STR(ctx, navigator, "userAgent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36");
+    DEF_PROP_STR(ctx, navigator, "userAgent", CYBER_USER_AGENT);
     DEF_PROP_STR(ctx, navigator, "appName", "Netscape");
-    DEF_PROP_STR(ctx, navigator, "appVersion", "5.0 (X11; Linux x86_64) AppleWebKit/537.36");
+    DEF_PROP_STR(ctx, navigator, "appVersion", "5.0 (" CYBER_UA_OS ") " CYBER_UA_TAIL);
     DEF_PROP_STR(ctx, navigator, "appCodeName", "Mozilla");
-    DEF_PROP_STR(ctx, navigator, "platform", "Linux x86_64");
+    DEF_PROP_STR(ctx, navigator, "platform", CYBER_NAV_PLATFORM);
     DEF_PROP_STR(ctx, navigator, "product", "Gecko");
     DEF_PROP_STR(ctx, navigator, "productSub", "20030107");
     DEF_PROP_STR(ctx, navigator, "vendor", "Google Inc.");
@@ -2860,17 +2860,17 @@ void init_browser_api_impl(JSContextHandle ctx, GCValue global) {
      * non-empty array rather than failing on an empty one. */
     GCValue brands_arr = JS_NewArray(ctx);
     {
-        const char *brand_names[] = {"Google Chrome", "Chromium", "Not?A_Brand"};
+        const char *brand_names[] = {CYBER_BROWSER_NAME, "Chromium", "Not.A/Brand"};
         for (int bi = 0; bi < 3; bi++) {
             GCValue bobj = JS_NewObject(ctx);
             JS_SetPropertyStr(ctx, bobj, "brand", JS_NewString(ctx, brand_names[bi]));
-            JS_SetPropertyStr(ctx, bobj, "version", JS_NewString(ctx, "120.0.0.0"));
+            JS_SetPropertyStr(ctx, bobj, "version", JS_NewString(ctx, bi == 2 ? "24" : bi == 0 ? CYBER_BROWSER_MAJOR : CYBER_CHROME_MAJOR));
             JS_SetPropertyUint32(ctx, brands_arr, bi, bobj);
         }
     }
     JS_SetPropertyStr(ctx, user_agent_data, "brands", brands_arr);
     JS_SetPropertyStr(ctx, user_agent_data, "mobile", JS_FALSE);
-    JS_SetPropertyStr(ctx, user_agent_data, "platform", JS_NewString(ctx, "Linux x86_64"));
+    JS_SetPropertyStr(ctx, user_agent_data, "platform", JS_NewString(ctx, CYBER_CH_PLATFORM));
     JS_SetPropertyStr(ctx, user_agent_data, "getHighEntropyValues",
         JS_NewCFunction(ctx, js_user_agent_data_get_high_entropy_values, "getHighEntropyValues", 1));
     JS_SetPropertyStr(ctx, navigator, "userAgentData", user_agent_data);

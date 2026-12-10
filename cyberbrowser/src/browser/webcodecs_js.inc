@@ -1228,7 +1228,7 @@
 "}\n"
 "}\n"
 "\n"
-"var DECODABLE = ['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/bmp', 'image/x-icon', 'image/vnd.microsoft.icon'];\n"
+"var DECODABLE = ['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/avif', 'image/bmp', 'image/x-icon', 'image/vnd.microsoft.icon'];\n"
 "var ID = new WeakMap(), ITS = new WeakMap(), ITL = new WeakMap();\n"
 "function ImageTrack() { throw TE(\"Failed to construct 'ImageTrack': Illegal constructor\"); }\n"
 "getters(ImageTrack.prototype, {\n"

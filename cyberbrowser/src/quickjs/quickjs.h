@@ -1572,6 +1572,10 @@ void JS_ResetInstructionCounter(JSRuntimeHandle rt, uint32_t count);
 #define JS_STRIP_SOURCE (1 << 0) /* strip source code */
 #define JS_STRIP_DEBUG  (1 << 1) /* strip all debug info including source code */
 void JS_SetStripInfo(JSRuntimeHandle rt, int flags);
+/* (the engine's own scripts, by the name they are compiled under: their functions are the platform's built-ins) */
+void JS_MarkBuiltinScript(const char *static_name);
+/* (a function made from script, not one of C) */
+int JS_FunctionHasBytecode(GCValue v);
 int JS_GetStripInfo(JSRuntimeHandle rt);
 
 /* set the [IsHTMLDDA] internal slot */
