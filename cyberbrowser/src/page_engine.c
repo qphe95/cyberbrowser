@@ -2851,6 +2851,10 @@ uint32_t page_wheel_boxes(int32_t (*out)[4], uint32_t max) {
     for (int i = 0; i < l->tree.count; i++) {
         const LayoutBox *b = &l->boxes[i];
         if (b->s->overflow < 2 || !css_layout_box_scrolls(l, i)) continue;
+        /* (one the wheel can't move down: overflow-y hidden or clip -- Apple's galleries, overflow: scroll hidden,
+         * took every wheel over them to the tab, the page scrolled at its frame rate there) */
+        int oy_ = box_overflow_y(b);
+        if (oy_ != 2 && oy_ != 3) continue;
         double mx, my, dx, dy;
         bool fixed;
         css_layout_box_max(l, i, &mx, &my);

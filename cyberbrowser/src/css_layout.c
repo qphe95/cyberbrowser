@@ -12389,6 +12389,67 @@ static char *tree_fn_subst_in(const char *value)
 
 /* value with var(), if() and attr() substituted; NULL when it needs none. */
 static char *css_var_resolve_in(const char *value, const CssCustomProps *props);
+static char *css_var_resolve(const char *value, const CssCustomProps *props);
+
+/* One deferred custom property (an unregistered one whose value has var()s), resolved
+ * after those it names: one named that is guaranteed-invalid is gone by then, so a
+ * fallback is taken for it -- resolved in declaration order, var(--top, 0) copied
+ * --top's own raw var(--y) and the whole value went invalid (apple.com/iphone-duo's
+ * --pin-offset-block, its videos 0 px tall). state: 0 not yet, 1 being resolved, 2 done. */
+static void cp_late_resolve(FrameArena *ma, CssCustomProps *m, const CssCustomProps *pv,
+                            const char **late, const uint32_t *late_h, int nlate, uint8_t *state, int q, int depth)
+{
+    if (state[q]) return;
+    state[q] = 1;
+    const char *v = css_custom_props_get(m, late[q]);
+    if (v && strstr(v, "var(") && depth < 64) {
+        /* (those it names first) */
+        for (const char *x = v; (x = strstr(x, "var(")) != NULL; ) {
+            x += 4;
+            while (isspace((unsigned char)*x)) x++;
+            const char *n0 = x;
+            while (*x && *x != ',' && *x != ')' && *x != '(' && !isspace((unsigned char)*x)) x++;
+            size_t nl = (size_t)(x - n0);
+            if (nl < 3 || n0[0] != '-' || n0[1] != '-') continue;
+            uint32_t h = 2166136261u;
+            for (size_t k = 0; k < nl; k++) h = (h ^ (unsigned char)n0[k]) * 16777619u;
+            for (int j = 0; j < nlate; j++)
+                if (late_h[j] == h && !strncmp(late[j], n0, nl) && !late[j][nl]) {
+                    cp_late_resolve(ma, m, pv, late, late_h, nlate, state, j, depth + 1);
+                    break;
+                }
+        }
+        v = css_custom_props_get(m, late[q]);   /* (as it is now) */
+    }
+    if (v && strstr(v, "var(")) {
+        bool held_f = t_var_failed;
+        t_var_failed = false;
+        const char *held_p = t_subst_prop;
+        t_subst_prop = late[q];
+        t_attr_hit = false;
+        bool held_defer_ = t_rand_defer;
+        t_rand_defer = true;
+        char *r = css_var_resolve(v, m);
+        t_rand_defer = held_defer_;
+        t_subst_prop = held_p;
+        bool tainted_ = t_attr_hit;
+        bool failed = t_var_failed;
+        t_var_failed = held_f;
+        /* (still naming one being resolved: a cycle, left for the cycle check) */
+        bool cyc = false;
+        if (r && strstr(r, "var("))
+            for (int j = 0; j < nlate && !cyc; j++)
+                if (state[j] == 1 && j != q) {
+                    const char *hit = strstr(r, late[j]);
+                    if (hit) cyc = true;
+                }
+        if (cyc) { }
+        else if (failed) cp_clear(m, late[q]);
+        else if (r && strcmp(r, v)) { t_put_taint = tainted_; css_custom_prop_declare(ma, m, pv, late[q], r); t_put_taint = false; }
+        free(r);
+    }
+    state[q] = 2;
+}
 static __thread int t_resolve_depth;
 /* (the random()s of one value counted from its first, however deep) */
 static char *css_var_resolve(const char *value, const CssCustomProps *props)
@@ -23191,7 +23252,16 @@ static void style_node(StylePass *P, StyleThread *T, int pos, int idx)
             }
             }
 #undef CP_DECL
-            /* (the deferred ones: their var()s from the others, a few rounds for chains) */
+            /* (the deferred ones: each after those it names) */
+            if (nlate) {
+                uint8_t st_buf[64], *st = nlate <= 64 ? st_buf : (uint8_t *)calloc((size_t)nlate, 1);
+                if (st) {
+                    memset(st, 0, (size_t)nlate);
+                    for (int q = 0; q < nlate; q++) cp_late_resolve(ma, m, pv, late, late_h, nlate, st, q, 0);
+                    if (st != st_buf) free(st);
+                }
+            }
+            /* (what is left: a few rounds for chains) */
             for (int round = 0; round < 8 && nlate; round++) {
                 bool any = false;
                 for (int q = 0; q < nlate; q++) {
@@ -49424,6 +49494,17 @@ static bool grid_replaced_item(HtmlNode *dom)
     return false;
 }
 
+/* (a replaced item with no ratio of its own to size it by: a video, an iframe, an embed -- a
+ * percentage height of its grid area as any box's, not the 0 it came to before the rows were
+ * known (apple.com/iphone-duo's videos, height 100% in a grid stack, 0 px tall)) */
+static bool grid_pct_h_replaced(HtmlNode *dom)
+{
+    if (!dom || dom->type != HTML_NODE_ELEMENT || !dom->tag_name) return false;
+    static const char *const t[] = { "video", "iframe", "embed", "object", NULL };
+    for (int i = 0; t[i]; i++) if (!strcasecmp(dom->tag_name, t[i])) return true;
+    return false;
+}
+
 /* (grid items laid out again at the heights their rows stretched them to) */
 static __thread const int *t_rs_list;
 static __thread int t_rs_n;
@@ -50389,8 +50470,8 @@ static void layout_grid_body(LayoutContext *ctx, int idx, LayoutBox *ct, double 
         bool clp_ = grid_column_lanes(ct->s) && chh > 0.0 && !it->is_text && child->s->writing_mode == ct->s->writing_mode;
         double pah_ = clp_ ? chh : ah;
         /* (a percentage height: of its area's) */
-        if (child->s->height_percent > 0.0 && !child->s->h_kw && (child->s->writing_mode == ct->s->writing_mode || (child->s->aspect_ratio_prop && ct->s->writing_mode == 0) || (ct->s->writing_mode == 0 && pah_ > 0.0)) && !grid_replaced_item(dom) && !child->s->mm_kw_h &&
-            !(dom && dom->tag_name && layout_is_replaced_form_element(dom->tag_name)) &&
+        if (child->s->height_percent > 0.0 && !child->s->h_kw && (child->s->writing_mode == ct->s->writing_mode || (child->s->aspect_ratio_prop && ct->s->writing_mode == 0) || (ct->s->writing_mode == 0 && pah_ > 0.0)) && (!grid_replaced_item(dom) || grid_pct_h_replaced(dom)) && !child->s->mm_kw_h &&
+            !(dom && dom->tag_name && layout_is_replaced_form_element(dom->tag_name) && !grid_pct_h_replaced(dom)) &&
             (!ct->s->grid_lanes || grid_row_lanes(ct->s) || clp_)) {
             double vbp = layout_vertical_border_padding(child);
             double h = pah_ * child->s->height_percent + child->s->height_pct_px;
