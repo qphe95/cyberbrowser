@@ -42,6 +42,8 @@ bool page_pump(bool wait);
 
 /* Make `url` the page's URL (window.location, the base of relative URLs),
  * create the image cache and enable script-inserted scripts. */
+/* The next start page is a form's POST to its URL: msg a TuNavPost message (proto.h, UT_NAV_POST). */
+void page_set_navigation_post(const uint8_t *msg, uint32_t len);
 void page_prepare(const char *url);
 /* Fetch the page, parse it, run its scripts, dispatch DOMContentLoaded and
  * load, and upgrade its custom elements.  False if it couldn't be fetched. */

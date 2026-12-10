@@ -1246,13 +1246,26 @@ static bool ts_draw_glyph(DisplayList *dl, const TextShaper *o, int gi, float pe
         float R_ = t_raster_scale, dpx = px * R_;
         if (dpx >= 4.0f && dpx <= 512.0f) {
             Strike *k = ts_strike(o, ts_size_q(dpx), 0);
-            StrikeGlyph *sg = k ? strike_glyph_at(k, gi, 0) : NULL;
+            /* (snapped: the pen on the screen's pixel grid and the quarter pixel past it, as unscaled text --
+             * each glyph rounded to a whole pixel on its own made the gaps between letters uneven, X's
+             * 1.15x "Continue with Google"; CYBER_GLYPH_PHASE=0: whole pixels) */
+            static int sphases = -1;
+            if (sphases < 0) { const char *e = getenv("CYBER_GLYPH_PHASE"); sphases = !(e && e[0] == '0'); }
+            int sph = 0;
+            float sgrid = 0.0f;
+            if (t_raster_snap && sphases) {
+                float spx = t_raster_tx + R_ * pen_x;
+                sgrid = floorf(spx);
+                sph = (int)((spx - sgrid) * 4.0f + 0.5f);
+                if (sph == 4) { sgrid += 1.0f; sph = 0; }
+            }
+            StrikeGlyph *sg = k ? strike_glyph_at(k, gi, sph) : NULL;
             if (sg) {
                 bool placed = strike_place(k, sg, &rc);
                 float gx_ = pen_x + (float)sg->xoff / R_, gy_ = base_y + (float)sg->yoff / R_;
                 /* (on whole screen pixels: half way between, the sampler took slivers of the atlas's neighbours) */
                 if (t_raster_snap) {
-                    gx_ = (roundf(t_raster_tx + R_ * gx_) - t_raster_tx) / R_;
+                    gx_ = sphases ? (sgrid + (float)sg->xoff - t_raster_tx) / R_ : (roundf(t_raster_tx + R_ * gx_) - t_raster_tx) / R_;
                     gy_ = (roundf(t_raster_ty + R_ * gy_) - t_raster_ty) / R_;
                 }
                 if (placed || sg->bw == 0 || sg->bh == 0)

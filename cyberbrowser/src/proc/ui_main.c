@@ -93,6 +93,10 @@ typedef struct Tab {
     int opener;
     uint32_t opener_key;
     bool opener_pending;
+    /* A form's POST its page navigates by (TU_NAV_POST): the TuNavPost message, sent (UT_NAV_POST) to the
+     * process that loads its URL just before that UT_NAVIGATE, which then fetches it by POST (NULL: none) */
+    uint8_t *nav_post;
+    uint32_t nav_post_len;
     /* Paint holding: the process of the page it left, kept until this one's
      * first frame is shown, its last frame on the screen meanwhile (0: none). */
     uint32_t hold_id;
@@ -325,7 +329,7 @@ static void start_process(Tab *t) { start_process_as(t, UC_OPEN_TAB); }
 
 /* A process for t's URL: a popup's empty first, told of its opener, then sent there (CU_TAB_STARTED). */
 static void start_for(Tab *t) {
-    if (!t->opener) { start_process(t); return; }
+    if (!t->opener && !t->nav_post) { start_process(t); return; }
     start_process_as(t, UC_OPEN_SPARE);
     t->opener_pending = true;
 }
@@ -542,6 +546,20 @@ static void spare_make(const Tab *t) {
     start_process_as(s, UC_OPEN_SPARE);
 }
 
+/* UT_NAVIGATE to url, t's form POST to it first (UT_NAV_POST) when it has one for that URL; the POST is used up. */
+static bool send_navigate(Tab *t, const char *url, size_t n) {
+    if (t->nav_post) {
+        TuNavPost np;
+        memcpy(&np, t->nav_post, sizeof(np));
+        if (np.url_len == n && !memcmp(t->nav_post + sizeof(np), url, n))
+            chan_send(&t->chan, UT_NAV_POST, t->nav_post, t->nav_post_len, 1000);
+        free(t->nav_post);
+        t->nav_post = NULL;
+        t->nav_post_len = 0;
+    }
+    return chan_send(&t->chan, UT_NAVIGATE, url, (uint32_t)n, 1000);
+}
+
 /* t's next page, url, in the spare's process if that is url's site's and
  * running: t's own process ends, and the spare's is t's from now on. */
 static bool fresh_url(const char *url);
@@ -570,7 +588,7 @@ static bool spare_take(Tab *t, const char *url) {
     tell_visibility();      /* (it was told hidden, in no window) */
     if (t->opener) chan_send(&t->chan, UT_OPENER, "", 0, 1000);
     t->opener_pending = false;
-    if (!chan_send(&t->chan, UT_NAVIGATE, url, (uint32_t)n, 1000)) return false;
+    if (!send_navigate(t, url, n)) return false;
     ui_log("[ui] tab %u takes the spare process for %s", t->id, url);
     return true;
 }
@@ -582,7 +600,7 @@ static void navigate(Tab *t, const char *url) {
         ui_log("[ui] navigate: reuse %d id %u started %d state %d site %s", g_reuse, t->id, t->started, t->state, t->site);
     if (g_reuse && t->id && t->started && t->state != ST_CRASHED && t->site[0] && n <= PROTO_URL_MAX &&
         !(g_reuse_max > 0 && t->reuses >= g_reuse_max) && !fresh_url(url) &&
-        url_site(url, site) && !strcmp(site, t->site) && chan_send(&t->chan, UT_NAVIGATE, url, (uint32_t)n, 1000)) {
+        url_site(url, site) && !strcmp(site, t->site) && send_navigate(t, url, n)) {
         t->reuses++;
         smooth_stop(t, false);
         snprintf(t->url, sizeof(t->url), "%s", url);
@@ -923,7 +941,7 @@ static void from_coord(const ChanMsg *m) {
         if (t->opener_pending) {
             t->opener_pending = false;
             if (t->opener) chan_send(&t->chan, UT_OPENER, "", 0, 1000);
-            chan_send(&t->chan, UT_NAVIGATE, t->url, (uint32_t)strlen(t->url), 1000);
+            send_navigate(t, t->url, strlen(t->url));
         }
         return;
     }
@@ -1097,6 +1115,29 @@ static void from_tab(Tab *t, const ChanMsg *m) {
         return;
     }
     if (t->ui && m->type == TU_NAVIGATE) return;
+    if (m->type == TU_NAV_POST) {
+        /* (a form's POST: its URL, strings and body as TuNavPost says, kept for the process that loads it) */
+        TuNavPost np;
+        if (t->ui || m->len < sizeof(np)) return;
+        memcpy(&np, m->data, sizeof(np));
+        uint64_t total = (uint64_t)sizeof(np) + np.url_len + np.type_len + np.origin_len + np.ref_len + np.body_len;
+        if (total != m->len || np.url_len == 0 || np.url_len > PROTO_URL_MAX || np.type_len > 256 || np.origin_len > 1024 ||
+            np.ref_len > PROTO_URL_MAX)
+            return;
+        const uint8_t *up = m->data + sizeof(np);
+        if (memchr(up, 0, np.url_len) || (strncmp((const char *)up, "https://", 8) && strncmp((const char *)up, "http://", 7))) return;
+        char url[PROTO_URL_MAX + 1];
+        memcpy(url, up, np.url_len);
+        url[np.url_len] = 0;
+        free(t->nav_post);
+        t->nav_post = (uint8_t *)malloc(m->len);
+        if (!t->nav_post) { t->nav_post_len = 0; return; }
+        memcpy(t->nav_post, m->data, m->len);
+        t->nav_post_len = m->len;
+        ui_log("[ui] tab %u posts a form to %s (%u bytes)", t->id, url, np.body_len);
+        navigate(t, url);
+        return;
+    }
     switch (ui_tab_message(m->type, m->data, m->len, &u)) {
     case TU_FRAME:
         if (t->nav_wait) return;   /* (the old page's) */
@@ -1146,7 +1187,12 @@ static void from_tab(Tab *t, const ChanMsg *m) {
             ui_log("[ui] %.1f tab %u navigates to %s%s", (double)(t_.QuadPart % 1000000000ull) / 1e4, t->id, u.text, u.new_tab ? " (new tab)" : "");
         }
         if (u.new_tab) open_tab_in(t->win, u.text);
-        else navigate(t, u.text);
+        else {
+            free(t->nav_post);
+            t->nav_post = NULL;
+            t->nav_post_len = 0;
+            navigate(t, u.text);
+        }
         return;
     default:
         return;
@@ -1660,6 +1706,67 @@ static void key_to_ui(Win *w, uint32_t kind, const char *key) {
     chan_send(&ut->chan, UT_KEY, &k, sizeof(k), 100);
 }
 
+/* An edit for the UI page's address bar (__cyberUiState {"ed":...}): its page has no clipboard
+ * (the tab's job forbids it), so the UI reads and writes it: "paste" with the text, "copy" and
+ * "cut" for the page to answer with its selection ("clip ..."), "selall". */
+static void edit_to_ui(Win *w, const char *ed, const char *text) {
+    Tab *ut = ui_tab(w);
+    if (!ut || !ut->started) return;
+    static char js[PROTO_URL_MAX * 2 + 4200];
+    size_t o = (size_t)snprintf(js, sizeof js, "{\"ed\":\"%s\",\"v\":\"", ed);
+    if (text) o += json_str(js + o, sizeof js - o - 4, text, 4000);
+    o += (size_t)snprintf(js + o, sizeof js - o, "\"}");
+    chan_send(&ut->chan, UT_UI_STATE, js, (uint32_t)o, 200);
+}
+
+/* The clipboard's text as UTF-8 (malloc'd; NULL: none), and text put on it. */
+static char *clipboard_text(HWND owner) {
+    if (!IsClipboardFormatAvailable(CF_UNICODETEXT) || !OpenClipboard(owner)) return NULL;
+    char *out = NULL;
+    HANDLE h = GetClipboardData(CF_UNICODETEXT);
+    const wchar_t *ws = h ? (const wchar_t *)GlobalLock(h) : NULL;
+    if (ws) {
+        int n = WideCharToMultiByte(CP_UTF8, 0, ws, -1, NULL, 0, NULL, NULL);
+        if (n > 0 && (out = (char *)malloc((size_t)n)) != NULL) WideCharToMultiByte(CP_UTF8, 0, ws, -1, out, n, NULL, NULL);
+        GlobalUnlock(h);
+    }
+    CloseClipboard();
+    return out;
+}
+
+static void clipboard_set(HWND owner, const char *u8) {
+    int n = MultiByteToWideChar(CP_UTF8, 0, u8, -1, NULL, 0);
+    if (n <= 0) return;
+    HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, (size_t)n * sizeof(wchar_t));
+    if (!g) return;
+    wchar_t *ws = (wchar_t *)GlobalLock(g);
+    if (!ws) { GlobalFree(g); return; }
+    MultiByteToWideChar(CP_UTF8, 0, u8, -1, ws, n);
+    GlobalUnlock(g);
+    if (!OpenClipboard(owner)) { GlobalFree(g); return; }
+    EmptyClipboard();
+    if (!SetClipboardData(CF_UNICODETEXT, g)) GlobalFree(g);   /* (taken by the system once set) */
+    CloseClipboard();
+}
+
+/* Ctrl+C/X/V/A and Shift+Insert, Ctrl+Insert, Shift+Delete while the address bar has the keys. */
+static bool url_edit_key_mods(Win *w, WPARAM key, bool ctrl, bool shift);
+static bool url_edit_key(Win *w, WPARAM key) {
+    if (GetKeyState(VK_MENU) < 0) return false;
+    return url_edit_key_mods(w, key, GetKeyState(VK_CONTROL) < 0, GetKeyState(VK_SHIFT) < 0);
+}
+static bool url_edit_key_mods(Win *w, WPARAM key, bool ctrl, bool shift) {
+    if ((ctrl && !shift && key == 'V') || (shift && !ctrl && key == VK_INSERT)) {
+        char *t = clipboard_text(w->wnd);
+        if (t) { edit_to_ui(w, "paste", t); free(t); }
+        return true;
+    }
+    if ((ctrl && !shift && key == 'C') || (ctrl && !shift && key == VK_INSERT)) { edit_to_ui(w, "copy", NULL); return true; }
+    if ((ctrl && !shift && key == 'X') || (shift && !ctrl && key == VK_DELETE)) { edit_to_ui(w, "cut", NULL); return true; }
+    if (ctrl && !shift && key == 'A') { edit_to_ui(w, "selall", NULL); return true; }
+    return false;
+}
+
 /* The keys to the UI page's address bar, its text selected (Ctrl+L, a new tab). */
 static void focus_url(Win *w) {
     w->fu++;
@@ -1821,6 +1928,7 @@ static void ui_command(int wi, const char *cmd) {
     if (!strcmp(cmd, "min")) { ShowWindow(w->wnd, SW_MINIMIZE); return; }
     if (!strcmp(cmd, "max")) { ShowWindow(w->wnd, IsZoomed(w->wnd) ? SW_RESTORE : SW_MAXIMIZE); return; }
     if (!strcmp(cmd, "quit")) { PostMessageW(w->wnd, WM_CLOSE, 0, 0); return; }
+    if (!strncmp(cmd, "clip ", 5)) { clipboard_set(w->wnd, cmd + 5); return; }
     if (sscanf(cmd, "focus %d", &k) == 1) { if (w->kb_ui != (k != 0)) { w->kb_ui = k != 0; w->chrome = 0; update_chrome(w); } return; }
     if (sscanf(cmd, "drag %d", &k) == 1) { if (TAB_POS(k) >= 0) w->drag_key = k; return; }
     if (sscanf(cmd, "drop %d %d", &k, &pos) == 2) {
@@ -1959,6 +2067,7 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_KEYDOWN:
         if (shortcut(wi, wp)) return 0;
+        if (w->kb_ui && url_edit_key(w, wp)) return 0;
         if (w->kb_ui) { const char *name = key_name(wp); if (name) key_to_ui(w, UT_KEY_DOWN, name); return 0; }
         key_down(w, wp);
         return 0;
@@ -2094,6 +2203,9 @@ static bool script_command(void) {
     /* (as the keyboard would: key down and up posted to the window, the message loop
      * translating the down into its WM_CHAR; \b Backspace, \d Delete, \l and \r the
      * arrows left and right, \h Home, \e End, \s a space) */
+    /* (the clipboard's text: clipset puts it there, clipget logs it) */
+    if (!strncmp(g_cmd, "clipset ", 8)) { clipboard_set(w->wnd, g_cmd + 8); return true; }
+    if (!strcmp(g_cmd, "clipget")) { char *t = clipboard_text(w->wnd); ui_log("[script] clipboard: %s", t ? t : "(none)"); free(t); return true; }
     if (!strncmp(g_cmd, "keys ", 5)) {
         for (const char *c = g_cmd + 5; *c; c++) {
             WPARAM vk = 0;
@@ -2101,6 +2213,13 @@ static bool script_command(void) {
             if (c[0] == '\\' && (c[1] == '+' || c[1] == '-')) {
                 PostMessageW(w->wnd, c[1] == '+' ? WM_KEYDOWN : WM_KEYUP, VK_SHIFT, c[1] == '+' ? 1 : 0xC0000001);
                 c++;
+                continue;
+            }
+            /* (\^x: x with Ctrl held, for the address bar's edit keys) */
+            if (c[0] == '\\' && c[1] == '^' && c[2]) {
+                WPARAM k2 = (WPARAM)(VkKeyScanA((char)toupper((unsigned char)c[2])) & 0xff);
+                if (w->kb_ui) url_edit_key_mods(w, k2, true, false);
+                c += 2;
                 continue;
             }
             if (c[0] == '\\' && c[1]) {

@@ -828,6 +828,25 @@ static void page_observe(void *user, const char *data, size_t len) {
 static const char *g_builtin_page;
 void page_set_builtin_page(const char *html) { g_builtin_page = html; }
 
+/* The next start page's POST (UT_NAV_POST: a TuNavPost message), used when that page's URL is the one fetched. */
+typedef struct { uint32_t url_len, type_len, origin_len, ref_len, body_len; } NavPostHdr;   /* (proto.h's TuNavPost) */
+static uint8_t *g_nav_post;
+static uint32_t g_nav_post_len;
+void page_set_navigation_post(const uint8_t *msg, uint32_t len) {
+    free(g_nav_post);
+    g_nav_post = NULL;
+    g_nav_post_len = 0;
+    NavPostHdr np;
+    if (len < sizeof(np)) return;
+    memcpy(&np, msg, sizeof(np));
+    if ((uint64_t)sizeof(np) + np.url_len + np.type_len + np.origin_len + np.ref_len + np.body_len != len ||
+        np.type_len > 256 || np.origin_len > 1024 || np.ref_len > 16384) return;
+    g_nav_post = (uint8_t *)malloc(len);
+    if (!g_nav_post) return;
+    memcpy(g_nav_post, msg, len);
+    g_nav_post_len = len;
+}
+
 static char *fetch_start_page(const char *url, size_t *out_size, HtmlPageStream *page) {
     if (g_builtin_page && !strcmp(url, "about:blank")) {
         size_t n = strlen(g_builtin_page);
@@ -846,8 +865,10 @@ static char *fetch_start_page(const char *url, size_t *out_size, HtmlPageStream 
 
     HttpBuffer buffer = {0};
     char error[512] = {0};
-    const char *headers[16];
+    const char *headers[20];
     int nheaders = 0;
+    /* (an error status's page shown, as browsers do: a 404's, a 400 answering a form) */
+    headers[nheaders++] = "X-Cyber-Flags: keep-errors";
     headers[nheaders++] = "User-Agent: " CYBER_USER_AGENT;
     headers[nheaders++] = "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8";
     headers[nheaders++] = "Accept-Language: en-US,en;q=0.9";
@@ -859,6 +880,41 @@ static char *fetch_start_page(const char *url, size_t *out_size, HtmlPageStream 
     headers[nheaders++] = "sec-fetch-site: none";
     headers[nheaders++] = "sec-fetch-user: ?1";
     headers[nheaders++] = "upgrade-insecure-requests: 1";
+    /* (a form's POST to it: its body, Content-Type, Origin and Referer) */
+    char post_type[300], post_origin[1100], post_ref[16400];
+    const uint8_t *post_body = NULL;
+    size_t post_len = 0;
+    bool post = false;
+    if (g_nav_post) {
+        NavPostHdr np;
+        memcpy(&np, g_nav_post, sizeof(np));
+        const uint8_t *p = g_nav_post + sizeof(np);
+        if (np.url_len == strlen(url) && !memcmp(p, url, np.url_len)) {
+            p += np.url_len;
+            snprintf(post_type, sizeof post_type, "Content-Type: %.*s", (int)np.type_len, (const char *)p); p += np.type_len;
+            snprintf(post_origin, sizeof post_origin, "Origin: %.*s", (int)np.origin_len, (const char *)p);
+            /* (sec-fetch-site: the submitting origin against the page's) */
+            size_t ol = np.origin_len;
+            bool same = ol && !strncmp(url, (const char *)p, ol) && (url[ol] == '/' || url[ol] == 0 || url[ol] == '?' || url[ol] == '#');
+            p += np.origin_len;
+            snprintf(post_ref, sizeof post_ref, "Referer: %.*s", (int)np.ref_len, (const char *)p);
+            bool has_ref = np.ref_len > 0;
+            p += np.ref_len;
+            post_body = p;
+            post_len = np.body_len;
+            post = true;
+            for (int i = 0; i < nheaders; i++)
+                if (!strcmp(headers[i], "sec-fetch-site: none")) headers[i] = same ? "sec-fetch-site: same-origin" : "sec-fetch-site: cross-site";
+            headers[nheaders++] = "Cache-Control: max-age=0";
+            headers[nheaders++] = post_type;
+            if (ol) headers[nheaders++] = post_origin;
+            if (has_ref) headers[nheaders++] = post_ref;
+            if (!page_quiet()) printf("(by POST: %zu bytes)\n", post_len);
+        }
+        free(g_nav_post);
+        g_nav_post = NULL;
+        g_nav_post_len = 0;
+    }
 
     /* Scan the page as it arrives: its scripts and stylesheets start
      * downloading while the rest of it does (CYBER_PRELOAD_SCAN=0: once it
@@ -871,7 +927,9 @@ static char *fetch_start_page(const char *url, size_t *out_size, HtmlPageStream 
     http_request_context_set(HTTP_MODE_NAVIGATE, "");
     /* (the headers page_observe reads are this response's, not a previous one's) */
     { extern void http_set_last_headers(const char *h, size_t n); http_set_last_headers("", 0); }
-    bool ok = obs.scan || obs.page
+    bool ok = post ? http_post_to_memory_observed(url, (const char *)post_body, post_len, headers, nheaders, &buffer, error, sizeof(error),
+                                                  obs.scan || obs.page ? page_observe : NULL, &obs)
+            : obs.scan || obs.page
         ? http_get_to_memory_observed(url, headers, nheaders, &buffer, error, sizeof(error), page_observe, &obs)
         : http_get_to_memory_with_headers(url, headers, nheaders, &buffer, error, sizeof(error));
     http_request_context_set(was.mode, was.initiator);
@@ -883,7 +941,8 @@ static char *fetch_start_page(const char *url, size_t *out_size, HtmlPageStream 
     }
     html_preload_scan_end(obs.scan);
     if (!ok || !buffer.data || buffer.size == 0) {
-        printf("FATAL: Failed to fetch start page: %s\n", error);
+        fprintf(stderr, "[page] failed to fetch %s%s: %s\n", url, post ? " (by POST)" : "", ok ? "an empty response" : error);
+        http_free_buffer(&buffer);
         return NULL;
     }
 

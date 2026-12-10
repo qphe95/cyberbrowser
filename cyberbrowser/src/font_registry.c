@@ -1382,7 +1382,12 @@ static void add_face_rule(const char *body, const char *end, const char *base)
      * layout that first asks for it does not wait on the network. */
     bool latin = w.nranges == 0;
     for (int i = 0; i < w.nranges && !latin; i++) latin = w.ranges[2 * i] <= 0x41 && w.ranges[2 * i + 1] >= 0x41;
-    bool prefetch = latin && strncmp(src, "data:", 5) != 0;
+    /* (only its regular upright face: a family of many weights and italics,
+     * apple.com's SF Pro, listed ~70 files, ~7 MB, all downloaded ahead of
+     * the few used, which then waited behind them; the rest when a layout
+     * asks for them) */
+    bool regular = !w.italic && w.wmin <= 400 && w.wmax >= 400;
+    bool prefetch = latin && regular && strncmp(src, "data:", 5) != 0;
     char *url = prefetch ? strdup(src) : NULL;
     pthread_mutex_unlock(&g_mu);
     if (url) { http_mark_cors_url(url); http_note_url_destination(url, "font"); dom_fetch_prefetch_first(url); }

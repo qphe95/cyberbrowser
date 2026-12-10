@@ -2270,6 +2270,33 @@ static bool keys_scroll_viewport(void) {
     return last = JS_ToBool(ctx, r) > 0;
 }
 
+/* A form's POST the page navigates by: to the UI (TU_NAV_POST), which has the
+ * process loading its URL fetch it so (UT_NAV_POST). */
+extern void (*g_tab_navigate_post_hook)(const char *url, const char *type, const char *origin, const char *ref,
+                                        const uint8_t *body, size_t body_len);
+static void tab_navigate(const char *s);
+static void tab_navigate_post(const char *url, const char *type, const char *origin, const char *ref,
+                              const uint8_t *body, size_t body_len) {
+    static uint8_t msg[CHAN_MSG_MAX];
+    TuNavPost np = { (uint32_t)strlen(url), (uint32_t)strlen(type), (uint32_t)strlen(origin), (uint32_t)strlen(ref), (uint32_t)body_len };
+    uint64_t total = (uint64_t)sizeof(np) + np.url_len + np.type_len + np.origin_len + np.ref_len + np.body_len;
+    if (total > sizeof(msg) || np.url_len > PROTO_URL_MAX) {
+        /* (too big for one message: by URL, as before) */
+        fprintf(stderr, "[tab %u] a form's POST of %zu bytes is too big to send: going to %s without it\n", g_tab, body_len, url);
+        tab_navigate(url);
+        return;
+    }
+    uint8_t *p = msg;
+    memcpy(p, &np, sizeof(np)); p += sizeof(np);
+    memcpy(p, url, np.url_len); p += np.url_len;
+    memcpy(p, type, np.type_len); p += np.type_len;
+    memcpy(p, origin, np.origin_len); p += np.origin_len;
+    memcpy(p, ref, np.ref_len); p += np.ref_len;
+    if (body_len) memcpy(p, body, body_len);
+    trace("navigate post sent", (unsigned)body_len);
+    chan_send(&g_chan, TU_NAV_POST, msg, (uint32_t)total, 1000);
+}
+
 /* The page's own script sends it elsewhere (location, a form, a link clicked
  * by script): as a click on a link would. */
 extern void (*g_tab_navigate_hook)(const char *url);
@@ -2399,6 +2426,9 @@ static void handle(const ChanMsg *m) {
     }
     case UT_NAVIGATE:
         navigate_request(m->data, m->len);
+        return;
+    case UT_NAV_POST:
+        page_set_navigation_post(m->data, m->len);
         return;
     case UT_CLICK: {
         if (m->len != sizeof(UtPoint)) return;
@@ -3308,6 +3338,7 @@ static LONG CALLBACK tab_heap_veh(EXCEPTION_POINTERS *ep) {
 
 int cb_tab_main(int argc, char **argv) {
     g_tab_navigate_hook = tab_navigate;
+    g_tab_navigate_post_hook = tab_navigate_post;
     g_tab_popup_hook = tab_popup_open;
     g_tab_post_hook = tab_post;
     g_tab_popup_close_hook = tab_popup_close;

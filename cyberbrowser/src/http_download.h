@@ -72,6 +72,10 @@ bool http_body_observing(void);
 void http_body_observer_pause(void **saved_fn, void **saved_user);
 void http_body_observer_resume(void *saved_fn, void *saved_user);
 
+bool http_post_to_memory_observed(const char *url, const char *postData, size_t postDataLen,
+                                  const char **headers, size_t headerCount,
+                                  HttpBuffer *outBuffer, char *err, size_t errLen,
+                                  HttpBodyObserver observe, void *user);
 bool http_post_to_memory(const char *url, const char *postData, size_t postDataLen,
                          const char **headers, size_t headerCount,
                          HttpBuffer *outBuffer, int *outStatus,
@@ -156,6 +160,7 @@ void http_mark_cors_url(const char *url);
 /* Fetch Metadata: what a request of url is for (Sec-Fetch-Dest: "image", "script", "style", "font", ...), for
  * whichever thread fetches it; or what this thread's next request is for. */
 void http_note_url_destination(const char *url, const char *dest);
+void http_note_style_sheet(const char *url);
 void http_next_destination(const char *dest);
 /* What a url()'s request modifiers ask of this URL's fetch (http_get_to_memory):
  * cors 0 no-cors, 1 anonymous, 2 use-credentials, checked against origin (the

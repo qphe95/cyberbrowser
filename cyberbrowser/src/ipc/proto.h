@@ -73,7 +73,15 @@ enum {
     TU_OPEN_POPUP,      /* TuPopup + URL: window.open: a popup tab, its opener this one (key: the opener's name for it) */
     TU_POST,            /* TuPost + its strings: postMessage to popup `key` (0: to this one's opener) */
     TU_POPUP_CLOSE,     /* TuPopup: close popup `key` (0: this one, a popup closing itself) */
+    TU_NAV_POST,        /* TuNavPost + its strings and body: the page submitted a form by POST, this tab goes there */
 };
+
+/* A navigation by a form's POST (TU_NAV_POST, then UT_NAV_POST to the process that loads it, just before its
+ * UT_NAVIGATE): url_len bytes of URL, then the body's Content-Type, the submitting document's origin, the Referer
+ * ("" none), then body_len bytes of body.  All of it under CHAN_MSG_MAX. */
+typedef struct TuNavPost {
+    uint32_t url_len, type_len, origin_len, ref_len, body_len;
+} TuNavPost;
 
 /* Popups in tab processes of their own: their openers name them by key
  * (1, 2, ...), the opener itself is key 0 to them; what they post goes
@@ -137,6 +145,7 @@ enum {
     UT_OPENER,          /* (empty): this tab is a popup with an opener (sent before its first UT_NAVIGATE) */
     UT_POST,            /* TuPost + strings: a message from popup `key` (0: from this one's opener) */
     UT_POPUP_GONE,      /* TuPopup: popup `key` closed (or was never opened) */
+    UT_NAV_POST,        /* TuNavPost + strings and body: the next UT_NAVIGATE to its URL is that POST */
 };
 
 enum { UT_MOUSE_MOVE = 0, UT_MOUSE_DOWN, UT_MOUSE_UP };

@@ -118,6 +118,8 @@ static bool lq_relayout_asked(void)
 {
     return g_dom_relayout_requests - g_lq_relayouts != g_dom_cssom_relayouts - g_lq_cssom;
 }
+static bool g_lq_none_ask, g_lq_none_hit, g_lq_none_last;   /* (a metric asked: lq_none_at may answer; it did) */
+static bool lq_none_at(NodeId id);
 static uint64_t g_lq_change_pos0;   /* the change log position of the cached layout (CYBER_LQ_LOG) */
 
 /* Changes past a subtree, as their anchors (layout indices; see the top of
@@ -1709,6 +1711,13 @@ static __attribute__((noinline)) bool lq_ensure(JSContextHandle ctx)
         snprintf(why, sizeof(why), "asked inside a changed region or past an anchor (%d, %d anchors; ask %d, in %d; first <%s.%.40s>%s)",
                  g_lq_ndirty, g_lq_nanchor, (int)g_lq_ask, lq_in_region(g_lq_who, qi), rn ? rn->tag_name : "?",
                  rcls ? rcls : "", g_lq_ndirty && g_lq_dirty_move[0] ? " moved" : "");
+        /* (a metric of an element display:none now: 0, the layout kept; lq_none_at) */
+        if (g_lq_none_ask && g_lq_who && lq_none_at(g_lq_who)) {
+            g_lq_none_hit = true;
+            g_lq_kept++;
+            if (g_lq_log > 1) fprintf(stderr, "[LQ] none now: %s (%s)\n", dom_tag_name(g_lq_who), why);
+            return true;
+        }
         doc = g_lq_doc;
         doc->refs++;
         g_lq_region_layouts++;
@@ -1948,9 +1957,11 @@ static int lq_query(JSContextHandle ctx, GCValue element)
     NodeId id = dom_node_of(element);
     if (!id || dom_kind(id) != DOM_K_ELEMENT) return -1;
     g_lq_who = id;
+    g_lq_none_hit = false;
     bool ok = lq_ensure(ctx);
     g_lq_who = 0;
-    if (!ok) return -1;
+    g_lq_none_last = g_lq_none_hit;
+    if (!ok || g_lq_none_hit) { g_lq_none_hit = false; return -1; }
     int idx = lq_box_index(id);
     return lq_rendered(idx) ? idx : -1;
 }
@@ -2537,13 +2548,58 @@ static void lq_scroll_size(int idx, bool root, double *cw, double *ch, double *s
     }
 }
 
+/* (the display its own declarations give an element, matched alone against the cached style set:
+ * "none", or "" when anything else or not known) */
+typedef struct { char v[24]; bool unknown; } LqDisp;
+static void lq_disp_fn(void *ud, const char *prop, const char *value, bool important)
+{
+    (void)important;   /* (in cascade order: the last one holds) */
+    LqDisp *d = (LqDisp *)ud;
+    bool all = !strcasecmp(prop, "all");
+    if (!all && strcasecmp(prop, "display")) return;
+    if (all) { snprintf(d->v, sizeof d->v, "other"); return; }
+    if (strstr(value, "var(") || strstr(value, "attr(")) { d->unknown = true; return; }
+    while (*value == ' ') value++;
+    size_t n = strlen(value);
+    while (n && value[n - 1] == ' ') n--;
+    d->unknown = false;
+    snprintf(d->v, sizeof d->v, "%.*s", (int)(n < sizeof d->v - 1 ? n : sizeof d->v - 1), value);
+}
+
+/* (a size or position asked of an element that is display:none by its own rules now: 0, without laying
+ * the page out.  apple.com/iphone set up a dozen hidden dialogs after load, reading each one's offsetWidth
+ * after changing it: each read laid out 6,200 boxes, ~20 ms.  Asked from lq_ensure once the mirror is
+ * current, when a layout was due only for changed regions: not with a stylesheet changed since the
+ * cached layout, which the cached style set would not see.  CYBER_LQ_NONE_SKIP=0: never) */
+static bool lq_none_at(NodeId id)
+{
+    static int env = -1;
+    if (env < 0) { const char *e = cyber_getenv("CYBER_LQ_NONE_SKIP"); env = !(e && e[0] == '0'); }
+    if (!env || !g_lq_valid || !g_lq_doc || !id || dom_kind(id) != DOM_K_ELEMENT || is_root_element(id)) return false;
+    /* (hidden in the cached layout too, or not in it: one rendered there is answered by a layout, as before) */
+    if (lq_box_index(id) >= 0 && lq_hidden(id) == 0) return false;
+    const HtmlMirrorChange *ch = NULL;
+    size_t n = 0;
+    if (!html_mirror_changes(g_lq_doc, g_lq_change_pos0, &ch, &n)) return false;
+    for (size_t i = 0; i < n; i++) if (ch[i].kind == HTML_MIRROR_SHEETS) return false;
+    int dom = html_mirror_index_of(g_lq_doc, id);
+    int holder = lq_styled_holder(id);
+    if (dom < 0 || holder < 0) return false;
+    LqDisp d;
+    memset(&d, 0, sizeof d);
+    if (!css_layout_dom_cascade(&g_lq_layout, dom, holder, lq_disp_fn, &d) || d.unknown) return false;
+    return !strcasecmp(d.v, "none");
+}
+
 static GCValue lq_metric(JSContextHandle ctx, GCValue this_val, int which)
 {
     NodeId id = dom_node_of(this_val);
     if (!id) return JS_ThrowTypeError(ctx, "Illegal invocation");
     g_lq_ask = which == M_SCROLL_W || which == M_SCROLL_H ? LQ_ASK_EXTENT :
                which == M_OFFSET_T || which == M_OFFSET_L ? LQ_ASK_POS : LQ_ASK_SIZE;
+    g_lq_none_ask = true;
     int idx = lq_query(ctx, this_val);
+    g_lq_none_ask = false;
     g_lq_ask = LQ_ASK_POS;
     bool root = id && is_root_element(id);
     /* The root element's client box is the viewport. */
@@ -2671,8 +2727,13 @@ static GCValue js_offset_parent(JSContextHandle ctx, GCValue this_val, int argc,
     (void)argc; (void)argv;
     NodeId id = dom_node_of(this_val);
     g_lq_ask = LQ_ASK_STYLE;
+    g_lq_none_ask = true;   /* (display:none now: null, lq_none_at) */
+    g_lq_none_hit = false;
     int idx = lq_query(ctx, this_val);
+    bool none = g_lq_none_ask && idx < 0 && g_lq_none_last;
+    g_lq_none_ask = false;
     g_lq_ask = LQ_ASK_POS;
+    if (none) return JS_NULL;
     NodeId op = lq_offset_parent(id, idx);
     return op ? dom_js(ctx, op) : JS_NULL;
 }

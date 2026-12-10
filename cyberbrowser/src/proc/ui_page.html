@@ -281,9 +281,34 @@ body.full #screen{display:flex}
     regions();
   }
 
+  /* (the clipboard is the window's: it sends the text to paste, or asks for the selection to copy) */
+  function urlEdit(n) {
+    if (document.activeElement !== url) return;
+    var v = url.value, s = url.selectionStart, e = url.selectionEnd;
+    if (s == null || e == null) { s = 0; e = v.length; }
+    if (s > e) { var x = s; s = e; e = x; }
+    if (n.ed === 'selall') { url.select(); return; }
+    if (n.ed === 'copy' || n.ed === 'cut') {
+      if (s === e) return;
+      send('clip ' + v.slice(s, e).slice(0, 4000));
+      if (n.ed === 'copy') return;
+      url.value = v.slice(0, s) + v.slice(e);
+      url.setSelectionRange(s, s);
+    } else if (n.ed === 'paste') {
+      /* (as Chrome's omnibox: line breaks dropped, the ends trimmed) */
+      var t = String(n.v || '').replace(/\s*[\r\n]+\s*/g, '').replace(/^\s+|\s+$/g, '');
+      if (!t) return;
+      url.value = v.slice(0, s) + t + v.slice(e);
+      url.setSelectionRange(s + t.length, s + t.length);
+    } else return;
+    url.dispatchEvent(new Event('input', { bubbles: true }));
+    blink();
+  }
+
   globalThis.__cyberUiState = function (json) {
     var n;
     try { n = JSON.parse(json); } catch (e) { return; }
+    if (n.ed) { urlEdit(n); return; }
     if (n.dc && drag) { if (drag.on) drag.el.style.transform = ''; drag = null; }
     S = n;
     render();

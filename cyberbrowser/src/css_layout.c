@@ -13697,6 +13697,21 @@ static UrlSheet g_url_sheets[URL_SHEET_MAX];
 /* (sheets this document failed to fetch: a link waiting on one gets its error, layout having taken the download) */
 #define SHEET_FAILED_MAX 32
 static char *g_sheet_failed[SHEET_FAILED_MAX];
+static uint64_t g_sheet_failed_ms[SHEET_FAILED_MAX];   /* (when: not fetched again for a while) */
+static uint64_t sheet_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+/* (a sheet that failed within the last 30 s: not fetched again, as a browser
+ * fetches a document's sheet once.  Each forced layout fetched apple.com's
+ * failing font sheet again, synchronously: 166 fetches, 1.8 s, on /iphone) */
+static bool sheet_failed_recently(const char *url) {
+    uint64_t now = sheet_now_ms();
+    for (int i = 0; url && i < SHEET_FAILED_MAX; i++)
+        if (g_sheet_failed[i] && now - g_sheet_failed_ms[i] < 30000 && !strcmp(g_sheet_failed[i], url)) return true;
+    return false;
+}
 static int g_sheet_failed_next;
 bool css_layout_stylesheet_failed(const char *url) {
     for (int i = 0; url && i < SHEET_FAILED_MAX; i++)
@@ -13853,6 +13868,7 @@ static const UrlSheet *url_sheet_get_ex(const char *url, const char *fallback_la
             return u;
         }
 
+    if (strncasecmp(url, "data:", 5) && sheet_failed_recently(url)) return NULL;
     /* A prefetched download (waiting for it if still in flight), else a
      * download now. */
     HttpBuffer buffer = {0};
@@ -13874,7 +13890,7 @@ static const UrlSheet *url_sheet_get_ex(const char *url, const char *fallback_la
             buffer.headers = strdup(hd);
             buffer.headers_size = strlen(hd);
         }
-    } else { http_note_url_destination(url, "style"); ok = dom_fetch_script(url, &buffer, err, sizeof(err)); }
+    } else { http_note_style_sheet(url); ok = dom_fetch_script(url, &buffer, err, sizeof(err)); }
     const UrlSheet *out = NULL;
     /* (the status: an error one is no sheet) */
     int status_ = 200;
@@ -13961,9 +13977,13 @@ static const UrlSheet *url_sheet_get_ex(const char *url, const char *fallback_la
         out = u;
     } else {
         LOG_WARN("Failed to fetch stylesheet %.80s: %s", url, err[0] ? err : "unknown");
-        if (!css_layout_stylesheet_failed(url)) {
+        bool known_ = false;
+        for (int i = 0; i < SHEET_FAILED_MAX; i++)
+            if (g_sheet_failed[i] && !strcmp(g_sheet_failed[i], url)) { g_sheet_failed_ms[i] = sheet_now_ms(); known_ = true; }
+        if (!known_) {
             free(g_sheet_failed[g_sheet_failed_next]);
             g_sheet_failed[g_sheet_failed_next] = strdup(url);
+            g_sheet_failed_ms[g_sheet_failed_next] = sheet_now_ms();
             g_sheet_failed_next = (g_sheet_failed_next + 1) % SHEET_FAILED_MAX;
         }
     }
@@ -14071,6 +14091,7 @@ void css_layout_prefetch_stylesheet(const char *href)
     for (int i = 0; i < g_url_sheet_n && !known; i++) known = strcmp(g_url_sheets[i].url, url) == 0;
     for (int i = 0; i < g_sheet_prefetch_n && !known; i++) known = strcmp(g_sheet_prefetch[i], url) == 0;
     if (!known && url_is_network_url(url) && g_sheet_prefetch_n < SHEET_PREFETCH_MAX) {
+        http_note_style_sheet(url);   /* (a style request with the document's referrer, as the <link> will make) */
         dom_fetch_prefetch_first(url);
         g_sheet_prefetch[g_sheet_prefetch_n++] = url;
         return;

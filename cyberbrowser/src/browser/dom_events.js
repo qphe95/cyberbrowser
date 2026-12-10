@@ -1483,6 +1483,37 @@
             return o;
         };
         var urlencoded = function () { return pairs().map(function (p) { return urlenc(p[0]) + '=' + urlenc(p[1]); }).join('&'); };
+        /* (a POST's body as the enctype has it, and its Content-Type: { body: bytes, a string or a promise of bytes, type }) */
+        var postBody = function () {
+            var enc = String(attr('enctype', 'formenctype') || '').toLowerCase(), body, type;
+            if (enc === 'multipart/form-data') {
+                var bd = '----cyberFormBoundary' + Math.random().toString(36).slice(2, 18), parts = [];
+                var esc = function (s) { return String(s).replace(/\n/g, '%0A').replace(/\r/g, '%0D').replace(/"/g, '%22'); };
+                data.forEach(function (v, n) {
+                    var isFile = global.File && v instanceof global.File;
+                    var h = '--' + bd + '\r\nContent-Disposition: form-data; name="' + esc(nl(n)) + '"';
+                    if (isFile) h += '; filename="' + esc(v.name) + '"\r\nContent-Type: ' + (v.type || 'application/octet-stream');
+                    parts.push(bytesOf(h + '\r\n\r\n'), isFile ? v : bytesOf(nl(v)), bytesOf('\r\n'));
+                });
+                parts.push(bytesOf('--' + bd + '--\r\n'));
+                /* (the files' bytes read first: the body goes as one array of bytes) */
+                body = Promise.all(parts.map(function (p) { return p instanceof Uint8Array ? p : p.arrayBuffer().then(function (ab) { return new Uint8Array(ab); }); })).then(function (a) {
+                    var tot = 0;
+                    a.forEach(function (x) { tot += x.length; });
+                    var all = new Uint8Array(tot), at = 0;
+                    a.forEach(function (x) { all.set(x, at); at += x.length; });
+                    return all;
+                });
+                type = 'multipart/form-data; boundary=' + bd;
+            } else if (enc === 'text/plain') {
+                body = bytesOf(pairs().map(function (p) { return p[0] + '=' + p[1] + '\r\n'; }).join(''));
+                type = 'text/plain';
+            } else {
+                body = urlencoded();
+                type = 'application/x-www-form-urlencoded';
+            }
+            return { body: body, type: type };
+        };
         if (!post) url.search = urlencoded();
         var target = attr('target', 'formtarget');
         /* (a POST into a frame: its body as the enctype has it, sent, and the response the frame's document; one from a frame
@@ -1502,33 +1533,7 @@
             var doc2 = null;
             try { doc2 = w && w.document; } catch (e) { doc2 = null; }
             if (doc2 && typeof view.fetch === 'function') {
-                var enc = String(attr('enctype', 'formenctype') || '').toLowerCase(), body, type;
-                if (enc === 'multipart/form-data') {
-                    var bd = '----cyberFormBoundary' + Math.random().toString(36).slice(2, 18), parts = [];
-                    var esc = function (s) { return String(s).replace(/\n/g, '%0A').replace(/\r/g, '%0D').replace(/"/g, '%22'); };
-                    data.forEach(function (v, n) {
-                        var isFile = global.File && v instanceof global.File;
-                        var h = '--' + bd + '\r\nContent-Disposition: form-data; name="' + esc(nl(n)) + '"';
-                        if (isFile) h += '; filename="' + esc(v.name) + '"\r\nContent-Type: ' + (v.type || 'application/octet-stream');
-                        parts.push(bytesOf(h + '\r\n\r\n'), isFile ? v : bytesOf(nl(v)), bytesOf('\r\n'));
-                    });
-                    parts.push(bytesOf('--' + bd + '--\r\n'));
-                    /* (the files' bytes read first: the body goes as one array of bytes) */
-                    body = Promise.all(parts.map(function (p) { return p instanceof Uint8Array ? p : p.arrayBuffer().then(function (ab) { return new Uint8Array(ab); }); })).then(function (a) {
-                        var tot = 0;
-                        a.forEach(function (x) { tot += x.length; });
-                        var all = new Uint8Array(tot), at = 0;
-                        a.forEach(function (x) { all.set(x, at); at += x.length; });
-                        return all;
-                    });
-                    type = 'multipart/form-data; boundary=' + bd;
-                } else if (enc === 'text/plain') {
-                    body = bytesOf(pairs().map(function (p) { return p[0] + '=' + p[1] + '\r\n'; }).join(''));
-                    type = 'text/plain';
-                } else {
-                    body = urlencoded();
-                    type = 'application/x-www-form-urlencoded';
-                }
+                var pb_ = postBody(), body = pb_.body, type = pb_.type;
                 /* (a frame: a navigation of it with the POST, its document the response at the URL it went to) */
                 var fpost = null;
                 try { fpost = typeof w.__cyberFramePost === 'function' && (w.parent !== w || (w.opener && !('__cyberRemoteKey' in w.opener))) ? w.__cyberFramePost : null; } catch (e) { fpost = null; }
@@ -1562,7 +1567,7 @@
             view.open(url.href, target, [fnoopen ? 'noopener' : '', fnoref ? 'noreferrer' : ''].filter(Boolean).join(','));
             return;
         }
-        if (typeof view.__cyberNavigate === 'function') view.__cyberNavigate(url.href, submitter || form, post ? data : null);
+        if (typeof view.__cyberNavigate === 'function') view.__cyberNavigate(url.href, submitter || form, post ? data : null, post ? postBody : null);
         else if (!post) view.location.href = url.href;
     }
     var HEP = global.HTMLElement && global.HTMLElement.prototype;
@@ -2616,7 +2621,7 @@
         } });
         Object.defineProperty(Navigation.prototype, 'canGoBack', { configurable: true, enumerable: true, get: function () { var l = navList(); return l.indexOf(entries[index]) > 0; } });
         Object.defineProperty(Navigation.prototype, 'canGoForward', { configurable: true, enumerable: true, get: function () { var l = navList(); return l.indexOf(entries[index]) + 1 < l.length; } });
-        var navigateTo = function (type, url, state, info, source, formData) {
+        var navigateTo = function (type, url, state, info, source, formData, postBody) {
             return navigateSteps(type, url, state, info, function (redirected) {
                 if (redirected) url = redirected;
                 var from = nav.currentEntry, entry = { url: url, state: null, navState: state };
@@ -2626,6 +2631,17 @@
                 entryChanged(type, from);
             }, function () {
                 if (!formData) { if (type === 'replace' && typeof loc.replace === 'function') loc.replace(url); else loc.href = url; }
+                else if (postBody && typeof global.__cyberTabNavigatePost === 'function') {
+                    /* (the page's own POST navigation: the tab process loads the response; Origin, and Referer as
+                     * strict-origin-when-cross-origin has it) */
+                    var pb = postBody(), here = getHref(), org = global.location.origin, ref;
+                    try { ref = new global.URL(url).origin === org ? stripHash(here) : (org && org !== 'null' ? org + '/' : ''); } catch (e) { ref = ''; }
+                    if (/^https:/i.test(here) && /^http:/i.test(url)) ref = '';
+                    Promise.resolve(pb.body).then(function (b) {
+                        var u8 = typeof b === 'string' ? new global.TextEncoder().encode(b) : b instanceof Uint8Array ? b : new Uint8Array(b);
+                        global.__cyberTabNavigatePost(url, u8.slice().buffer, pb.type, org || 'null', ref);
+                    }).catch(function () { });
+                }
             }, source, formData, { sameDocument: stripHash(url) === stripHash(getHref()) && url.indexOf('#') >= 0 && url !== getHref() });
         };
         navHook = function (type, url, apply, o) {
@@ -2660,10 +2676,10 @@
         });
         /* A link followed or a form submitted, from its element. (A POST the
          * page doesn't take over has nowhere to go: loading is by URL here.) */
-        Object.defineProperty(global, '__cyberNavigate', { configurable: true, value: function (url, source, formData) {
+        Object.defineProperty(global, '__cyberNavigate', { configurable: true, value: function (url, source, formData, postBody) {
             var ab_ = url;
             try { ab_ = new global.URL(String(url), getHref()).href; } catch (e) { }
-            navigateTo(ab_ === getHref() ? 'replace' : 'push', url, undefined, undefined, source, formData);
+            navigateTo(ab_ === getHref() ? 'replace' : 'push', ab_, undefined, undefined, source, formData, postBody);
         } });
         define(Navigation.prototype, 'reload', function reload(options) {
             var o = options || {}, url = getHref();

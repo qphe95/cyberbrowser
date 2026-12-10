@@ -2910,6 +2910,19 @@ static void res_unlock(void);
 void http_note_url_destination(const char *url, const char *dest) {
     if (!url || !dest || strlen(url) >= sizeof g_dest_notes[0].url) return;
     res_lock();
+    /* (a destination alone, "font": the referrer an earlier note gave kept, the
+     * sheet's URL its url() noted.  Replacing it sent no Referer, and
+     * apple.com's fonts answer 404 without one) */
+    const char *keep = NULL;
+    if (!strchr(dest, '|')) {
+        unsigned n = g_dest_next < 256 ? g_dest_next : 256;
+        for (unsigned k = 0; k < n && !keep; k++) {
+            unsigned j = (g_dest_next - 1 - k) % 256;
+            if (!strcmp(g_dest_notes[j].url, url)) { keep = strchr(g_dest_notes[j].dest, '|'); if (!keep) break; }
+        }
+    }
+    char merged[sizeof g_dest_notes[0].dest];
+    if (keep) { snprintf(merged, sizeof merged, "%s%s", dest, keep); dest = merged; }
     unsigned i = g_dest_next++ % (sizeof g_dest_notes / sizeof g_dest_notes[0]);
     snprintf(g_dest_notes[i].url, sizeof g_dest_notes[i].url, "%s", url);
     snprintf(g_dest_notes[i].dest, sizeof g_dest_notes[i].dest, "%s", dest);
@@ -2936,6 +2949,18 @@ void http_note_style_subresource(const char *url, const char *pol) {
     if (dest_lookup(url, d, sizeof d)) return;
     char note[2200];
     snprintf(note, sizeof note, "|%s|%s", pol && pol[0] ? pol : "-", g_http_page_url);
+    http_note_url_destination(url, note);
+}
+/* (a stylesheet about to be fetched: its destination "style", the referrer its <link> or @import noted
+ * kept, else the document's URL by the document's policy.  Noting a bare "style" dropped the referrer:
+ * apple.com's /wss/fonts answers 404 without one, and the sheet was fetched again at every layout) */
+void http_note_style_sheet(const char *url) {
+    if (!url) return;
+    char d[2400];
+    if (dest_lookup(url, d, sizeof d) && !strncmp(d, "style", 5) && strchr(d, '|')) return;
+    if (strncmp(url, "http", 4) || !g_http_page_url[0]) { http_note_url_destination(url, "style"); return; }
+    char note[2200];
+    snprintf(note, sizeof note, "style|-|%s", g_http_page_url);
     http_note_url_destination(url, note);
 }
 /* (one more header for the thread's next request, as "Name: value": a frame's Sec-Required-CSP) */
@@ -3118,7 +3143,8 @@ static bool http_request_with_method0(const char *url, const char *method,
         bool own_ref = hdr_has(custom_headers, custom_header_count, "Referer:");
         bool nav = mode == HTTP_MODE_NAVIGATE || mode == HTTP_MODE_FRAME;
         const char *pol = el_pol ? el_pol : g_http_page_refpol[0] ? g_http_page_refpol : "strict-origin-when-cross-origin";
-        const char *ref = !own_ref && el_ref ? el_ref : "-";
+        /* (no referrer noted: a subresource's is its document's URL, by the policy, as Chrome sends it) */
+        const char *ref = own_ref ? "-" : el_ref ? el_ref : !nav && g_http_page_url[0] ? g_http_page_url : "-";
         char xf[2900];
         snprintf(xf, sizeof xf, "X-Cyber-Fetch: %s %s %s %s %s", dest_, m, origin, pol, ref);
         const char *hs2[64];
@@ -3521,6 +3547,28 @@ bool http_get_to_memory_observed(const char *url, const char **headers, size_t h
     /* What could not be observed as it arrived (a gzip body, or framing the
      * incremental decoder gave up on) is observed now, decoded and whole. */
     if (ok && outBuffer->data && g_body_observed < outBuffer->size)
+        body_observe(outBuffer->data + g_body_observed, outBuffer->size - g_body_observed);
+    g_body_observed = prev_observed;
+    g_body_observer = prev;
+    g_body_observer_user = prev_user;
+    return ok;
+}
+
+/* (a navigation's POST, its body observed as it arrives as http_get_to_memory_observed's; observe NULL: none) */
+bool http_post_to_memory_observed(const char *url, const char *postData, size_t postDataLen,
+                                  const char **headers, size_t headerCount,
+                                  HttpBuffer *outBuffer, char *err, size_t errLen,
+                                  HttpBodyObserver observe, void *user) {
+    HttpBodyObserver prev = g_body_observer;
+    void *prev_user = g_body_observer_user;
+    size_t prev_observed = g_body_observed;
+    g_body_observer = observe;
+    g_body_observer_user = user;
+    g_body_observed = 0;
+    int st = 0;
+    bool ok = http_request_with_method(url, "POST", postData, postDataLen, headers, headerCount,
+                                       outBuffer, &st, err, errLen, NULL, NULL, NULL);
+    if (ok && observe && outBuffer->data && g_body_observed < outBuffer->size)
         body_observe(outBuffer->data + g_body_observed, outBuffer->size - g_body_observed);
     g_body_observed = prev_observed;
     g_body_observer = prev;

@@ -3559,6 +3559,30 @@ static GCValue js_tab_navigate(JSContextHandle ctx, GCValue this_val, int argc, 
     return JS_TRUE;
 }
 
+/* __cyberTabNavigatePost(url, body ArrayBuffer, type, origin, referer): the page goes there by a form's POST of body;
+ * false in a frame, or with no tab process to do it. */
+void (*g_tab_navigate_post_hook)(const char *url, const char *type, const char *origin, const char *ref,
+                                 const uint8_t *body, size_t body_len);
+static GCValue js_tab_navigate_post(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    (void)this_val;
+    if (!g_tab_navigate_post_hook || ctx != g_js_context || argc < 5) return JS_FALSE;
+    size_t n = 0;
+    uint8_t *b = JS_GetArrayBuffer(ctx, &n, argv[1]);
+    if (!b && n) return JS_FALSE;
+    const char *u = JS_ToCString(ctx, argv[0]), *ty = JS_ToCString(ctx, argv[2]), *o = JS_ToCString(ctx, argv[3]),
+               *r = JS_ToCString(ctx, argv[4]);
+    bool ok = u && ty && o && r;
+    if (ok) {
+        g_tab_navigate_post_hook(u, ty, o, r, b, n);
+        g_tab_nav_pending = true;
+    }
+    if (u) JS_FreeCString(ctx, u);
+    if (ty) JS_FreeCString(ctx, ty);
+    if (o) JS_FreeCString(ctx, o);
+    if (r) JS_FreeCString(ctx, r);
+    return JS_NewBool(ctx, ok);
+}
+
 /* __cyberWindowById(id): that frame's window as this realm sees it now. */
 static GCValue js_window_by_id(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
     (void)this_val; (void)ctx;
@@ -3922,6 +3946,7 @@ void frame_api_install(JSContextHandle ctx, GCValue global) {
     JS_DefinePropertyValueStr(ctx, global, "__cyberFramePost", JS_NewCFunction(ctx, js_frame_post, "__cyberFramePost", 3), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, global, "__cyberSharedHub", JS_NewCFunction(ctx, js_shared_hub, "__cyberSharedHub", 0), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, global, "__cyberTabNavigate", JS_NewCFunction(ctx, js_tab_navigate, "__cyberTabNavigate", 1), JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, global, "__cyberTabNavigatePost", JS_NewCFunction(ctx, js_tab_navigate_post, "__cyberTabNavigatePost", 5), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, global, "__cyberWindowById", JS_NewCFunction(ctx, js_window_by_id, "__cyberWindowById", 1), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, global, "__cyberFrameTraverse", JS_NewCFunction(ctx, js_frame_traverse, "__cyberFrameTraverse", 1), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, global, "__cyberFrameHist", JS_NewCFunction(ctx, js_frame_hist, "__cyberFrameHist", 0), JS_PROP_CONFIGURABLE);

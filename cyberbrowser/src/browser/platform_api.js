@@ -533,11 +533,24 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
         if (tgt && !Object.prototype.hasOwnProperty.call(tgt, 'userActivation')) Object.defineProperty(tgt, 'userActivation', { configurable: true, enumerable: true, get: function userActivation() { return ua; } });
     })();
     /* Windows in other tab processes: a popup this page opened (window.open, frame_api.c remote_popup_open) or this
-     * popup's opener.  What crosses: postMessage (its message as JSON: plain data, no transfers), close and closed;
-     * the UI process carries it and checks the sender's origin (proc/ui_main.c). */
+     * popup's opener.  What crosses: postMessage (its message as JSON: plain data), MessagePorts transferred with it,
+     * close and closed; the UI process carries it and checks the sender's origin (proc/ui_main.c).
+     * A transferred port crosses by an id: the sending tab keeps the port and forwards what arrives on it; the
+     * receiving tab gets one end of a channel of its own, the other end forwarding back ({ pm: id } messages).
+     * (Google sign-in's popup: the opener sends it a port on "readyForConnect", the credential comes back on it.) */
     (function () {
         if (!global.addEventListener) return;
         var remotes = {};
+        var ports = {}, portSeq = 0, portTag = Math.random().toString(36).slice(2, 10);
+        /* (end: our side of a crossed port; what the page posts into it goes to window key, port id) */
+        function portLink(id, key, end) {
+            ports[id] = { end: end, key: key };
+            end.onmessage = function (e) {
+                var json;
+                try { json = JSON.stringify(e.data === undefined ? { pm: id, u: 1 } : { pm: id, v: e.data }); } catch (x) { return; }
+                try { global.__cyberRemotePost(key, json, '*', myOrigin()); } catch (x) { }
+            };
+        }
         function originOf(u) { try { return new global.URL(u).origin; } catch (e) { return 'null'; } }
         function myOrigin() { try { return global.location.origin; } catch (e) { return 'null'; } }
         function remote(key) {
@@ -545,9 +558,9 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             var st = { closed: false };
             var w = Object.create(null);
             Object.defineProperty(w, '__cyberRemoteKey', { value: key });
-            w.postMessage = function postMessage(message, targetOrigin) {
+            w.postMessage = function postMessage(message, targetOrigin, transfer) {
                 var to = targetOrigin;
-                if (to && typeof to === 'object') to = to.targetOrigin;
+                if (to && typeof to === 'object') { transfer = to.transfer; to = to.targetOrigin; }
                 to = to === undefined ? '/' : String(to);
                 if (to === '/') to = myOrigin();
                 else if (to !== '*') {
@@ -555,10 +568,15 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
                     if (o === 'null') throw new global.DOMException("Failed to execute 'postMessage' on 'Window': Invalid target origin '" + to + "' in a call to 'postMessage'.", 'SyntaxError');
                     to = o;
                 }
-                var json;
-                try { json = JSON.stringify(message === undefined ? { u: 1 } : { v: message }); }
+                var json, sent = [];
+                var MP = global.MessagePort;
+                if (transfer && MP) for (var ti = 0; ti < transfer.length; ti++) if (transfer[ti] instanceof MP) sent.push(transfer[ti]);
+                var env = message === undefined ? { u: 1 } : { v: message };
+                if (sent.length) env.p = sent.map(function () { return portTag + '.' + (++portSeq); });
+                try { json = JSON.stringify(env); }
                 catch (e) { throw new global.DOMException("Failed to execute 'postMessage' on 'Window': " + e.message, 'DataCloneError'); }
                 if (st.closed) return;
+                sent.forEach(function (p, i) { portLink(env.p[i], key, p); });
                 global.__cyberRemotePost(key, json, to, myOrigin());
             };
             w.close = function close() { if (key !== 0 && !st.closed) global.__cyberRemoteClose(key); };
@@ -582,9 +600,24 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             if (target !== '*' && target !== myOrigin()) return;
             var d;
             try { d = JSON.parse(json); } catch (e) { return; }
+            /* (a message on a crossed port: posted into our end, the page's end has it) */
+            if (d && typeof d.pm === 'string') {
+                var pr = ports[d.pm];
+                if (pr && pr.key === (key | 0)) { try { pr.end.postMessage(d.u ? undefined : d.v); } catch (e) { } }
+                return;
+            }
             var src = remote(key | 0).w;
+            /* (ports sent with it: a channel each, the page given one end) */
+            var given = [];
+            if (d && Array.isArray(d.p) && typeof global.MessageChannel === 'function')
+                d.p.forEach(function (id) {
+                    if (typeof id !== 'string') return;
+                    var ch = new global.MessageChannel();
+                    portLink(id, key | 0, ch.port2);
+                    given.push(ch.port1);
+                });
             global.setTimeout(function () {
-                var init = { data: d && d.u ? undefined : d && d.v, origin: String(source) }, ev;
+                var init = { data: d && d.u ? undefined : d && d.v, origin: String(source), ports: given }, ev;
                 /* (its source the stand-in, which MessageEventInit takes for no window: put on the event) */
                 try { init.source = src; ev = new global.MessageEvent('message', init); }
                 catch (e) { delete init.source; ev = new global.MessageEvent('message', init); Object.defineProperty(ev, 'source', { value: src, configurable: true, enumerable: true }); }
