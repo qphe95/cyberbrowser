@@ -1592,6 +1592,9 @@
         'pointerenter', 'pointerdown', 'pointermove', 'pointerup', 'pointercancel', 'pointerout',
         'pointerleave', 'gotpointercapture', 'lostpointercapture', 'touchstart', 'touchend',
         'touchmove', 'touchcancel', 'selectstart', 'selectionchange'];
+    /* (ontouch*: only where a touch screen is, as Chrome has them; with them apple.com, Modernizr-style,
+     *  takes the page for a touch device and its nav waits for taps, not hover.  TouchEvent stays) */
+    GLOBAL_HANDLERS = GLOBAL_HANDLERS.filter(function (t) { return !/^touch/.test(t); });
     var WINDOW_HANDLERS = ['afterprint', 'beforeprint', 'beforeunload', 'hashchange', 'languagechange',
         'message', 'messageerror', 'offline', 'online', 'pagehide', 'pageshow', 'popstate',
         'rejectionhandled', 'storage', 'unhandledrejection', 'unload', 'pagereveal', 'pageswap'];

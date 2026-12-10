@@ -6769,7 +6769,9 @@ static int hit_desc_z(const LayoutContext *layout, int idx) {
     for (int c = layout->tree.nodes[idx].first_child_idx; c >= 0; c = layout->tree.nodes[c].next_sibling_idx) {
         const LayoutStyle *cs = layout->boxes[c].s;
         if (cs->z_index_set && hit_stacks(ps, cs)) {
-            if (cs->position == CSS_POSITION_STATIC && cs->z_index > best) best = cs->z_index;
+            /* (a positioned one too: it stacks in the context above this box, not in it; apple.com's
+             *  fixed z-index 9999 nav sits in a static #globalheader that <main> follows) */
+            if (cs->z_index > best) best = cs->z_index;
             continue;   /* (a stacking context: what is in it stacks there) */
         }
         int d = hit_desc_z(layout, c);

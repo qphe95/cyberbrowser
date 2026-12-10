@@ -2449,12 +2449,54 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
         Object.defineProperty(global, name, { value: C, writable: true, enumerable: false, configurable: true });
         return C;
     }
+    /* screen.orientation (Screen Orientation): a landscape screen that never turns, lock() not
+     * supported, as on a desktop.  (apple.com/iphone's page module listens for its change; without
+     * it the module threw and the page's sections never appeared.)  The IDL stubs may have made the
+     * interface already, hollow: its members are filled in here. */
+    if (global.document && global.EventTarget) {
+        var SO = global.ScreenOrientation || liveInterface('ScreenOrientation', 'EventTarget', {});
+        var soGet = function (name, read) {
+            Object.defineProperty(SO.prototype, name, { get: function () { if (!(this instanceof SO)) throw new TypeError('Illegal invocation'); return read(); }, enumerable: true, configurable: true });
+        };
+        soGet('type', function () { return 'landscape-primary'; });
+        soGet('angle', function () { return 0; });
+        Object.defineProperty(SO.prototype, 'lock', { writable: true, enumerable: true, configurable: true, value: function lock(o) {
+            if (!(this instanceof SO)) return Promise.reject(new TypeError('Illegal invocation'));
+            return Promise.reject(new DOMException('screen.orientation.lock() is not available on this device.', 'NotSupportedError'));
+        } });
+        Object.defineProperty(SO.prototype, 'unlock', { writable: true, enumerable: true, configurable: true, value: function unlock() {
+            if (!(this instanceof SO)) throw new TypeError('Illegal invocation');
+        } });
+        var soDesc = Object.getOwnPropertyDescriptor(SO.prototype, 'onchange');
+        if (!soDesc || !soDesc.set) {
+            var soHeld = new WeakMap();
+            Object.defineProperty(SO.prototype, 'onchange', { enumerable: true, configurable: true,
+                get: function () { if (!(this instanceof SO)) throw new TypeError('Illegal invocation'); return soHeld.get(this) || null; },
+                set: function (fn) {
+                    if (!(this instanceof SO)) throw new TypeError('Illegal invocation');
+                    var was = soHeld.get(this);
+                    if (was) this.removeEventListener('change', was);
+                    if (typeof fn === 'function') { soHeld.set(this, fn); this.addEventListener('change', fn); } else soHeld.delete(this);
+                } });
+        }
+        var theOrientation = null;
+        var addOrientation = function () {
+            var P = global.Screen && global.Screen.prototype;
+            if (P && !Object.getOwnPropertyDescriptor(P, 'orientation'))
+                Object.defineProperty(P, 'orientation', { enumerable: true, configurable: true, get: function orientation() {
+                    if (!theOrientation) { theOrientation = new EventTarget(); Object.setPrototypeOf(theOrientation, SO.prototype); }
+                    return theOrientation;
+                } });
+        };
+        addOrientation();
+    }
     if (global.document && !global.Screen) {
         var ScreenC = liveInterface('Screen', null, {
             availWidth: function () { return 1920; }, availHeight: function () { return 1040; }, width: function () { return 1920; },
             height: function () { return 1080; }, colorDepth: function () { return 24; }, pixelDepth: function () { return 24; }
         });
         var theScreen = Object.create(ScreenC.prototype);
+        if (typeof addOrientation === 'function') addOrientation();
         Object.defineProperty(global, 'screen', { get: function screen() { return theScreen; }, set: function (v) { Object.defineProperty(global, 'screen', { value: v, writable: true, configurable: true, enumerable: true }); }, enumerable: true, configurable: true });
         var VV = liveInterface('VisualViewport', 'EventTarget', {
             offsetLeft: function () { return 0; }, offsetTop: function () { return 0; },
@@ -3370,13 +3412,53 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
         var rz = el.currentCSSZoom || 1, r = el.getBoundingClientRect(), left = isRoot ? 0 : r.left + el.clientLeft * rz, top = isRoot ? 0 : r.top + el.clientTop * rz;
         /* (sizes zoomed: layout px, as the scroll offsets are) */
         var ez = el.currentCSSZoom || 1;
+        /* (calc(), min(), max(), clamp() of px and %: apple.com's
+         * scroll-padding is calc(50% - (0.5 * min(1260px, 87.5%))); 0 when unknown) */
+        var calcPx = function (v, of, z) {
+            var t = String(v).match(/-?[\d.]+(?:e-?\d+)?(?:px|%)?|[a-z-]+\(|[()+*\/,]|-/gi) || [], i = 0, bad = false;
+            var expr, term, fac;
+            fac = function () {
+                var k = t[i++];
+                if (k === undefined) { bad = true; return 0; }
+                if (k === '(' || k === 'calc(') { var e = expr(); if (t[i++] !== ')') bad = true; return e; }
+                if (k === 'min(' || k === 'max(' || k === 'clamp(') {
+                    var xs = [expr()];
+                    while (t[i] === ',') { i++; xs.push(expr()); }
+                    if (t[i++] !== ')') bad = true;
+                    if (k === 'clamp(') return xs.length === 3 ? Math.max(xs[0], Math.min(xs[1], xs[2])) : (bad = true, 0);
+                    return k === 'min(' ? Math.min.apply(null, xs) : Math.max.apply(null, xs);
+                }
+                if (k === '-') return -fac();
+                var m = /^(-?[\d.]+(?:e-?\d+)?)(px|%)?$/i.exec(k);
+                if (!m) { bad = true; return 0; }
+                return m[2] === '%' ? +m[1] * of / 100 : m[2] ? +m[1] * z : +m[1];
+            };
+            term = function () {
+                var x = fac();
+                while (t[i] === '*' || t[i] === '/') { var o = t[i++], y = fac(); x = o === '*' ? x * y : (y ? x / y : 0); }
+                return x;
+            };
+            expr = function () {
+                var x = term();
+                for (;;) {
+                    if (t[i] === '+') { i++; x += term(); }
+                    else if (t[i] === '-') { i++; x -= term(); }
+                    else if (t[i] && /^-[\d.]/.test(t[i])) x += term();   /* ("- 5px" read as a negative number) */
+                    else break;
+                }
+                return x;
+            };
+            var r = expr();
+            return bad || i !== t.length || !isFinite(r) ? 0 : r;
+        };
         var sx = el.scrollLeft, sy = el.scrollTop, cw = el.clientWidth * ez, ch = el.clientHeight * ez;
         var maxX = el.scrollWidth * ez - cw, maxY = el.scrollHeight * ez - ch, out = { x: [], y: [] };
         /* (the snapport is the scrollport less scroll-padding; a snap area is the box and its scroll-margin) */
         /* (lengths zoomed as layout has them) */
         var ecs = global.getComputedStyle(el), elPx = function (v, of, z) {
             var m = /^(-?[\d.]+)(px|%)$/.exec(v || '');
-            return !m ? 0 : m[2] === '%' ? +m[1] * of / 100 : +m[1] * (z || 1);
+            if (m) return m[2] === '%' ? +m[1] * of / 100 : +m[1] * (z || 1);
+            return /\(/.test(v || '') ? calcPx(v, of, z || 1) : 0;
         };
         var padL = elPx(ecs.scrollPaddingLeft, cw, ez), padR = elPx(ecs.scrollPaddingRight, cw, ez), padT = elPx(ecs.scrollPaddingTop, ch, ez), padB = elPx(ecs.scrollPaddingBottom, ch, ez);
         var at = function (align, lo, hi, view, pa, pb) {

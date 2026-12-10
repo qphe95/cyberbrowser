@@ -48051,12 +48051,83 @@ static bool grid_setup0(LayoutContext *ctx, int idx, double cw, double ch, GridS
     return true;
 }
 
+/* (a row subgrid placed across its parent's rows before they are sized: "auto" a row, with the
+ * names its lines take, its own "subgrid [a] [b]" lists first and then its parent's for the lines it
+ * spans, a parent subgrid's in turn from its parent.  Without the names an item placed by one
+ * (apple.com/iphone's cards: grid-row: content-container through three subgrids) went to the last
+ * row and the rows were sized for items in the wrong ones.  false: none to give) */
+static bool grid_sg_synth_rows(LayoutContext *ctx, int idx, char *out, size_t cap, int depth)
+{
+    const LayoutBox *ct = layout_box(ctx, idx);
+    int rs = ct->grid_rs, r0 = ct->grid_r;
+    if (rs <= 0 || rs > 64 || r0 < 0 || depth > 8) return false;
+    int p = ctx->tree.nodes[idx].parent_idx;
+    while (p >= 0 && layout_box(ctx, p)->s->disp_contents) p = ctx->tree.nodes[p].parent_idx;
+    const LayoutBox *pb = p >= 0 ? layout_box(ctx, p) : NULL;
+    /* (the parent's rows as a template: a subgrid parent's as it would take them) */
+    char *pspec = NULL;
+    GridTrackList *PL = NULL;
+    if (pb && pb->s->display == CSS_DISPLAY_GRID && pb->s->grid_rows && pb->s->writing_mode == ct->s->writing_mode && !pb->s->grid_lanes) {
+        if (grid_is_subgrid(pb->s->grid_rows)) {
+            pspec = (char *)malloc(cap);
+            if (pspec && !grid_sg_synth_rows(ctx, p, pspec, cap, depth + 1)) { free(pspec); pspec = NULL; }
+        } else pspec = strdup(pb->s->grid_rows);
+        if (pspec && (PL = (GridTrackList *)malloc(sizeof(GridTrackList))) != NULL) {
+            double pfs = pb->s->font_size > 0.0 ? pb->s->font_size : 16.0;
+            t_unit_box = pb, grid_parse_tracks(pspec, pfs, -1.0, pb->s->gap_row, PL);
+        }
+    }
+    /* (its own names: the bracket lists after "subgrid", one a line) */
+    const char *own[65];
+    size_t ownl[65];
+    int nown = 0;
+    const char *q = ct->s->grid_rows;
+    while (q && isspace((unsigned char)*q)) q++;
+    if (q) q += 7;
+    while (q && *q && nown <= rs) {
+        while (isspace((unsigned char)*q)) q++;
+        if (*q != '[') break;
+        const char *e = strchr(q, ']');
+        if (!e) break;
+        own[nown] = q + 1;
+        ownl[nown++] = (size_t)(e - q - 1);
+        q = e + 1;
+    }
+    size_t o = 0;
+    bool ok = true;
+    for (int k = 0; k <= rs && ok; k++) {
+        size_t start = o;
+        bool open = false;
+        if (k < nown && ownl[k]) {
+            int n = snprintf(out + o, cap - o, "%s[%.*s", o ? " " : "", (int)ownl[k], own[k]);
+            if (n < 0 || (size_t)n >= cap - o) { ok = false; break; }
+            o += (size_t)n; open = true;
+        }
+        for (int i = 0; PL && i < PL->nnames; i++) {
+            if (PL->names[i].line != r0 + k) continue;
+            int n = snprintf(out + o, cap - o, "%s%.*s", open ? " " : o ? " [" : "[", (int)PL->names[i].len, PL->names[i].name);
+            if (n < 0 || (size_t)n >= cap - o) { ok = false; break; }
+            o += (size_t)n; open = true;
+        }
+        if (!ok) break;
+        if (open) { if (o + 2 >= cap) { ok = false; break; } out[o++] = ']'; out[o] = 0; }
+        (void)start;
+        if (k == rs) break;
+        int n = snprintf(out + o, cap - o, "%sauto", o ? " " : "");
+        if (n < 0 || (size_t)n >= cap - o) { ok = false; break; }
+        o += (size_t)n;
+    }
+    free(PL);
+    free(pspec);
+    return ok;
+}
+
 static bool grid_setup(LayoutContext *ctx, int idx, double cw, double ch, GridState *G)
 {
     LayoutBox *ct = layout_box(ctx, idx);
     /* (a row subgrid whose parent's rows aren't sized yet: as many rows as it
      * was placed across, their sizes its content's for now) */
-    char autos[5 * 64 + 8];
+    char autos[4096];
     bool synth = false;
     bool unknown = !t_sg_rows && grid_is_subgrid(ct->s->grid_rows);   /* (a row subgrid, its rows not given: its items' rows not to go by) */
     if (!t_sg_rows && ct->grid_rs > 0 && ct->grid_rs <= 64 && grid_is_subgrid(ct->s->grid_rows)) {
@@ -48068,10 +48139,12 @@ static bool grid_setup(LayoutContext *ctx, int idx, double cw, double ch, GridSt
         }
     }
     if (synth) {
-        /* ("auto" four letters, a space after each) */
-        size_t o = 0;
-        for (int k = 0; k < ct->grid_rs; k++) { memcpy(autos + o, "auto ", 5); o += 5; }
-        autos[o] = 0;
+        if (!grid_sg_synth_rows(ctx, idx, autos, sizeof autos, 0)) {
+            /* ("auto" four letters, a space after each) */
+            size_t o = 0;
+            for (int k = 0; k < ct->grid_rs; k++) { memcpy(autos + o, "auto ", 5); o += 5; }
+            autos[o] = 0;
+        }
         t_sg_rows = autos;
         t_sg_clamp |= 2;
     }
@@ -49130,6 +49203,9 @@ static const char *grid_subgrid_cols(LayoutContext *ctx, int idx, const LayoutBo
         double pg = 0.0;
         pbuf = (char *)malloc(cap);
         pspec = pbuf ? grid_subgrid_cols(ctx, p, pb, pbuf, cap, &pg, o_lr ? false : rows) : NULL;
+        /* (its tracks not known yet, its parent's lines not recorded: the names
+         * still are, from where it was placed; only names are read from it) */
+        if (!pspec && pbuf && rows && !o_lr && !orth && grid_sg_synth_rows(ctx, p, pbuf, cap, 0)) pspec = pbuf;
     }
     GridTrackList *PL = pspec ? (GridTrackList *)malloc(sizeof(GridTrackList)) : NULL;
     if (PL) {
