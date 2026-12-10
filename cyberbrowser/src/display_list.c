@@ -5453,6 +5453,31 @@ char *display_list_noexif(char *url, const char *base_url)
     return o;
 }
 
+/* wurl_resolve, remembered per thread: layout asks for an image's URL on every
+ * pass, and parsing Amazon's long image URLs again and again was ~10% of the
+ * Whole Foods page's main thread while scrolling. */
+enum { IMG_URL_MEMO = 512 };
+typedef struct { uint64_t h; char *base, *href, *out; } ImgUrlMemo;
+static __thread ImgUrlMemo *t_img_url_memo;
+
+static char *img_url_resolve(const char *base, const char *href)
+{
+    uint64_t h = 1469598103934665603ull;
+    for (const unsigned char *p = (const unsigned char *)base; *p; p++) h = (h ^ *p) * 1099511628211ull;
+    h = (h ^ 0xff) * 1099511628211ull;
+    for (const unsigned char *p = (const unsigned char *)href; *p; p++) h = (h ^ *p) * 1099511628211ull;
+    if (!t_img_url_memo) t_img_url_memo = (ImgUrlMemo *)calloc(IMG_URL_MEMO, sizeof(ImgUrlMemo));
+    ImgUrlMemo *m = t_img_url_memo ? &t_img_url_memo[(h * 11400714819323198485ull) >> 55] : NULL;
+    if (m && m->out && m->h == h && !strcmp(m->href, href) && !strcmp(m->base, base)) return strdup(m->out);
+    char *out = wurl_resolve(base, href);
+    if (m && out) {
+        free(m->base); free(m->href); free(m->out);
+        m->h = h; m->base = strdup(base); m->href = strdup(href); m->out = strdup(out);
+        if (!m->base || !m->href || !m->out) { free(m->base); free(m->href); free(m->out); m->base = m->href = m->out = NULL; }
+    }
+    return out;
+}
+
 char *display_list_image_source(const char *base_url, HtmlNode *node, float css_width)
 {
     if (!node || node->type != HTML_NODE_ELEMENT) return NULL;
@@ -5494,7 +5519,7 @@ char *display_list_image_source(const char *base_url, HtmlNode *node, float css_
             }
         }
         if (bu_) doc_url = bu_;
-        url = (doc_url && doc_url[0]) ? wurl_resolve(doc_url, src) : NULL;
+        url = (doc_url && doc_url[0]) ? img_url_resolve(doc_url, src) : NULL;
         if (!url) url = dl_resolve_url(base_url, src);
         free(bu_);
     }

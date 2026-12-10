@@ -572,11 +572,22 @@ static void lq_ck_tokens(char kind, const char *v)
         c = e;
     }
 }
+/* (the :has() value tests attribute name_key = v passes: their keys too) */
+extern int css_layout_has_value_keys(uint64_t name_key, const char *s, size_t sl, uint64_t *out, int cap);
+static void lq_ck_values(uint64_t name_key, const char *v, size_t vl)
+{
+    uint64_t vk[16];
+    int n = css_layout_has_value_keys(name_key, v, vl, vk, 16);
+    if (n > 16) { g_lq_ck_all = true; return; }
+    for (int i = 0; i < n; i++) lq_ck_add(vk[i]);
+}
 static void lq_ck_attrs(const HtmlAttribute *a)
 {
     for (; a; a = a->next) {
         if (!a->name) continue;
-        lq_ck_add(css_layout_has_key('[', a->name, strlen(a->name)));
+        uint64_t nk_ = css_layout_has_key('[', a->name, strlen(a->name));
+        lq_ck_add(nk_);
+        lq_ck_values(nk_, a->value, a->value ? strlen(a->value) : 0);
         if (!strcmp(a->name, "class")) lq_ck_tokens('.', a->value);
         else if (!strcmp(a->name, "id")) lq_ck_tokens('#', a->value);
     }
@@ -589,8 +600,12 @@ static void lq_ck_node(NodeId id)
     if (t) lq_ck_add(css_layout_has_key('t', t, strlen(t)));
     int na = dom_attr_count(id);
     for (int k = 0; k < na; k++) {
-        const char *ln = dom_attr_local_name(dom_attr_at(id, k));
-        if (ln) lq_ck_add(css_layout_has_key('[', ln, strlen(ln)));
+        const DomAttr *da = dom_attr_at(id, k);
+        const char *ln = dom_attr_local_name(da);
+        if (!ln) continue;
+        uint64_t nk_ = css_layout_has_key('[', ln, strlen(ln));
+        lq_ck_add(nk_);
+        lq_ck_values(nk_, da->value.s, da->value.len);
     }
     lq_ck_tokens('.', dom_get_attr_str(id, "class"));
     lq_ck_tokens('#', dom_get_attr_str(id, "id"));
@@ -2748,6 +2763,15 @@ static GCValue lq_scroll_read(JSContextHandle ctx, GCValue this_val, bool top)
                 break;
             }
         }
+    }
+    /* (another realm's document, nothing in it scrolled: 0, with no layout of it; the query layout
+     * holds one document, and Amazon's Whole Foods page read a frame's scroll position 131 times
+     * while scrolling, each a layout of the frame and then the page's whole again, ~27 ms) */
+    if (!capturing && own && g_lq_valid && g_lq_layout.js_ctx != ctx) {
+        bool any_ = false;
+        for (uint32_t i = 0; i < g_dom_scrolls.n && !any_; i++)
+            any_ = g_dom_scrolls.id[i] == own || dom_owner(g_dom_scrolls.id[i]) == own;
+        if (!any_) return JS_NewInt32(ctx, 0);
     }
     if (own != looked && !capturing) { looked = own; lq_ensure(ctx); }
     if ((g_css_render_features & CSS_FEAT_SNAP) && !capturing) {

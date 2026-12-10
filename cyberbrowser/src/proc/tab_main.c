@@ -358,6 +358,11 @@ static uint32_t frame_extent(const DisplayList *dl) {
          * Amazon's clip of 200000 rows made the page scroll to row 100000) */
         int ty = (int)dl->cmds[i].type;
         if (ty == DL_MASK_BEGIN || ty == DL_MASK_END || ty == DL_XFORM) continue;
+        /* (nor a box-shadow, ink overflow as browsers have it, not scrollable:
+         * Amazon's home page has one 1600 rows past its box, the page 226 rows
+         * too long; nor what stays put on the screen, a fixed box drawn where
+         * the viewport is, which adds no scrollable overflow either) */
+        if (ty == DL_SHADOW || dl->cmds[i].fix) continue;
         float b = dl->cmds[i].y + dl->cmds[i].h;
         if (b > bottom) bottom = b;
     }

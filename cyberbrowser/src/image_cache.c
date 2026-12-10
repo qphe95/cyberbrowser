@@ -1653,17 +1653,19 @@ bool image_cache_intrinsic(ImageCache *c, const char *url_or_path, unsigned *dim
 
 int image_cache_anim_frames(ImageCache *c, const char *url_or_path, int *delays, int cap)
 {
-    enum { NT = 32, ND = 64 };
-    static struct { char *url; int n; int d[ND]; } tab[NT];
-    static int ntab;
+    /* (every image painted asks, each display list: a still one's answer kept too, by its url's hash.
+     * The 32 places there were filled, and past them each build copied each image's bytes and
+     * decoded a GIF whole again: 1.1 s of the Whole Foods page's main thread while scrolling) */
+    enum { NT = 1024, ND = 64 };
+    static struct { char *url; uint64_t h; int n; int d[ND]; } tab[NT];
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     if (!c || !url_or_path) return 0;
     char key[2200];
+    uint64_t uh = hash_str(url_or_path);
     pthread_mutex_lock(&mu);
-    int slot = -1;
-    for (int k = 0; k < ntab && slot < 0; k++)
-        if (!strcmp(tab[k].url, url_or_path)) slot = k;
-    if (slot >= 0) {
+    int slot = (int)((uh * 11400714819323198485ull) >> 54);
+    bool hit = tab[slot].url && tab[slot].h == uh && !strcmp(tab[slot].url, url_or_path);
+    if (hit) {
         int n = tab[slot].n;
         bool have = true;
         /* (its frames gone from the cache since, another page's: decoded again) */
@@ -1685,14 +1687,19 @@ int image_cache_anim_frames(ImageCache *c, const char *url_or_path, int *delays,
     uint8_t *cb = NULL;
     size_t nb = 0;
     pthread_mutex_lock(&c->mu);
-    ImageEntry *e = find_locked(c, url_or_path, hash_str(url_or_path));
-    if (e && atomic_load(&e->state) >= ST_SIZED && e->bytes && e->nbytes > 0 && (cb = (uint8_t *)malloc(e->nbytes)) != NULL) {
-        memcpy(cb, e->bytes, e->nbytes);
-        nb = e->nbytes;
+    ImageEntry *e = find_locked(c, url_or_path, uh);
+    bool still = false;   /* (neither a GIF nor a WebP: one frame, no bytes copied to see it) */
+    if (e && atomic_load(&e->state) >= ST_SIZED && e->bytes && e->nbytes > 0) {
+        const uint8_t *b = e->bytes;
+        bool gif = e->nbytes > 6 && !memcmp(b, "GIF8", 4);
+        bool webp = e->nbytes > 16 && !memcmp(b, "RIFF", 4) && !memcmp(b + 8, "WEBP", 4);
+        if (!gif && !webp) still = true;
+        else if ((cb = (uint8_t *)malloc(e->nbytes)) != NULL) { memcpy(cb, e->bytes, e->nbytes); nb = e->nbytes; }
     }
     pthread_mutex_unlock(&c->mu);
-    if (!cb) { pthread_mutex_unlock(&mu); return 0; }
+    if (!cb && !still) { pthread_mutex_unlock(&mu); return 0; }
     n = 1;
+    if (cb) {
     if (nb > 6 && !memcmp(cb, "GIF8", 4)) {
         int *dl = NULL, w = 0, h = 0, z = 0, comp = 0;
         stbi_uc *px = stbi_load_gif_from_memory(cb, (int)nb, &dl, &w, &h, &z, &comp, 4);
@@ -1730,8 +1737,13 @@ int image_cache_anim_frames(ImageCache *c, const char *url_or_path, int *delays,
         }
     }
     free(cb);
-    if (slot < 0 && ntab < NT) { slot = ntab++; tab[slot].url = strdup(url_or_path); }
-    if (slot >= 0) { tab[slot].n = n; memcpy(tab[slot].d, d, sizeof d); }
+    }
+    if (!hit) {
+        free(tab[slot].url);
+        tab[slot].url = strdup(url_or_path);
+        tab[slot].h = uh;
+    }
+    if (tab[slot].url) { tab[slot].n = n; memcpy(tab[slot].d, d, sizeof d); }
     pthread_mutex_unlock(&mu);
     for (int q = 0; q < n && q < cap && q < ND; q++) delays[q] = d[q];
     return n;

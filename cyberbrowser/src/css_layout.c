@@ -16064,6 +16064,93 @@ typedef struct HasSubjects {
     bool usib_deep;
 } HasSubjects;
 
+/* Attribute value tests in :has() arguments ([class*=x], [data-a=b]): each a key of its own (HAS_VK_KIND),
+ * which a changed element carries when one of its attributes passes the test (css_layout_has_value_keys),
+ * where the attribute's name alone ('[' key) is carried by any element with that attribute.  Amazon's
+ * :has([class*=csm-pageid-WAYSTOSHOP]) rules flipped on any element with a class, some 6,000 elements
+ * restyled at each forced layout.  Tests match ignoring case (more keys, never fewer).  Append-only: a
+ * key once handed out keeps meaning its test.  CYBER_HAS_VALUE_KEYS=0: names only, as before. */
+#define HAS_VK_MAX 256
+typedef struct HasValueTest { uint64_t name_key, key; char op; uint32_t vlen; char *v; } HasValueTest;
+static HasValueTest g_has_vt[HAS_VK_MAX];
+static _Atomic int g_has_vt_n;
+static _Atomic uint64_t g_has_vt_names;   /* (bloom of name_key low bits) */
+static pthread_mutex_t g_has_vt_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t has_key(char kind, const char *s, size_t n);
+static bool has_vt_on(void)
+{
+    static int env = -1;
+    if (env < 0) { const char *e = cyber_getenv("CYBER_HAS_VALUE_KEYS"); env = !(e && e[0] == '0'); }
+    return env != 0;
+}
+/* (the key of test [name op value], registered; 0 when not kept) */
+static uint64_t has_vt_key(const char *name, size_t nl, char op, const char *v, size_t vl)
+{
+    if (!has_vt_on() || !vl || vl > 200) return 0;
+    uint64_t nk = has_key('[', name, nl);
+    char buf[256];
+    int bl = snprintf(buf, sizeof buf, "%.*s%c%.*s", (int)nl, name, op, (int)vl, v);
+    if (bl <= 0 || bl >= (int)sizeof buf) return 0;
+    uint64_t k = has_key('=', buf, (size_t)bl);
+    pthread_mutex_lock(&g_has_vt_mu);
+    int n = atomic_load(&g_has_vt_n), i = 0;
+    while (i < n && g_has_vt[i].key != k) i++;
+    if (i == n) {
+        char *c = n < HAS_VK_MAX ? (char *)malloc(vl + 1) : NULL;
+        if (!c) { pthread_mutex_unlock(&g_has_vt_mu); return 0; }
+        for (size_t j = 0; j < vl; j++) c[j] = (char)tolower((unsigned char)v[j]);
+        c[vl] = 0;
+        g_has_vt[n] = (HasValueTest){ nk, k, op, (uint32_t)vl, c };
+        atomic_fetch_or(&g_has_vt_names, 1ull << (nk & 63));
+        atomic_store(&g_has_vt_n, n + 1);
+    }
+    pthread_mutex_unlock(&g_has_vt_mu);
+    return k;
+}
+static bool has_vt_ieq(const char *a, const char *b, size_t n)
+{
+    for (size_t i = 0; i < n; i++) if (tolower((unsigned char)a[i]) != b[i]) return false;
+    return true;
+}
+static bool has_vt_test(const HasValueTest *t, const char *s, size_t sl)
+{
+    size_t vl = t->vlen;
+    switch (t->op) {
+    case '=': return sl == vl && has_vt_ieq(s, t->v, vl);
+    case '^': return sl >= vl && has_vt_ieq(s, t->v, vl);
+    case '$': return sl >= vl && has_vt_ieq(s + sl - vl, t->v, vl);
+    case '|': return sl >= vl && has_vt_ieq(s, t->v, vl) && (sl == vl || s[vl] == '-');
+    case '*':
+        for (size_t i = 0; i + vl <= sl; i++) if (has_vt_ieq(s + i, t->v, vl)) return true;
+        return false;
+    case '~':
+        for (size_t i = 0; i < sl;) {
+            while (i < sl && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r' || s[i] == '\f')) i++;
+            size_t j = i;
+            while (j < sl && !(s[j] == ' ' || s[j] == '\t' || s[j] == '\n' || s[j] == '\r' || s[j] == '\f')) j++;
+            if (j - i == vl && has_vt_ieq(s + i, t->v, vl)) return true;
+            i = j;
+        }
+        return false;
+    }
+    return true;
+}
+/* The keys of the value tests attribute (name_key = css_layout_has_key('[', name), value s) passes, into
+ * out: their number (at most cap; past it, the caller treats the change as carrying anything). */
+int css_layout_has_value_keys(uint64_t name_key, const char *s, size_t sl, uint64_t *out, int cap)
+{
+    if (!(atomic_load(&g_has_vt_names) & (1ull << (name_key & 63)))) return 0;
+    int n = atomic_load(&g_has_vt_n), k = 0;
+    if (!s) { s = ""; sl = 0; }
+    for (int i = 0; i < n; i++) {
+        const HasValueTest *t = &g_has_vt[i];
+        if (t->name_key != name_key || !has_vt_test(t, s, sl)) continue;
+        if (k == cap) return cap + 1;
+        out[k++] = t->key;
+    }
+    return k;
+}
+
 static uint64_t has_key(char kind, const char *s, size_t n)
 {
     uint64_t h = 1469598103934665603ull;
@@ -16446,7 +16533,31 @@ static const char *has_compound_start(const char *sel, const char *end)
  * none (or has escapes this does not decode). */
 static bool has_compound_keys(HasSubjects *hs, HasKeySet *ks, const char *st, const char *end, bool deep)
 {
-    for (const char *q = st; q < end; q++) if (*q == '\\') return false;
+    /* (an escape in a name this reads, its tag, a class, an id or an attribute's name: not decoded here; one in an
+     * attribute's value or a pseudo-class's argument says nothing of those.  Amazon's
+     * .ape-wrapper[data-weblabs~=X\:T1][...]:has(...) ... img was taken as any element's, and every img on the page
+     * was restyled at each forced layout.  CYBER_HAS_ESC_VALUES=0: any escape gives up, as before) */
+    {
+        static int ev_env = -1;
+        if (ev_env < 0) { const char *e_ = cyber_getenv("CYBER_HAS_ESC_VALUES"); ev_env = !(e_ && e_[0] == '0'); }
+        int d = 0;
+        bool in_name = false;   /* (inside [ before its operator) */
+        for (const char *q = st; q < end; q++) {
+            char c = *q;
+            if (c == '\\') {
+                if (!ev_env || d == 0 || in_name) return false;
+                if (q + 1 < end) q++;
+                continue;
+            }
+            if (c == '[' || c == '(') { d++; in_name = c == '[' && d == 1; }
+            else if (c == ']' || c == ')') { if (d > 0) d--; in_name = false; }
+            else if (in_name && (c == '=' || c == '~' || c == '|' || c == '^' || c == '$' || c == '*')) in_name = false;
+            else if (d && (c == '"' || c == '\'')) {
+                char qc = c;
+                for (q++; q < end && *q != qc; q++) if (*q == '\\' && q + 1 < end) q++;
+            }
+        }
+    }
     uint64_t tag = 0, cls = 0, id = 0, attr = 0;
     HasReq req = { {0}, 0, 0 };
     const char *q = st;
@@ -16472,6 +16583,7 @@ static bool has_compound_keys(HasSubjects *hs, HasKeySet *ks, const char *st, co
             }
             int d = 0;
             for (; q < end; q++) {
+                if (*q == '\\' && q + 1 < end) { q++; continue; }
                 if (*q == '[' || *q == '(') d++;
                 else if ((*q == ']' || *q == ')') && --d == 0) break;
             }
@@ -16651,14 +16763,24 @@ static bool has_arg_keys(const char *a, uint64_t *out, int cap, int *n)
     char comb = 0;   /* (the combinator before this compound: 0 the subject's, ' ', '>' or '~') */
     int d = 0;
     const char *q = a;
-#define HAK_ADD(k_) do { uint64_t kk_ = (k_); int j_ = 0; \
+    /* (a compound's tag, when it names a class, an id or an attribute too outside :is() / :where(): not needed,
+     *  as an element coming, going or changing its attributes carries all of its own (rs_ck_build has the
+     *  whole lists) and one matching the compound carries the others.  Amazon's
+     *  :not(:has(div[data-feature-name=...] .ape-wrapper)) flipped on any div's change, and some 6,000
+     *  elements were restyled at each forced layout.  CYBER_HAS_ARG_TAGS=1: every tag, as before) */
+    static int tags_env = -1;
+    if (tags_env < 0) { const char *e_ = cyber_getenv("CYBER_HAS_ARG_TAGS"); tags_env = e_ && e_[0] == '1'; }
+    uint64_t tag_pend = 0;   /* (this compound's tag, top level, not added yet) */
+    bool named0 = false;     /* (this compound names a class, id or attribute at the top level) */
+#define HAK_PUT(k_) do { uint64_t kk_ = (k_); int j_ = 0; \
         while (j_ < *n && out[j_] != kk_) j_++; \
-        if (j_ == *n) { if (*n < cap) out[(*n)++] = kk_; else any = true; } \
-        keyed = true; } while (0)
+        if (j_ == *n) { if (*n < cap) out[(*n)++] = kk_; else any = true; } } while (0)
+#define HAK_ADD(k_) do { HAK_PUT(k_); keyed = true; if (d == 0) named0 = true; } while (0)
 #define HAK_END() do { if (in_compound) { \
+            if (tag_pend && !named0) HAK_PUT(tag_pend); \
             if (pos ? !(comb == '>' && last_keyed) : !keyed) any = true; \
             last_keyed = keyed; comb = ' '; } \
-        in_compound = keyed = pos = false; } while (0)
+        in_compound = keyed = pos = named0 = false; tag_pend = 0; } while (0)
     while (*q && !any) {
         char c = *q;
         if (c == ')') { if (d == 0) break; d--; q++; continue; }
@@ -16687,8 +16809,33 @@ static bool has_arg_keys(const char *a, uint64_t *out, int cap, int *n)
             const char *s = ++q;
             while (*q == ' ') s = ++q;
             while (*q && (isalnum((unsigned char)*q) || *q == '-' || *q == '_')) q++;
-            if (q == s || *q == '|') { any = true; break; }
-            HAK_ADD(has_key('[', s, (size_t)(q - s)));
+            if (q == s || (*q == '|' && q[1] != '=')) { any = true; break; }
+            /* (a value test: its own key, has_vt_key, when it is one this reads) */
+            uint64_t vk_ = 0;
+            {
+                const char *o = q;
+                while (*o == ' ') o++;
+                char op = 0;
+                if (*o == '=') { op = '='; o++; }
+                else if (strchr("~|^$*", *o) && *o && o[1] == '=') { op = *o; o += 2; }
+                if (op) {
+                    while (*o == ' ') o++;
+                    const char *v0 = o, *v1 = NULL;
+                    if (*o == '"' || *o == '\'') {
+                        char qc = *o++;
+                        v0 = o;
+                        while (*o && *o != qc && *o != '\\') o++;
+                        if (*o == qc) { v1 = o; o++; }
+                    } else {
+                        while (*o && (isalnum((unsigned char)*o) || *o == '-' || *o == '_' || (unsigned char)*o >= 0x80)) o++;
+                        if (o > v0) v1 = o;
+                    }
+                    while (v1 && *o == ' ') o++;
+                    if (v1 && (*o == 'i' || *o == 'I' || *o == 's' || *o == 'S')) { o++; while (*o == ' ') o++; }
+                    if (v1 && *o == ']') vk_ = has_vt_key(s, (size_t)(q - s), op, v0, (size_t)(v1 - v0));
+                }
+            }
+            HAK_ADD(vk_ ? vk_ : has_key('[', s, (size_t)(q - s)));
             /* (the value: quoted strings skipped whole) */
             while (*q && *q != ']') {
                 if (*q == '"' || *q == '\'') { char qc = *q++; while (*q && *q != qc) q += (*q == '\\' && q[1]) ? 2 : 1; if (*q) q++; }
@@ -16735,13 +16882,16 @@ static bool has_arg_keys(const char *a, uint64_t *out, int cap, int *n)
         if (isalpha((unsigned char)c)) {
             const char *s = q;
             while (*q && (isalnum((unsigned char)*q) || *q == '-' || *q == '_')) q++;
-            HAK_ADD(has_key('t', s, (size_t)(q - s)));
+            uint64_t tk_ = has_key('t', s, (size_t)(q - s));
+            if (d == 0 && !tags_env) { tag_pend = tk_; keyed = true; }
+            else { HAK_PUT(tk_); keyed = true; }
             continue;
         }
         if (c == '(') { d++; q++; continue; }
         any = true;
     }
     if (!any) HAK_END();
+#undef HAK_PUT
 #undef HAK_ADD
 #undef HAK_END
     return any;
@@ -17242,11 +17392,21 @@ static void rs_ck_tokens(char kind, const char *v)
         c = e;
     }
 }
+/* (the value tests attribute name_key = v passes: their keys, css_layout_has_value_keys) */
+static void rs_ck_values(uint64_t name_key, const char *v, size_t vl)
+{
+    uint64_t vk[16];
+    int n = css_layout_has_value_keys(name_key, v, vl, vk, 16);
+    if (n > 16) { g_rs_ck_all = true; return; }
+    for (int i = 0; i < n; i++) rs_ck_add(vk[i]);
+}
 static void rs_ck_attrs(const HtmlAttribute *a)
 {
     for (; a; a = a->next) {
         if (!a->name) continue;
-        rs_ck_add(has_key('[', a->name, strlen(a->name)));
+        uint64_t nk_ = has_key('[', a->name, strlen(a->name));
+        rs_ck_add(nk_);
+        rs_ck_values(nk_, a->value, a->value ? strlen(a->value) : 0);
         if (!strcmp(a->name, "class")) rs_ck_tokens('.', a->value);
         else if (!strcmp(a->name, "id")) rs_ck_tokens('#', a->value);
     }
@@ -17259,8 +17419,12 @@ static void rs_ck_node(NodeId id)
     if (t) rs_ck_add(has_key('t', t, strlen(t)));
     int na = dom_attr_count(id);
     for (int k = 0; k < na; k++) {
-        const char *ln = dom_attr_local_name(dom_attr_at(id, k));
-        if (ln) rs_ck_add(has_key('[', ln, strlen(ln)));
+        const DomAttr *da = dom_attr_at(id, k);
+        const char *ln = dom_attr_local_name(da);
+        if (!ln) continue;
+        uint64_t nk_ = has_key('[', ln, strlen(ln));
+        rs_ck_add(nk_);
+        rs_ck_values(nk_, da->value.s, da->value.len);
     }
     rs_ck_tokens('.', dom_get_attr_str(id, "class"));
     rs_ck_tokens('#', dom_get_attr_str(id, "id"));
@@ -20133,7 +20297,8 @@ static void style_cache_prepare(StylePass *P, uint64_t global, const HasSubjects
                 if (m && g_css_log > 2) {
                     HtmlNode *hn_ = layout_node_dom(ctx, ctx->tree.nodes[idx].dom_node_idx);
                     const char *cl_ = hn_ ? layout_node_attribute(hn_, "class") : NULL;
-                    fprintf(stderr, "[has-force] below %d %s.%.50s changed %d\n", m, hn_ && hn_->tag_name ? hn_->tag_name : "?", cl_ ? cl_ : "", (int)CHANGED_HAS(idx));
+                    fprintf(stderr, "[has-force] below %d %s.%.50s changed %d (targeted %d, change keys %d%s)\n", m, hn_ && hn_->tag_name ? hn_->tag_name : "?", cl_ ? cl_ : "", (int)CHANGED_HAS(idx),
+                            tg != 0, g_rs_ckn, g_rs_ck_all ? ", any" : "");
                 }
             }
             /* Universal :has() subjects with more selector after them: a
@@ -29143,6 +29308,8 @@ static void layout_styles_share(LayoutContext *ctx)
         LayoutBox *b = &ctx->boxes[i];
         LayoutStyle *st = b->s, *old = ctx->slot[i], *sh;
         if (!st) continue;
+        /* (already its slot's shared style, kept from the last layout: a reference taken and dropped) */
+        if (st == old && style_share_is(st)) continue;
         if (style_share_is(st)) { sh = st; style_share_ref(sh); }
         else if (st == last_src) { sh = last_sh; style_share_ref(sh); }   /* (text boxes with their parent's text style) */
         else {
@@ -51174,12 +51341,20 @@ static void layout_collapse_table(LayoutContext *ctx, int idx)
         }
     }
     if (!table_place(ctx, idx, tb, &T) || T.ncols <= 0 || T.nrows <= 0) {
-        /* (no cells: no borders to resolve, still no padding) */
-        layout_style_own(ctx, tb, true);
-        tb->s->padding_top = tb->s->padding_right = tb->s->padding_bottom = tb->s->padding_left = 0.0;
-        tb->s->em_deferred &= 0x0F;
-        tb->s->pct_sides &= 0x0F;
-        for (int sd = 0; sd < 4; sd++) tb->s->padding_pct[sd] = tb->s->padding_base[sd] = 0.0;
+        /* (no cells: no borders to resolve, still no padding; a style that has none kept as it is, not
+         * copied: clearfix ::after { display: table } boxes, ~1250 a layout on Amazon's pages, each
+         * copied and shared again) */
+        const LayoutStyle *ts_ = tb->s;
+        bool pad_ = ts_->padding_top != 0.0 || ts_->padding_right != 0.0 || ts_->padding_bottom != 0.0 || ts_->padding_left != 0.0 ||
+                    (ts_->em_deferred & 0xF0) || (ts_->pct_sides & 0xF0);
+        for (int sd = 0; sd < 4 && !pad_; sd++) pad_ = ts_->padding_pct[sd] != 0.0 || ts_->padding_base[sd] != 0.0;
+        if (pad_) {
+            layout_style_own(ctx, tb, true);
+            tb->s->padding_top = tb->s->padding_right = tb->s->padding_bottom = tb->s->padding_left = 0.0;
+            tb->s->em_deferred &= 0x0F;
+            tb->s->pct_sides &= 0x0F;
+            for (int sd = 0; sd < 4; sd++) tb->s->padding_pct[sd] = tb->s->padding_base[sd] = 0.0;
+        }
         table_free(&T);
         return;
     }
