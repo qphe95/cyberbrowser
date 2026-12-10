@@ -337,12 +337,16 @@ int cb_webgpu_main(int argc, char **argv) {
         DWORD ms = serving ? INFINITE : (DWORD)(idle_ms - (now - idle_since) + 1);
         for (int i = 0; i < MAX_CLIENTS; i++)
             if (g_clients[i] && g_clients[i]->gpu && wgpu_pending(g_clients[i]->gpu)) ms = 2;
-        if (!ready && !adapter_warm) {
-            adapter_warm = true;
+        /* (not while a tab has WebGL contexts: their requests would wait behind it, the page's main
+         * thread with them; Amazon's first WebGL query waited ~530 ms while its home page loaded) */
+        bool gl_live = false;
+        for (int i = 0; i < MAX_CLIENTS && !gl_live; i++)
+            for (int j = 0; g_clients[i] && j < MAX_CONTEXTS && !gl_live; j++) gl_live = g_clients[i]->gl[j] != NULL;
+        if (!ready && !adapter_warm && !gl_live) {
             chan_disarm(&g_ctl);
             for (int i = 0; i < MAX_CLIENTS; i++)
                 if (g_clients[i]) chan_disarm(&g_clients[i]->chan);
-            wgpu_prewarm(g_lib_dir);
+            adapter_warm = !wgpu_prewarm(g_lib_dir);
             continue;
         }
         if (!ready) WaitForMultipleObjects((DWORD)k, waits, FALSE, ms);

@@ -3569,6 +3569,11 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
         if (!st) { global.__cyberScrollSnap(el); return; }
         /* (scrolled since: its scroll's end decides) */
         if (st.sx !== el.scrollLeft || st.sy !== el.scrollTop) return;
+        /* (nothing in its extent laid out again since it last followed, at the same place and axes: where it
+         * snaps is where it was) */
+        var runs = typeof global.__cyberLayoutRuns === 'function' ? global.__cyberLayoutRuns(el) : -1;
+        var akey = (axes.x ? 1 : 0) + (axes.y ? 2 : 0) + (axes.proximity ? 4 : 0);
+        if (runs >= 0 && st.runs === runs && st.akey === akey) return;
         var lists = snapLists(el, axes);
         var follow = function (list, targets, cur, range) {
             var t = snapPreferred(targets);
@@ -3580,7 +3585,11 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
         var x = follow(lists.x, st.x, st.sx, el.clientWidth / 3), y = follow(lists.y, st.y, st.sy, el.clientHeight / 3);
         if (x !== null && Math.abs(x - st.sx) >= 1) el.scrollLeft = x;
         if (y !== null && Math.abs(y - st.sy) >= 1) el.scrollTop = y;
-        snapReport(el, snapRemember(el, lists, x, y));
+        var nst = snapRemember(el, lists, x, y);
+        snapReport(el, nst);
+        /* (the layout it followed: one that moved it laid out again, so the next frame looks once more) */
+        nst.runs = typeof global.__cyberLayoutRuns === 'function' ? global.__cyberLayoutRuns(el) : -1;
+        nst.akey = akey;
     }
 
     /* content-visibility: auto (CSS Contain 2): whether its contents are

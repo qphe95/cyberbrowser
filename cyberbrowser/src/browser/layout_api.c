@@ -3824,6 +3824,25 @@ static GCValue js_layout_clean(JSContextHandle ctx, GCValue this_val, int argc, 
 
 /* __cyberAnyScrolled(): whether anything has a scroll offset (none: every
  * scroll position is 0, known without a layout; navigation's scroll save). */
+/* __cyberLayoutRuns(el): the query layout made current for el's scroll extent (its own box and every box
+ * below it), and how many layouts it has made: the same number again, nothing in el's extent moved since.
+ * (scroll snapping's per-frame follow: Amazon's carousels each read every snap target's place and
+ * styles at every rendering opportunity, ~130 ms of its home page's load) */
+static GCValue js_layout_runs(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv)
+{
+    (void)this_val;
+    NodeId id = argc > 0 ? dom_node_of(argv[0]) : 0;
+    if (!id) return JS_NewFloat64(ctx, -1);
+    NodeId was_who = g_lq_who;
+    LqAsk was_ask = g_lq_ask;
+    g_lq_who = id;
+    g_lq_ask = LQ_ASK_EXTENT;
+    bool ok = lq_ensure(ctx);
+    g_lq_who = was_who;
+    g_lq_ask = was_ask;
+    return JS_NewFloat64(ctx, ok ? (double)g_lq_layouts : -1);
+}
+
 static GCValue js_any_scrolled(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv)
 {
     (void)this_val; (void)argc; (void)argv;
@@ -4074,6 +4093,8 @@ void layout_api_install(JSContextHandle ctx, GCValue element_proto)
                               JS_NewCFunction(ctx, js_sheet_rules_matching, "__cyberSheetRulesMatching", 4), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, JS_GetGlobalObject(ctx), "__cyberLayoutClean",
                               JS_NewCFunction(ctx, js_layout_clean, "__cyberLayoutClean", 0), JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, JS_GetGlobalObject(ctx), "__cyberLayoutRuns",
+                              JS_NewCFunction(ctx, js_layout_runs, "__cyberLayoutRuns", 1), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, JS_GetGlobalObject(ctx), "__cyberAnyScrolled",
                               JS_NewCFunction(ctx, js_any_scrolled, "__cyberAnyScrolled", 0), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(ctx, JS_GetGlobalObject(ctx), "__cyberShiftSnap",

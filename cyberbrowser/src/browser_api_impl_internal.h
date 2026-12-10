@@ -538,6 +538,7 @@ void media_element_set_rate(JSContextHandle ctx, GCValue video, double rate);
 /* A plain resource (video.src, <source>), not a MediaSource: the load
  * algorithm, and play() with its promise. */
 void media_element_load(JSContextHandle ctx, GCValue video);
+void media_element_load_called(JSContextHandle ctx, GCValue video);
 GCValue media_element_play_resource(JSContextHandle ctx, GCValue video);
 bool media_element_source_attached(GCValue video);
 bool media_element_seeking(GCValue video);

@@ -6884,8 +6884,12 @@ static stbi_uc *stbi__gif_load_next(stbi__context *s, stbi__gif *g, int *comp, i
                g->color_table = (stbi_uc *) g->lpal;
             } else if (g->flags & 0x80) {
                g->color_table = (stbi_uc *) g->pal;
-            } else
-               return stbi__errpuc("missing color table", "Corrupt GIF");
+            } else {
+               /* cyberbrowser: no color table at all: transparent pixels, as browsers draw it (apple.com's
+                * 1x1 placeholder GIF, R0lGODlhAQABAHAAACH5..., has none and fired error events) */
+               memset(g->lpal, 0, sizeof(g->lpal));
+               g->color_table = (stbi_uc *) g->lpal;
+            }
 
             o = stbi__process_gif_raster(s, g);
             if (!o) return NULL;

@@ -718,6 +718,8 @@ typedef struct MediaPlayer {
     int net;                    /* networkState */
     bool select_pending;        /* resource selection, at the next turn */
     bool fetching, complete, defer_fetch;
+    bool load_called;   /* (a script called load(): preload=none no longer holds the fetch back, as in Chrome;
+                         *  apple.com's videos load() then wait for canplay before they play()) */
     bool lazy_wait;             /* (loading=lazy: its fetch held until its document has loaded) */
     bool can_autoplay;
     bool stalled, stalled_sent;
@@ -1224,7 +1226,7 @@ static void player_select(JSContextHandle ctx, MediaPlayer *p) {
     p->url = dom_resolve_document_url(ctx, chosen);
     if (!p->url) { player_load_failed(p); return; }
     const char *preload = dom_get_attr_str(p->node, "preload");
-    if (preload && !strcasecmp(preload, "none") && !dom_get_attr_str(p->node, "autoplay")) {
+    if (preload && !strcasecmp(preload, "none") && !dom_get_attr_str(p->node, "autoplay") && !p->load_called) {
         /* (until something asks to play it) */
         p->defer_fetch = true;
         p->net = NET_IDLE;
@@ -1279,6 +1281,13 @@ void media_element_load(JSContextHandle ctx, GCValue video) {
     p->select_pending = true;
     player_sync_state(p);
     g_dom_needs_layout = 1;
+}
+
+/* load() as a script calls it */
+void media_element_load_called(JSContextHandle ctx, GCValue video) {
+    media_element_load(ctx, video);
+    MediaPlayer *p = player_of(video);
+    if (p) p->load_called = true;
 }
 
 GCValue media_element_play_resource(JSContextHandle ctx, GCValue video) {

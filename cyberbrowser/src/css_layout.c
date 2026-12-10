@@ -21170,7 +21170,8 @@ static void layout_unset_property(LayoutBox *box, const char *prop)
     else if (strcasecmp(prop, "visibility") == 0) box->s->visibility_set = 0;
     else if (strcasecmp(prop, "pointer-events") == 0) { box->s->pe_none = 0; box->s->pe_set = 1; }
     else if (strcasecmp(prop, "image-rendering") == 0) { box->s->img_px = 0; box->s->img_px_set = 1; }
-    else if (strcasecmp(prop, "display") == 0) { /* initial: inline */ box->s->display = CSS_DISPLAY_INLINE; box->s->inline_level = 0; box->s->table_caption = 0; }
+    else if (strcasecmp(prop, "display") == 0) { /* initial: inline */ box->s->display = CSS_DISPLAY_INLINE; box->s->inline_level = 0; box->s->table_caption = 0;
+        box->s->disp_contents = 0; box->s->inl_li = 0; box->s->run_in = 0; box->s->ruby_int = 0; }
 }
 
 /* CSS-wide keywords (css-cascade §7.3: inherit, initial, unset, revert,
@@ -21725,6 +21726,12 @@ static bool layout_apply_wide_keyword(LayoutBox *box, const LayoutBox *parent,
             box->s->inline_level = parent->s->inline_level;
             box->s->table_role = parent->s->table_role;
             box->s->table_caption = parent->s->table_caption;
+            /* (what the keyword said besides the box type: a parent's display: contents is inherited as
+             *  contents, not as the inline it is stored as; apple.com's nav nests three such levels) */
+            box->s->disp_contents = parent->s->disp_contents;
+            box->s->inl_li = parent->s->inl_li;
+            box->s->run_in = parent->s->run_in;
+            box->s->ruby_int = parent->s->ruby_int;
             return true;
         }
         if (strcasecmp(prop, "box-sizing") == 0) { box->s->box_sizing = parent->s->box_sizing; return true; }
@@ -21871,6 +21878,7 @@ static bool layout_apply_wide_keyword(LayoutBox *box, const LayoutBox *parent,
     if (strcasecmp(prop, "display") == 0) {
         box->s->display = CSS_DISPLAY_INLINE;
         box->s->inline_level = 0;
+        box->s->disp_contents = 0; box->s->inl_li = 0; box->s->run_in = 0; box->s->ruby_int = 0;
         return true;
     }
     for (size_t i = 0; i < sizeof(initial_values) / sizeof(initial_values[0]); i++) {

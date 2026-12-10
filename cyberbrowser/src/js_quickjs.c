@@ -815,7 +815,7 @@ GCValue js_video_constructor(JSContextHandle ctx, GCValue new_target, int argc, 
 static GCValue js_video_load(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
     HTMLVideoElementHandle vid = JS_GetOpaqueHandle2(ctx, this_val, js_video_class_id);
     if (SAFE_IS_NULL(vid)) return JS_ThrowTypeError(ctx, "VideoElement internal error");
-    media_element_load(ctx, this_val);
+    media_element_load_called(ctx, this_val);
     return JS_UNDEFINED;
 }
 

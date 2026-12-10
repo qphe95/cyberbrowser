@@ -29,7 +29,7 @@ bool wgpu_run(WgpuClient *c, const uint8_t *recs, uint32_t len, uint8_t **out, u
 /* A configured canvas's current texture, RGBA top-down, into *px (grown). */
 void wgpu_present(WgpuClient *c, uint32_t canvas, uint8_t **px, size_t *cap, uint32_t *w, uint32_t *h);
 void wgpu_resize(WgpuClient *c, uint32_t canvas, uint32_t w, uint32_t h);
-void wgpu_prewarm(const wchar_t *dir);
+bool wgpu_prewarm(const wchar_t *dir);
 
 /* Callbacks are waited for inside wgpu_run; nothing is left pending. */
 static inline void wgpu_poll(WgpuClient *c) { (void)c; }

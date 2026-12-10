@@ -1665,6 +1665,42 @@
         }
         var measureCtx = null;
         var pending = false;
+        /* (the selects the observer's changes reached since the last run, or null: every one; Amazon's home page
+         * has 46 in its dialogs and changes one of them ~45 times while it loads, each a run over all 46 through
+         * their computed styles, ~10 ms) */
+        var onlySels = null;
+        function reachedSels(recs) {
+            var out = new Set();
+            var addIn = function (e) {
+                if (e.localName === 'select') out.add(e);
+                var q = e.getElementsByTagName('select');
+                for (var k = 0; k < q.length; k++) out.add(q[k]);
+            };
+            for (var r = 0; r < recs.length; r++) {
+                var rec = recs[r], n = rec.target;
+                var e = n && (n.nodeType === 1 ? n : n.parentElement);
+                if (!e) return null;
+                /* (one that reaches a details, a datalist or a permission element: all, as before) */
+                var c = e.closest(WATCH_SEL);
+                if (c && c.localName !== 'select') return null;
+                if (c) out.add(c);
+                if (rec.type === 'attributes') {
+                    if (e.querySelector('details, datalist, usermedia, geolocation, permission, camera, microphone')) return null;
+                    addIn(e);
+                }
+                if (rec.type === 'childList') {
+                    var ad = rec.addedNodes;
+                    for (var a = 0; a < ad.length; a++) {
+                        var an = ad[a];
+                        if (an.nodeType !== 1) continue;
+                        if (an.matches('details, datalist, usermedia, geolocation, permission, camera, microphone') ||
+                            an.querySelector('details, datalist, usermedia, geolocation, permission, camera, microphone')) return null;
+                        addIn(an);
+                    }
+                }
+            }
+            return out;
+        }
         var mo = null;
         /* (the document's live lists kept from run to run: found again only after a tree change, where new ones each
          * run walked the whole document each time, every attribute or text change on the page) */
@@ -1682,7 +1718,7 @@
                     if (rec.type === 'childList' || (rec.type === 'attributes' && (rec.attributeName === 'headingoffset' || rec.attributeName === 'headingreset' || rec.attributeName === 'data-cyber-hl'))) { headsAll = true; break; }
                 }
             }
-            if (pending) return;
+            if (pending && !onlySels) return;
             /* (only a change that reaches what it renders: a select, details, datalist or permission element, one inside
              * it or holding it, or one added; YouTube's scrubbing changed styles and text dozens of times a second, each a
              * run over the document's controls) */
@@ -1695,6 +1731,14 @@
                 if (!headsAll) return;
                 if (!hd_ || !(hd_.querySelector('[headingoffset], [headingreset]') || hd_.querySelector('[data-cyber-hl]'))) { headsAll = false; return; }
             }
+            /* (the selects reached, added to those of a run already due; null: all) */
+            var rs_ = recs ? reachedSels(recs) : null;
+            if (pending) {
+                if (onlySels && rs_) rs_.forEach(function (x) { onlySels.add(x); });
+                else onlySels = null;
+                return;
+            }
+            onlySels = rs_;
             pending = true;
             Promise.resolve().then(renderAll);
         }
@@ -1727,6 +1771,9 @@
         }
         function renderAll() {
             pending = false;
+            /* (from the observer: only the selects its changes reached, when they reached nothing else) */
+            var only = onlySels;
+            onlySels = null;
             var doc = global.document;
             if (!doc) return;
             /* (the observer made now, at run time: setup is restored from a snapshot for each page) */
@@ -1738,7 +1785,7 @@
             }
             var heads = headsAll || listsDoc !== doc;
             headsAll = false;
-            var sels = listOf(doc, 'select'), rl = [], rs = [];
+            var sels = only ? Array.from(only) : listOf(doc, 'select'), rl = [], rs = [];
             for (var i = 0; i < sels.length; i++) {
                 if (sels[i].namespaceURI !== 'http://www.w3.org/1999/xhtml' || !sels[i].isConnected) continue;
                 rl.push(sels[i]);
@@ -1879,11 +1926,13 @@
         }
         function schedule() {
             headsAll = true;
+            onlySels = null;
             if (pending) return;
             pending = true;
             Promise.resolve().then(renderAll);
         }
-        global.addEventListener('DOMContentLoaded', renderAll);
+        function renderFull() { onlySels = null; renderAll(); }
+        global.addEventListener('DOMContentLoaded', renderFull);
         /* (a customizable combobox, input[list] and datalist of appearance base: the input's own look, and the down arrow
          * shows the list below it) */
         var comboBase = function (inp) {
@@ -1950,7 +1999,7 @@
                 });
             }, 0);
         });
-        global.addEventListener('load', renderAll);
+        global.addEventListener('load', renderFull);
         global.addEventListener('change', schedule, true);
         global.addEventListener('input', schedule, true);
         /* (selectedIndex / value / selected set by script change no attribute) */
