@@ -77,6 +77,7 @@ static bool g_in_flight, g_need_paint;
 static bool g_hidden;
 void timer_set_raf_paused(bool paused);     /* (browser/timer_api.c) */
 static char g_title[PROTO_TITLE_MAX];
+static char g_url_sent[PROTO_URL_MAX + 1];   /* (the address last told the UI: TU_URL) */
 /* The next document (UT_NAVIGATE): loaded in this process when the turn is
  * over, in place of this one.  Empty: none. */
 static char g_next_url[PROTO_URL_MAX + 1];
@@ -1903,6 +1904,13 @@ static bool wheel_over_box(int32_t x, int32_t y) {
 }
 
 static void send_title(void) {
+    /* (the address too: a page that changed it in place, history.pushState, tells the URL bar) */
+    const char *u = page_url();
+    size_t ul = u ? strlen(u) : 0;
+    if (ul && ul <= PROTO_URL_MAX && strcmp(u, g_url_sent) && (!strncmp(u, "https://", 8) || !strncmp(u, "http://", 7))) {
+        memcpy(g_url_sent, u, ul + 1);
+        chan_send(&g_chan, TU_URL, g_url_sent, (uint32_t)ul, 1000);
+    }
     const char *s = page_title();
     if (!s || strncmp(s, g_title, sizeof(g_title) - 1) == 0) return;
     snprintf(g_title, sizeof(g_title), "%s", s);
@@ -3753,6 +3761,7 @@ next:
     g_content_height = 0;
     g_elsewhere[0] = 0;
     g_title[0] = 0;
+    g_url_sent[0] = 0;
     g_start_tick = GetTickCount64();
     reused = true;
     send_state(TAB_LOADING);

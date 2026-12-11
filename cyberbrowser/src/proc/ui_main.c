@@ -1115,6 +1115,20 @@ static void from_tab(Tab *t, const ChanMsg *m) {
         return;
     }
     if (t->ui && m->type == TU_NAVIGATE) return;
+    if (m->type == TU_URL) {
+        /* (the page's address changed in place: shown when it is of the site this tab's process is for, and not
+         * the old page's word after the tab was sent elsewhere) */
+        char url[PROTO_URL_MAX + 1], site[SITE_MAX];
+        if (t->ui || t->nav_wait || m->len == 0 || m->len > PROTO_URL_MAX || memchr(m->data, 0, m->len)) return;
+        memcpy(url, m->data, m->len);
+        url[m->len] = 0;
+        if ((strncmp(url, "https://", 8) && strncmp(url, "http://", 7)) || !url_site(url, site) || !t->site[0] || strcmp(site, t->site))
+            return;
+        if (!strcmp(url, t->url)) return;
+        snprintf(t->url, sizeof(t->url), "%s", url);
+        update_tab(t);
+        return;
+    }
     if (m->type == TU_NAV_POST) {
         /* (a form's POST: its URL, strings and body as TuNavPost says, kept for the process that loads it) */
         TuNavPost np;

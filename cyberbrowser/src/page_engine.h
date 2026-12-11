@@ -90,6 +90,7 @@ void page_request_layout(void);
 GCValue page_element_at(double x, double y);
 /* The title of the current document (its first <title>), or NULL. */
 const char *page_title(void);
+const char *page_url(void);
 /* A wheel at (x, y) of the viewport: its event, then what it scrolls.  The
  * boxes that take a wheel: x0, y0, x1, y1 of the page, up to max. */
 void page_wheel(double x, double y, int dy);

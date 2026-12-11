@@ -74,6 +74,8 @@ enum {
     TU_POST,            /* TuPost + its strings: postMessage to popup `key` (0: to this one's opener) */
     TU_POPUP_CLOSE,     /* TuPopup: close popup `key` (0: this one, a popup closing itself) */
     TU_NAV_POST,        /* TuNavPost + its strings and body: the page submitted a form by POST, this tab goes there */
+    TU_URL,             /* URL: the page's address now, changed without a new document (history.pushState, a fragment, a
+                         * redirect it loaded through); the UI shows it if it is of the tab's site */
 };
 
 /* A navigation by a form's POST (TU_NAV_POST, then UT_NAV_POST to the process that loads it, just before its

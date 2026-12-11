@@ -2909,6 +2909,20 @@ const char *page_title(void) {
     return g_doc ? get_title_text(g_doc) : NULL;
 }
 
+/* The page's address as its location has it now (history.pushState and fragments change it in place). */
+const char *page_url(void) {
+    static char buf[16384 + 1];
+    if (!SAFE_VALID(g_ctx)) return NULL;
+    GCValue loc = JS_GetPropertyStr(g_ctx, JS_GetGlobalObject(g_ctx), "location");
+    GCValue h = JS_IsObject(loc) ? JS_GetPropertyStr(g_ctx, loc, "href") : JS_UNDEFINED;
+    const char *s = JS_IsString(h) ? JS_ToCString(g_ctx, h) : NULL;
+    if (JS_HasException(g_ctx)) JS_GetException(g_ctx);
+    if (!s) return NULL;
+    snprintf(buf, sizeof buf, "%s", s);
+    JS_FreeCString(g_ctx, s);
+    return buf;
+}
+
 bool page_needs_layout(void) {
     return g_dom_needs_layout != 0;
 }
