@@ -11,6 +11,7 @@ function MemObj(pages, max, at, shared) {
     this.len = pages * 65536;
     this.dv = new DataView(this.buf);
     this.u8 = new Uint8Array(this.buf);
+    memViews(this);
     this.js = null;   /* (its WebAssembly.Memory) */
     this.bufObj = null;
 }
@@ -246,11 +247,16 @@ function memGrowBy(m, n, nBig) {
     var oldBuf = m.buf;
     m.buf = nb; m.pages = nw; m.len = nw * 65536;
     m.dv = new DataView(nb); m.u8 = new Uint8Array(nb);
+    memViews(m);
     /* (the old ArrayBuffer the JS side holds: detached) */
     if (m.bufObj && !m.shared) detachBuffer(m.bufObj);
     m.bufObj = null;
     void oldBuf;
     return old;
+}
+/* (typed-array views of a memory: aligned loads and stores index these, 20_code.js; this machine little-endian) */
+function memViews(m) {
+    m.i8 = new Int8Array(m.buf); m.i16 = new Int16Array(m.buf); m.u16 = new Uint16Array(m.buf); m.i32 = new Int32Array(m.buf);
 }
 function detachBuffer(b) {
     try {

@@ -907,6 +907,18 @@ var LOADJS = {
     l8s: ['BigInt(dv.getInt8(#))', 1], l8u: ['BigInt(dv.getUint8(#))', 1], l16s: ['BigInt(dv.getInt16(#,true))', 2],
     l16u: ['BigInt(dv.getUint16(#,true))', 2], l32s: ['BigInt(dv.getInt32(#,true))', 4], l32u: ['BigInt(dv.getUint32(#,true))', 4]
 };
+/* (aligned fast forms on the memory's typed-array views: M the memory, # the address; misaligned ones through its
+ * DataView) */
+var LOADFAST = {
+    i32: '(#&3?M.dv.getInt32(#,true):M.i32[#>>>2])', f32: 'R.f32FromBits(#&3?M.dv.getInt32(#,true):M.i32[#>>>2])',
+    f64: '(#&7?R.f64FromBits(M.dv.getInt32(#+4,true),M.dv.getInt32(#,true)):R.f64FromBits(M.i32[(#>>>2)+1],M.i32[#>>>2]))',
+    i8s: 'M.i8[#]', i8u: 'M.u8[#]', i16s: '(#&1?M.dv.getInt16(#,true):M.i16[#>>>1])', i16u: '(#&1?M.dv.getUint16(#,true):M.u16[#>>>1])'
+};
+var STOREFAST = {
+    si32: 'if(#&3)M.dv.setInt32(#,$,true);else M.i32[#>>>2]=$', sf32: 'if(#&3)M.dv.setInt32(#,R.f32Bits($),true);else M.i32[#>>>2]=R.f32Bits($)',
+    sf64: 'if(#&7){M.dv.setInt32(#,R.f64Lo($),true);M.dv.setInt32(#+4,R.f64Hi($),true)}else{M.i32[#>>>2]=R.f64Lo($);M.i32[(#>>>2)+1]=R.f64Hi($)}',
+    si8: 'M.u8[#]=$', si16: 'if(#&1)M.dv.setInt16(#,$,true);else M.u16[#>>>1]=$'
+};
 var STOREJS = {
     si32: ['dv.setInt32(#,$,true)', 4], si64: ['dv.setBigInt64(#,$,true)', 8], sf32: ['dv.setInt32(#,R.f32Bits($),true)', 4],
     sf64: ['dv.setInt32(#,R.f64Lo($),true);dv.setInt32(#+4,R.f64Hi($),true)', 8],
@@ -1367,11 +1379,15 @@ FnCompiler.prototype = {
                 a = this.popS(ma.at);
                 var lj = LOADJS[mo[2]];
                 this.push(mo[0]);
-                this.emit(this.eaCode(ma, a, lj[1]) + 'dv=MEM' + ma.mem + '.dv;' + a + '=' + lj[0].replace(/#/g, 'ea') + ';');
+                var lf = LOADFAST[mo[2]];
+                if (lf) this.emit(this.eaCode(ma, a, lj[1]) + a + '=' + lf.replace(/#/g, 'ea').replace(/M\./g, 'MEM' + ma.mem + '.') + ';');
+                else this.emit(this.eaCode(ma, a, lj[1]) + 'dv=MEM' + ma.mem + '.dv;' + a + '=' + lj[0].replace(/#/g, 'ea') + ';');
             } else {
                 b = this.popS(mo[0]); a = this.popS(ma.at);
                 var sj = STOREJS[mo[2]];
-                this.emit(this.eaCode(ma, a, sj[1]) + 'dv=MEM' + ma.mem + '.dv;' + sj[0].replace(/#/g, 'ea').replace(/\$/g, b) + ';');
+                var sf = STOREFAST[mo[2]];
+                if (sf) this.emit(this.eaCode(ma, a, sj[1]) + sf.replace(/#/g, 'ea').replace(/M\./g, 'MEM' + ma.mem + '.').replace(/\$/g, b) + ';');
+                else this.emit(this.eaCode(ma, a, sj[1]) + 'dv=MEM' + ma.mem + '.dv;' + sj[0].replace(/#/g, 'ea').replace(/\$/g, b) + ';');
             }
             return;
         }
@@ -1606,6 +1622,7 @@ function MemObj(pages, max, at, shared) {
     this.len = pages * 65536;
     this.dv = new DataView(this.buf);
     this.u8 = new Uint8Array(this.buf);
+    memViews(this);
     this.js = null;   /* (its WebAssembly.Memory) */
     this.bufObj = null;
 }
@@ -1841,11 +1858,16 @@ function memGrowBy(m, n, nBig) {
     var oldBuf = m.buf;
     m.buf = nb; m.pages = nw; m.len = nw * 65536;
     m.dv = new DataView(nb); m.u8 = new Uint8Array(nb);
+    memViews(m);
     /* (the old ArrayBuffer the JS side holds: detached) */
     if (m.bufObj && !m.shared) detachBuffer(m.bufObj);
     m.bufObj = null;
     void oldBuf;
     return old;
+}
+/* (typed-array views of a memory: aligned loads and stores index these, 20_code.js; this machine little-endian) */
+function memViews(m) {
+    m.i8 = new Int8Array(m.buf); m.i16 = new Int16Array(m.buf); m.u16 = new Uint16Array(m.buf); m.i32 = new Int32Array(m.buf);
 }
 function detachBuffer(b) {
     try {

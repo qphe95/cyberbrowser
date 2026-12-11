@@ -1809,7 +1809,17 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
         }
         return v;
     }
-    Object.defineProperty(global, '__cyberWire', { configurable: true, value: function (v, bufs) { var ob = wireBufs; wireBufs = bufs || null; try { return wire(v, new Map()); } finally { wireBufs = ob; } } });
+    /* (the transfer list's MessagePorts, for a worker on the page's thread: beside the message, its event's ports) */
+    Object.defineProperty(global, '__cyberWire', { configurable: true, value: function (v, bufs) {
+        var ob = wireBufs; wireBufs = bufs || null;
+        try {
+            var seen = new Map(), mps = !bufs && curWPorts ? curWPorts.filter(function (p) { return Object.prototype.toString.call(p) === '[object MessagePort]'; }) : [];
+            if (!mps.length) return wire(v, seen);
+            return { xm: wire(v, seen), xport: mps.map(function (p) { return wire(p, seen); }) };
+        } finally { wireBufs = ob; }
+    } });
+    var lastPorts = [];
+    Object.defineProperty(global, '__cyberTakePorts', { configurable: true, value: function () { var p = lastPorts; lastPorts = []; return p; } });
     /* (a worker message's transfer list, StructuredSerializeWithTransfer's checks: transferable objects, none twice, no
      * detached buffer; after the message is made, the buffers detached) */
     var TRANSFERABLE = /^\[object (ArrayBuffer|MessagePort|ImageBitmap|OffscreenCanvas|ReadableStream|WritableStream|TransformStream|VideoFrame|AudioData|RTCDataChannel|MediaSourceHandle|MediaStreamTrack)\]$/;
@@ -1847,7 +1857,18 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             if (Object.prototype.toString.call(t) === MST_TAG) detachTrack(t);
         });
     } });
-    Object.defineProperty(global, '__cyberUnwire', { configurable: true, value: function (w, bufs) { var ob = wireBufs; wireBufs = bufs || null; try { return unwire(w, []); } finally { wireBufs = ob; } } });
+    Object.defineProperty(global, '__cyberUnwire', { configurable: true, value: function (w, bufs) {
+        var ob = wireBufs; wireBufs = bufs || null;
+        try {
+            lastPorts = [];
+            if (w && typeof w === 'object' && w.xport !== undefined && w.xm !== undefined && Array.isArray(w.xport)) {
+                var made = [], v = unwire(w.xm, made);
+                lastPorts = w.xport.map(function (x) { return unwire(x, made); }).filter(function (p) { return p; });
+                return v;
+            }
+            return unwire(w, []);
+        } finally { wireBufs = ob; }
+    } });
     Object.defineProperty(global, 'structuredClone', { configurable: true, enumerable: true, writable: true, value: function structuredClone(value) {
         if (arguments.length < 1) throw new TypeError("Failed to execute 'structuredClone': 1 argument required, but only 0 present.");
         /* (options.transfer: ArrayBuffers detached after, their contents moved; anything else not transferable) */

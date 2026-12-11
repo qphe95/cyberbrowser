@@ -2098,7 +2098,10 @@
             if (typeof f === 'function') { this.addEventListener('paint', f); queuePaint(this); }
         } });
     var TRANSFERRED = Symbol('transferred');
-    define(HP, 'transferControlToOffscreen', function () {
+    /* (not exposed: sites that find it move their WebGL drawing into a worker, and the ones that do (Google Maps)
+     * draw there with a WebAssembly renderer far too big for our wasm->JS compiler (Maps': 10.7 MB, the map blank
+     * for over 20 s); without it they draw with WebGL on the page, which works.  Kept for when it can be exposed.) */
+    var transferControlToOffscreen = function () {
         if (this[CONTEXT]) throw domErr('Cannot transfer control from a canvas that has a rendering context.', 'InvalidStateError');
         if (this[TRANSFERRED]) throw domErr('Cannot transfer control from a canvas for more than one time.', 'InvalidStateError');
         define(this, TRANSFERRED, true);
@@ -2115,7 +2118,8 @@
         } catch (e) { }
         define(oc, OFFDIR, pd);
         return oc;
-    });
+    };
+    void transferControlToOffscreen;
 
     /* ---- ImageBitmapRenderingContext ---- */
     var BRCTX = Symbol('brctx');

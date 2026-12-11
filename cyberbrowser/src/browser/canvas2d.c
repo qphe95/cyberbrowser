@@ -83,8 +83,14 @@ typedef struct C2dSurf {
     /* (drawElementImage: the children drawn, where, in bitmap pixels) */
     struct { uint32_t el; float x, y, w, h, a, sx, sy, sw, sh; unsigned char fn, ft[8], op; float fv[8], ds[7]; } *ed;   /* (s*: the part of it drawn, CSS px from its border box; sw 0 the box; f*: its filter as CSS filter's, ds a drop shadow) */
     int ned, caped;         /* (unique over the process: its image cache key) */
+    /* (a CPU copy of its bitmap while it holds only solid text drawn over a cleared bitmap: getImageData read from it,
+     * not the GPU process; cpu NULL with cpu_ok: all transparent) */
+    plutovg_surface_t *cpu;
+    bool cpu_ok;
 } C2dSurf;
 
+static void c2d_cpu_fresh(C2dSurf *s);
+static void c2d_cpu_drop(C2dSurf *s);
 static C2dSurf *g_s;
 static int g_n, g_cap;
 static uint64_t g_next_off = C2D_OFF_BASE;
@@ -270,11 +276,59 @@ static C2dSurf *c2d_make(uint64_t id, int w, int h, bool opaque)
     s->opaque = opaque;
     s->dirty = true;
     s->gen++;
+    c2d_cpu_fresh(s);
     return s;
+}
+
+/* ---- the CPU copy: Google Maps draws each label on a small canvas (clearRect, fillText) and reads it back with
+ * getImageData, hundreds a second while the map moves; each read from the GPU process waits ~2 ms for it ---- */
+#define C2D_CPU_MAX_PX (1024u * 1024u)
+static int g_cpu_mode = -1;     /* CYBER_C2D_CPU: 0 off, 1 on, 2 on and each read compared with the GPU process's */
+static bool g_cpu_keep;         /* (the op just done kept the copy: c2d_changed leaves it) */
+static int c2d_cpu_mode(void)
+{
+    if (g_cpu_mode < 0) { const char *e = getenv("CYBER_C2D_CPU"); g_cpu_mode = e ? atoi(e) : 1; }
+    return g_cpu_mode;
+}
+static void c2d_cpu_drop(C2dSurf *s)
+{
+    if (s->cpu) plutovg_surface_destroy(s->cpu);
+    s->cpu = NULL;
+    s->cpu_ok = false;
+}
+/* (a new bitmap, all transparent: the copy too, if it can have one) */
+static void c2d_cpu_fresh(C2dSurf *s)
+{
+    if (s->cpu && (plutovg_surface_get_width(s->cpu) != s->w || plutovg_surface_get_height(s->cpu) != s->h)) c2d_cpu_drop(s);
+    if (s->cpu) memset(plutovg_surface_get_data(s->cpu), 0, (size_t)plutovg_surface_get_stride(s->cpu) * s->h);
+    s->cpu_ok = c2d_cpu_mode() > 0 && s->live && !s->opaque && s->w > 0 && s->h > 0 && (uint64_t)s->w * s->h <= C2D_CPU_MAX_PX;
+}
+/* (drawing on s now lands on its bitmap as it is: no layer, clip or offset) */
+static bool c2d_cpu_plain(const C2dSurf *s)
+{
+    return s->nlayers == 0 && s->tgt == s->base && s->clip == TG_CAN_NONE && !s->ox && !s->oy;
+}
+static plutovg_canvas_t *g_cpu_cv;
+static plutovg_surface_t *g_cpu_cv_on;
+/* (a canvas drawing on s's copy, made on first use) */
+static plutovg_canvas_t *c2d_cpu_canvas(C2dSurf *s)
+{
+    if (!s->cpu) {
+        s->cpu = plutovg_surface_create(s->w, s->h);
+        if (!s->cpu) { s->cpu_ok = false; return NULL; }
+    }
+    if (g_cpu_cv_on != s->cpu) {
+        if (g_cpu_cv) plutovg_canvas_destroy(g_cpu_cv);
+        g_cpu_cv = plutovg_canvas_create(s->cpu);
+        g_cpu_cv_on = g_cpu_cv ? s->cpu : NULL;
+        if (!g_cpu_cv) { s->cpu_ok = false; return NULL; }
+    }
+    return g_cpu_cv;
 }
 
 static void c2d_changed(C2dSurf *s)
 {
+    if (!g_cpu_keep) s->cpu_ok = false;
     s->dirty = true;
     if (s->id < C2D_OFF_BASE && s->id) {
         dom_mark_dirty((NodeId)s->id, DOMF_DIRTY_ATTR);
@@ -666,7 +720,7 @@ static GCValue js_c2d_reset(JSContextHandle ctx, GCValue this_val, int argc, GCV
         }
     }
     C2dSurf *s = c2d_make(id, w, h, opq);
-    if (s) { s->shown = true; c2d_changed(s); }
+    if (s) { s->shown = true; g_cpu_keep = true; c2d_changed(s); g_cpu_keep = false; }
     return JS_UNDEFINED;
 }
 
@@ -695,6 +749,8 @@ static GCValue js_c2d_free(JSContextHandle ctx, GCValue this_val, int argc, GCVa
         s->live = false;
         s->base = s->tgt = TG_CAN_NONE;
         s->w = s->h = 0;
+        if (s->cpu == g_cpu_cv_on && g_cpu_cv) { plutovg_canvas_destroy(g_cpu_cv); g_cpu_cv = NULL; g_cpu_cv_on = NULL; }
+        c2d_cpu_drop(s);
     }
     return JS_UNDEFINED;
 }
@@ -723,6 +779,30 @@ static GCValue c2d_with_twin(C2dFn fn, JSContextHandle ctx, GCValue this_val, in
         }
     }
     return r;
+}
+
+/* (clearRect's device rectangle, path pa, on s's copy: whether the copy is still right after it; one covering the
+ * bitmap makes a copy) */
+static bool c2d_cpu_clear(C2dSurf *s, const double *pa, int pn)
+{
+    if (c2d_cpu_mode() <= 0 || s->opaque || !c2d_cpu_plain(s)) return false;
+    if (pn != 13 || pa[0] != 0 || pa[3] != 1 || pa[6] != 1 || pa[9] != 1 || pa[12] != 3) return false;
+    const double X[4] = { pa[1], pa[4], pa[7], pa[10] }, Y[4] = { pa[2], pa[5], pa[8], pa[11] };
+    bool axis = (Y[0] == Y[1] && X[1] == X[2] && Y[2] == Y[3] && X[3] == X[0]) || (X[0] == X[1] && Y[1] == Y[2] && X[2] == X[3] && Y[3] == Y[0]);
+    if (!axis) return false;
+    double x0 = fmin(fmin(X[0], X[1]), X[2]), x1 = fmax(fmax(X[0], X[1]), X[2]);
+    double y0 = fmin(fmin(Y[0], Y[1]), Y[2]), y1 = fmax(fmax(Y[0], Y[1]), Y[2]);
+    if (x0 <= 0 && y0 <= 0 && x1 >= s->w && y1 >= s->h) { c2d_cpu_fresh(s); return s->cpu_ok; }
+    if (!s->cpu_ok) return false;
+    /* (part of it: whole pixels only, as the GPU process covers them) */
+    if (x0 != floor(x0) || x1 != floor(x1) || y0 != floor(y0) || y1 != floor(y1)) return false;
+    int ix0 = x0 < 0 ? 0 : (int)x0, iy0 = y0 < 0 ? 0 : (int)y0, ix1 = x1 > s->w ? s->w : (int)x1, iy1 = y1 > s->h ? s->h : (int)y1;
+    if (s->cpu && ix1 > ix0 && iy1 > iy0) {
+        unsigned char *d = plutovg_surface_get_data(s->cpu);
+        int st = plutovg_surface_get_stride(s->cpu);
+        for (int y = iy0; y < iy1; y++) memset(d + (size_t)y * st + (size_t)ix0 * 4, 0, (size_t)(ix1 - ix0) * 4);
+    }
+    return true;
 }
 
 /* __c2dDraw(id, w, h, mode, path, paint, state, src): mode 0 fill, 1 stroke, 2 clip, 3 clear */
@@ -807,6 +887,7 @@ static GCValue js_c2d_draw0(JSContextHandle ctx, GCValue this_val, int argc, GCV
         return JS_UNDEFINED;
     }
     if (mode == 3) {
+        g_cpu_keep = c2d_cpu_clear(s, pa, pn);
         TgCanOp *o = c2d_op(TG_CAN_CLEAR, s->tgt);
         if (o) {
             o->clip = s->clip;
@@ -815,6 +896,7 @@ static GCValue js_c2d_draw0(JSContextHandle ctx, GCValue this_val, int argc, GCV
             o->box[0] = b.x0; o->box[1] = b.y0; o->box[2] = b.x1; o->box[3] = b.y1;
         }
         c2d_changed(s);
+        g_cpu_keep = false;
         return JS_UNDEFINED;
     }
     if (pt_ok) c2d_fill(s, n, &b, &pt, &st, split ? TG_CAN_PART_SHAPE : 0, s->ox, s->oy);
@@ -978,7 +1060,46 @@ static GCValue js_c2d_get(JSContextHandle ctx, GCValue this_val, int argc, GCVal
     uint8_t *o = (uint8_t *)calloc((size_t)w * h, 4);
     if (!o) return JS_UNDEFINED;
     int bw = 0, bh = 0;
-    uint8_t *px = c2d_read(s, &bw, &bh);
+    uint8_t *px = NULL;
+    if (s && s->live && s->cpu_ok && s->nlayers == 0 && c2d_cpu_mode() > 0) {
+        /* (from the copy: premultiplied ARGB words to straight RGBA, as the GPU process's read gives) */
+        bw = s->w; bh = s->h;
+        px = (uint8_t *)calloc((size_t)bw * bh, 4);
+        if (px && s->cpu) {
+            const unsigned char *d = plutovg_surface_get_data(s->cpu);
+            int st = plutovg_surface_get_stride(s->cpu);
+            int y0 = y < 0 ? 0 : y, y1 = y + h > bh ? bh : y + h, x0 = x < 0 ? 0 : x, x1 = x + w > bw ? bw : x + w;
+            for (int yy = y0; yy < y1; yy++) {
+                const uint32_t *row = (const uint32_t *)(d + (size_t)yy * st);
+                uint8_t *q = px + ((size_t)yy * bw + x0) * 4;
+                for (int xx = x0; xx < x1; xx++, q += 4) {
+                    uint32_t v = row[xx], a = v >> 24;
+                    if (!a) continue;
+                    uint32_t r = (v >> 16) & 255, g = (v >> 8) & 255, b = v & 255;
+                    if (a < 255) { r = (r * 255 + a / 2) / a; g = (g * 255 + a / 2) / a; b = (b * 255 + a / 2) / a; }
+                    q[0] = (uint8_t)(r > 255 ? 255 : r); q[1] = (uint8_t)(g > 255 ? 255 : g); q[2] = (uint8_t)(b > 255 ? 255 : b); q[3] = (uint8_t)a;
+                }
+            }
+        }
+        if (c2d_cpu_mode() == 2 && px) {
+            /* (checked: the GPU process's pixels beside the copy's, the largest difference logged) */
+            int gw = 0, gh = 0;
+            uint8_t *gp = c2d_read(s, &gw, &gh);
+            if (gp && gw == bw && gh == bh) {
+                int worst = 0; long nd = 0;
+                for (int yy = y < 0 ? 0 : y; yy < y + h && yy < bh; yy++)
+                    for (int xx = x < 0 ? 0 : x; xx < x + w && xx < bw; xx++)
+                        for (int e = 0; e < 4; e++) {
+                            int dd = abs((int)px[((size_t)yy * bw + xx) * 4 + e] - (int)gp[((size_t)yy * bw + xx) * 4 + e]);
+                            if (e < 3 && px[((size_t)yy * bw + xx) * 4 + 3] < 32) dd = 0;   /* (color under faint alpha: rounding) */
+                            if (dd > worst) worst = dd;
+                            if (dd > 8) nd++;
+                        }
+                fprintf(stderr, "[c2d-cpu] read %dx%d of %dx%d: largest difference %d, %ld values off by more than 8\n", w, h, bw, bh, worst, nd);
+            }
+            free(gp);
+        }
+    } else px = c2d_read(s, &bw, &bh);
     if (px) {
         for (int j = 0; j < h; j++) {
             int sy = y + j;
@@ -1061,6 +1182,7 @@ static GCValue js_c2d_copy(JSContextHandle ctx, GCValue this_val, int argc, GCVa
     }
     C2dSurf *s = c2d_make(did, sw, sh, false);
     if (!s || !s->live) { c2d_unref(tmp); return JS_NULL; }
+    s->cpu_ok = false;   /* (the copy's pixels: the GPU process's) */
     if (did < C2D_OFF_BASE) { s->shown = true; c2d_changed(s); }
     TgCanOp *o = c2d_op(TG_CAN_COPY, s->base);
     if (o) { o->src = src; o->w = (uint32_t)sw; o->h = (uint32_t)sh; o->sx = (float)sx; o->sy = (float)sy; }
@@ -1502,6 +1624,20 @@ static GCValue js_c2d_text0(JSContextHandle ctx, GCValue this_val, int argc, GCV
     }
     plutovg_matrix_init(&m, (float)mm[0], (float)mm[1], (float)mm[2], (float)mm[3], (float)mm[4], (float)mm[5]);
     st.rule = 0;
+    /* (solid text, source-over, no shadow or filter, on a bitmap with a copy: drawn on the copy too) */
+    plutovg_canvas_t *ccv = NULL;
+    if (s->cpu_ok && c2d_cpu_plain(s) && pt.paint == 0 && st.op == 0 && !(st.sh[3] > 0) && st.nfilter == 0) {
+        ccv = c2d_cpu_canvas(s);
+        if (ccv) {
+            double ca = pt.col[3];
+            plutovg_canvas_set_matrix(ccv, &m);
+            plutovg_canvas_set_fill_rule(ccv, PLUTOVG_FILL_RULE_NON_ZERO);
+            plutovg_canvas_set_operator(ccv, PLUTOVG_OPERATOR_SRC_OVER);
+            plutovg_canvas_set_opacity(ccv, (float)(st.alpha < 0 ? 0 : st.alpha > 1 ? 1 : st.alpha));
+            plutovg_canvas_set_rgba(ccv, ca > 0 ? (float)(pt.col[0] / ca) : 0, ca > 0 ? (float)(pt.col[1] / ca) : 0,
+                                    ca > 0 ? (float)(pt.col[2] / ca) : 0, (float)ca);
+        }
+    }
     if (fraw) {
         bool have = false;
         g_ngseg = g_ngrp = 0;
@@ -1513,6 +1649,7 @@ static GCValue js_c2d_text0(JSContextHandle ctx, GCValue this_val, int argc, GCV
                 C2dBox gb;
                 if (gp) {
                     plutovg_path_parse(gp, seg, (int)strlen(seg));
+                    if (ccv) plutovg_canvas_fill_path(ccv, gp);
                     int gn = c2d_outline(gp, &m, false, &st, s->w, s->h, &gb);
                     if (gn > 0) {
                         float g2[2] = { (float)g_ngseg, (float)gn };   /* (its first segment, by its place among the floats) */
@@ -1541,13 +1678,18 @@ static GCValue js_c2d_text0(JSContextHandle ctx, GCValue this_val, int argc, GCV
                 o->grp_off = c2d_tab(g_grp, g_ngrp); o->grp_n = (uint32_t)(g_ngrp / 2);
             }
         }
+        g_cpu_keep = ccv != NULL;
         c2d_changed(s);
+        g_cpu_keep = false;
         return JS_UNDEFINED;
     }
+    if (ccv) plutovg_canvas_fill_path(ccv, p);
     n = c2d_outline(p, &m, false, &st, s->w, s->h, &b);
     plutovg_path_destroy(p);
     if (n > 0) c2d_fill(s, n, &b, &pt, &st, 0, s->ox, s->oy);
+    g_cpu_keep = ccv != NULL;
     c2d_changed(s);
+    g_cpu_keep = false;
     return JS_UNDEFINED;
 }
 static GCValue js_c2d_text(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv)

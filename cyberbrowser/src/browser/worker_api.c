@@ -669,7 +669,7 @@ static const char k_worker_setup[] =
     "  })();\n"
     "  g.__cyberDeliver = function (data) { if (g.__cyberClosing) return; var d = g.__cyberUnwire(data);\n"
     "    if (d && typeof d === 'object' && d.__cyberEncT !== undefined && typeof g.__cyberEncTransformIn === 'function') { g.__cyberEncTransformIn(d.__cyberEncT, d.options); return; }\n"
-    "    to.dispatchEvent(new MessageEvent('message', { data: d })); };\n"
+    "    to.dispatchEvent(new MessageEvent('message', { data: d, ports: g.__cyberTakePorts ? g.__cyberTakePorts() : [] })); };\n"
     "  if (service && typeof g.__cyberSwSetup === 'function') g.__cyberSwSetup();\n"
     "})";
 
@@ -955,7 +955,7 @@ static const char k_worker_class[] =
     "    if (!w.dispatchEvent(new ErrorEvent('error', init))) return;\n"
     "    if (g.dispatchEvent(new ErrorEvent('error', Object.assign({ error: null }, init))) && typeof g.__cyberWorkerOutError === 'function') g.__cyberWorkerOutError(init.message, init.filename, init.lineno, init.colno);\n"
     "  };\n"
-    "  g.__cyberWorkerDeliver = function (w, data, bufs) { w.dispatchEvent(new MessageEvent('message', { data: g.__cyberUnwire(data, bufs) })); };\n"
+    "  g.__cyberWorkerDeliver = function (w, data, bufs) { var d = g.__cyberUnwire(data, bufs); w.dispatchEvent(new MessageEvent('message', { data: d, ports: g.__cyberTakePorts ? g.__cyberTakePorts() : [] })); };\n"
     "})";
 
 void worker_api_install(JSContextHandle ctx, GCValue global) {

@@ -390,6 +390,15 @@
     Object.defineProperty(P2, 'TIMEOUT_IGNORED', { value: -1, enumerable: true });
     Object.defineProperty(WebGL2RenderingContext, 'TIMEOUT_IGNORED', { value: -1, enumerable: true });
     gen(B, P2, rec, id);
+    /* (DEPTH_STENCIL, a renderbuffer format WebGL allows and GLES does not: DEPTH24_STENCIL8, as browsers do (WebGL 1.0
+     * section 6.6); Google Maps' depth-stencil buffer, its framebuffer incomplete and its roads not drawn without) */
+    var rbStorage = B.renderbufferStorage, rbStorageMS = P2.renderbufferStorageMultisample;
+    B.renderbufferStorage = function renderbufferStorage(target, internalformat, width, height) {
+        return rbStorage.call(this, target, internalformat === 0x84F9 ? 0x88F0 : internalformat, width, height);
+    };
+    P2.renderbufferStorageMultisample = function renderbufferStorageMultisample(target, samples, internalformat, width, height) {
+        return rbStorageMS.call(this, target, samples, internalformat === 0x84F9 ? 0x88F0 : internalformat, width, height);
+    };
 
     function create(canvas, version, attrs) {
         if (!native.available()) return null;
