@@ -3492,6 +3492,16 @@ bool http_get_to_memory(const char *url, HttpBuffer *outBuffer,
     if (n_cors && (!n_origin[0] || (!strncmp(url, n_origin, strlen(n_origin)) && url[strlen(n_origin)] == '/'))) n_cors = 0;
     if (cors_mode) hs[hn++] = "Sec-Fetch-Mode: cors";
     if (n_cors) { snprintf(h_origin, sizeof h_origin, "Origin: %s", n_origin); hs[hn++] = h_origin; }
+    /* (a font's or shape image's cors fetch to another origin names the page's origin, as Fetch does: a CDN that
+     *  sends Access-Control-Allow-Origin only when asked (Excalidraw's fonts on DigitalOcean Spaces) sends none
+     *  otherwise, and the font is refused) */
+    else if (cors && g_http_page_origin[0]) {
+        size_t olen = strlen(g_http_page_origin);
+        if (strncmp(url, g_http_page_origin, olen) || (url[olen] != '/' && url[olen])) {
+            snprintf(h_origin, sizeof h_origin, "Origin: %s", g_http_page_origin);
+            hs[hn++] = h_origin;
+        }
+    }
     if (acc_) hs[hn++] = acc_;
     /* (a cors-mode fetch is one to the network process too, which then asks the response for CORS, not ORB: a font
      *  Google serves as text/html with nosniff (Gemini's icons) is a CORS response there, as in Chrome. Another

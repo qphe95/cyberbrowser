@@ -2379,6 +2379,43 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             h.sheet = sh;
             try { doc.adoptedStyleSheets = doc.adoptedStyleSheets; } catch (e) { }   /* (laid out again with it) */
         };
+        /* (the faces script added, in order: the natives keep none, has() was always true) */
+        var addedOf = new WeakMap();
+        var added = function (set) { var a = addedOf.get(set); if (!a) addedOf.set(set, a = []); return a; };
+        var dropSheet = function (f) {
+            var doc = global.document;
+            if (typeof ffOf !== 'function' || !doc) return;
+            var h = ffOf(f);
+            if (!h || !h.sheet) return;
+            var arr = doc.__cyberFontSheets, i = arr ? arr.indexOf(h.sheet) : -1;
+            if (i >= 0) arr.splice(i, 1);
+            h.sheet = null; h.sheetText = null;
+            try { doc.adoptedStyleSheets = doc.adoptedStyleSheets; } catch (e) { }   /* (laid out again without it) */
+        };
+        var setOp = function (name, fn) {
+            Object.defineProperty(fn, 'name', { configurable: true, value: name });
+            Object.defineProperty(FP, name, { configurable: true, enumerable: true, writable: true, value: fn });
+        };
+        setOp('add', function add(font) {
+            if (!global.FontFace || !(font instanceof global.FontFace))
+                throw new TypeError("Failed to execute 'add' on 'FontFaceSet': parameter 1 is not of type 'FontFace'.");
+            var a = added(this);
+            if (a.indexOf(font) < 0) a.push(font);
+            return this;
+        });
+        setOp('delete', function (font) {
+            var a = added(this), i = a.indexOf(font);
+            if (i < 0) return false;
+            a.splice(i, 1);
+            if (global.document && this === global.document.fonts) dropSheet(font);
+            return true;
+        });
+        setOp('clear', function clear() {
+            var gone = added(this).splice(0), docSet = global.document && this === global.document.fonts;
+            if (docSet) gone.forEach(dropSheet);
+        });
+        setOp('has', function has(font) { return added(this).indexOf(font) >= 0 || cssFaces(this).indexOf(font) >= 0; });
+        setOp('values', function values() { return added(this).slice()[Symbol.iterator](); });
         var ffAdd = FP.add;
         if (typeof ffAdd === 'function') Object.defineProperty(FP, 'add', { configurable: true, enumerable: true, writable: true, value: function add(font) {
             var r = ffAdd.apply(this, arguments);
