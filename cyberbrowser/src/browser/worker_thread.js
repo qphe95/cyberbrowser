@@ -12,9 +12,9 @@
     'use strict';
     var N = {
         post: g.__wtPost, print: g.__wtPrint, now: g.__wtNow, random: g.__wtRandom,
-        error: g.__wtError, close: g.__wtClose
+        error: g.__wtError, close: g.__wtClose, http: g.__wtHttp, eval: g.__wtEval
     };
-    ['__wtPost', '__wtPrint', '__wtNow', '__wtRandom', '__wtError', '__wtClose'].forEach(function (k) { delete g[k]; });
+    ['__wtPost', '__wtPrint', '__wtNow', '__wtRandom', '__wtError', '__wtClose', '__wtHttp', '__wtEval'].forEach(function (k) { delete g[k]; });
     var def = function (o, k, v) { Object.defineProperty(o, k, { value: v, writable: true, configurable: true }); };
 
     /* ---- events ---- */
@@ -99,6 +99,9 @@
         var o = { href: u, protocol: m[1] || '', host: host, hostname: hm ? hm[1] : host, port: hm && hm[2] || '',
                   pathname: m[3] || '', search: m[4] || '', hash: m[5] || '' };
         o.origin = /^(https?|wss?|ftp):$/i.test(o.protocol) ? o.protocol + '//' + o.host : 'null';
+        /* (a blob: URL's origin is its creator's, the URL inside it) */
+        var bm = /^blob:((?:https?|wss?|ftp):\/\/[^/?#]*)/i.exec(u);
+        if (bm) o.origin = bm[1].toLowerCase();
         o.toString = function () { return u; };
         return o;
     })(String(url));
@@ -375,7 +378,337 @@
         g.dispatchEvent(new MessageEvent('message', { data: d }));
     });
     def(g, '__wtReport', reportError);
+    /* ---- fetch and importScripts (worker_thread.c __wtHttp: the network's, redirects followed) ---- */
+    var isObj = function (x) { return (typeof x === 'object' && x !== null) || typeof x === 'function'; };
+    var utf8 = function (s) { return new TextEncoder().encode(s); };
+    var unutf8 = function (b) { return new TextDecoder().decode(b); };
+    var latin1 = function (b) { var s = ''; for (var i = 0; i < b.length; i += 8192) s += String.fromCharCode.apply(null, b.subarray(i, Math.min(b.length, i + 8192))); return s; };
+    var originOf = function (u) {
+        var m = /^(https?|wss?|ftp):\/\/([^/?#]*)/i.exec(u);
+        if (m) {
+            var host = m[2].replace(/^[^@]*@/, '').toLowerCase(), sch = m[1].toLowerCase();
+            if ((sch === 'https' && /:443$/.test(host)) || (sch === 'http' && /:80$/.test(host))) host = host.replace(/:\d+$/, '');
+            return sch + '://' + host;
+        }
+        m = /^blob:(.*)$/i.exec(u);
+        return m ? originOf(m[1]) : 'null';
+    };
+    /* (the URL parser's resolution, enough for the URLs a worker asks for: absolute ones, and relative ones against a
+     * hierarchical base; a blob: or data: worker's base is opaque, so only absolute ones parse there, as in browsers) */
+    var resolve = function (u, base) {
+        u = String(u).replace(/^[\s\u0000-\u001f]+|[\s\u0000-\u001f]+$/g, '').replace(/[\t\n\r]/g, '');
+        if (/^[a-z][a-z0-9+.-]*:/i.test(u)) {
+            var am = /^(https?):(?!\/\/)(.*)$/i.exec(u);
+            return am ? resolve(am[2], /^[a-z]+:\/\//i.test(base) && base.slice(0, am[1].length).toLowerCase() === am[1].toLowerCase() ? base : am[1] + '://') : u;
+        }
+        var bm = /^([a-z][a-z0-9+.-]*:)\/\/([^/?#]*)([^?#]*)(\?[^#]*)?/i.exec(base);
+        if (!bm) {
+            if (u.charAt(0) === '#' && base) return base.replace(/#.*$/, '') + u;
+            throw new TypeError("Failed to parse URL from " + u);
+        }
+        var u2 = u.replace(/\\/g, '/');
+        if (u2.slice(0, 2) === '//') return bm[1] + u2;
+        if (u2.charAt(0) === '#') return base.replace(/#.*$/, '') + u2;
+        if (u2.charAt(0) === '?') return bm[1] + '//' + bm[2] + bm[3] + u2;
+        var rest = /^([^?#]*)(.*)$/.exec(u2);
+        var path = rest[1].charAt(0) === '/' ? rest[1] : bm[3].replace(/[^/]*$/, '') + rest[1];
+        if (!path) path = bm[3] || '/';
+        var out = [];
+        path.split('/').forEach(function (seg, i, a) {
+            if (seg === '..' || /^\.%2e$|^%2e\.$|^%2e%2e$/i.test(seg)) { if (out.length > 1) out.pop(); if (i === a.length - 1) out.push(''); }
+            else if (seg === '.' || /^%2e$/i.test(seg)) { if (i === a.length - 1) out.push(''); }
+            else out.push(seg);
+        });
+        var p = out.join('/');
+        if (p.charAt(0) !== '/') p = '/' + p;
+        return bm[1] + '//' + bm[2] + p + rest[2];
+    };
+    var baseUrl = String(url);
+
+    /* Headers (Fetch 5.2): a list of name/value, combined on get; names compared lowercase */
+    var normValue = function (v) { return String(v).replace(/^[\t\n\r ]+|[\t\n\r ]+$/g, ''); };
+    var checkName = function (n) {
+        n = String(n);
+        if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(n)) throw new TypeError("Failed to execute on 'Headers': Invalid name");
+        return n;
+    };
+    class Headers {
+        constructor(init) {
+            def(this, '__h', []);
+            def(this, '__guard', '');
+            if (init === undefined || init === null) return;
+            if (init instanceof Headers) { var self = this; init.__h.forEach(function (p) { self.__h.push([p[0], p[1]]); }); return; }
+            if (!isObj(init)) throw new TypeError("Failed to construct 'Headers': The provided value is not of type '(record<ByteString, ByteString> or sequence<sequence<ByteString>>)'.");
+            if (typeof init[Symbol.iterator] === 'function') {
+                for (var pair of init) {
+                    var a = Array.from(pair);
+                    if (a.length !== 2) throw new TypeError("Failed to construct 'Headers': Invalid value");
+                    this.append(a[0], a[1]);
+                }
+            } else Object.keys(init).forEach(function (k) { this.append(k, init[k]); }, this);
+        }
+        append(n, v) {
+            if (this.__guard === 'immutable') throw new TypeError("Failed to execute 'append' on 'Headers': Headers are immutable");
+            this.__h.push([checkName(n), normValue(v)]);
+        }
+        delete(n) {
+            if (this.__guard === 'immutable') throw new TypeError("Failed to execute 'delete' on 'Headers': Headers are immutable");
+            var l = checkName(n).toLowerCase();
+            def(this, '__h', this.__h.filter(function (p) { return p[0].toLowerCase() !== l; }));
+        }
+        get(n) {
+            var l = checkName(n).toLowerCase(), vs = [];
+            this.__h.forEach(function (p) { if (p[0].toLowerCase() === l) vs.push(p[1]); });
+            return vs.length ? vs.join(', ') : null;
+        }
+        getSetCookie() { return this.__h.filter(function (p) { return p[0].toLowerCase() === 'set-cookie'; }).map(function (p) { return p[1]; }); }
+        has(n) { var l = checkName(n).toLowerCase(); return this.__h.some(function (p) { return p[0].toLowerCase() === l; }); }
+        set(n, v) {
+            if (this.__guard === 'immutable') throw new TypeError("Failed to execute 'set' on 'Headers': Headers are immutable");
+            var l = checkName(n).toLowerCase(), done = false, out = [];
+            v = normValue(v);
+            this.__h.forEach(function (p) {
+                if (p[0].toLowerCase() !== l) out.push(p);
+                else if (!done) { out.push([p[0], v]); done = true; }
+            });
+            if (!done) out.push([String(n), v]);
+            def(this, '__h', out);
+        }
+        __sorted() {
+            var names = [], seen = Object.create(null), self = this;
+            this.__h.forEach(function (p) { var l = p[0].toLowerCase(); if (!seen[l]) { seen[l] = 1; names.push(l); } });
+            names.sort();
+            var out = [];
+            names.forEach(function (l) {
+                if (l === 'set-cookie') self.getSetCookie().forEach(function (v) { out.push([l, v]); });
+                else out.push([l, self.get(l)]);
+            });
+            return out;
+        }
+        forEach(cb, thisArg) { this.__sorted().forEach(function (p) { cb.call(thisArg, p[1], p[0], this); }, this); }
+        entries() { return this.__sorted()[Symbol.iterator](); }
+        keys() { return this.__sorted().map(function (p) { return p[0]; })[Symbol.iterator](); }
+        values() { return this.__sorted().map(function (p) { return p[1]; })[Symbol.iterator](); }
+        [Symbol.iterator]() { return this.entries(); }
+        get [Symbol.toStringTag]() { return 'Headers'; }
+    }
+
+    /* (a body init: its bytes and default Content-Type) */
+    var extractBody = function (b) {
+        if (b === undefined || b === null) return null;
+        if (b instanceof ArrayBuffer) return { bytes: new Uint8Array(b.slice(0)), type: null };
+        if (ArrayBuffer.isView(b)) return { bytes: new Uint8Array(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength)), type: null };
+        if (b && b.__bodyBytes) return { bytes: b.__bodyBytes, type: b.type || null };
+        return { bytes: utf8(String(b)), type: 'text/plain;charset=UTF-8' };
+    };
+    var bodyMixin = function (C) {
+        var consume = function (o) {
+            if (o.__used) return Promise.reject(new TypeError("Failed to execute on '" + C.name + "': body stream already read"));
+            if (o.__bytes) def(o, '__used', true);
+            return Promise.resolve(o.__bytes || new Uint8Array(0));
+        };
+        Object.defineProperty(C.prototype, 'bodyUsed', { get: function () { return !!this.__used; }, configurable: true });
+        Object.defineProperty(C.prototype, 'body', { get: function () { return null; }, configurable: true });
+        C.prototype.arrayBuffer = function () { return consume(this).then(function (b) { return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength); }); };
+        C.prototype.bytes = function () { return consume(this).then(function (b) { return new Uint8Array(b); }); };
+        C.prototype.text = function () { return consume(this).then(unutf8); };
+        C.prototype.json = function () { return consume(this).then(function (b) { return JSON.parse(unutf8(b)); }); };
+        C.prototype.blob = function () { return Promise.reject(new TypeError("Failed to execute 'blob' on '" + C.name + "': Blob is not available here")); };
+        C.prototype.formData = function () { return Promise.reject(new TypeError("Failed to execute 'formData' on '" + C.name + "': FormData is not available here")); };
+    };
+
+    class Request {
+        constructor(input, init) {
+            init = init || {};
+            var src = input instanceof Request ? input : null;
+            var u = src ? src.url : resolve(input, baseUrl);
+            if (/^[a-z][a-z0-9+.-]*:\/\/[^/?#]*@/i.test(u)) throw new TypeError("Failed to construct 'Request': Request cannot be constructed from a URL that includes credentials: " + u);
+            var method = init.method !== undefined ? String(init.method) : src ? src.method : 'GET';
+            if (/^(get|head|post|put|delete|options|patch)$/i.test(method) && !/^patch$/i.test(method)) method = method.toUpperCase();
+            if (/^(connect|trace|track)$/i.test(method)) throw new TypeError("Failed to construct 'Request': '" + method + "' HTTP method is unsupported.");
+            def(this, 'url', u.replace(/#.*$/, ''));
+            def(this, 'method', method);
+            def(this, 'headers', new Headers(init.headers !== undefined ? init.headers : src ? src.headers : undefined));
+            def(this, 'mode', init.mode || (src ? src.mode : 'cors'));
+            def(this, 'credentials', init.credentials || (src ? src.credentials : 'same-origin'));
+            def(this, 'cache', init.cache || (src ? src.cache : 'default'));
+            def(this, 'redirect', init.redirect || (src ? src.redirect : 'follow'));
+            def(this, 'referrer', 'about:client');
+            def(this, 'referrerPolicy', init.referrerPolicy || '');
+            def(this, 'integrity', init.integrity || '');
+            def(this, 'keepalive', !!init.keepalive);
+            def(this, 'signal', init.signal || (src ? src.signal : null));
+            def(this, 'destination', '');
+            var body = init.body !== undefined ? extractBody(init.body) : src && src.__bytes ? { bytes: src.__bytes, type: null } : null;
+            if (body && (method === 'GET' || method === 'HEAD')) throw new TypeError("Failed to construct 'Request': Request with GET/HEAD method cannot have body.");
+            if (src && init.body === undefined && src.__bytes) { if (src.__used) throw new TypeError("Failed to construct 'Request': Cannot construct a Request with a Request object that has already been used."); def(src, '__used', true); }
+            def(this, '__bytes', body ? body.bytes : null);
+            if (body && body.type && !this.headers.has('content-type')) this.headers.append('Content-Type', body.type);
+        }
+        clone() {
+            if (this.__used) throw new TypeError("Failed to execute 'clone' on 'Request': Request body is already used");
+            return new Request(this, this.__bytes ? { body: this.__bytes } : undefined);
+        }
+        get [Symbol.toStringTag]() { return 'Request'; }
+    }
+    bodyMixin(Request);
+
+    class Response {
+        constructor(body, init) {
+            init = init || {};
+            var status = init.status === undefined ? 200 : +init.status;
+            if (!(status >= 200 && status <= 599)) throw new RangeError("Failed to construct 'Response': The status provided (" + status + ") is outside the range [200, 599].");
+            def(this, 'status', status);
+            def(this, 'statusText', init.statusText === undefined ? '' : String(init.statusText));
+            def(this, 'headers', new Headers(init.headers));
+            def(this, 'type', 'default');
+            def(this, 'url', '');
+            def(this, 'redirected', false);
+            var b = extractBody(body);
+            if (b && (status === 101 || status === 204 || status === 205 || status === 304)) throw new TypeError("Failed to construct 'Response': Response with null body status cannot have body");
+            def(this, '__bytes', b ? b.bytes : null);
+            if (b && b.type && !this.headers.has('content-type')) this.headers.append('Content-Type', b.type);
+        }
+        get ok() { return this.status >= 200 && this.status <= 299; }
+        clone() {
+            if (this.__used) throw new TypeError("Failed to execute 'clone' on 'Response': Response body is already used");
+            var r = Object.create(Response.prototype);
+            ['status', 'statusText', 'type', 'url', 'redirected', '__bytes'].forEach(function (k) { def(r, k, this[k]); }, this);
+            def(r, 'headers', new Headers(this.headers));
+            def(r.headers, '__guard', this.headers.__guard);
+            return r;
+        }
+        static error() {
+            var r = new Response(null, { status: 200 });
+            def(r, 'status', 0); def(r, 'type', 'error');
+            def(r.headers, '__guard', 'immutable');
+            return r;
+        }
+        static redirect(u, status) {
+            status = status === undefined ? 302 : +status;
+            if ([301, 302, 303, 307, 308].indexOf(status) < 0) throw new RangeError("Failed to execute 'redirect' on 'Response': Invalid status code");
+            var r = new Response(null, { status: status, headers: { Location: resolve(u, baseUrl) } });
+            def(r.headers, '__guard', 'immutable');
+            return r;
+        }
+        static json(data, init) {
+            var s = JSON.stringify(data);
+            if (s === undefined) throw new TypeError("Failed to execute 'json' on 'Response': The data is not JSON serializable");
+            var r = new Response(s, init);
+            r.headers.set('Content-Type', 'application/json');
+            return r;
+        }
+        get [Symbol.toStringTag]() { return 'Response'; }
+    }
+    bodyMixin(Response);
+
+    /* (a raw head: the last status line's code text and headers) */
+    var parseHead = function (bytes) {
+        var blocks = latin1(new Uint8Array(bytes)).split(/\r?\n\r?\n/).filter(function (b) { return /^HTTP\//.test(b); });
+        var lines = (blocks.length ? blocks[blocks.length - 1] : '').split(/\r?\n/);
+        var sm = /^HTTP\/[\d.]+\s+\d+\s*(.*)$/.exec(lines[0] || '');
+        var h = new Headers();
+        for (var i = 1; i < lines.length; i++) {
+            var c = lines[i].indexOf(':');
+            if (c > 0) { try { h.append(lines[i].slice(0, c).trim(), lines[i].slice(c + 1)); } catch (e) { } }
+        }
+        return { text: sm ? sm[1] : '', headers: h };
+    };
+
+    var httpPending = new Map(), httpId = 1;
+    var requestHeaders = function (req, cross, cors) {
+        var hs = [], has = function (n) { return req.headers.has(n); };
+        req.headers.__h.forEach(function (p) {
+            var l = p[0].toLowerCase();
+            if (/^(accept-charset|accept-encoding|access-control-request-headers|access-control-request-method|connection|content-length|cookie|cookie2|date|dnt|expect|host|keep-alive|origin|referer|set-cookie|te|trailer|transfer-encoding|upgrade|via)$/.test(l) || /^(proxy-|sec-)/.test(l)) return;
+            hs.push(p[0] + ': ' + p[1]);
+        });
+        if (!has('accept')) hs.push('Accept: */*');
+        if ((cross && cors) || (req.method !== 'GET' && req.method !== 'HEAD')) hs.push('Origin: ' + g.origin);
+        if (g.origin !== 'null') hs.push('Referer: ' + g.origin + '/');
+        /* (no cookies: credentials "omit", or "same-origin" across origins; else the network's jar adds them) */
+        if (req.credentials === 'omit' || (cross && req.credentials !== 'include')) hs.push('Cookie:');
+        return hs;
+    };
+    def(g, 'Headers', Headers);
+    def(g, 'Request', Request);
+    def(g, 'Response', Response);
+    def(g, 'fetch', function fetch(input, init) {
+        var req;
+        try { req = new Request(input, init); } catch (e) { return Promise.reject(e); }
+        return new Promise(function (res, rej) {
+            var u = req.url;
+            if (!/^(https?|data):/i.test(u)) { rej(new TypeError('Failed to fetch')); return; }
+            if (/^data:/i.test(u)) {
+                if (req.method !== 'GET') { rej(new TypeError('Failed to fetch')); return; }
+            }
+            var cross = !/^data:/i.test(u) && originOf(u) !== g.origin;
+            if (cross && req.mode === 'same-origin') { rej(new TypeError("Failed to fetch: same-origin mode requests must be same-origin")); return; }
+            var cors = cross && req.mode !== 'no-cors';
+            if (req.signal && req.signal.aborted) { rej(req.signal.reason !== undefined ? req.signal.reason : new DOMException('The user aborted a request.', 'AbortError')); return; }
+            var id = httpId++;
+            httpPending.set(id, { res: res, rej: rej, req: req, opaque: cross && !cors });
+            var body = req.__bytes ? req.__bytes.buffer.slice(req.__bytes.byteOffset, req.__bytes.byteOffset + req.__bytes.byteLength) : null;
+            if (req.__bytes) def(req, '__used', true);
+            try { N.http(id, u, req.method, requestHeaders(req, cross, cors), body, cors ? 1 : 0, g.origin); }
+            catch (e) { httpPending.delete(id); rej(e); }
+        });
+    });
+    def(g, '__wtHttpDone', function (id, json, bufs) {
+        var p = httpPending.get(id);
+        if (!p) return;
+        httpPending.delete(id);
+        var a = JSON.parse(json);
+        if (!a.status) { p.rej(new TypeError('Failed to fetch')); return; }
+        var r = Object.create(Response.prototype);
+        var h = parseHead(bufs[0]);
+        if (p.opaque) {
+            def(r, 'status', 0); def(r, 'statusText', ''); def(r, 'type', 'opaque'); def(r, 'url', '');
+            def(r, 'redirected', false); def(r, 'headers', new Headers()); def(r, '__bytes', null);
+        } else {
+            var nullBody = p.req.method === 'HEAD' || a.status === 204 || a.status === 205 || a.status === 304;
+            def(r, 'status', a.status); def(r, 'statusText', h.text);
+            def(r, 'type', /^data:/i.test(p.req.url) ? 'basic' : originOf(a.url || p.req.url) === g.origin ? 'basic' : 'cors');
+            def(r, 'url', String(a.url || p.req.url).replace(/#.*$/, ''));
+            def(r, 'redirected', !!a.url && a.url.replace(/#.*$/, '') !== p.req.url);
+            /* (what script sees of a response: Set-Cookie never; across origins only the CORS-safelisted ones and those
+             * Access-Control-Expose-Headers names) */
+            var shown = new Headers();
+            var expose = (h.headers.get('access-control-expose-headers') || '').toLowerCase().split(',').map(function (s) { return s.trim(); });
+            var cross = r.type === 'cors';
+            h.headers.__h.forEach(function (q) {
+                var l = q[0].toLowerCase();
+                if (l === 'set-cookie' || l === 'set-cookie2') return;
+                if (cross && !/^(cache-control|content-language|content-length|content-type|expires|last-modified|pragma)$/.test(l) &&
+                    expose.indexOf(l) < 0 && !(expose.indexOf('*') >= 0 && p.req.credentials !== 'include')) return;
+                shown.__h.push(q);
+            });
+            def(r, 'headers', shown);
+            def(r, '__bytes', nullBody ? null : new Uint8Array(bufs[1]));
+        }
+        def(r.headers, '__guard', 'immutable');
+        p.res(r);
+    });
     def(g, 'importScripts', function importScripts() {
-        throw new DOMException("Failed to execute 'importScripts' on 'WorkerGlobalScope': not available here.", 'NetworkError');
+        var urls = [];
+        for (var i = 0; i < arguments.length; i++) {
+            try { urls.push(resolve(arguments[i], baseUrl)); }
+            catch (e) { throw new DOMException("Failed to execute 'importScripts' on 'WorkerGlobalScope': The URL '" + String(arguments[i]) + "' is invalid.", 'SyntaxError'); }
+        }
+        urls.forEach(function (u) {
+            var r = null;
+            if (/^(https?|data):/i.test(u)) {
+                var hs = ['Accept: */*'];
+                if (g.origin !== 'null') hs.push('Referer: ' + g.origin + '/');
+                r = N.http(-1, u, 'GET', hs, null, 0, g.origin);
+            }
+            if (!r || !(r.status >= 200 && r.status <= 299))
+                throw new DOMException("Failed to execute 'importScripts' on 'WorkerGlobalScope': The script at '" + u + "' failed to load.", 'NetworkError');
+            var ct = (parseHead(r.head).headers.get('content-type') || '').toLowerCase();
+            if (/^(image|video|audio)\/|^text\/csv\b/.test(ct))
+                throw new DOMException("Failed to execute 'importScripts' on 'WorkerGlobalScope': Refused to execute script from '" + u + "' because its MIME type ('" + ct + "') is not executable.", 'NetworkError');
+            N.eval(unutf8(new Uint8Array(r.body)), r.url || u);
+        });
     });
 })
+

@@ -13,6 +13,7 @@ enum {
     WTM_ERROR_EVENT,    /* json { message, filename, lineno, colno }: an error the worker did not handle */
     WTM_FAILED,         /* the worker could not start */
     WTM_ENDED,          /* its thread has ended */
+    WTM_HTTP,           /* (into the worker) a fetch's answer: row its id, json { status, url, err }, bufs [head, body] */
 };
 
 typedef struct WTMsg {

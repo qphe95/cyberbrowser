@@ -7,9 +7,11 @@
  * process's reservation, its own collector thread) and a runtime made on
  * that thread.  Its global scope is worker_thread.js's: nothing of the
  * page's realm is there, so no state of the page's thread is touched.  A
- * worker whose script needs more of the platform than that (fetch,
- * WebAssembly, importScripts ...) runs on the page's thread as before
- * (worker_api.c); worker_thread_eligible decides.
+ * worker whose script needs more of the platform than that (WebAssembly,
+ * URL, Blob ...) runs on the page's thread as before (worker_api.c);
+ * worker_thread_eligible decides.  fetch and importScripts are the
+ * worker's own: each request runs on a helper thread (importScripts's on
+ * the worker's, which waits as the spec has it), js_quickjs_http_run.
  *
  * Messages go both ways as the wire format's JSON (platform_api.js) with
  * the ArrayBuffers beside it as bytes: a queue into each worker (its event
@@ -31,6 +33,7 @@
 /* (strings from JS_ToCString are the GC's: nothing to free) */
 static inline void JS_FreeCString(JSContextHandle ctx, const char *s) { (void)ctx; (void)s; }
 #include "platform.h"
+#include "js_quickjs.h"
 
 static const char k_worker_thread_js[] =
 #include "worker_thread_js.inc"
@@ -45,6 +48,7 @@ struct WThread {
     volatile LONG stop;            /* terminate(): the page's */
     volatile LONG closed;          /* close(): the worker's own */
     volatile LONG done;            /* its thread has ended */
+    volatile LONG refs;            /* the list's, and one per fetch still out */
     struct WThread *next;
 };
 
@@ -89,9 +93,9 @@ bool worker_thread_eligible(const char *src) {
     if (!gc_is_initialized() || gc_domains_alive() >= 24) return false;
     /* (what worker_thread.js does not have: the page's thread runs these) */
     static const char *const k_needs[] = {
-        "importScripts", "fetch", "XMLHttpRequest", "WebAssembly", "OffscreenCanvas", "indexedDB", "IDBFactory", "caches",
+        "XMLHttpRequest", "WebAssembly", "OffscreenCanvas", "indexedDB", "IDBFactory", "caches",
         "WebSocket", "WebTransport", "BroadcastChannel", "MessageChannel", "MessagePort", "createImageBitmap", "ImageBitmap",
-        "FileReader", "FileReaderSync", "Blob", "File", "URL", "URLSearchParams", "Request", "Response", "Headers",
+        "FileReader", "FileReaderSync", "Blob", "File", "URL", "URLSearchParams",
         "EventSource", "Notification", "locks", "SharedArrayBuffer", "Atomics", "ReadableStream", "WritableStream",
         "TransformStream", "CompressionStream", "DecompressionStream", "VideoFrame", "VideoDecoder", "VideoEncoder",
         "AudioData", "AudioDecoder", "EncodedVideoChunk", "ImageData", "FontFace", "fonts", "subtle", "storage",
@@ -249,6 +253,198 @@ static GCValue n_close(JSContextHandle ctx, GCValue this_val, int argc, GCValue 
     return JS_UNDEFINED;
 }
 
+static void wt_free(WThread *t) {
+    for (WTMsg *m = t->in_head, *n2; m; m = n2) { n2 = m->next; msg_free(m); }
+    if (t->thread) CloseHandle(t->thread);
+    if (t->ev) CloseHandle(t->ev);
+    free(t->url); free(t->src); free(t->name); free(t);
+}
+static void wt_unref(WThread *t) { if (InterlockedDecrement(&t->refs) == 0) wt_free(t); }
+
+/* ---- fetch and importScripts: js_quickjs_http_run ---- */
+
+typedef struct HttpJob {
+    WThread *t;
+    int id;
+    char *url, *method, *body;
+    size_t body_len;
+    char **hs;
+    int nh, mode;
+    char origin[512];
+    HANDLE done_ev;                /* importScripts's: set when result is there (manual reset) */
+    WTMsg *result;
+    volatile LONG refs;            /* importScripts's: the worker's and the helper's */
+} HttpJob;
+
+static void job_free(HttpJob *j) {
+    if (!j) return;
+    if (j->done_ev) CloseHandle(j->done_ev);
+    msg_free(j->result);
+    free(j->url); free(j->method); free(j->body);
+    for (int i = 0; i < j->nh; i++) free(j->hs[i]);
+    free(j->hs);
+    free(j);
+}
+
+/* (a JSON string of s, into b) */
+static size_t json_str(char *b, size_t cap, const char *s) {
+    size_t o = 0;
+    if (o < cap) b[o++] = '"';
+    for (; s && *s && o + 8 < cap; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (c == '"' || c == '\\') { b[o++] = '\\'; b[o++] = (char)c; }
+        else if (c < 0x20) o += (size_t)snprintf(b + o, cap - o, "\\u%04x", c);
+        else b[o++] = (char)c;
+    }
+    if (o < cap) b[o++] = '"';
+    if (o < cap) b[o] = 0; else b[cap - 1] = 0;
+    return o;
+}
+
+/* The request of j, answered as a message: json { status, url, err }, bufs [head, body]. */
+static WTMsg *job_run(HttpJob *j) {
+    int status = 0;
+    char *head = NULL, *body = NULL;
+    size_t hl = 0, bl = 0;
+    static __thread char fin[8192];
+    char err[256];
+    bool ok = js_quickjs_http_run(j->url, j->method, j->body, j->body_len, (const char **)j->hs, j->nh, j->mode, j->origin,
+                                  &status, &head, &hl, &body, &bl, fin, sizeof fin, err, sizeof err);
+    WTMsg *m = (WTMsg *)calloc(1, sizeof *m);
+    size_t cap = strlen(fin) * 6 + sizeof err * 6 + 64;
+    char *js = m ? (char *)malloc(cap) : NULL;
+    if (m) { m->bufs = (uint8_t **)calloc(2, sizeof(uint8_t *)); m->lens = (size_t *)calloc(2, sizeof(size_t)); }
+    if (!m || !js || !m->bufs || !m->lens) { free(js); free(head); free(body); msg_free(m); return NULL; }
+    size_t o = (size_t)snprintf(js, cap, "{\"status\":%d,\"url\":", ok ? status : 0);
+    o += json_str(js + o, cap - o, ok ? fin : "");
+    o += (size_t)snprintf(js + o, cap - o, ",\"err\":");
+    o += json_str(js + o, cap - o, ok ? "" : err);
+    snprintf(js + o, cap - o, "}");
+    m->kind = WTM_HTTP;
+    m->row = j->id;
+    m->json = js;
+    m->nbufs = 2;
+    m->bufs[0] = (uint8_t *)(head ? head : calloc(1, 1)); m->lens[0] = head ? hl : 0;
+    m->bufs[1] = (uint8_t *)(body ? body : calloc(1, 1)); m->lens[1] = body ? bl : 0;
+    return m;
+}
+
+static void job_unref(HttpJob *j) { if (InterlockedDecrement(&j->refs) == 0) job_free(j); }
+
+static DWORD WINAPI job_main(LPVOID arg) {
+    HttpJob *j = (HttpJob *)arg;
+    WThread *t = j->t;
+    if (j->done_ev) {
+        /* (importScripts's: the answer to the worker waiting, unless terminate() let it go) */
+        if (!t->stop) j->result = job_run(j);
+        SetEvent(j->done_ev);
+        job_unref(j);
+        wt_unref(t);
+        return 0;
+    }
+    WTMsg *m = t->stop || t->done ? NULL : job_run(j);
+    job_free(j);
+    if (m) {
+        AcquireSRWLockExclusive(&t->lk);
+        bool gone = t->stop || t->done;
+        if (!gone) { m->next = NULL; if (t->in_tail) t->in_tail->next = m; else t->in_head = m; t->in_tail = m; }
+        ReleaseSRWLockExclusive(&t->lk);
+        if (gone) msg_free(m); else SetEvent(t->ev);
+    }
+    wt_unref(t);
+    return 0;
+}
+
+/* __wtHttp(id, url, method, headers ["Name: value"], body ArrayBuffer|null, mode 0|1, origin): the answer comes as
+ * __wtHttpDone(id, json, [head, body]); id < 0: here and now (importScripts), the record { status, url, err, head,
+ * body } returned. */
+static GCValue n_http(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    (void)this_val;
+    WThread *t = t_wt;
+    if (!t || argc < 7) return JS_ThrowTypeError(ctx, "__wtHttp: arguments");
+    int32_t id = 0, mode = 0;
+    JS_ToInt32(ctx, &id, argv[0]);
+    JS_ToInt32(ctx, &mode, argv[5]);
+    HttpJob *j = (HttpJob *)calloc(1, sizeof *j);
+    if (!j) return JS_ThrowOutOfMemory(ctx);
+    j->t = t; j->id = id; j->mode = mode;
+    const char *u = JS_ToCString(ctx, argv[1]), *me = JS_ToCString(ctx, argv[2]), *o = JS_ToCString(ctx, argv[6]);
+    j->url = strdup(u ? u : ""); j->method = strdup(me ? me : "GET");
+    snprintf(j->origin, sizeof j->origin, "%s", o ? o : "");
+    int32_t n = 0;
+    if (JS_IsObject(argv[3])) JS_ToInt32(ctx, &n, JS_GetPropertyStr(ctx, argv[3], "length"));
+    if (n > 60) n = 60;
+    j->hs = (char **)calloc((size_t)(n > 0 ? n : 1), sizeof(char *));
+    for (int32_t i = 0; j->hs && i < n; i++) {
+        const char *h = JS_ToCString(ctx, JS_GetPropertyUint32(ctx, argv[3], (uint32_t)i));
+        if (!h) { if (JS_HasException(ctx)) JS_GetException(ctx); continue; }
+        /* (a ByteString: UTF-8 back to its bytes) */
+        size_t hl = strlen(h), w = 0;
+        char *b = (char *)malloc(hl + 1);
+        if (!b) continue;
+        for (size_t k = 0; k < hl; k++) {
+            unsigned char ch = (unsigned char)h[k];
+            if ((ch == 0xC2 || ch == 0xC3) && k + 1 < hl && ((unsigned char)h[k + 1] & 0xC0) == 0x80) { b[w++] = (char)(((ch & 3) << 6) | ((unsigned char)h[k + 1] & 0x3F)); k++; }
+            else b[w++] = (char)ch;
+        }
+        b[w] = 0;
+        j->hs[j->nh++] = b;
+    }
+    if (JS_IsObject(argv[4])) {
+        size_t len = 0;
+        uint8_t *p = JS_GetArrayBuffer(ctx, &len, argv[4]);
+        if (!p) { if (JS_HasException(ctx)) JS_GetException(ctx); }
+        else if (len) { j->body = (char *)malloc(len); if (j->body) { memcpy(j->body, p, len); j->body_len = len; } }
+    }
+    if (!j->url || !j->method || !j->hs) { job_free(j); return JS_ThrowOutOfMemory(ctx); }
+    if (id < 0) {
+        /* (on a helper too, the worker waiting for it or for terminate(): a script that never comes does not keep the
+         * thread from ending) */
+        WTMsg *m = NULL;
+        j->done_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+        j->refs = 2;
+        InterlockedIncrement(&t->refs);
+        HANDLE h = j->done_ev ? CreateThread(NULL, 256u << 10, job_main, j, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL) : NULL;
+        if (!h) {
+            InterlockedDecrement(&t->refs);
+            m = job_run(j);
+            job_free(j);
+        } else {
+            CloseHandle(h);
+            HANDLE ws[2] = { j->done_ev, t->ev };
+            while (WaitForMultipleObjects(2, ws, FALSE, INFINITE) != WAIT_OBJECT_0)
+                if (t->stop) { job_unref(j); return JS_ThrowInternalError(ctx, "terminated"); }
+            m = j->result;
+            j->result = NULL;
+            job_unref(j);
+        }
+        if (!m) return JS_ThrowOutOfMemory(ctx);
+        GCValue r = JS_ParseJSON(ctx, m->json, strlen(m->json), "<http>");
+        if (JS_IsObject(r)) {
+            JS_SetPropertyStr(ctx, r, "head", JS_NewArrayBufferCopy(ctx, m->bufs[0], m->lens[0]));
+            JS_SetPropertyStr(ctx, r, "body", JS_NewArrayBufferCopy(ctx, m->bufs[1], m->lens[1]));
+        }
+        msg_free(m);
+        return r;
+    }
+    InterlockedIncrement(&t->refs);
+    HANDLE h = CreateThread(NULL, 256u << 10, job_main, j, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    if (!h) { InterlockedDecrement(&t->refs); job_free(j); return JS_ThrowTypeError(ctx, "Failed to fetch"); }
+    CloseHandle(h);
+    return JS_UNDEFINED;
+}
+
+/* __wtEval(src, url): a classic script run in the global scope (importScripts); its exception thrown on */
+static GCValue n_eval(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    (void)this_val;
+    if (argc < 2) return JS_UNDEFINED;
+    size_t len = 0;
+    const char *s = JS_ToCStringLen(ctx, &len, argv[0]);
+    const char *u = JS_ToCString(ctx, argv[1]);
+    if (!s || !u) return JS_EXCEPTION;
+    return JS_Eval(ctx, s, len, u, JS_EVAL_TYPE_GLOBAL);
+}
+
 /* (terminate(): a script that never yields is stopped too) */
 static int wt_interrupt(JSRuntimeHandle rt, void *opaque) {
     (void)rt;
@@ -302,6 +498,7 @@ static DWORD WINAPI wt_main(LPVOID arg) {
     static const struct { const char *name; JSCFunction *fn; int len; } natives[] = {
         { "__wtPost", n_post, 2 }, { "__wtPrint", n_print, 2 }, { "__wtNow", n_now, 0 },
         { "__wtRandom", n_random, 1 }, { "__wtError", n_error, 4 }, { "__wtClose", n_close, 0 },
+        { "__wtHttp", n_http, 7 }, { "__wtEval", n_eval, 2 },
     };
     for (size_t i = 0; i < sizeof natives / sizeof natives[0]; i++)
         JS_DefinePropertyValueStr(ctx, g, natives[i].name, JS_NewCFunction(ctx, natives[i].fn, natives[i].name, natives[i].len),
@@ -333,13 +530,20 @@ static DWORD WINAPI wt_main(LPVOID arg) {
     }
     GCValue tick = ok ? JS_GetPropertyStr(ctx, g, "__wtTick") : JS_UNDEFINED;
     GCValue deliver = ok ? JS_GetPropertyStr(ctx, g, "__wtDeliver") : JS_UNDEFINED;
+    GCValue http_done = ok ? JS_GetPropertyStr(ctx, g, "__wtHttpDone") : JS_UNDEFINED;
     while (ok && !t->stop && !t->closed) {
         /* One message, then one timer: each a task, its microtasks after it. */
         AcquireSRWLockExclusive(&t->lk);
         WTMsg *m = t->in_head;
         if (m) { t->in_head = m->next; if (!t->in_head) t->in_tail = NULL; }
         ReleaseSRWLockExclusive(&t->lk);
-        if (m) {
+        if (m && m->kind == WTM_HTTP) {
+            GCValue a[3] = { JS_NewInt32(ctx, m->row), JS_NewString(ctx, m->json), worker_thread_msg_bufs(ctx, m) };
+            msg_free(m);
+            GCValue dr = JS_Call(ctx, http_done, g, 3, a);
+            if (JS_IsException(dr)) report(ctx);
+            run_jobs(rt);
+        } else if (m) {
             GCValue a[2] = { JS_NewString(ctx, m->json), worker_thread_msg_bufs(ctx, m) };
             msg_free(m);
             double m0 = now_ms();
@@ -366,7 +570,9 @@ static DWORD WINAPI wt_main(LPVOID arg) {
         WTMsg *m = (WTMsg *)calloc(1, sizeof *m);
         if (m) { m->kind = ok ? WTM_ENDED : WTM_FAILED; m->row = t->row; out_push(m); }
     }
+    AcquireSRWLockExclusive(&t->lk);
     InterlockedExchange(&t->done, 1);
+    ReleaseSRWLockExclusive(&t->lk);
     InterlockedDecrement(&g_running);
     return 0;
 }
@@ -378,6 +584,7 @@ WThread *worker_thread_start(int row, const char *url, const char *src, const ch
     t->url = strdup(url);
     t->src = strdup(src);
     t->name = strdup(name ? name : "");
+    t->refs = 1;
     InitializeSRWLock(&t->lk);
     t->ev = CreateEventW(NULL, FALSE, FALSE, NULL);
     InterlockedIncrement(&g_running);
@@ -424,10 +631,7 @@ void worker_thread_stop_all(void) {
             fprintf(stderr, "[worker %d] did not stop: left running\n", t->row);
             continue;   /* (its memory stays: the thread may still read it) */
         }
-        CloseHandle(t->thread);
-        CloseHandle(t->ev);
-        for (WTMsg *m = t->in_head, *n2; m; m = n2) { n2 = m->next; msg_free(m); }
-        free(t->url); free(t->src); free(t->name); free(t);
+        wt_unref(t);   /* (a fetch still out frees it when it ends) */
     }
     for (WTMsg *m = worker_thread_take_out(), *n2; m; m = n2) { n2 = m->next; msg_free(m); }
 }

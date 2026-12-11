@@ -2313,6 +2313,42 @@ static bool net_get(const char *url, JsNetDoneFn done, void *user, bool backgrou
 bool js_quickjs_net_get(const char *url, JsNetDoneFn done, void *user) { return net_get(url, done, user, false); }
 bool js_quickjs_net_get_background(const char *url, JsNetDoneFn done, void *user) { return net_get(url, done, user, true); }
 
+/* One HTTP request run here and now, on the calling thread: a worker thread's fetch or importScripts
+ * (browser/worker_thread.c).  Redirects are followed; any status the server answered with is an answer (*status,
+ * the raw head, the body, *final_url the last hop), else false with err.  mode 1: a cors read the network process
+ * checks; origin: the requesting one.  The caller frees *head and *body. */
+bool js_quickjs_http_run(const char *url, const char *method, const char *body, size_t body_len,
+                         const char **headers, int nheaders, int mode, const char *origin,
+                         int *status, char **head, size_t *head_len, char **resp, size_t *resp_len,
+                         char *final_url, size_t final_cap, char *err, size_t err_cap)
+{
+    *status = 0; *head = NULL; *head_len = 0; *resp = NULL; *resp_len = 0;
+    if (final_cap) final_url[0] = 0;
+    if (err_cap) err[0] = 0;
+    const char *hs[64];
+    int nh = 0;
+    for (int i = 0; i < nheaders && nh < 62; i++) hs[nh++] = headers[i];
+    hs[nh++] = "X-Cyber-Flags: keep-errors";
+    NetReq *r = net_req_new(url, method, body, body_len, hs, nh);
+    if (!r) { if (err_cap) snprintf(err, err_cap, "out of memory"); return false; }
+    r->cors_check = mode == 1;
+    snprintf(r->origin, sizeof r->origin, "%s", origin ? origin : "");
+    http_set_last_url("");
+    net_req_run(r);
+    bool ok = r->status >= 100 && r->status < 1000 && (r->ok || r->resp.headers);
+    if (ok) {
+        *status = r->status;
+        *head = r->resp.headers; *head_len = r->resp.headers ? r->resp.headers_size : 0;
+        *resp = r->resp.data; *resp_len = r->resp.data ? r->resp.size : 0;
+        r->resp.headers = NULL; r->resp.data = NULL;
+        const char *fin = http_last_url();
+        if (final_cap) snprintf(final_url, final_cap, "%s", fin && fin[0] ? fin : url);
+        if (*head && http_headers_set_cookie(*head, *head_len)) http_doc_cookies_changed();
+    } else if (err_cap) snprintf(err, err_cap, "%s", r->err[0] ? r->err : "Failed to fetch");
+    net_req_free(r);
+    return ok;
+}
+
 int js_quickjs_network_pending(void)
 {
     pthread_mutex_lock(&g_net_mutex);

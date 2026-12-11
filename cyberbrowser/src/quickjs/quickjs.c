@@ -741,6 +741,7 @@ static GCValue js_trigger_lazy_function(JSContextHandle ctx, GCValue lazy_func,
                                         int argc, GCValue *argv, int flags);
 static int js_lazy_ensure_compiled(JSObjectHandle p);
 static void lazy_units_quiesce(void);
+static __thread BOOL t_js_worker_thread;   /* (JS_SetWorkerThread) */
 struct LazyUnit;
 static void lazy_unit_attach(JSContextHandle ctx, struct LazyUnit *u, JSFunctionBytecodeHandle stub_b);
 static void lazy_unit_drop(struct LazyUnit *u);
@@ -2170,8 +2171,10 @@ void JS_FreeRuntime(JSRuntimeHandle rt)
     int i;
 
     QJS_LOGI("JS_FreeRuntime: ENTER");
-    /* No compile worker reads the runtime's heap any more. */
-    lazy_units_quiesce();
+    /* No compile worker reads the runtime's heap any more.  (Not a worker thread's: it makes no units, and the
+     * queue, its batches and sources are the page thread's, process-wide: freeing them here corrupted the page's.) */
+    if (!t_js_worker_thread)
+        lazy_units_quiesce();
     /* No concurrent collection while the runtime is torn down. */
     gc_background_stop();
     js_c_frame_pool_clear(TRUE);
