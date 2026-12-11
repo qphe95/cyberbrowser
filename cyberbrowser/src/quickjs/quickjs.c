@@ -66041,8 +66041,14 @@ static GCValue js_map_forEach(JSContextHandle ctx, GCValue this_val,
         return JS_EXCEPTION;
     /* Note: the list can be modified while traversing it, but the
        current element is locked */
-    gc_list_for_each_safe_from_container(mr_handle, mr_next, SAFE_HANDLE(s), offsetof(JSMapState, records), offsetof(JSMapRecord, link)) {
+    /* As in the spec (and upstream QuickJS): the next record is read after
+       the callback, from the current record, which is pinned (ref_count) so
+       a delete leaves it linked as an empty placeholder.  Records added by
+       the callback are visited; records it deletes are not. */
+    for (mr_handle = gc_list_first_from_container(SAFE_HANDLE(s), offsetof(JSMapState, records));
+         mr_handle != GC_HANDLE_NULL; mr_handle = mr_next) {
         JSMapRecordHandle mr_h = mr_handle;
+        mr_next = gc_list_next(mr_handle, offsetof(JSMapRecord, link));
         if (!SAFE_GET_OR(mr_h, JSMapRecordHandle, empty, TRUE)) {
             SAFE_SET(mr_h, JSMapRecordHandle, ref_count, SAFE_GET_OR(mr_h, JSMapRecordHandle, ref_count, 0) + 1);
             /* must duplicate in case the record is deleted */
@@ -66054,10 +66060,10 @@ static GCValue js_map_forEach(JSContextHandle ctx, GCValue this_val,
             args[2] = (GCValue)this_val;
             ret = JS_Call(ctx, func, this_arg, 3, (GCValue *)args);
             
-            /* Use fresh pointer for decref - safe because used immediately */
+            mr_next = gc_list_next(mr_handle, offsetof(JSMapRecord, link));
             JSMapRecord *mr = SAFE_PTR(mr_h, JSMapRecordHandle);
-            if (mr)
-                map_decref_record(ctx_rt, mr);
+            if (mr && --mr->ref_count == 0 && mr->empty)
+                gc_list_del_in_container(mr_handle, SAFE_HANDLE(s), offsetof(JSMapState, records), offsetof(JSMapRecord, link));
             if (JS_IsException(ret))
                 return ret;
             

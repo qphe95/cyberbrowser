@@ -8499,6 +8499,9 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
                 var o = { name: this.name, entryType: this.entryType, startTime: this.startTime, duration: this.duration };
                 var self = this;
                 keys.forEach(function (k) {
+                    /* [Default] toJSON keeps JSON-typed attributes only: not
+                       PerformanceScriptTiming.window (a Window, which is circular). */
+                    if (k === 'window') return;
                     var v = self[k];
                     o[k] = Array.isArray(v) ? v.map(function (x) { return x && typeof x.toJSON === 'function' ? x.toJSON() : x; }) : v;
                 });
