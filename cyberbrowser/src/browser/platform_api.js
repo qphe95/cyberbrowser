@@ -1491,6 +1491,8 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
                  'Float32Array', 'Float64Array', 'BigInt64Array', 'BigUint64Array', 'DataView'];
     /* (the MessagePorts a transfer moves: passed through as they are) */
     var curPorts = null;
+    /* (a worker on its own thread: its message's ArrayBuffers go beside the JSON as bytes, { abx: n } the nth, worker_thread.c) */
+    var wireBufs = null;
     /* (a worker message's transferred ports: the port itself, the realms of a worker sharing this thread, by id in __cyberShared) */
     var curWPorts = null;
     var wportReg = function () { var sh = global.__cyberShared || (global.__cyberWPortLocal || (global.__cyberWPortLocal = {})); return sh.wports || (sh.wports = { next: 1, map: {} }); };
@@ -1616,7 +1618,7 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
         case 'RegExp': return { i: id, re: v.source, f: v.flags };
         case 'Boolean': case 'Number': case 'String': case 'BigInt':
             return { i: id, w: kind, v: wire(v.valueOf(), new Map()) };
-        case 'ArrayBuffer': return v.resizable ? { i: id, ab: Array.from(new Uint8Array(v)), abmax: v.maxByteLength } : { i: id, ab: Array.from(new Uint8Array(v)) };
+        case 'ArrayBuffer': if (wireBufs && !v.resizable) { wireBufs.push(v); return { i: id, abx: wireBufs.length - 1 }; } return v.resizable ? { i: id, ab: Array.from(new Uint8Array(v)), abmax: v.maxByteLength } : { i: id, ab: Array.from(new Uint8Array(v)) };
         case 'Map': {
             var m = [];
             v.forEach(function (x, k) { m.push([wire(k, seen), wire(x, seen)]); });
@@ -1758,6 +1760,8 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             v = made[w.i] = new RegExp(w.re, w.f);
         } else if (w.w !== undefined) {
             v = made[w.i] = Object(unwire(w.v, []));
+        } else if (w.abx !== undefined && wireBufs) {
+            v = made[w.i] = wireBufs[w.abx];
         } else if (w.ab !== undefined) {
             if (w.abmax !== undefined) { v = made[w.i] = new ArrayBuffer(w.ab.length, { maxByteLength: w.abmax }); new Uint8Array(v).set(w.ab); }
             else v = made[w.i] = new Uint8Array(w.ab).buffer;
@@ -1805,7 +1809,7 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
         }
         return v;
     }
-    Object.defineProperty(global, '__cyberWire', { configurable: true, value: function (v) { return wire(v, new Map()); } });
+    Object.defineProperty(global, '__cyberWire', { configurable: true, value: function (v, bufs) { var ob = wireBufs; wireBufs = bufs || null; try { return wire(v, new Map()); } finally { wireBufs = ob; } } });
     /* (a worker message's transfer list, StructuredSerializeWithTransfer's checks: transferable objects, none twice, no
      * detached buffer; after the message is made, the buffers detached) */
     var TRANSFERABLE = /^\[object (ArrayBuffer|MessagePort|ImageBitmap|OffscreenCanvas|ReadableStream|WritableStream|TransformStream|VideoFrame|AudioData|RTCDataChannel|MediaSourceHandle|MediaStreamTrack)\]$/;
@@ -1843,7 +1847,7 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
             if (Object.prototype.toString.call(t) === MST_TAG) detachTrack(t);
         });
     } });
-    Object.defineProperty(global, '__cyberUnwire', { configurable: true, value: function (w) { return unwire(w, []); } });
+    Object.defineProperty(global, '__cyberUnwire', { configurable: true, value: function (w, bufs) { var ob = wireBufs; wireBufs = bufs || null; try { return unwire(w, []); } finally { wireBufs = ob; } } });
     Object.defineProperty(global, 'structuredClone', { configurable: true, enumerable: true, writable: true, value: function structuredClone(value) {
         if (arguments.length < 1) throw new TypeError("Failed to execute 'structuredClone': 1 argument required, but only 0 present.");
         /* (options.transfer: ArrayBuffers detached after, their contents moved; anything else not transferable) */
@@ -3439,6 +3443,28 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
         for (var s = 0; sheets && s < sheets.length; s++) { try { walk(sheets[s].cssRules); } catch (e) {} }
         return align === 'none' ? '' : align;
     }
+    /* (each snap target's scroller, found once per task: every scroller of a frame looked through all of the
+     * document's targets, each walking up to its scroller -- apple.com/iphone-duo's galleries, ~230 ms of its load) */
+    var snapOwners = null;
+    function snapOwnerOf(c) {
+        if (!snapOwners) { snapOwners = new Map(); Promise.resolve().then(function () { snapOwners = null; }); }
+        if (snapOwners.has(c)) return snapOwners.get(c);
+        var up = flatParent(c);
+        var outOf = /^(absolute|fixed)$/.test(global.getComputedStyle(c).position);
+        while (up) {
+            if (up.nodeType === 1) {
+                if (up === up.ownerDocument.documentElement) break;
+                var ups = global.getComputedStyle(up);
+                if (!outOf || ups.position !== 'static') {
+                    if (isScrollBox(ups)) break;
+                    outOf = /^(absolute|fixed)$/.test(ups.position);
+                }
+            }
+            up = flatParent(up);
+        }
+        snapOwners.set(c, up || null);
+        return up || null;
+    }
     function snapLists(el, axes) {
         /* (the root's scrollport is the viewport, which its box moves in) */
         var isRoot = el === el.ownerDocument.documentElement;
@@ -3506,20 +3532,9 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
          * nested scroller's targets are its own) */
         var aligned = global.__cyberRenderElements(16);
         for (var i = 0; i < aligned.length; i++) {
-            var c = aligned[i], up = flatParent(c);
             /* (out of flow: only what it's positioned in holds it) */
-            var outOf = /^(absolute|fixed)$/.test(global.getComputedStyle(c).position);
-            while (up && up !== el) {
-                if (up.nodeType === 1) {
-                    var ups = global.getComputedStyle(up);
-                    if (!outOf || ups.position !== 'static') {
-                        if (isScrollBox(ups)) break;
-                        outOf = /^(absolute|fixed)$/.test(ups.position);
-                    }
-                }
-                up = flatParent(up);
-            }
-            if (up !== el || !c.getClientRects().length) continue;
+            var c = aligned[i];
+            if (snapOwnerOf(c) !== el || !c.getClientRects().length) continue;
             var align = global.getComputedStyle(c).scrollSnapAlign;
             if (!align || align === 'none') continue;
             var parts = align.split(' '), block = parts[0], inline = parts[1] || parts[0], b = c.getBoundingClientRect();

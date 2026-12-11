@@ -93,20 +93,6 @@ static void u32_free(U32Vec *v) {
  * JS-thread side list: the reference log
  * ============================================================================ */
 
-/* gc_note_ref: references stored in off-heap memory (no dirty flag). */
-static U32Vec g_ref_log;
-static uint32_t g_ref_log_major_start;
-
-void gc_note_ref(GCHandle h) {
-    if (h != GC_HANDLE_NULL && g_core.config.background)
-        u32_push(&g_ref_log, h);
-}
-
-void gc_col_mark_ref_log(JSRuntimeHandle rt, uint32_t from) {
-    for (uint32_t i = from; i < g_ref_log.n; i++)
-        gc_col_mark_cb(rt, g_ref_log.items[i]);
-}
-
 /* ============================================================================
  * Collector state shared by the two threads
  * ============================================================================ */
@@ -168,9 +154,35 @@ typedef struct GCConc {
     uint64_t *remset_acc;
     uint64_t *remset_cur;
     uint32_t card_count;
+
+    /* (what were file statics, per domain now) */
+    U32Vec x_ref_log;
+    uint32_t x_ref_log_major_start;
+    uint32_t x_next_kind;
+    size_t x_swept_live;
+    size_t x_promoted_since_major;
+    size_t x_live_after_major, x_committed_after_major;
 } GCConc;
 
-static GCConc g_conc;
+GCConc g_conc_main;   /* (the main domain's: g_domains[0].conc) */
+#define g_conc (*gc_tl_dom->conc)
+
+/* gc_note_ref: references stored in off-heap memory (no dirty flag).
+ * (per domain: GCConc's) */
+#define g_ref_log (g_conc.x_ref_log)
+#define g_ref_log_major_start (g_conc.x_ref_log_major_start)
+
+void gc_note_ref(GCHandle h) {
+    if (h != GC_HANDLE_NULL && g_core.config.background)
+        u32_push(&g_ref_log, h);
+}
+
+void gc_col_mark_ref_log(JSRuntimeHandle rt, uint32_t from) {
+    for (uint32_t i = from; i < g_ref_log.n; i++)
+        gc_col_mark_cb(rt, g_ref_log.items[i]);
+}
+
+
 
 /* Debug (QJS_GC_STATS=1): what the collector costs the JS thread, printed at
  * exit: boundary steps by kind, full collections, waits for the GC thread,
@@ -229,7 +241,7 @@ static inline bool aborted(void) {
  * request (the GC thread is then waiting, so nothing new can be pending)
  * or when the GC thread is known to be idle. */
 static void request_poll(void) {
-    atomic_store_explicit(&g_gc_poll_flag, 1, memory_order_release);
+    atomic_store_explicit(gc_tl_poll, 1, memory_order_release);
 }
 
 /* ============================================================================
@@ -237,7 +249,7 @@ static void request_poll(void) {
  * ============================================================================ */
 
 static inline uintptr_t heap_used_end(void) {
-    return (uintptr_t)g_gc.heap_base + ((uintptr_t)atomic_load(&g_core.region_hwm) << GC_REGION_SHIFT);
+    return (uintptr_t)g_gc.heap_base + ((uintptr_t)atomic_load(&g_pool.region_hwm) << GC_REGION_SHIFT);
 }
 
 static inline void remset_note(uint32_t card) {
@@ -516,15 +528,25 @@ static void dirty_pull_range(uintptr_t lo, uintptr_t hi, U32Vec *out) {
 #endif
 }
 
+/* (this domain's regions only: another's cards are its own collector's) */
 static void dirty_pull_all(U32Vec *out) {
-    dirty_pull_range((uintptr_t)g_gc.heap_base, heap_used_end(), out);
+    uint32_t hwm = atomic_load(&g_pool.region_hwm);
+    uint32_t i = 0;
+    while (i < hwm) {
+        if (!gc_core_region_mine_live(&g_pool.regions[i])) { i++; continue; }
+        uint32_t j = i + 1;
+        while (j < hwm && gc_core_region_mine_live(&g_pool.regions[j])) j++;
+        dirty_pull_range((uintptr_t)gc_core_region_start(&g_pool.regions[i]),
+                         (uintptr_t)gc_core_region_start(&g_pool.regions[i]) + ((uintptr_t)(j - i) << GC_REGION_SHIFT), out);
+        i = j;
+    }
 }
 
 /* ============================================================================
  * Request / answer
  * ============================================================================ */
 
-static uint32_t g_next_kind;   /* GC thread: kind of the cycle being run */
+#define g_next_kind (g_conc.x_next_kind)   /* GC thread: kind of the cycle being run */
 
 /* GC thread: post a boundary request and sleep until the JS thread answers
  * it.  Returns ACK_*. */
@@ -535,7 +557,7 @@ static uint32_t post_request(uint32_t req, uint64_t budget_ns) {
     atomic_store_explicit(&g_conc.req_kind, g_next_kind, memory_order_relaxed);
     atomic_store_explicit(&g_conc.req_budget_ns, budget_ns, memory_order_relaxed);
     atomic_store_explicit(&g_conc.request, req, memory_order_release);
-    atomic_store_explicit(&g_gc_poll_flag, 1, memory_order_release);
+    atomic_store_explicit(gc_tl_poll, 1, memory_order_release);
     uint64_t t_post = g_gstats > 0 ? gc_os_now_ns() : 0;
     for (;;) {
         uint32_t a = atomic_load_explicit(&g_conc.ack_seq, memory_order_acquire);
@@ -560,7 +582,7 @@ static void answer(uint32_t ack) {
     atomic_store_explicit(&g_conc.ack, ack, memory_order_relaxed);
     /* Clear the poll flag before the answer is visible: a request posted
      * after the GC thread reads it sets the flag again, after this store. */
-    atomic_store_explicit(&g_gc_poll_flag, g_conc.force_full, memory_order_relaxed);
+    atomic_store_explicit(gc_tl_poll, g_conc.force_full, memory_order_relaxed);
     atomic_store_explicit(&g_conc.ack_seq, seq, memory_order_release);
     gc_os_wake_all((volatile uint32_t *)&g_conc.ack_seq);
 }
@@ -575,7 +597,7 @@ static inline bool over_budget(uint64_t t0, uint64_t budget_ns) {
 
 /* Mark start: flip parity, record TAMS, snapshot the roots. */
 static void step_mark_start(int kind) {
-    JSRuntimeHandle rt = g_gc.rt;
+    JSRuntimeHandle rt = g_gcr.rt;
     /* The GC thread holds no pointer into retired registry storage now. */
     gc_core_free_retired();
     if (g_core.trace_handle) gc_core_trace(0, kind == GC_CYCLE_MINOR ? "--- minor mark start" : "--- major mark start");
@@ -590,9 +612,10 @@ static void step_mark_start(int kind) {
         /* The regions allocated into since the last minor cycle hold its
          * young objects and are the ones it sweeps.  A region a context is
          * still filling gets young objects for the next one too. */
-        uint32_t hwm = atomic_load(&g_core.region_hwm);
+        uint32_t hwm = atomic_load(&g_pool.region_hwm);
         for (uint32_t i = 0; i < hwm; i++) {
-            GCRegion *r = &g_core.regions[i];
+            GCRegion *r = &g_pool.regions[i];
+            if (!gc_core_region_mine_live(r)) continue;   /* (another domain's, or not in use) */
             r->collecting = r->has_young && gc_core_region_in_use(atomic_load(&r->state));
             r->has_young = r->alloc_owner != GC_OWNER_NONE;
         }
@@ -624,7 +647,7 @@ static void step_mark_start(int kind) {
 /* Remark: roots again, the last dirty cards, finish tracing, then the weak
  * step.  Declines (leaving the work to the GC thread) if over budget. */
 static uint32_t step_remark(int kind, uint64_t t0, uint64_t budget_ns) {
-    JSRuntimeHandle rt = g_gc.rt;
+    JSRuntimeHandle rt = g_gcr.rt;
     uint64_t ta = gc_os_now_ns();
     gc_col_enumerate_roots(rt, false);
     gc_col_mark_ref_log(rt, kind == GC_CYCLE_MINOR ? 0 : g_ref_log_major_start);
@@ -655,7 +678,7 @@ static uint32_t step_remark(int kind, uint64_t t0, uint64_t budget_ns) {
      * hash, WeakRef.deref) cannot hand out an object the cycle condemned
      * while the GC thread works out what died.  Handle reuse stays
      * deferred: the GC thread reads weak containers through handles. */
-    atomic_store_explicit((_Atomic bool *)&g_gc.weak_step_active, true, memory_order_release);
+    atomic_store_explicit((_Atomic bool *)&g_gcr.weak_step_active, true, memory_order_release);
     if (kind == GC_CYCLE_MAJOR && !g_core.nursery_enabled) g_ref_log.n = 0;
     return ACK_DONE;
 }
@@ -663,11 +686,11 @@ static uint32_t step_remark(int kind, uint64_t t0, uint64_t budget_ns) {
 /* Weak apply: fix the weak containers the GC thread flagged, run the
  * finalizers of condemned objects, close the weak window. */
 static void close_weak_window(void) {
-    atomic_store_explicit((_Atomic bool *)&g_gc.weak_step_active, false, memory_order_release);
+    atomic_store_explicit((_Atomic bool *)&g_gcr.weak_step_active, false, memory_order_release);
 }
 
 static uint32_t step_weak_apply(void) {
-    JSRuntimeHandle rt = g_gc.rt;
+    JSRuntimeHandle rt = g_gcr.rt;
     const GCHandle *lists[3];
     uint32_t counts[3];
     for (int k = 0; k < 3; k++) {
@@ -754,7 +777,7 @@ GC_NOINLINE void gc_poll_slow(void) {
 GC_NOINLINE void gc_tick(void) {
     if (!g_gc.initialized) return;
     atomic_fetch_add_explicit(&g_conc.tick, 1, memory_order_relaxed);
-    if (atomic_load_explicit(&g_gc_poll_flag, memory_order_acquire))
+    if (atomic_load_explicit(gc_tl_poll, memory_order_acquire))
         boundary_with_stack();
 }
 
@@ -824,7 +847,7 @@ bool gc_wait_idle(uint32_t timeout_ms) {
     while (!gc_is_idle()) {
         gc_tick();
         if (gc_os_now_ns() > end) { idle = false; break; }
-        if (!atomic_load_explicit(&g_gc_poll_flag, memory_order_acquire)) gc_os_yield();
+        if (!atomic_load_explicit(gc_tl_poll, memory_order_acquire)) gc_os_yield();
     }
     if (gstats_on()) { g_gwait_idle_n++; g_gwait_idle_ns += gc_os_now_ns() - t0; }
     return idle;
@@ -838,9 +861,10 @@ bool gc_wait_idle(uint32_t timeout_ms) {
 static void prepare_bitmaps(int kind) {
     if (kind == GC_CYCLE_MINOR) return;   /* it keeps the bitmap in use */
     uint32_t next = g_col.parity ^ 1;
-    uint32_t hwm = atomic_load(&g_core.region_hwm);
+    uint32_t hwm = atomic_load(&g_pool.region_hwm);
     for (uint32_t i = 0; i < hwm; i++) {
-        GCRegion *r = &g_core.regions[i];
+        GCRegion *r = &g_pool.regions[i];
+        if (!gc_core_region_mine_live(r)) continue;   /* (another domain's, or not in use) */
         uint32_t st = atomic_load_explicit(&r->state, memory_order_acquire);
         if (!gc_core_region_in_use(st)) continue;
         memset(r->mark_bits[next], 0, (GC_REGION_SIZE / GC_GRANULE) / 8);
@@ -959,20 +983,22 @@ static bool remark(JSRuntimeHandle rt) {
 /* Major cycles also run when the heap has grown by its live size (at least
  * major_trigger) since the last one: without moving, garbage in old regions
  * only turns into holes at major cycles. */
-static size_t g_live_after_major, g_committed_after_major;   /* GC thread */
-static size_t g_swept_live;                                    /* GC thread: the last sweep's live bytes */
+#define g_live_after_major (g_conc.x_live_after_major)   /* GC thread */
+#define g_committed_after_major (g_conc.x_committed_after_major)
+#define g_swept_live (g_conc.x_swept_live)                                 /* GC thread: the last sweep's live bytes */
 
 static size_t committed_bytes(void) {
-    return (size_t)atomic_load(&g_core.regions_in_use) * GC_REGION_SIZE -
-           (size_t)atomic_load(&g_core.pages_decommitted) * GC_OS_PAGE_SIZE;
+    return (size_t)atomic_load(&g_pool.regions_in_use) * GC_REGION_SIZE -
+           (size_t)atomic_load(&g_pool.pages_decommitted) * GC_OS_PAGE_SIZE;
 }
 
 static void sweep_concurrent(int kind) {
-    uint32_t hwm = atomic_load(&g_core.region_hwm);
+    uint32_t hwm = atomic_load(&g_pool.region_hwm);
     uint32_t n_released = 0, n_offered = 0, n_kept = 0;
     size_t hole_bytes = 0, live_bytes = 0;
     for (uint32_t i = 0; i < hwm; i++) {
-        GCRegion *r = &g_core.regions[i];
+        GCRegion *r = &g_pool.regions[i];
+        if (!gc_core_region_mine_live(r)) continue;   /* (another domain's, or not in use) */
         uint32_t st = atomic_load_explicit(&r->state, memory_order_acquire);
         if (!gc_core_region_in_use(st) || r->permanent) continue;
         /* A minor cycle sweeps where young objects may be. */
@@ -1038,7 +1064,7 @@ static void sweep_concurrent(int kind) {
  * cycle may read it (gc_core_retire), and entries are published before the
  * count. */
 static void weak_compute(JSRuntimeHandle rt) {
-    JSHandleArray *arrays[3] = { &g_gc.weakmap_handles, &g_gc.weakref_handles, &g_gc.finrec_handles };
+    JSHandleArray *arrays[3] = { &g_gcr.weakmap_handles, &g_gcr.weakref_handles, &g_gcr.finrec_handles };
     g_conc.weak_shapes = rt != GC_HANDLE_NULL ? JS_GCWeakCleanShapes(rt) : NULL;
     for (int k = 0; k < 3; k++) {
         g_conc.weak_dead[k].n = 0;
@@ -1076,12 +1102,12 @@ static void end_concurrent_cycle(void) {
     g_conc.pending_cards.n = 0;
 }
 
-static size_t g_promoted_since_major;   /* GC thread */
+#define g_promoted_since_major (g_conc.x_promoted_since_major)   /* GC thread */
 
 #define GC_LOG(...) do { if (g_core.log_level) fprintf(stderr, __VA_ARGS__); } while (0)
 
 static void run_cycle(int kind) {
-    JSRuntimeHandle rt = g_gc.rt;
+    JSRuntimeHandle rt = g_gcr.rt;
     bool marked = false, started = false;
     uint64_t t_start = gc_os_now_ns(), t_mark, t_remark, t_sweep;
     uint64_t cards0 = g_core.stats.dirty_cards_rescanned;
@@ -1131,9 +1157,9 @@ finish:
            (t_mark - t_start) / 1e6, (t_remark - t_mark) / 1e6, (t_sweep - t_remark) / 1e6,
            (gc_os_now_ns() - t_sweep) / 1e6,
            (unsigned long long)(g_core.stats.dirty_cards_rescanned - cards0),
-           atomic_load(&g_core.regions_in_use),
-           (atomic_load(&g_core.regions_in_use) * (double)GC_REGION_SIZE -
-            atomic_load(&g_core.pages_decommitted) * (double)GC_OS_PAGE_SIZE) / 1048576.0);
+           atomic_load(&g_pool.regions_in_use),
+           (atomic_load(&g_pool.regions_in_use) * (double)GC_REGION_SIZE -
+            atomic_load(&g_pool.pages_decommitted) * (double)GC_OS_PAGE_SIZE) / 1048576.0);
     return;
 abandon:
     /* Marking was not finished: nothing has been freed or moved.  The JS
@@ -1148,12 +1174,12 @@ abandon:
 }
 
 static void gc_thread_main(void *arg) {
-    (void)arg;
+    gc_domain_enter_collector((GCDomain *)arg);
     for (;;) {
         uint32_t seen = atomic_load_explicit(&g_conc.wake, memory_order_acquire);
         if (atomic_load_explicit(&g_conc.stop, memory_order_acquire)) break;
         uint32_t t = 0;
-        if (g_gc.rt != GC_HANDLE_NULL) {
+        if (g_gcr.rt != GC_HANDLE_NULL) {
             /* Look busy before consuming the trigger, so gc_is_idle() never
              * sees "idle and nothing pending" while a cycle is starting. */
             if (atomic_load_explicit(&g_conc.trigger, memory_order_acquire) || g_core.config.stress)
@@ -1186,6 +1212,7 @@ static void gc_thread_main(void *arg) {
             run_cycle(GC_CYCLE_MAJOR);
         if (g_core.config.stress) gc_os_yield();
     }
+    if (!gc_domain_is_main()) gc_core_thread_scratch_free();   /* (a worker domain's collector: its thread ends) */
     atomic_store_explicit(&g_conc.idle, 1, memory_order_release);
     gc_os_wake_all((volatile uint32_t *)&g_conc.idle);
 }
@@ -1202,7 +1229,7 @@ void gc_core_start_thread(void) {
     atomic_store(&g_conc.abort, 0);
     atomic_store(&g_conc.idle, 1);
     (void)gstats_on();   /* read by the GC thread from its start */
-    if (!gc_os_thread_start(&g_conc.thread, gc_thread_main, NULL)) {
+    if (!gc_os_thread_start(&g_conc.thread, gc_thread_main, gc_tl_dom)) {
         g_core.nursery_enabled = false;
         return;
     }
@@ -1224,7 +1251,7 @@ static void abort_and_wait(void) {
     atomic_store_explicit(&g_conc.abort, 0, memory_order_release);
     close_weak_window();
     /* The GC thread is idle: nothing can be pending. */
-    atomic_store_explicit(&g_gc_poll_flag, g_conc.force_full, memory_order_release);
+    atomic_store_explicit(gc_tl_poll, g_conc.force_full, memory_order_release);
 }
 
 void gc_core_stop_thread(void) {
@@ -1273,15 +1300,15 @@ void gc_core_free_internal(void) {
  * Verification: re-mark from scratch and compare with the cycle's marks
  * ============================================================================ */
 
-static uint64_t *v_bits;
-static GCHandle *v_stack;
-static uint32_t v_n, v_cap;
-static GCHandle v_parent;
+static __thread uint64_t *v_bits;
+static __thread GCHandle *v_stack;
+static __thread uint32_t v_n, v_cap;
+static __thread GCHandle v_parent;
 /* Raw data objects reached from the stack scan or engine roots, visited
  * after everything else so that an owner reaching them is seen first (the
  * data-object scan below needs the owner). */
-static GCHandle *v_deferred;
-static uint32_t v_ndeferred, v_cap_deferred;
+static __thread GCHandle *v_deferred;
+static __thread uint32_t v_ndeferred, v_cap_deferred;
 
 static bool is_explicit_root(GCHandle h) {
     for (uint32_t i = 0; i < g_core.roots.count; i++)
@@ -1481,10 +1508,10 @@ void gc_col_verify_impl(JSRuntimeHandle rt) {
                     fprintf(stderr, "[GC verify]   cycle %s; parent region %u recycle %u owner %u, parent %s tams, "
                             "in cycle %d, marked %d; child region %u %s; cycle active %d\n",
                             g_col.kind == GC_CYCLE_MINOR ? "minor" : g_col.kind == GC_CYCLE_MAJOR ? "major" : "full",
-                            (unsigned)(pr - g_core.regions), atomic_load(&pr->recycle_state), pr->alloc_owner,
+                            (unsigned)(pr - g_pool.regions), atomic_load(&pr->recycle_state), pr->alloc_owner,
                             (uintptr_t)ph < pr->tams ? "below" : "above",
                             gc_col_in_cycle(pr, ph), gc_col_is_marked(pr, ph),
-                            (unsigned)(r - g_core.regions), r->collecting ? "collecting" : r->space == GC_RS_NURSERY ? "nursery" : "old",
+                            (unsigned)(r - g_pool.regions), r->collecting ? "collecting" : r->space == GC_RS_NURSERY ? "nursery" : "old",
                             (int)atomic_load(&g_core.cycle_active));
                 if (g_handle_history) {
                     gc_debug_report_stale_handle(h, "[GC verify]   child");
@@ -1517,7 +1544,7 @@ void gc_col_verify_impl(JSRuntimeHandle rt) {
  * Heap consistency check (tests and debugging)
  * ============================================================================ */
 
-static uint32_t g_check_problems;
+static __thread uint32_t g_check_problems;
 
 static void check_object(GCHeader *hdr, void *opaque) {
     GCRegion *r = (GCRegion *)opaque;
@@ -1532,7 +1559,7 @@ static void check_object(GCHeader *hdr, void *opaque) {
         gc_core_object_containing(gc_header_payload(hdr)) != hdr) {
         if (g_check_problems < 5)
             fprintf(stderr, "[GC check] lookup misses object %p (size %zu, region %u, space %u) from %p/%p/%p: %p %p %p\n",
-                    (void *)hdr, total, (unsigned)(r - g_core.regions), r->space, (void *)hdr,
+                    (void *)hdr, total, (unsigned)(r - g_pool.regions), r->space, (void *)hdr,
                     (void *)((uint8_t *)hdr + total - 1), gc_header_payload(hdr),
                     (void *)gc_core_object_containing(hdr), (void *)gc_core_object_containing((uint8_t *)hdr + total - 1),
                     (void *)gc_core_object_containing(gc_header_payload(hdr)));
@@ -1548,8 +1575,8 @@ static void check_object(GCHeader *hdr, void *opaque) {
 /* QJS_GC_CENSUS=1: at exit, after a full collection, the live objects by
  * type (and JS objects by class, data objects by size): what fills the
  * heap. */
-static uint64_t census_refs[32 + 256], census_root_refs;
-static int census_parent;
+static __thread uint64_t census_refs[32 + 256], census_root_refs;
+static __thread int census_parent;
 static void census_cb(JSRuntimeHandle rt, GCHandle h) {
     (void)rt;
     void *p = h ? gc_deref(h) : NULL;
@@ -1590,7 +1617,7 @@ void gc_census_dump(void) {
         if (dn[k]) fprintf(stderr, "[census]   data %-7s %9llu objects %9.1f MB\n", dsz[k], (unsigned long long)dn[k], db[k] / 1048576.0);
 
     /* Who references the stack frames: parents by type (and class). */
-    JSRuntimeHandle rt = g_gc.rt;
+    JSRuntimeHandle rt = g_gcr.rt;
     memset(census_refs, 0, sizeof census_refs);
     census_parent = -1;
     gc_col_enumerate_roots_cb(rt, census_cb);
@@ -1613,9 +1640,10 @@ uint32_t gc_test_heap_check(void) {
     /* A sweep formats holes as it goes: walk the heap between cycles. */
     gc_wait_idle(20000);
     g_check_problems = 0;
-    uint32_t hwm = atomic_load(&g_core.region_hwm);
+    uint32_t hwm = atomic_load(&g_pool.region_hwm);
     for (uint32_t i = 0; i < hwm; i++) {
-        GCRegion *r = &g_core.regions[i];
+        GCRegion *r = &g_pool.regions[i];
+        if (!gc_core_region_mine_live(r)) continue;   /* (another domain's, or not in use) */
         uint32_t st = atomic_load(&r->state);
         if (!gc_core_region_in_use(st)) continue;
         gc_core_walk_region(r, (uintptr_t)gc_core_region_start(r) + GC_HEADER_SIZE,
@@ -1713,5 +1741,74 @@ void gc_conc_snap_restore(void) {
     g_committed_after_major = g_csnap.committed_after_major;
     g_swept_live = g_csnap.swept_live;
     g_promoted_since_major = g_csnap.promoted_since_major;
-    atomic_store(&g_gc_poll_flag, 0);
+    atomic_store(gc_tl_poll, 0);
+}
+
+/* ============================================================================
+ * Domains (WORKER_THREADS_DESIGN.md)
+ * ============================================================================ */
+
+static atomic_flag g_dom_lock = ATOMIC_FLAG_INIT;
+static _Atomic int g_doms_alive;
+
+void gc_domain_enter_collector(GCDomain *d) {
+    gc_tl_dom = d;
+    gc_tl_regs = &d->regs;
+    gc_tl_poll = d->id == 0 ? &g_gc_poll_flag : &d->poll;
+    gc_tl_epoch = d->epoch;
+}
+
+void gc_domain_enter(struct GCDomain *d) { gc_domain_enter_collector(d); }
+struct GCDomain *gc_domain_current(void) { return gc_tl_dom; }
+bool gc_domain_is_main(void) { return gc_tl_dom->id == 0; }
+int gc_domains_alive(void) { return atomic_load(&g_doms_alive); }
+int gc_debug_dom_of(uint32_t h) { GCRegion *r = &g_pool.regions[h >> (GC_REGION_SHIFT - 4)]; return (int)r->dom * 100 + (int)atomic_load(&r->state); }
+int gc_debug_cur_dom(void) { return (int)gc_tl_dom->id; }
+
+/* A domain for the calling thread, entered: its runtime is made next. */
+struct GCDomain *gc_domain_new(void) {
+    if (!g_gc.initialized) return NULL;
+    GCDomain *main_d = &g_domains[0];
+    while (atomic_flag_test_and_set(&g_dom_lock)) gc_os_yield();
+    GCDomain *d = NULL;
+    for (uint32_t i = 1; i < GC_MAX_DOMAINS; i++)
+        if (!g_domains[i].used) { d = &g_domains[i]; d->id = i; d->used = true; break; }
+    atomic_flag_clear(&g_dom_lock);
+    if (!d) return NULL;
+    GCCollector *col = (GCCollector *)calloc(1, sizeof(GCCollector));
+    GCConc *conc = (GCConc *)calloc(1, sizeof(GCConc));
+    if (!col || !conc) { free(col); free(conc); d->used = false; return NULL; }
+    memset(&d->regs, 0, sizeof d->regs);
+    memset(&d->core, 0, sizeof d->core);
+    d->col = col;
+    d->conc = conc;
+    d->epoch = __atomic_add_fetch(&g_gc_epoch, 1, __ATOMIC_SEQ_CST);
+    atomic_store(&d->poll, 0);
+    gc_domain_enter(d);
+    gc_core_domain_init(&main_d->core);
+    atomic_fetch_add(&g_doms_alive, 1);
+    return d;
+}
+
+/* End the calling thread's domain (its runtime freed already): its regions
+ * go back to the pool; what is left in them is dropped unfinalized. */
+void gc_domain_free(struct GCDomain *d) {
+    if (!d || d->id == 0) return;
+    gc_domain_enter(d);
+    gc_core_stop_thread();
+    gc_core_free_internal();
+    gc_core_domain_release_regions();
+    gc_core_domain_free_tables();
+    gc_core_thread_scratch_free();
+    free(d->col);
+    free(d->conc);
+    d->col = NULL; d->conc = NULL;
+    gc_domain_enter(&g_domains[0]);
+    while (atomic_flag_test_and_set(&g_dom_lock)) gc_os_yield();
+    d->used = false;
+    atomic_flag_clear(&g_dom_lock);
+    atomic_fetch_sub(&g_doms_alive, 1);
+    if (getenv("CYBER_GC_DOM_LOG"))
+        fprintf(stderr, "[gc dom] %u freed: regions in use %u, committed %u, free committed %u, hwm %u\n", d->id,
+                atomic_load(&g_pool.regions_in_use), atomic_load(&g_pool.regions_committed), atomic_load(&g_pool.free_committed), atomic_load(&g_pool.region_hwm));
 }

@@ -66,7 +66,7 @@
 #include "det_clock.h"
 
 /* Debug: last property accessed on undefined/null (for browser diagnostics) */
-char g_last_undefined_prop[256] = {0};
+__thread char g_last_undefined_prop[256] = {0};
 
 /* Cross-platform hint to yield the CPU inside lock-free spin loops. */
 #ifdef _WIN32
@@ -1087,6 +1087,7 @@ static void *bc_resize_array(void *ptr, size_t elem_size, int *psize, int req_si
 static void *js_plain_realloc(void *p, size_t n) { return realloc(p, n); }
 static void *js_plain_calloc(size_t n, size_t size) { return calloc(n, size); }
 static void js_plain_free(void *p) { free(p); }
+static __thread void *t_nac_slot;   /* (JS_NewAtomLen's C-string atom cache, this thread's: JS_WorkerThreadEnd frees it) */
 
 /* Free malloc'd memory for bytecode serialization */
 /* Free function for malloc'd memory - called from GCHandleArray template */
@@ -1427,6 +1428,7 @@ static inline BOOL js_check_stack_overflow(JSRuntimeHandle rt, size_t alloca_siz
 static void js_runtime_finalizer(JSRuntimeHandle rt, GCHandle handle, void *user_ptr);
 static void js_context_finalizer(JSRuntimeHandle rt, GCHandle handle, void *user_ptr);
 
+static void js_thread_caches_reset(void);
 JSRuntimeHandle JS_NewRuntime(void)
 {
     JSRuntimeHandle rt = GC_HANDLE_NULL;
@@ -1434,6 +1436,8 @@ JSRuntimeHandle JS_NewRuntime(void)
 
     /* GC must be initialized BEFORE calling this function */
     gc_assert_initialized();
+    /* (a thread's caches name the last runtime's objects: another runtime of a worker's thread may reuse their addresses) */
+    js_thread_caches_reset();
     
 
     memset(&ms, 0, sizeof(ms));
@@ -1553,7 +1557,7 @@ void JS_SetCanBlock(JSRuntimeHandle rt, BOOL can_block)
  * so the per-instruction check is one load, not a handle lookup.  JS runs
  * on one thread. */
 uint32_t g_interrupt_countdown;   /* not static: compiled code counts it down too */
-static uint32_t g_t2cc_gen = 1;     /* the T2 call cache's generation (t2_call) */
+static __thread uint32_t g_t2cc_gen = 1;     /* the T2 call cache's generation (t2_call) */
 static int g_t2cc_on = -1;          /* QJS_T2_CALL_CACHE */
 static void t2cc_mark_roots(JSRuntimeHandle rt, JS_MarkFunc *mark_func);
 
@@ -2086,10 +2090,10 @@ void JS_SetRuntimeInfo(JSRuntimeHandle rt, const char *s)
  * clears their references when the call returns.  JS runs on one thread. */
 #define C_FRAME_POOL_DEPTH 64
 #define C_FRAME_POOL_MIN   (sizeof(JSStackFrame) + 8 * sizeof(GCValue))
-static GCHandle g_c_frame_pool[C_FRAME_POOL_DEPTH];
-static size_t g_c_frame_pool_size[C_FRAME_POOL_DEPTH];
-static int g_c_frame_depth;
-static uint32_t g_c_frame_pool_epoch;  /* g_gc_epoch the pools belong to */
+static __thread GCHandle g_c_frame_pool[C_FRAME_POOL_DEPTH];
+static __thread size_t g_c_frame_pool_size[C_FRAME_POOL_DEPTH];
+static __thread int g_c_frame_depth;
+static __thread uint32_t g_c_frame_pool_epoch;  /* gc_tl_epoch the pools belong to */
 
 /* Bytecode function frames, the same way: one per depth of bytecode calls.
  * A pinned frame (JS_FRAME_PINNED) leaves the pool when its call returns
@@ -2098,9 +2102,15 @@ static uint32_t g_c_frame_pool_epoch;  /* g_gc_epoch the pools belong to */
  * marks the pool.  Deep: YouTube's calls run 300-600 frames deep, and
  * every call past the pool allocated a frame (1.6M of them, 290 MB). */
 #define BC_FRAME_POOL_DEPTH 4096
-static GCHandle g_bc_frame_pool[BC_FRAME_POOL_DEPTH];
-static size_t g_bc_frame_pool_size[BC_FRAME_POOL_DEPTH];
-static int g_bc_frame_depth;
+/* (the tables: the page thread's static ones; a worker thread's its own, JS_SetWorkerThread; pointers in TLS, as the
+ * tables in it would be copied for every thread of the process) */
+static GCHandle g_bc_frame_pool_main[BC_FRAME_POOL_DEPTH];
+static size_t g_bc_frame_pool_size_main[BC_FRAME_POOL_DEPTH];
+static __thread GCHandle *t_bc_frame_pool = g_bc_frame_pool_main;
+static __thread size_t *t_bc_frame_pool_size = g_bc_frame_pool_size_main;
+#define g_bc_frame_pool t_bc_frame_pool
+#define g_bc_frame_pool_size t_bc_frame_pool_size
+static __thread int g_bc_frame_depth;
 
 /* The call that got frame sf at call depth 'depth' returned (sf already
  * off the chain).  A pinned frame leaves the pool; any other (its var_refs
@@ -2136,15 +2146,15 @@ static void js_c_frame_pool_clear(BOOL heap_live)
         g_c_frame_pool_size[i] = 0;
     }
     g_c_frame_depth = 0;
-    memset(g_bc_frame_pool, 0, sizeof(g_bc_frame_pool));
-    memset(g_bc_frame_pool_size, 0, sizeof(g_bc_frame_pool_size));
+    memset(g_bc_frame_pool, 0, BC_FRAME_POOL_DEPTH * sizeof(GCHandle));
+    memset(g_bc_frame_pool_size, 0, BC_FRAME_POOL_DEPTH * sizeof(size_t));
     g_bc_frame_depth = 0;
-    g_c_frame_pool_epoch = g_gc_epoch;
+    g_c_frame_pool_epoch = gc_tl_epoch;
 }
 
 /* JS_FreeRuntimeBeforeWipe: the heap is wiped next (gc_cleanup), so the
  * last collection would only free what goes anyway. */
-static BOOL g_free_rt_before_wipe;
+static __thread BOOL g_free_rt_before_wipe;
 static uint32_t g_ctx_serial;   /* the last context's (JS_GetContextSerial) */
 
 void JS_FreeRuntimeBeforeWipe(JSRuntimeHandle rt)
@@ -2213,10 +2223,10 @@ void JS_FreeRuntime(JSRuntimeHandle rt)
     /* REMOVED: rt->gc_handles cleanup - unified GC handles its own cleanup */
     
     /* Clean up weak references - just clear the handle arrays */
-    g_gc.weakmap_handles.count = 0;
-    g_gc.weakref_handles.count = 0;
-    g_gc.finrec_handles.count = 0;
-    g_gc.viewed_buffers.count = 0;
+    g_gcr.weakmap_handles.count = 0;
+    g_gcr.weakref_handles.count = 0;
+    g_gcr.finrec_handles.count = 0;
+    g_gcr.viewed_buffers.count = 0;
     
     /* Typed handle arrays are freed in gc_cleanup() */
 
@@ -3449,7 +3459,7 @@ static JSAtom __JS_NewAtom(JSRuntimeHandle rt, JSStringHandle str, int atom_type
              * manual registration because we're reusing existing memory rather than 
              * allocating fresh. */
             uint32_t idx;
-            if (gc_handle_array_push_with_index(&g_gc.atom_handles, SAFE_HANDLE(p), &idx) < 0)
+            if (gc_handle_array_push_with_index(&g_gcr.atom_handles, SAFE_HANDLE(p), &idx) < 0)
                 goto fail;
             GC_SET(rt_atom_array[i], SAFE_HANDLE(p));
         } else {
@@ -3654,15 +3664,15 @@ JSAtom JS_NewAtomLen(JSContextHandle ctx, const char *str, size_t len)
      * atom has left the table since: natives' JS_GetPropertyStr("name") each hashed and looked it up,
      * ~20 ms of github.com's load.  The per-context cache (js_atom_cache.c) is off: it kept pointers) */
     enum { NAC_N = 512, NAC_MAX = 40 };
-    typedef struct { const char *p; JSRuntimeHandle rt; uint32_t len, gen; JSAtom atom; char s[NAC_MAX]; } NacEnt;
-    TLS_LAZY(NacEnt, t_nac, NAC_N);
+    typedef struct { const char *p; JSRuntimeHandle rt; uint32_t len, gen, ep; JSAtom atom; char s[NAC_MAX]; } NacEnt;
+    NacEnt *t_nac = (NacEnt *)tls_lazy_alloc(&t_nac_slot, sizeof(NacEnt) * NAC_N);
     uint32_t nac_gen = 0, nac_i = 0;
     bool nac_ok = len > 0 && len <= NAC_MAX;
     if (nac_ok) {
         nac_gen = atomic_load_explicit(&g_atom_remove_gen, memory_order_acquire);
         nac_i = (uint32_t)(((uintptr_t)str >> 3) ^ ((uintptr_t)str >> 12) ^ (len * 2654435761u)) & (NAC_N - 1);
         if (t_nac[nac_i].p == str && t_nac[nac_i].len == len && t_nac[nac_i].gen == nac_gen && t_nac[nac_i].rt == rt &&
-            t_nac[nac_i].atom && !memcmp(t_nac[nac_i].s, str, len))
+            t_nac[nac_i].ep == gc_tl_epoch /* (another runtime of the thread may have this one's handle) */ && t_nac[nac_i].atom && !memcmp(t_nac[nac_i].s, str, len))
             return t_nac[nac_i].atom;
     }
 
@@ -3673,7 +3683,7 @@ JSAtom JS_NewAtomLen(JSContextHandle ctx, const char *str, size_t len)
         if (atom) {
             if (nac_ok) {
                 t_nac[nac_i].p = str; t_nac[nac_i].rt = rt; t_nac[nac_i].len = (uint32_t)len;
-                t_nac[nac_i].gen = nac_gen; t_nac[nac_i].atom = atom; memcpy(t_nac[nac_i].s, str, len);
+                t_nac[nac_i].gen = nac_gen; t_nac[nac_i].ep = gc_tl_epoch; t_nac[nac_i].atom = atom; memcpy(t_nac[nac_i].s, str, len);
             }
             return atom;
         }
@@ -5657,9 +5667,9 @@ static bool js_shape_hash_delete(JSRuntimeHandle rt, JSShapeHandle sh)
  * property A of a prototype moves g_jit_atom_epoch for A; any other change
  * of a prototype (its own prototype, slots moving) moves g_jit_proto_epoch.
  * Both only grow, so their sum changes when either does. */
-uint32_t g_jit_proto_epoch;
+__thread uint32_t g_jit_proto_epoch;
 #define JIT_ATOM_EPOCHS 1024
-static uint32_t g_jit_atom_epoch[JIT_ATOM_EPOCHS];
+static __thread uint32_t g_jit_atom_epoch[JIT_ATOM_EPOCHS];
 
 static inline uint32_t jit_proto_epoch(JSAtom atom)
 {
@@ -7276,8 +7286,8 @@ void gc_remove_weak_objects(JSRuntimeHandle rt)
     SAFE_SET(rt, JSRuntimeHandle, gc_phase, JS_GC_PHASE_DECREF);
     
     /* 1. Clean WeakMaps (remove entries with dead keys) */
-    for (i = 0; i < g_gc.weakmap_handles.count; i++) {
-        GCHandle handle = g_gc.weakmap_handles.handles[i];
+    for (i = 0; i < g_gcr.weakmap_handles.count; i++) {
+        GCHandle handle = g_gcr.weakmap_handles.handles[i];
         if (!js_handle_array_entry_is_valid(handle)) continue;
         JSMapStateHandle s = handle;
         if (!SAFE_VALID(s)) continue;
@@ -7285,8 +7295,8 @@ void gc_remove_weak_objects(JSRuntimeHandle rt)
     }
     
     /* 2. Clear dead WeakRefs */
-    for (i = 0; i < g_gc.weakref_handles.count; i++) {
-        GCHandle handle = g_gc.weakref_handles.handles[i];
+    for (i = 0; i < g_gcr.weakref_handles.count; i++) {
+        GCHandle handle = g_gcr.weakref_handles.handles[i];
         if (!js_handle_array_entry_is_valid(handle)) continue;
         JSWeakRefDataHandle wrd = handle;
         if (!SAFE_VALID(wrd)) continue;
@@ -7294,8 +7304,8 @@ void gc_remove_weak_objects(JSRuntimeHandle rt)
     }
     
     /* 3. Queue FinalizationRegistry callbacks for dead targets */
-    for (i = 0; i < g_gc.finrec_handles.count; i++) {
-        GCHandle handle = g_gc.finrec_handles.handles[i];
+    for (i = 0; i < g_gcr.finrec_handles.count; i++) {
+        GCHandle handle = g_gcr.finrec_handles.handles[i];
         if (!js_handle_array_entry_is_valid(handle)) continue;
         JSFinalizationRegistryDataHandle frd = handle;
         if (!SAFE_VALID(frd)) continue;
@@ -7628,7 +7638,8 @@ void mark_children(JSRuntimeHandle rt, GCHandle handle,
                     }
                     JSStringHandle atom_ptr = js_atom_array_get(rt, atom);
                     if (!SAFE_VALID(atom_ptr)) {
-                        QJS_LOGE("mark_children: shape atom %d at index %d is NULL! sh=%u prop_count=%d prop_size=%d", atom, i, SAFE_HANDLE(sh), SAFE_GET_OR(sh, JSShapeHandle, prop_count, 0), SAFE_GET_OR(sh, JSShapeHandle, prop_size, 0));
+                        { extern int gc_debug_dom_of(uint32_t h); extern int gc_debug_cur_dom(void); extern uint64_t gc_os_thread_id(void);
+                        QJS_LOGE("mark_children: shape atom %d at index %d is NULL! sh=%u prop_count=%d prop_size=%d (shape dom %d, current dom %d, rt %u dom %d, atoms %u, thread %llu)", atom, i, SAFE_HANDLE(sh), SAFE_GET_OR(sh, JSShapeHandle, prop_count, 0), SAFE_GET_OR(sh, JSShapeHandle, prop_size, 0), gc_debug_dom_of(SAFE_HANDLE(sh)), gc_debug_cur_dom(), (unsigned)rt, gc_debug_dom_of(rt), js_rt_atom_size(rt), (unsigned long long)gc_os_thread_id()); }
                         continue;
                     }
                     mark_func(rt, SAFE_HANDLE(atom_ptr));
@@ -7900,7 +7911,7 @@ void JS_GCEnumerateEngineRoots(JSRuntimeHandle rt, JS_MarkFunc *mark_func)
 {
     GCValue exc = SAFE_GET_OR(rt, JSRuntimeHandle, current_exception, GC_UNDEFINED);
     JS_MarkValue(rt, exc, mark_func);
-    if (g_c_frame_pool_epoch == g_gc_epoch) {
+    if (g_c_frame_pool_epoch == gc_tl_epoch) {
         for (int i = 0; i < BC_FRAME_POOL_DEPTH; i++)
             if (g_bc_frame_pool[i] != GC_HANDLE_NULL)
                 mark_func(rt, g_bc_frame_pool[i]);
@@ -8095,7 +8106,7 @@ static void gc_weak_registry_drop_dead(JSHandleArray *arr, int kind)
  * lists of condemned buffers. */
 static void gc_weak_prune_buffer_views(void)
 {
-    JSHandleArray *arr = &g_gc.viewed_buffers;
+    JSHandleArray *arr = &g_gcr.viewed_buffers;
     uint32_t j = 0;
     for (uint32_t i = 0; i < arr->count; i++) {
         GCHandle abuf = arr->handles[i];
@@ -8121,9 +8132,9 @@ static void gc_weak_prune_buffer_views(void)
 
 static void gc_weak_registries_drop_dead(void)
 {
-    gc_weak_registry_drop_dead(&g_gc.weakmap_handles, 0);
-    gc_weak_registry_drop_dead(&g_gc.weakref_handles, 1);
-    gc_weak_registry_drop_dead(&g_gc.finrec_handles, 2);
+    gc_weak_registry_drop_dead(&g_gcr.weakmap_handles, 0);
+    gc_weak_registry_drop_dead(&g_gcr.weakref_handles, 1);
+    gc_weak_registry_drop_dead(&g_gcr.finrec_handles, 2);
 }
 
 static void js_feedback_clear_dead(void);
@@ -8135,9 +8146,9 @@ void JS_GCWeakStep(JSRuntimeHandle rt)
     gc_weak_registries_drop_dead();
     gc_remove_weak_objects(rt);
     gc_cleanup_shape_hash_table(rt);
-    gc_handle_array_compact(&g_gc.weakmap_handles);
-    gc_handle_array_compact(&g_gc.weakref_handles);
-    gc_handle_array_compact(&g_gc.finrec_handles);
+    gc_handle_array_compact(&g_gcr.weakmap_handles);
+    gc_handle_array_compact(&g_gcr.weakref_handles);
+    gc_handle_array_compact(&g_gcr.finrec_handles);
 }
 
 /* ----------------------------------------------------------------------------
@@ -10782,7 +10793,7 @@ static void ctx_find_callback(GCHandle handle, void *user_data)
     }
 }
 
-uint64_t JS_watched_write_epoch;
+__thread uint64_t JS_watched_write_epoch;
 void (*JS_watched_write_hook)(GCHandle obj);
 
 #define JS_NOTE_WATCHED_WRITE(p) do { \
@@ -20328,21 +20339,21 @@ static inline __attribute__((always_inline)) GCValue jit_value_load(const GCValu
  * a frame that does not fit goes on the heap (js_bc_frame_enter). */
 #define JS_STACK_SIZE ((size_t)4 << 20)
 #define JS_POOL_STACK (-2)              /* JSInterpFrame.pool_depth of a JS stack frame */
-static uint8_t *g_js_stack, *g_js_stack_top, *g_js_stack_end;
-static uint32_t g_js_stack_epoch;      /* g_gc_epoch its frames belong to */
+static __thread uint8_t *g_js_stack, *g_js_stack_top, *g_js_stack_end;
+static __thread uint32_t g_js_stack_epoch;      /* gc_tl_epoch its frames belong to */
 
 /* total_size bytes on top of the JS stack, or NULL (nothing changed) when
  * they do not fit or the stack cannot be made. */
 static inline __attribute__((always_inline)) uint8_t *js_stack_alloc(size_t total_size)
 {
     uint8_t *mem;
-    if (unlikely(g_js_stack_epoch != g_gc_epoch || !g_js_stack)) {
+    if (unlikely(g_js_stack_epoch != gc_tl_epoch || !g_js_stack)) {
         /* A new heap: no frame of the last one runs. */
         if (!g_js_stack && !(g_js_stack = js_plain_calloc(1, JS_STACK_SIZE)))
             return NULL;
         g_js_stack_top = g_js_stack;
         g_js_stack_end = g_js_stack + JS_STACK_SIZE;
-        g_js_stack_epoch = g_gc_epoch;
+        g_js_stack_epoch = gc_tl_epoch;
     }
     mem = g_js_stack_top;
     if (unlikely((size_t)(g_js_stack_end - mem) < total_size))
@@ -20475,7 +20486,7 @@ JSStackFrame *js_bc_frame_enter_pooled(JSRuntimeHandle rt, JSObjectHandle p, JSF
     if (unlikely(g_eager_var_refs < 0))
         g_eager_var_refs = getenv("QJS_EAGER_VAR_REFS") != NULL;
     if ((var_ref_count != 0 && g_eager_var_refs) || depth >= BC_FRAME_POOL_DEPTH ||
-        g_bc_frame_pool_size[depth] < total_size || unlikely(g_c_frame_pool_epoch != g_gc_epoch))
+        g_bc_frame_pool_size[depth] < total_size || unlikely(g_c_frame_pool_epoch != gc_tl_epoch))
         return NULL;
     CC_INC(frame_pooled);
     rtp = GC_DEREF_H(rt, JSRuntimeHandle);
@@ -20582,7 +20593,7 @@ static JSStackFrame *js_alloc_c_frame(JSContextHandle ctx, int argc, int arg_cou
     GCHandle handle;
 
     /* A heap torn down by gc_cleanup() without JS_FreeRuntime. */
-    if (unlikely(g_c_frame_pool_epoch != g_gc_epoch))
+    if (unlikely(g_c_frame_pool_epoch != gc_tl_epoch))
         js_c_frame_pool_clear(FALSE);
     depth = g_c_frame_depth;
     if (depth < C_FRAME_POOL_DEPTH && g_c_frame_pool_size[depth] >= total_size) {
@@ -20900,7 +20911,7 @@ static JSStackFrame *js_alloc_bytecode_frame(JSContextHandle ctx,
     GCHandle handle;
 
     /* A heap torn down by gc_cleanup() without JS_FreeRuntime. */
-    if (unlikely(g_c_frame_pool_epoch != g_gc_epoch)) {
+    if (unlikely(g_c_frame_pool_epoch != gc_tl_epoch)) {
         js_c_frame_pool_clear(FALSE);
         depth = 0;
     }
@@ -21004,7 +21015,7 @@ static const uint8_t jsop_jumps[256];
  * values made the interpreter faster than T1's code (JS_PERF_DESIGN.md
  * section 5.1), until the optimizer (section 6). */
 enum { JS_JIT_OFF, JS_JIT_ON, JS_JIT_STRESS, JS_JIT_THREADED };
-static int g_jit_mode = -1;
+static __thread int g_jit_mode = -1;
 /* A function compiles once entries (JS_JIT_ENTRY_WEIGHT each) and loop
  * iterations (the loop's length in bytecode bytes) pass JS_JIT_THRESHOLD:
  * JIT_DESIGN.md section 8.  50000 (about 500 calls) from the replays'
@@ -21038,7 +21049,7 @@ typedef struct JSFeedback {
 #define JIT_IC_GETTER 0x80000000u   /* a getter way's slot (js_feedback_get_field) */
 const GCValue *js_interp_get_field(const GCValue *objv, JSAtom atom, GCHandle *getter);
 int js_interp_put_field(JSContextHandle ctx, GCValue obj, JSAtom atom, GCValue val);
-static int g_ipc_on = -1;
+static __thread int g_ipc_on = -1;
 #define JS_FEEDBACK_THRESHOLD_DEFAULT 800   /* about 8 calls */
 static int32_t g_feedback_threshold = -1;   /* <= 0: off (QJS_FEEDBACK=0) */
 #define JS_HOTNESS_MAX (1 << 30)
@@ -21097,6 +21108,7 @@ static void js_jit_exit_stats(void)
 {
     jit_print_stats();
 }
+static __thread BOOL t_js_worker_thread;
 static int js_jit_mode_init(void)
 {
     const char *e = getenv("QJS_JIT");
@@ -21167,7 +21179,7 @@ static const struct JitCode *js_jit_get(JSContextHandle ctx, JSFunctionBytecodeH
  * JS_T2_THRESHOLD (QJS_T2_THRESHOLD overrides), QJS_T2=stress every
  * function at its first call. */
 enum { JS_T2_OFF, JS_T2_ON, JS_T2_STRESS };
-static int g_t2_mode = -1;
+static __thread int g_t2_mode = -1;
 #define JS_T2_THRESHOLD_DEFAULT 20000
 static int32_t g_t2_threshold = JS_T2_THRESHOLD_DEFAULT;
 /* T2 enters at a function's start only: its loops make it hot, but only its
@@ -21509,7 +21521,7 @@ static void opstats_hit(int op, JSFunctionBytecodeHandle b, const uint8_t *pc)
 #define OPSTATS_ENTER() ((void)0)
 #endif
 
-static JSAtom g_last_field_atom = JS_ATOM_NULL;
+static __thread JSAtom g_last_field_atom = JS_ATOM_NULL;
 
 /* CYBER_TRACE_GV: trace writes of specific named functions into var_refs. */
 static void gv_trace_put(JSContextHandle ctx, GCHandle vrh, GCValue v, int idx) {
@@ -24925,7 +24937,9 @@ typedef struct JitMegaEntry {
     uint32_t slot;
     uint32_t epoch;
 } JitMegaEntry;
-static JitMegaEntry g_ic_mega[JIT_MEGA_SIZE];
+static JitMegaEntry g_ic_mega_main[JIT_MEGA_SIZE];
+static __thread JitMegaEntry *t_ic_mega = g_ic_mega_main;
+#define g_ic_mega t_ic_mega
 
 static inline JitMegaEntry *jit_mega_entry(GCHandle sh, JSAtom atom)
 {
@@ -24933,18 +24947,18 @@ static inline JitMegaEntry *jit_mega_entry(GCHandle sh, JSAtom atom)
 }
 
 #define JIT_IC_KEEP_MAX (1u << 17)
-static GCHandle *g_ic_keep;     /* open addressing; GC_HANDLE_NULL: free */
-static uint32_t g_ic_keep_cap, g_ic_keep_n, g_ic_keep_epoch;
+static __thread GCHandle *g_ic_keep;     /* open addressing; GC_HANDLE_NULL: free */
+static __thread uint32_t g_ic_keep_cap, g_ic_keep_n, g_ic_keep_epoch;
 
 /* Keep h alive for the inline caches; 0 when the set is full. */
 static int jit_ic_retain(GCHandle h)
 {
-    if (g_ic_keep_epoch != g_gc_epoch) {   /* a heap torn down and made again */
+    if (g_ic_keep_epoch != gc_tl_epoch) {   /* a heap torn down and made again */
         js_plain_free(g_ic_keep);
         g_ic_keep = NULL;
         g_ic_keep_cap = g_ic_keep_n = 0;
-        g_ic_keep_epoch = g_gc_epoch;
-        memset(g_ic_mega, 0, sizeof(g_ic_mega));
+        g_ic_keep_epoch = gc_tl_epoch;
+        memset(g_ic_mega, 0, (JIT_MEGA_SIZE * sizeof(JitMegaEntry)));
     }
     if (2 * (g_ic_keep_n + 1) > g_ic_keep_cap) {
         uint32_t cap = g_ic_keep_cap ? g_ic_keep_cap * 2 : 1024, i, j;
@@ -25005,7 +25019,7 @@ uint32_t t2_proto_epoch(JSAtom atom)
 static void jit_ic_mark_roots(JSRuntimeHandle rt, JS_MarkFunc *mark_func)
 {
     t2cc_mark_roots(rt, mark_func);
-    if (g_ic_keep_epoch != g_gc_epoch)
+    if (g_ic_keep_epoch != gc_tl_epoch)
         return;
     for (uint32_t i = 0; i < g_ic_keep_cap; i++)
         if (g_ic_keep[i] != GC_HANDLE_NULL)
@@ -25408,9 +25422,11 @@ static JSProperty *js_feedback_private_field(JitIC *ic, JSObjectHandle p, JSAtom
  * objects a collection condemned.  V8 has the same for its cold code (the megamorphic stub cache).
  * QJS_IPC=0: such reads walk the chain each time */
 #define IPC_SIZE 8192
-static JitMegaEntry g_ipc[IPC_SIZE];
-static JitMegaEntry g_ipp[IPC_SIZE];
-static uint32_t g_ipc_epoch;      /* (the heap its entries are of: g_gc_epoch) */
+static JitMegaEntry g_ipc_main[IPC_SIZE], g_ipp_main[IPC_SIZE];
+static __thread JitMegaEntry *t_ipc = g_ipc_main, *t_ipp = g_ipp_main;
+#define g_ipc t_ipc
+#define g_ipp t_ipp
+static __thread uint32_t g_ipc_epoch;      /* (the heap its entries are of: gc_tl_epoch) */
 const GCValue *js_interp_get_field(const GCValue *objv, JSAtom atom, GCHandle *getter)
 {
     JSObjectHandle p0 = (JSObjectHandle)GC_VALUE_GET_HANDLE(*objv), p;
@@ -25424,10 +25440,10 @@ const GCValue *js_interp_get_field(const GCValue *objv, JSAtom atom, GCHandle *g
     *getter = GC_HANDLE_NULL;
     if (!o)
         return NULL;
-    if (unlikely(g_ipc_epoch != g_gc_epoch)) {
-        memset(g_ipc, 0, sizeof g_ipc);
-        memset(g_ipp, 0, sizeof g_ipp);
-        g_ipc_epoch = g_gc_epoch;
+    if (unlikely(g_ipc_epoch != gc_tl_epoch)) {
+        memset(g_ipc, 0, (IPC_SIZE * sizeof(JitMegaEntry)));
+        memset(g_ipp, 0, (IPC_SIZE * sizeof(JitMegaEntry)));
+        g_ipc_epoch = gc_tl_epoch;
     }
     sh = o->shape_handle;
     JitMegaEntry *e = &g_ipc[((sh * 0x9e3779b1u) ^ (atom * 0x85ebca6bu)) >> 19 & (IPC_SIZE - 1)];
@@ -25501,10 +25517,10 @@ int js_interp_put_field(JSContextHandle ctx, GCValue obj, JSAtom atom, GCValue v
 
     if (!o)
         return 0;
-    if (unlikely(g_ipc_epoch != g_gc_epoch)) {
-        memset(g_ipc, 0, sizeof g_ipc);
-        memset(g_ipp, 0, sizeof g_ipp);
-        g_ipc_epoch = g_gc_epoch;
+    if (unlikely(g_ipc_epoch != gc_tl_epoch)) {
+        memset(g_ipc, 0, (IPC_SIZE * sizeof(JitMegaEntry)));
+        memset(g_ipp, 0, (IPC_SIZE * sizeof(JitMegaEntry)));
+        g_ipc_epoch = gc_tl_epoch;
     }
     sh = o->shape_handle;
     JitMegaEntry *e = &g_ipp[((sh * 0x9e3779b1u) ^ (atom * 0x85ebca6bu)) >> 19 & (IPC_SIZE - 1)];
@@ -25569,7 +25585,7 @@ int js_interp_put_field(JSContextHandle ctx, GCValue obj, JSAtom atom, GCValue v
 
 static void js_ipc_clear_dead(void)
 {
-    if (g_ipc_epoch != g_gc_epoch)
+    if (g_ipc_epoch != gc_tl_epoch)
         return;
     for (uint32_t i = 0; i < IPC_SIZE; i++) {
         JitMegaEntry *e = &g_ipc[i];
@@ -25585,16 +25601,16 @@ static void js_ipc_clear_dead(void)
 }
 
 /* Every feedback vector made, for js_feedback_clear_dead (plain memory). */
-static GCHandle *g_feedback_all;
-static uint32_t g_feedback_all_n, g_feedback_all_cap, g_feedback_all_epoch;
+static __thread GCHandle *g_feedback_all;
+static __thread uint32_t g_feedback_all_n, g_feedback_all_cap, g_feedback_all_epoch;
 
 /* 0 when out of memory: a vector the weak step cannot clear must not be
  * used. */
 static int js_feedback_register(GCHandle h)
 {
-    if (g_feedback_all_epoch != g_gc_epoch) {   /* a heap torn down and made again */
+    if (g_feedback_all_epoch != gc_tl_epoch) {   /* a heap torn down and made again */
         g_feedback_all_n = 0;
-        g_feedback_all_epoch = g_gc_epoch;
+        g_feedback_all_epoch = gc_tl_epoch;
     }
     if (g_feedback_all_n == g_feedback_all_cap) {
         uint32_t cap = g_feedback_all_cap ? 2 * g_feedback_all_cap : 1024;
@@ -25615,7 +25631,7 @@ static void js_feedback_clear_dead(void)
 {
     uint32_t i, j = 0;
     js_ipc_clear_dead();
-    if (g_feedback_all_epoch != g_gc_epoch)
+    if (g_feedback_all_epoch != gc_tl_epoch)
         return;
     for (i = 0; i < g_feedback_all_n; i++) {
         GCHandle h = g_feedback_all[i];
@@ -25978,14 +25994,30 @@ typedef struct T2CallEnt {
     uint8_t js_mode;
     const T2Code *tc;
 } T2CallEnt;
-static T2CallEnt g_t2cc[1 << T2CC_BITS];
+static T2CallEnt g_t2cc_main[1 << T2CC_BITS];
+static __thread T2CallEnt *t_t2cc = g_t2cc_main;
+#define g_t2cc t_t2cc
+
+/* Forget every per-thread cache naming heap objects (JS_NewRuntime). */
+static void js_thread_caches_reset(void)
+{
+    memset(g_ic_mega, 0, (JIT_MEGA_SIZE * sizeof(JitMegaEntry)));
+    memset(g_ipc, 0, (IPC_SIZE * sizeof(JitMegaEntry)));
+    memset(g_ipp, 0, (IPC_SIZE * sizeof(JitMegaEntry)));
+    memset(g_t2cc, 0, ((1 << T2CC_BITS) * sizeof(T2CallEnt)));
+    g_t2cc_gen++;
+    g_jit_proto_epoch++;
+    for (int i = 0; i < JIT_ATOM_EPOCHS; i++) g_jit_atom_epoch[i]++;
+    JS_watched_write_epoch++;
+    g_last_field_atom = JS_ATOM_NULL;
+}
 
 static void t2cc_mark_roots(JSRuntimeHandle rt, JS_MarkFunc *mark_func)
 {
     if (g_t2cc_on <= 0)
         return;
     for (int i = 0; i < (1 << T2CC_BITS); i++)
-        if (g_t2cc[i].p != GC_HANDLE_NULL && g_t2cc[i].epoch == g_gc_epoch)
+        if (g_t2cc[i].p != GC_HANDLE_NULL && g_t2cc[i].epoch == gc_tl_epoch)
             mark_func(rt, g_t2cc[i].p);
 }
 
@@ -26021,7 +26053,7 @@ static __attribute__((noinline)) int t2cc_fill(T2CallEnt *e, GCHandle h)
     e->js_mode = bp->js_mode;
     e->tc = tc;
     e->gen = g_t2cc_gen;
-    e->epoch = g_gc_epoch;
+    e->epoch = gc_tl_epoch;
     e->p = h;
     return 1;
 }
@@ -26070,7 +26102,7 @@ int t2_call(JSInterpFrame *F, int argc, int kind)
         if (likely(JS_VALUE_GET_TAG(func_obj) == JS_TAG_OBJECT)) {
             GCHandle h = (GCHandle)JS_VALUE_GET_OBJ(func_obj);
             T2CallEnt *e = &g_t2cc[(uint32_t)(h * 0x9e3779b1u) >> (32 - T2CC_BITS)];
-            if (likely(e->p == h && e->gen == g_t2cc_gen && e->epoch == g_gc_epoch) || t2cc_fill(e, h)) {
+            if (likely(e->p == h && e->gen == g_t2cc_gen && e->epoch == gc_tl_epoch) || t2cc_fill(e, h)) {
                 if (!js_check_stack_overflow(F->rt, 0) && g_interrupt_countdown != 1 && likely(g_handle_history == NULL)) {
                     F->sf->pc_offset = (uint32_t)(F->pc - F->byte_code);
                     if (js_stack_frame_enter_core(F->rt, e->var_refs, (JSFunctionBytecodeHandle)e->b, e->arg_count,
@@ -49605,7 +49637,48 @@ static void lazy_units_spawn(JSContextHandle ctx, JSFunctionBytecodeHandle b, in
 }
 
 /* lazy_units_spawn of a script or a body just made, then wake the workers. */
-static BOOL g_lazy_units_off;   /* JS_SnapshotPrepare: none made */
+static __thread BOOL g_lazy_units_off;   /* JS_SnapshotPrepare: none made */
+/* A worker's JS thread: interpreted only (compiled code reads the page
+ * thread's poll and interrupt words), no compile workers. */
+void JS_SetWorkerThread(void)
+{
+    if (!t_js_worker_thread) {
+        JitMegaEntry *m = js_plain_calloc(JIT_MEGA_SIZE + 2 * IPC_SIZE, sizeof(JitMegaEntry));
+        T2CallEnt *tc = js_plain_calloc(1 << T2CC_BITS, sizeof(T2CallEnt));
+        GCHandle *bp = js_plain_calloc(BC_FRAME_POOL_DEPTH, sizeof(GCHandle));
+        size_t *bs = js_plain_calloc(BC_FRAME_POOL_DEPTH, sizeof(size_t));
+        if (m && tc && bp && bs) {
+            t_ic_mega = m; t_ipc = m + JIT_MEGA_SIZE; t_ipp = m + JIT_MEGA_SIZE + IPC_SIZE;
+            t_t2cc = tc; t_bc_frame_pool = bp; t_bc_frame_pool_size = bs;
+        } else { js_plain_free(m); js_plain_free(tc); js_plain_free(bp); js_plain_free(bs); }
+    }
+    t_js_worker_thread = TRUE;
+    g_lazy_units_off = TRUE;
+    g_jit_mode = JS_JIT_OFF;
+    g_t2_mode = JS_T2_OFF;
+    g_ipc_on = 1;
+}
+
+/* A worker thread ending (its runtime freed): what it allocated for itself goes. */
+void JS_WorkerThreadEnd(void)
+{
+    if (!t_js_worker_thread) return;
+    if (t_ic_mega != g_ic_mega_main) js_plain_free(t_ic_mega);
+    if (t_t2cc != g_t2cc_main) js_plain_free(t_t2cc);
+    if (t_bc_frame_pool != g_bc_frame_pool_main) js_plain_free(t_bc_frame_pool);
+    if (t_bc_frame_pool_size != g_bc_frame_pool_size_main) js_plain_free(t_bc_frame_pool_size);
+    t_ic_mega = g_ic_mega_main; t_ipc = g_ipc_main; t_ipp = g_ipp_main; t_t2cc = g_t2cc_main;
+    t_bc_frame_pool = g_bc_frame_pool_main; t_bc_frame_pool_size = g_bc_frame_pool_size_main;
+    js_plain_free(t_nac_slot);
+    t_nac_slot = NULL;
+    js_plain_free(g_js_stack);
+    g_js_stack = g_js_stack_top = g_js_stack_end = NULL;
+    js_plain_free(g_ic_keep);
+    g_ic_keep = NULL; g_ic_keep_cap = g_ic_keep_n = 0;
+    js_plain_free(g_feedback_all);
+    g_feedback_all = NULL; g_feedback_all_n = g_feedback_all_cap = 0;
+    t_js_worker_thread = FALSE;
+}
 static void lazy_units_spawn_root(JSContextHandle ctx, JSFunctionBytecodeHandle b)
 {
     uint64_t t0;
@@ -50550,8 +50623,8 @@ int (*js_host_can_compile)(JSContextHandle ctx, GCValue source);
 /* (the embedder's code-like objects, a TrustedScript: their string, else undefined; Dynamic Code Brand Checks) */
 GCValue (*js_host_code_like)(JSContextHandle ctx, GCValue obj);
 /* (whether the string js_host_can_compile is asked about came from code-like objects only: Trusted Types' isTrusted) */
-int js_host_compile_trusted;
-int js_host_compile_function;      /* (1: the string is a Function constructor's: the sink "Function") */
+__thread int js_host_compile_trusted;
+__thread int js_host_compile_function;      /* (1: the string is a Function constructor's: the sink "Function") */
 static GCValue JS_EvalObject_t(JSContextHandle ctx, GCValue this_obj, GCValue val, int flags, int scope_idx, int trusted);
 static GCValue JS_EvalObject(JSContextHandle ctx, GCValue this_obj,
                              GCValue val, int flags, int scope_idx)
@@ -65226,7 +65299,7 @@ static GCValue js_map_constructor(JSContextHandle ctx, GCValue new_target,
     JS_SetOpaqueHandle(obj, s_handle);
     if (is_weak) {
         /* Add to typed weakmap handle array for GC sweep */
-        if (gc_handle_array_add(&g_gc.weakmap_handles, s_handle) < 0)
+        if (gc_handle_array_add(&g_gcr.weakmap_handles, s_handle) < 0)
             goto fail;
     }
     SAFE_SET(s, JSMapStateHandle, hash_bits, 1);
@@ -66125,7 +66198,7 @@ static void js_map_finalizer(JSRuntimeHandle rt, GCValue val)
             /* GC frees automatically */;
         }
         /* GC frees automatically */;
-        /* NOTE: g_gc.weakmap_handles is cleaned up during GC sweep, not here */
+        /* NOTE: g_gcr.weakmap_handles is cleaned up during GC sweep, not here */
     }
 }
 
@@ -73040,7 +73113,7 @@ static int typed_array_init(JSContextHandle ctx, GCValue obj,
     /* The list holds views weakly: the weak step drops dead ones
      * (gc_weak_prune_buffer_views). */
     if (js_abuf_typed_arrays(abuf)->count == 0)
-        gc_handle_array_add(&g_gc.viewed_buffers, abuf);
+        gc_handle_array_add(&g_gcr.viewed_buffers, abuf);
     gc_handle_list_push(js_abuf_typed_arrays(abuf), ta_handle);
     SAFE_SET_HANDLE(p, JSObjectHandle, u.typed_array_handle, ta_handle);
     SAFE_SET(p, JSObjectHandle, u.array.count, len);
@@ -74312,7 +74385,7 @@ static void js_weakref_finalizer(JSRuntimeHandle rt, GCValue val)
     if (!SAFE_VALID(wrd))
         return;
     js_weakref_free(rt, SAFE_GET_OR(wrd, JSWeakRefDataHandle, target, GC_UNDEFINED));
-    /* NOTE: g_gc.weakref_handles is cleaned up during GC sweep, not here */
+    /* NOTE: g_gcr.weakref_handles is cleaned up during GC sweep, not here */
     /* GC frees automatically */;
 }
 
@@ -74346,7 +74419,7 @@ static GCValue js_weakref_constructor(JSContextHandle ctx, GCValue new_target,
     JSWeakRefDataHandle wrd = wrd_handle;
     SAFE_SET_VALUE(wrd, JSWeakRefDataHandle, target, js_weakref_new(ctx, arg));
     /* Add to typed weakref handle array for GC sweep */
-    if (gc_handle_array_add(&g_gc.weakref_handles, wrd_handle) < 0)
+    if (gc_handle_array_add(&g_gcr.weakref_handles, wrd_handle) < 0)
         return JS_EXCEPTION;
     JS_SetOpaqueHandle(obj, wrd_handle);
     return obj;
@@ -74396,7 +74469,7 @@ static void js_finrec_finalizer(JSRuntimeHandle rt, GCValue val)
                 JS_FreeContext(realm);
         }
         */
-        /* NOTE: g_gc.finrec_handles is cleaned up during GC sweep, not here */
+        /* NOTE: g_gcr.finrec_handles is cleaned up during GC sweep, not here */
         /* GC frees: js_free_rt(rt, frd); */
     }
 }
@@ -74487,7 +74560,7 @@ static GCValue js_finrec_constructor(JSContextHandle ctx, GCValue new_target,
     SAFE_SET_HANDLE(frd, JSFinalizationRegistryDataHandle, owner_handle, JS_VALUE_GET_OBJ(obj));
     JS_SetOpaqueHandle(obj, frd_handle);
     /* Add to typed finrec handle array for GC sweep (owner set first) */
-    if (gc_handle_array_add(&g_gc.finrec_handles, frd_handle) < 0)
+    if (gc_handle_array_add(&g_gcr.finrec_handles, frd_handle) < 0)
         return JS_EXCEPTION;
     return obj;
 }
@@ -75052,7 +75125,7 @@ int JS_SnapshotTake(JSRuntimeHandle rt, JSContextHandle ctx)
     g_jsnap.atom_hash = lf_hash_dup(js_rt_atom_hash(rt));
     g_jsnap.shape_hash = lf_hash_dup(js_rt_shape_hash(rt));
     ok = g_jsnap.atom_hash && g_jsnap.shape_hash;
-    if (ok && g_feedback_all_epoch == g_gc_epoch && g_feedback_all_n) {
+    if (ok && g_feedback_all_epoch == gc_tl_epoch && g_feedback_all_n) {
         g_jsnap.feedback = (GCHandle *)js_plain_realloc(NULL, g_feedback_all_n * sizeof(GCHandle));
         ok = g_jsnap.feedback != NULL;
         if (ok) {
@@ -75116,7 +75189,7 @@ int JS_SnapshotRestore(JSRuntimeHandle *prt, JSContextHandle *pctx)
     g_ss_ctx = g_jsnap.ss_ctx;
     js_c_frame_pool_clear(FALSE);
     g_feedback_all_n = 0;
-    g_feedback_all_epoch = g_gc_epoch;
+    g_feedback_all_epoch = gc_tl_epoch;
     if (g_jsnap.feedback_n) {
         if (g_feedback_all_cap < g_jsnap.feedback_n) {
             GCHandle *a = (GCHandle *)js_plain_realloc(g_feedback_all, g_jsnap.feedback_n * sizeof(GCHandle));

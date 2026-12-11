@@ -30,7 +30,7 @@
 #include "gc_collector.h"
 
 _Atomic uint32_t g_gc_poll_flag;
-GCCollector g_col;
+GCCollector g_col_main;
 
 /* ============================================================================
  * Configuration and statistics
@@ -79,11 +79,12 @@ void gc_set_config(const GCConfig *cfg) {
 
 void gc_get_stats(GCStats *s) {
     *s = g_core.stats;
-    s->regions_in_use = atomic_load(&g_core.regions_in_use);
+    s->regions_in_use = atomic_load(&g_pool.regions_in_use);
     size_t used = 0, committed = 0;
-    uint32_t hwm = atomic_load(&g_core.region_hwm);
+    uint32_t hwm = atomic_load(&g_pool.region_hwm);
     for (uint32_t i = 0; i < hwm; i++) {
-        GCRegion *r = &g_core.regions[i];
+        GCRegion *r = &g_pool.regions[i];
+        if (!gc_core_region_mine_live(r)) continue;   /* (another domain's, or not in use) */
         uint32_t st = atomic_load(&r->state);
         /* committed: regions not given back, less the hole pages given back */
         if (st != GC_RS_UNUSED && !r->decommitted)
@@ -169,7 +170,7 @@ static bool header_condemned(const GCHeader *hdr) {
 }
 
 bool gc_object_is_dead(GCHandle handle) {
-    if (!g_gc.weak_step_active) return false;
+    if (!g_gcr.weak_step_active) return false;
     if (handle == GC_HANDLE_NULL) return true;
     GCHeader *hdr = handle_header(handle);
     if (!hdr) return true;
@@ -179,9 +180,13 @@ bool gc_object_is_dead(GCHandle handle) {
 /* Mark callback handed to the engine's mark_children(). */
 static void mark_cb(JSRuntimeHandle rt, GCHandle h) {
     (void)rt;
+    /* (its region this domain's and in use first: another domain may still be committing a fresh region's
+     * liveness bits, under a handle limit already past it) */
+    if (!gc_core_handle_mine(h)) return;
     GCHeader *hdr = handle_header(h);
     if (!hdr) return;
     GCRegion *r = header_region(hdr);
+    if (r->dom != g_dom_id) return;   /* (another domain's: a stale reference, its collector's business) */
     if (!in_cycle(r, hdr)) return;
     if (set_mark(r, hdr)) {
         GC_TRACE(h, "marked");
@@ -305,10 +310,10 @@ void gc_col_rescan_card(JSRuntimeHandle rt, uint32_t card) {
     if (!r) return;
     uint32_t st = atomic_load_explicit(&r->state, memory_order_acquire);
     if (st == GC_RS_HUMONGOUS_CONT) {
-        r = &g_core.regions[r->humongous_head];
+        r = &g_pool.regions[r->humongous_head];
         st = atomic_load_explicit(&r->state, memory_order_acquire);
     }
-    if (!gc_core_region_in_use(st)) return;
+    if (!gc_core_region_in_use(st) || r->dom != g_dom_id) return;
     uintptr_t top = atomic_load_explicit(&r->top, memory_order_acquire);
     if (hi > top) hi = top;
     if (lo >= hi) return;
@@ -388,11 +393,11 @@ static void scan_stack(JSRuntimeHandle rt, bool pin, JS_MarkFunc *cb) {
     if (!lo || hi <= lo || hi - lo > ((size_t)512 << 20)) return;
     uint32_t hwm_handles = atomic_load_explicit(&g_gc.handle_limit, memory_order_acquire);
     uintptr_t heap_lo = (uintptr_t)g_gc.heap_base;
-    uintptr_t heap_hi = heap_lo + ((uintptr_t)atomic_load(&g_core.region_hwm) << GC_REGION_SHIFT);
+    uintptr_t heap_hi = heap_lo + ((uintptr_t)atomic_load(&g_pool.region_hwm) << GC_REGION_SHIFT);
 
     for (uintptr_t a = lo; a + sizeof(uint32_t) <= hi; a += sizeof(uint32_t)) {
         uint32_t w = *(const uint32_t *)a;
-        if (w != GC_HANDLE_NULL && w < hwm_handles)
+        if (w != GC_HANDLE_NULL && w < hwm_handles && gc_core_handle_mine(w))
             cb(rt, (GCHandle)w);
     }
     for (uintptr_t a = (lo + 7) & ~(uintptr_t)7; a + sizeof(uintptr_t) <= hi; a += sizeof(uintptr_t)) {
@@ -400,6 +405,10 @@ static void scan_stack(JSRuntimeHandle rt, bool pin, JS_MarkFunc *cb) {
         if (w < heap_lo || w >= heap_hi) continue;
         /* Check the address and the byte before it: a pointer one past the
          * end of an object belongs to that object. */
+        {
+            GCRegion *wr_ = gc_core_region_of((const void *)w);
+            if (!wr_ || !gc_core_region_mine_live(wr_)) continue;
+        }
         for (int d = 0; d < 2; d++) {
             GCHeader *hdr = gc_core_object_containing((const void *)(w - (uintptr_t)d));
             if (!hdr || !gc_core_header_is_current(hdr)) continue;
@@ -426,8 +435,8 @@ static void enumerate_roots(JSRuntimeHandle rt, bool pin, JS_MarkFunc *cb) {
      * cycle includes: marking does not need to visit them.  The verifier
      * still does. */
     if (cb != mark_cb) {
-        for (uint32_t i = 0; i < g_gc.atom_handles.count; i++) {
-            GCHandle h = g_gc.atom_handles.handles[i];
+        for (uint32_t i = 0; i < g_gcr.atom_handles.count; i++) {
+            GCHandle h = g_gcr.atom_handles.handles[i];
             if (gc_handle_array_entry_is_valid(h)) cb(rt, h);
         }
     }
@@ -449,9 +458,9 @@ static void enumerate_roots(JSRuntimeHandle rt, bool pin, JS_MarkFunc *cb) {
 
 /* Pin what running code holds raw pointers to (stack, active frames). */
 static void pin_running_code(JSRuntimeHandle rt) {
-    uint32_t hwm = atomic_load(&g_core.region_hwm);
+    uint32_t hwm = atomic_load(&g_pool.region_hwm);
     for (uint32_t i = 0; i < hwm; i++)
-        g_core.regions[i].pinned = false;
+        if (gc_core_region_mine_live(&g_pool.regions[i])) g_pool.regions[i].pinned = false;
     g_col.pins_n = 0;
     if (rt != GC_HANDLE_NULL) JS_GCForEachActiveFrameObject(rt, pin_handle_cb);
     scan_stack(rt, true, ignore_cb);
@@ -492,10 +501,10 @@ contexts:
 }
 
 static void weak_step(JSRuntimeHandle rt) {
-    g_gc.weak_step_active = true;
+    g_gcr.weak_step_active = true;
     if (rt != GC_HANDLE_NULL) JS_GCWeakStep(rt);
     gc_col_finalize_dead(rt, true);
-    g_gc.weak_step_active = false;
+    g_gcr.weak_step_active = false;
 }
 
 /* Free a condemned object's handle.  The CAS makes this safe against the
@@ -536,9 +545,10 @@ size_t gc_col_sweep_region(GCRegion *r, uintptr_t limit, bool now) {
 /* Stop-the-world sweep of the whole heap; releases regions that end up
  * empty. */
 static void sweep_all_now(void) {
-    uint32_t hwm = atomic_load(&g_core.region_hwm);
+    uint32_t hwm = atomic_load(&g_pool.region_hwm);
     for (uint32_t i = 0; i < hwm; i++) {
-        GCRegion *r = &g_core.regions[i];
+        GCRegion *r = &g_pool.regions[i];
+        if (!gc_core_region_mine_live(r)) continue;   /* (another domain's, or not in use) */
         uint32_t st = atomic_load(&r->state);
         if (!gc_core_region_in_use(st)) continue;
         if (r->permanent) continue;
@@ -567,9 +577,10 @@ static void begin_cycle(int kind, bool clear_bits) {
     /* A minor cycle keeps the bitmap: what is marked is old. */
     if (kind != GC_CYCLE_MINOR) g_col.parity ^= 1;
     atomic_store_explicit(&g_col.promoted, 0, memory_order_relaxed);
-    uint32_t hwm = atomic_load(&g_core.region_hwm);
+    uint32_t hwm = atomic_load(&g_pool.region_hwm);
     for (uint32_t i = 0; i < hwm; i++) {
-        GCRegion *r = &g_core.regions[i];
+        GCRegion *r = &g_pool.regions[i];
+        if (!gc_core_region_mine_live(r)) continue;   /* (another domain's, or not in use) */
         uint32_t st = atomic_load(&r->state);
         r->pinned = false;
         if (!gc_core_region_in_use(st)) continue;
@@ -582,9 +593,10 @@ static void begin_cycle(int kind, bool clear_bits) {
 static void end_cycle(void) {
     g_col.kind = GC_CYCLE_NONE;
     g_col.work.n = 0;
-    uint32_t hwm = atomic_load(&g_core.region_hwm);
+    uint32_t hwm = atomic_load(&g_pool.region_hwm);
     for (uint32_t i = 0; i < hwm; i++) {
-        GCRegion *r = &g_core.regions[i];
+        GCRegion *r = &g_pool.regions[i];
+        if (!gc_core_region_mine_live(r)) continue;   /* (another domain's, or not in use) */
         r->pinned = false;
         r->collecting = false;
     }
@@ -595,7 +607,7 @@ static void end_cycle(void) {
  * ============================================================================ */
 
 static void full_collection(uintptr_t stack_lo) {
-    JSRuntimeHandle rt = g_gc.rt;
+    JSRuntimeHandle rt = g_gcr.rt;
     uint64_t t0 = gc_os_now_ns();
     gc_core_alloc_ctx_retire(&g_core.js_young);
     gc_core_alloc_ctx_retire(&g_core.js_old);

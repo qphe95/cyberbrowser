@@ -27,6 +27,7 @@ enum { GC_OWNER_NONE = 0, GC_OWNER_JS, GC_OWNER_GC };
 
 typedef struct GCRegion {
     _Atomic uint32_t state;
+    uint32_t dom;              /* the domain whose region it is while in use */
     uint32_t space;            /* state while in use */
     uint32_t alloc_owner;      /* allocation context currently filling it */
     uint32_t humongous_head;   /* index of the first region of a humongous run */
@@ -63,6 +64,8 @@ typedef struct GCRegion {
     uint64_t pages_off[(GC_REGION_SIZE / GC_OS_PAGE_SIZE + 63) / 64];
     uint32_t pages_off_n;
     bool in_recyclable;               /* listed in g_core.recyclable (under its lock) */
+    uint32_t rec_dom;                 /* the domain whose list it is in: a region released and claimed by another
+                                       * domain may still be in the first one's list, which skips it */
 } GCRegion;
 
 /* Lines: 128-byte units of a region, starting GC_HEADER_SIZE into it so
@@ -110,7 +113,8 @@ typedef struct GCRegistry {
     uint32_t cap;
 } GCRegistry;
 
-typedef struct GCCore {
+/* The region pool, shared by every domain: claims are lock-free. */
+typedef struct GCPool {
     GCRegion *regions;
     _Atomic uint32_t region_hwm;
     uint32_t region_hint;
@@ -119,6 +123,10 @@ typedef struct GCCore {
     _Atomic uint32_t pages_decommitted;   /* hole pages given back, over all regions */
     _Atomic uint32_t free_committed;      /* free regions kept committed (GC_FREE_COMMITTED_MAX) */
     void *heap_reservation;
+} GCPool;
+extern GCPool g_pool;
+
+typedef struct GCCore {
 
     GCAllocCtx js_young;   /* JS thread: nursery */
     GCAllocCtx js_old;     /* JS thread: pretenured objects */
@@ -152,7 +160,47 @@ typedef struct GCCore {
     GCStats stats;
 } GCCore;
 
-extern GCCore g_core;
+struct GCCollector;
+struct GCConc;
+/* One JS thread's heap: its regions (GCRegion.dom), allocation contexts,
+ * collector state and collector thread.  regs first: the public header's
+ * view of it. */
+typedef struct GCDomain {
+    GCDomRegs regs;
+    uint32_t id;
+    GCCore core;
+    struct GCCollector *col;
+    struct GCConc *conc;
+    _Atomic uint32_t poll;     /* a worker domain's poll word (the main one's is g_gc_poll_flag) */
+    uint32_t epoch;            /* its heap generation (gc_tl_epoch) */
+    bool used;
+} GCDomain;
+#define GC_MAX_DOMAINS 32
+extern GCDomain g_domains[GC_MAX_DOMAINS];
+extern __thread GCDomain *gc_tl_dom;
+void gc_domain_enter_collector(GCDomain *d);
+/* (quickjs_gc_unified.c) the current domain's allocation contexts, tables and settings
+ * (settings copied from `from`); its regions released; its tables freed */
+void gc_core_domain_init(const GCCore *from);
+void gc_core_domain_release_regions(void);
+void gc_core_domain_free_tables(void);
+void gc_core_thread_scratch_free(void);
+#define g_core (gc_tl_dom->core)
+#define g_dom_id (gc_tl_dom->id)
+/* (a region of this thread's domain) */
+static inline bool gc_core_region_mine(const GCRegion *r) { return r->dom == gc_tl_dom->id; }
+/* (in use and this domain's: its state read first -- a region is given its domain before it is published in use,
+ * so one another domain claims after this region was ours is never taken for ours) */
+static inline bool gc_core_region_mine_live(GCRegion *r) {
+    uint32_t st = atomic_load_explicit(&r->state, memory_order_acquire);
+    if (st != GC_RS_NURSERY && st != GC_RS_OLD && st != GC_RS_HUMONGOUS && st != GC_RS_HUMONGOUS_CONT) return false;
+    return r->dom == gc_tl_dom->id;
+}
+/* (the handle's object is in this domain's regions) */
+static inline bool gc_core_handle_mine(uint32_t h) {
+    GCRegion *r = &g_pool.regions[h >> (GC_REGION_SHIFT - 4)];
+    return gc_core_region_mine_live(r);
+}
 
 /* Heap (quickjs_gc_unified.c) */
 GCRegion *gc_core_region_acquire(uint32_t space);
@@ -186,11 +234,11 @@ void gc_col_mark_copy(GCHeader *hdr);
 static inline GCRegion *gc_core_region_of(const void *p) {
     uintptr_t off = (uintptr_t)p - (uintptr_t)g_gc.heap_base;
     if (off >= g_gc.heap_reserved) return 0;
-    return &g_core.regions[off >> GC_REGION_SHIFT];
+    return &g_pool.regions[off >> GC_REGION_SHIFT];
 }
 
 static inline uint8_t *gc_core_region_start(const GCRegion *r) {
-    return g_gc.heap_base + ((size_t)(r - g_core.regions) << GC_REGION_SHIFT);
+    return g_gc.heap_base + ((size_t)(r - g_pool.regions) << GC_REGION_SHIFT);
 }
 
 static inline uintptr_t gc_core_line_base(const GCRegion *r) {

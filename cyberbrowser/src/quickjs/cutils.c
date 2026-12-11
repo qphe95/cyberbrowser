@@ -315,7 +315,7 @@ int unicode_from_utf8(const uint8_t *p, int max_len, const uint8_t **pp)
 
 #if defined(EMSCRIPTEN) || defined(__ANDROID__)
 
-static void *rqsort_arg;
+static __thread void *rqsort_arg;
 static int (*rqsort_cmp)(const void *, const void *, void *);
 
 static int rqsort_cmp2(const void *p1, const void *p2)

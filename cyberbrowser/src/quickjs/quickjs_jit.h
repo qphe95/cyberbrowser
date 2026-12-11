@@ -76,7 +76,7 @@ typedef struct JitIC {
     uint8_t n;                      /* ways in use */
     uint8_t mega;                   /* more shapes than ways: no more filling */
 } JitIC;
-extern uint32_t g_jit_proto_epoch;
+extern __thread uint32_t g_jit_proto_epoch;
 const GCValue *jit_get_field_ic(JitIC *ic, const GCValue *obj, JSAtom atom);
 
 /* A compiled function. */

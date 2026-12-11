@@ -30193,6 +30193,10 @@ static bool layout_is_img(const HtmlNode *node)
  * starts the fetch on first use and notifies when the size is known); the
  * width/height attributes stand in while it is unknown.  Thread-safe. */
 static __thread const LayoutStyle *t_img_vb;   /* (the box's style while sizing it: its object-view-box) */
+/* (sizing a box both of whose sizes are given: its image's size moves nothing, so its coming asks for no layout
+ * again -- apple.com/iphone-duo's gallery pictures, each source swap two whole layouts, the second only for
+ * the size of an image CSS sizes 1260x612 anyway.  CYBER_IMG_FIXED_ASK=1: asked as any) */
+static __thread bool t_img_noask;
 static bool layout_img_natural(const LayoutContext *ctx, HtmlNode *node, double *nw, double *nh, unsigned *dims,
                                double *ratio)
 {
@@ -30219,7 +30223,7 @@ static bool layout_img_natural(const LayoutContext *ctx, HtmlNode *node, double 
         if (url && t_img_vb && t_img_vb->img_orient_none) url = display_list_noexif_node(url, ctx ? ctx->base_url : "", node);
         if (url) {
             int w = 0, h = 0;
-            bool ok = image_cache_natural_size(ic, url, &w, &h);
+            bool ok = t_img_noask ? image_cache_natural_size_paint(ic, url, &w, &h) : image_cache_natural_size(ic, url, &w, &h);
             float r = 0.0f;
             if (ok) image_cache_intrinsic(ic, url, dims, &r);
             free(url);
@@ -30287,7 +30291,12 @@ static void layout_img_size(const LayoutContext *ctx, HtmlNode *node, double cw_
     double nw, nh;
     unsigned dims;
     double own_ratio;
+    static int ask_env = -1;
+    if (ask_env < 0) { const char *e = getenv("CYBER_IMG_FIXED_ASK"); ask_env = e && e[0] == '1'; }
+    bool sna = t_img_noask;
+    if (!w_auto && !h_auto && !ask_env) t_img_noask = true;
     bool known = layout_img_natural(ctx, node, &nw, &nh, &dims, &own_ratio);
+    t_img_noask = sna;
     double aw = layout_attr_px(node, "width"), ah = layout_attr_px(node, "height");
     /* (laid out turned: its natural sizes across) */
     if (t_img_vb && t_img_vb->wm_swapped) {
@@ -30325,12 +30334,32 @@ static void layout_img_size_box(const LayoutContext *ctx, const LayoutBox *box, 
 {
     const LayoutStyle *svb = t_img_vb;
     t_img_vb = box ? box->s : NULL;
+    /* (both its sizes given, of lengths or of a parent whose sizes are lengths: whatever pass measures it, its
+     * image's own size moves nothing) */
+    bool sna = t_img_noask;
+    {
+        static int ask_env = -1;
+        if (ask_env < 0) { const char *e = getenv("CYBER_IMG_FIXED_ASK"); ask_env = e && e[0] == '1'; }
+        const LayoutStyle *bs = box ? box->s : NULL;
+        if (!ask_env && bs && ctx && bs->width_set && bs->height_set && !bs->h_kw && !bs->width_keyword && !bs->csz_w && !bs->csz_h && !bs->w_mm) {
+            bool pct = bs->width_percent > 0.0 || bs->height_percent > 0.0;
+            bool ok_ = !pct;
+            if (pct && box >= ctx->boxes && box < ctx->boxes + ctx->tree.count) {
+                int pi = ctx->tree.nodes[box - ctx->boxes].parent_idx;
+                const LayoutStyle *ps = pi >= 0 ? ctx->boxes[pi].s : NULL;
+                ok_ = ps && ps->width_set && ps->height_set && !(ps->width_percent > 0.0) && !(ps->height_percent > 0.0) &&
+                      !ps->h_kw && !ps->width_keyword && !ps->csz_w && !ps->csz_h && !ps->w_mm;
+            }
+            if (ok_) t_img_noask = true;
+        }
+    }
     /* (filling the containing block: less its own margins and edges) */
     if (box && cb_w > 0.0) {
         double e_ = box->margin_left + box->margin_right + layout_horizontal_border_padding(box);
         if (e_ > 0.0) cb_w = cb_w - e_ > 0.0 ? cb_w - e_ : 0.0;
     }
     layout_img_size(ctx, node, cw_in, w_auto, ch_in, h_auto, cw_out, ch_out, cb_w);
+    t_img_noask = sna;
     t_img_vb = svb;
     int c = box ? CSS_CONTAIN_SIZE_OF(box->s) : 0;
     if (box && !c && box->s->aspect_ratio_prop && box->s->aspect_ratio > 0.0) {
@@ -54868,8 +54897,13 @@ static void layout_flow_begin(LayoutContext *ctx)
         bool dk = F->img_dn && dn && i < ctx->base_count && d >= 0 && d < F->img_n;   /* (not a pseudo box: its owner's node) */
         if (dk && F->img_dn[d] == (const void *)dn && !(img_attr && img_attr[i])) sig = F->img_sig[d];
         else {
+            /* (only read: the sizing that needs it asks for it, so one whose size moves nothing lays out
+             * nothing again when it comes -- this read alone asked for apple.com's gallery pictures) */
+            bool sna_ = t_img_noask;
+            t_img_noask = true;
             if (layout_is_img(dn) && layout_img_natural(ctx, dn, &nw, &nh, &dims, NULL))
                 sig = ((uint64_t)(uint32_t)nw << 32 | (uint32_t)nh) + 1;
+            t_img_noask = sna_;
             if (dk) { F->img_dn[d] = dn; F->img_sig[d] = sig; }
         }
         F->cur.img[i] = sig;

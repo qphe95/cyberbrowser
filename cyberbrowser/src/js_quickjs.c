@@ -68,7 +68,7 @@ int timer_has_pending(void);
 void timer_api_reset(void);
 
 /* From QuickJS: last property read on undefined/null (diagnostic) */
-extern char g_last_undefined_prop[256];
+extern __thread char g_last_undefined_prop[256];
 
 /* Start URL used for resolving relative stylesheet / fetch URLs. */
 extern const char *g_cyber_start_url;
@@ -166,7 +166,7 @@ GCValue js_style_get_property_value(JSContextHandle ctx, GCValue this_val, int a
  * @param fmt       Format string for the log message (should include %s for error)
  * @param get_stack If true, also logs the stack trace if available
  */
-extern char g_last_undefined_prop[256];
+extern __thread char g_last_undefined_prop[256];
 
 static void js_quickjs_log_exception(JSContextHandle ctx, const char *tag, const char *fmt, bool get_stack) {
     GCValue exception = JS_GetException(ctx);

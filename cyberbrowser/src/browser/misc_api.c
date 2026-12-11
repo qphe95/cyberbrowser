@@ -36,7 +36,7 @@ static bool ce_log_enabled(void) {
 // Define macro to access private GCM functions
 #define MBEDTLS_DECLARE_PRIVATE_IDENTIFIERS 1
 
-extern char g_last_undefined_prop[256];
+extern __thread char g_last_undefined_prop[256];
 #include "mbedtls/private/gcm.h"
 
 GCValue js_dummy_function_true(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {

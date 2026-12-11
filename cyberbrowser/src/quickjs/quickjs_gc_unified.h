@@ -300,10 +300,16 @@ typedef struct GCState {
     size_t heap_reserved;
     uint8_t *cards;                   /* software dirty flags, one per card */
 
+    bool initialized;
+} GCState;
+
+extern GCState g_gc;
+
+/* A domain's engine registries (WORKER_THREADS_DESIGN.md): one JS thread's
+ * runtime and the tables kept for it.  g_gcr is the current thread's. */
+typedef struct GCDomRegs {
     /* Weak predicate: set while the weak step of a cycle runs. */
     bool weak_step_active;
-
-    bool initialized;
     GCHandle rt;
 
     /* Registries kept by the engine (JS thread only). */
@@ -312,12 +318,29 @@ typedef struct GCState {
     JSHandleArray weakref_handles;
     JSHandleArray finrec_handles;
     JSHandleArray viewed_buffers;     /* ArrayBuffer data with views (pruned in the weak step) */
-} GCState;
-
-extern GCState g_gc;
+} GCDomRegs;
+extern __thread GCDomRegs *gc_tl_regs;
+#define g_gcr (*gc_tl_regs)
+/* The poll word this thread's polls read: the page thread's is g_gc_poll_flag
+ * (compiled code reads it by address), a worker thread's its domain's. */
+extern __thread _Atomic uint32_t *gc_tl_poll;
+/* Domains: the page thread's is the main one (id 0).  gc_domain_new makes one
+ * for a new JS thread, which enters it (gc_domain_enter) before any JS; its
+ * collector thread enters it too.  gc_domain_free ends it (its thread's
+ * runtime freed first). */
+struct GCDomain;
+struct GCDomain *gc_domain_new(void);
+void gc_domain_enter(struct GCDomain *d);
+void gc_domain_free(struct GCDomain *d);
+struct GCDomain *gc_domain_current(void);
+bool gc_domain_is_main(void);
+int gc_domains_alive(void);           /* worker domains alive */
 /* Bumped by every gc_init(): handles kept outside the heap from an earlier
  * heap are stale when it differs. */
 extern uint32_t g_gc_epoch;
+/* The heap generation this thread's engine caches belong to: its domain's.  A
+ * new heap, a restored snapshot or a new domain on the thread changes it. */
+extern __thread uint32_t gc_tl_epoch;
 
 /* Heap snapshot (the engine snapshot, JS_SnapshotTake / JS_SnapshotRestore):
  * the heap and its bookkeeping as they are, taken and put back whole.  Both
@@ -670,7 +693,7 @@ void gc_tick(void);
 extern _Atomic uint32_t g_gc_poll_flag;
 void gc_poll_slow(void);
 static inline void gc_poll(void) {
-    if (atomic_load_explicit(&g_gc_poll_flag, memory_order_relaxed))
+    if (atomic_load_explicit(gc_tl_poll, memory_order_relaxed))
         gc_poll_slow();
 }
 

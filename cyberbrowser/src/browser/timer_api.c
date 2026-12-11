@@ -22,7 +22,7 @@
 #include <pthread.h>
 
 /* Diagnostic: last property read on undefined/null before a TypeError. */
-extern char g_last_undefined_prop[256];
+extern __thread char g_last_undefined_prop[256];
 
 GCValue js_navigator_send_beacon(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
     if (argc < 1) return JS_FALSE;

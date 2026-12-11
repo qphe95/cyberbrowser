@@ -75,8 +75,23 @@ bool webgpu_canvas_has_frame(uint32_t node) {
 }
 
 /* (g_state -2: the web-GPU process went away, idle or crashed; the next context asks for a new one, once) */
+/* Contexts asked for and not yet answered: a page that only checks WebGL is there (apple.com's head script,
+ * getContext("webgl2") and dropped) doesn't wait the ~300 ms the web-GPU process takes to make its device.
+ * The answer is taken while waiting for any later reply (they come in order); a failed one is lost then. */
+static uint32_t g_pend_create[16];
+static int g_npend_create;
+static bool pend_create_take(uint32_t c, bool ok) {
+    for (int i = 0; i < g_npend_create; i++)
+        if (g_pend_create[i] == c) {
+            g_pend_create[i] = g_pend_create[--g_npend_create];
+            if (!ok && g_nlost < 64) g_lost[g_nlost++] = c;
+            return true;
+        }
+    return false;
+}
+
 static bool connected(void) {
-    if (g_state == -2) g_nlive = 0;     /* (a new process: none of the old contexts there) */
+    if (g_state == -2) { g_nlive = 0; g_npend_create = 0; }     /* (a new process: none of the old contexts there) */
     if (g_state == 0 || g_state == -2) g_state = g_bridge && g_bridge->connect() ? 1 : -1;
     return g_state > 0;
 }
@@ -118,6 +133,12 @@ static uint8_t *wait_reply(uint16_t type, uint32_t ctx, uint32_t seq, uint32_t *
                     if (g_pend[i].reply) { memcpy(g_pend[i].reply, b, n); g_pend[i].len = n; }
                     break;
                 }
+            continue;
+        }
+        if (t == WT_GL_CREATED && n >= sizeof(WtCreated) && !(type == WT_GL_CREATED && c == ctx)) {
+            WtCreated w_;
+            memcpy(&w_, b, sizeof(w_));
+            pend_create_take(c, w_.ok != 0);
             continue;
         }
         if (t != type) continue;
@@ -168,6 +189,13 @@ static GCValue n_gl_create(JSContextHandle ctx, GCValue this_val, int argc, GCVa
         /* (it ended since: a new one, and the context made there) */
         g_state = -2;
         if (!connected() || !g_bridge->send(TW_GL_CREATE, &q, sizeof(q), NULL, 0)) return JS_NewString(ctx, "the web-GPU process is gone");
+    }
+    static int lazy_ = -1;
+    if (lazy_ < 0) { const char *e = getenv("CYBER_GL_CREATE_WAIT"); lazy_ = !(e && e[0] == '1'); }
+    if (lazy_ && g_npend_create < 16) {
+        g_pend_create[g_npend_create++] = q.ctx;
+        live_add(q.ctx);
+        return JS_TRUE;
     }
     uint32_t len = 0;
     uint8_t *r = wait_reply(WT_GL_CREATED, q.ctx, 0, &len);

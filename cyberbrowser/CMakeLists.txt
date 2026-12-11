@@ -110,6 +110,7 @@ set(BE_SOURCES
     src/browser/range_api.c
     src/browser/idl_shape.c
     src/browser/worker_api.c
+    src/browser/worker_thread.c
     src/browser/anim_api.c
     src/browser_api_impl.c
     src/html_dom.c
@@ -513,6 +514,14 @@ target_include_directories(cb_t262 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMA
 target_link_libraries(cb_t262 PRIVATE cyberbrowser_lib)
 if(MINGW)
     target_link_options(cb_t262 PRIVATE "-Wl,--stack,67108864")
+endif()
+
+# multi-thread JS stress test (tests/jsmt): runtimes on several threads at once
+add_executable(cb_jsmt tests/jsmt/jsmt.c)
+target_include_directories(cb_jsmt PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src/quickjs)
+target_link_libraries(cb_jsmt PRIVATE cyberbrowser_lib)
+if(MINGW)
+    target_link_options(cb_jsmt PRIVATE "-Wl,--stack,67108864")
 endif()
 
 # =============================================================================

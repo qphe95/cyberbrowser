@@ -34,7 +34,7 @@ typedef struct GCCollector {
     uintptr_t stack_hi;
 } GCCollector;
 
-extern GCCollector g_col;
+#define g_col (*gc_tl_dom->col)
 
 typedef void JS_MarkFunc(JSRuntimeHandle rt, GCHandle handle);
 

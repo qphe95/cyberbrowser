@@ -23,6 +23,7 @@
 #include "browser_api_impl_internal.h"
 #include "dom_store.h"
 #include "http_download.h"
+#include "worker_thread.h"
 
 extern NodeId g_dom_document;
 
@@ -46,6 +47,7 @@ static struct {
     char **csp;                 /* the policies its creator's (csp.js serialize) for a local-scheme URL; NULL none */
     unsigned char *closed, *shared, *module;   /* module: { type: 'module' }, its script a module */
     unsigned char *csecure;                     /* (its creator a secure context: a data: URL worker's own secureness) */
+    WThread **thr;              /* a worker on a thread of its own (worker_thread.c); NULL one on this thread */
 } W;
 
 static WorkerTask *g_tasks;
@@ -63,7 +65,7 @@ static int worker_new(JSContextHandle owner, GCValue obj, const char *url, bool 
     if (W.n == W.cap) {
         int cap = W.cap ? W.cap * 2 : 8;
 #define G(f) W.f = realloc(W.f, (size_t)cap * sizeof(*W.f))
-        G(owner); G(ctx); G(obj); G(url); G(src); G(csp); G(closed); G(shared); G(module); G(csecure);
+        G(owner); G(ctx); G(obj); G(url); G(src); G(csp); G(closed); G(shared); G(module); G(csecure); G(thr);
 #undef G
         W.cap = cap;
     }
@@ -79,6 +81,7 @@ static int worker_new(JSContextHandle owner, GCValue obj, const char *url, bool 
     W.shared[w] = shared;
     W.module[w] = 0;
     W.csecure[w] = 0;
+    W.thr[w] = NULL;
     if (SAFE_VALID(owner)) {
         GCValue sc = JS_GetPropertyStr(owner, JS_GetGlobalObject(owner), "isSecureContext");
         if (JS_IsException(sc)) JS_GetException(owner);
@@ -142,8 +145,24 @@ static GCValue js_worker_start(JSContextHandle ctx, GCValue this_val, int argc, 
         const char *c = JS_ToCString(ctx, argv[5]);
         if (c) { W.csp[w] = strdup(c); JS_FreeCString(ctx, c); }
     }
+    /* (a dedicated classic worker of a blob: or data: script that needs only what worker_thread.js has: a thread of its own) */
+    if (!W.shared[w] && !W.module[w] && W.src[w] && worker_thread_eligible(W.src[w])) {
+        GCValue nm = argc > 6 ? argv[6] : JS_UNDEFINED;
+        const char *nms = JS_IsString(nm) ? JS_ToCString(ctx, nm) : NULL;
+        W.thr[w] = worker_thread_start(w, W.url[w], W.src[w], nms);
+        if (nms) JS_FreeCString(ctx, nms);
+        if (W.thr[w]) return JS_NewInt32(ctx, w);
+    }
     task_push(WT_START, w, NULL);
     return JS_NewInt32(ctx, w);
+}
+
+/* __cyberWorkerThreaded(row): its messages carry their buffers beside them (worker_thread.c) */
+static GCValue js_worker_threaded(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    (void)this_val;
+    int32_t w = -1;
+    if (argc < 1 || JS_ToInt32(ctx, &w, argv[0]) || w < 0 || w >= W.n) return JS_FALSE;
+    return JS_NewBool(ctx, W.thr[w] != NULL);
 }
 
 /* __cyberWorkerPost(row, message): to the worker, as a task. */
@@ -151,14 +170,22 @@ static GCValue js_worker_post(JSContextHandle ctx, GCValue this_val, int argc, G
     (void)this_val;
     int32_t w = -1;
     if (argc < 2 || JS_ToInt32(ctx, &w, argv[0]) || w < 0 || w >= W.n) return JS_UNDEFINED;
-    if (!W.closed[w]) task_push(WT_TO_WORKER, w, json_of(ctx, argv[1]));
+    if (W.closed[w]) return JS_UNDEFINED;
+    if (W.thr[w]) {
+        char *j = json_of(ctx, argv[1]);
+        WTMsg *m = worker_thread_msg(ctx, WTM_MESSAGE, j, argc > 2 ? argv[2] : JS_UNDEFINED);
+        free(j);
+        worker_thread_post(W.thr[w], m);
+        return JS_UNDEFINED;
+    }
+    task_push(WT_TO_WORKER, w, json_of(ctx, argv[1]));
     return JS_UNDEFINED;
 }
 
 static GCValue js_worker_terminate(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
     (void)this_val;
     int32_t w = -1;
-    if (argc > 0 && JS_ToInt32(ctx, &w, argv[0]) == 0 && w >= 0 && w < W.n) W.closed[w] = 1;
+    if (argc > 0 && JS_ToInt32(ctx, &w, argv[0]) == 0 && w >= 0 && w < W.n) { W.closed[w] = 1; if (W.thr[w]) worker_thread_terminate(W.thr[w]); }
     return JS_UNDEFINED;
 }
 
@@ -741,15 +768,50 @@ static void deliver(JSContextHandle ctx, GCValue fn, GCValue this_val, int argc,
 
 /* The heap is about to go: the workers and what was queued for them with it. */
 void worker_api_reset(void) {
+    worker_thread_stop_all();
     for (int i = 0; i < g_ntasks; i++) free(g_tasks[i].json);
     g_ntasks = 0;
     for (int w = 0; w < W.n; w++) { free(W.url[w]); free(W.src[w]); free(W.csp[w]); }
     W.n = 0;
 }
 
+/* What the workers on threads of their own sent: to their Worker objects, each a task. */
+static int thread_tick(void) {
+    WTMsg *list = worker_thread_take_out();
+    int n = 0;
+    for (WTMsg *m = list, *nx; m; m = nx) {
+        nx = m->next;
+        int w = m->row;
+        n++;
+        if (w < 0 || w >= W.n || !W.thr[w] || W.closed[w] == 1) { worker_thread_msg_free(m); continue; }
+        JSContextHandle oc = W.owner[w];
+        if (!SAFE_VALID(oc)) { worker_thread_msg_free(m); continue; }
+        GCValue og = JS_GetGlobalObject(oc);
+        if (m->kind == WTM_MESSAGE) {
+            GCValue data = JS_ParseJSON(oc, m->json, strlen(m->json), "<message>");
+            if (JS_IsException(data)) { JS_GetException(oc); data = JS_NULL; }
+            GCValue args[3] = { W.obj[w], data, worker_thread_msg_bufs(oc, m) };
+            deliver(oc, JS_GetPropertyStr(oc, og, "__cyberWorkerDeliver"), JS_UNDEFINED, 3, args);
+        } else if (m->kind == WTM_ERROR_EVENT) {
+            GCValue data = JS_ParseJSON(oc, m->json, strlen(m->json), "<error>");
+            if (JS_IsException(data)) { JS_GetException(oc); data = JS_NULL; }
+            GCValue args[2] = { W.obj[w], data };
+            deliver(oc, JS_GetPropertyStr(oc, og, "__cyberWorkerErrorEvent"), JS_UNDEFINED, 2, args);
+        } else if (m->kind == WTM_FAILED) {
+            W.closed[w] = 1;
+            GCValue arg = W.obj[w];
+            deliver(oc, JS_GetPropertyStr(oc, og, "__cyberWorkerError"), JS_UNDEFINED, 1, &arg);
+        }
+        timer_microtask_checkpoint(oc);
+        worker_thread_msg_free(m);
+    }
+    return n;
+}
+
 int worker_api_tick(JSContextHandle ctx) {
     (void)ctx;
-    if (!g_ntasks) return 0;
+    int nt = thread_tick();
+    if (!g_ntasks) return nt;
     /* (taken first: running them queues more, for the next turn) */
     int n = g_ntasks;
     WorkerTask *t = (WorkerTask *)malloc((size_t)n * sizeof(WorkerTask));
@@ -802,7 +864,7 @@ int worker_api_tick(JSContextHandle ctx) {
         free(t[i].json);
     }
     free(t);
-    return n;
+    return n + nt;
 }
 
 /* The Worker interface of a window realm (and the natives of a worker's). */
@@ -822,12 +884,13 @@ static const char k_worker_class[] =
     "      if (mod) { var cr_ = options.credentials === undefined ? 'same-origin' : String(options.credentials); mod = cr_ === 'omit' ? 2 : cr_ === 'include' ? 3 : 1; }\n"
     "      if (options !== undefined && options !== null && typeof options === 'object' && options.type !== undefined && ['classic', 'module'].indexOf(String(options.type)) < 0) throw new TypeError(\"Failed to construct 'Worker': The provided value '\" + options.type + \"' is not a valid enum value of type WorkerType.\");\n"
     "      if (g.__cyberCsp && !g.__cyberCsp.allow('worker', abs, null, 0)) { Object.defineProperty(this, '__w', { value: -1 }); g.__cyberCsp.errorLater(this); return; }\n"
-    "      Object.defineProperty(this, '__w', { value: start(this, abs, false, g.__cyberBlobText(abs), mod, /^(blob|data):/i.test(abs) && g.__cyberCsp ? g.__cyberCsp.serialize() : undefined) });\n"
+    "      Object.defineProperty(this, '__w', { value: start(this, abs, false, g.__cyberBlobText(abs), mod, /^(blob|data):/i.test(abs) && g.__cyberCsp ? g.__cyberCsp.serialize() : undefined, options !== undefined && options !== null && typeof options === 'object' && options.name !== undefined ? String(options.name) : '') });\n"
+    "      Object.defineProperty(this, '__wt', { value: !!(g.__cyberWorkerThreaded && g.__cyberWorkerThreaded(this.__w)) });\n"
     "    }\n"
     "    postMessage(m) {\n"
     "      if (!(this instanceof Worker)) throw new TypeError(\"Failed to execute 'postMessage' on 'Worker': Illegal invocation\");\n"
     "      if (arguments.length < 1) throw new TypeError(\"Failed to execute 'postMessage' on 'Worker': 1 argument required, but only 0 present.\");\n"
-    "      var tr_ = g.__cyberTransferList ? g.__cyberTransferList(arguments[1]) : []; post(this.__w, g.__cyberWire(m)); if (g.__cyberTransferDone) g.__cyberTransferDone(tr_);\n"
+    "      var tr_ = g.__cyberTransferList ? g.__cyberTransferList(arguments[1]) : []; var bufs_ = this.__wt ? [] : undefined; post(this.__w, g.__cyberWire(m, bufs_), bufs_); if (g.__cyberTransferDone) g.__cyberTransferDone(tr_);\n"
     "      var tl = arguments[1], tr = Array.isArray(tl) ? tl : (tl && typeof tl === 'object' && Array.isArray(tl.transfer) ? tl.transfer : null);\n"
     "      if (tr && g.ImageBitmap) for (var ti = 0; ti < tr.length; ti++) if (tr[ti] instanceof g.ImageBitmap) { try { g.__cyberDetachBitmap(tr[ti]); } catch (e) {} }\n"
     "    }\n"
@@ -892,7 +955,7 @@ static const char k_worker_class[] =
     "    if (!w.dispatchEvent(new ErrorEvent('error', init))) return;\n"
     "    if (g.dispatchEvent(new ErrorEvent('error', Object.assign({ error: null }, init))) && typeof g.__cyberWorkerOutError === 'function') g.__cyberWorkerOutError(init.message, init.filename, init.lineno, init.colno);\n"
     "  };\n"
-    "  g.__cyberWorkerDeliver = function (w, data) { w.dispatchEvent(new MessageEvent('message', { data: g.__cyberUnwire(data) })); };\n"
+    "  g.__cyberWorkerDeliver = function (w, data, bufs) { w.dispatchEvent(new MessageEvent('message', { data: g.__cyberUnwire(data, bufs) })); };\n"
     "})";
 
 void worker_api_install(JSContextHandle ctx, GCValue global) {
@@ -900,6 +963,7 @@ void worker_api_install(JSContextHandle ctx, GCValue global) {
         { "__cyberWorkerStart", js_worker_start, 2 }, { "__cyberWorkerPost", js_worker_post, 2 },
         { "__cyberWorkerTerminate", js_worker_terminate, 1 }, { "__cyberWorkerOut", js_worker_out, 1 },
         { "__cyberImport", js_worker_import, 1 }, { "__cyberWorkerOutError", js_worker_out_error, 4 },
+        { "__cyberWorkerThreaded", js_worker_threaded, 1 },
     };
     for (size_t i = 0; i < sizeof natives / sizeof natives[0]; i++)
         JS_DefinePropertyValueStr(ctx, global, natives[i].name, JS_NewCFunction(ctx, natives[i].fn, natives[i].name, natives[i].len),

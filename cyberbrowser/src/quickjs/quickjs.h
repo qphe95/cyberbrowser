@@ -1585,7 +1585,10 @@ void JS_SetIsHTMLDDA(JSContextHandle ctx, GCValue obj);
    bumps JS_watched_write_epoch, so an embedder can tell cheaply whether any
    of them changed. */
 void JS_SetWatched(JSContextHandle ctx, GCValue obj);
-extern uint64_t JS_watched_write_epoch;
+extern __thread uint64_t JS_watched_write_epoch;
+/* The calling thread runs a worker's runtime (interpreted only). */
+void JS_SetWorkerThread(void);
+void JS_WorkerThreadEnd(void);
 /* Virtual time: milliseconds added to every clock the page reads (Date,
  * and the embedder's timers and performance.now).  The embedder advances
  * it to skip idle waits; it never goes back. */

@@ -519,7 +519,7 @@ typedef struct JSMapState {
     uint32_t record_count_threshold; /* count at which a hash table
                                         resize is needed */
     GCHandle owner_handle; /* the Map/Set/WeakMap/WeakSet object */
-    /* NOTE: WeakMap/WeakSet use g_gc.weakmap_handles array, no header needed */
+    /* NOTE: WeakMap/WeakSet use g_gcr.weakmap_handles array, no header needed */
 } JSMapState;
 
 typedef struct JSMapIteratorData {
@@ -530,7 +530,7 @@ typedef struct JSMapIteratorData {
 
 typedef struct JSWeakRefData {
     GCValue target;
-    /* NOTE: Uses g_gc.weakref_handles array, no header needed */
+    /* NOTE: Uses g_gcr.weakref_handles array, no header needed */
 } JSWeakRefData;
 
 typedef struct JSFinalizationRegistryData {
@@ -538,7 +538,7 @@ typedef struct JSFinalizationRegistryData {
     GCHandle realm_handle; /* Handle to JSContext realm */
     GCValue cb;
     GCHandle owner_handle; /* the FinalizationRegistry object */
-    /* NOTE: Uses g_gc.finrec_handles array, no header needed */
+    /* NOTE: Uses g_gcr.finrec_handles array, no header needed */
 } JSFinalizationRegistryData;
 
 typedef struct JSFinRecEntry {

@@ -2628,13 +2628,18 @@ static bool drain(void) {
 static void wait_input(DWORD ms) {
     bool ready = !chan_arm(&g_chan) | !gpu_client_arm();
     if (g_have_ctl && !chan_arm(&g_ctl)) ready = true;
-    HANDLE w[3] = { chan_event(&g_chan), gpu_client_event(), g_have_ctl ? chan_event(&g_ctl) : NULL };
+    extern HANDLE worker_thread_wake_event(void);
+    extern int worker_thread_running(void);
+    HANDLE w[4] = { chan_event(&g_chan), gpu_client_event(), NULL, NULL };
+    int nw = 2;
+    if (g_have_ctl) w[nw++] = chan_event(&g_ctl);
+    if (worker_thread_running()) w[nw++] = worker_thread_wake_event();   /* (a worker on its own thread sent something) */
     /* (the log out before sleeping: buffered, it is written a batch at a time, and nothing waits in it while idle) */
     if (!ready) {
         fflush(stderr);
         extern double page_load_trace_clock(void);
         double iw0_ = page_load_trace_clock();
-        DWORD wr_ = WaitForMultipleObjects(g_have_ctl ? 3 : 2, w, FALSE, ms);
+        DWORD wr_ = WaitForMultipleObjects((DWORD)nw, w, FALSE, ms);
         double iw1_ = iw0_ > 0.0 ? page_load_trace_clock() : 0.0;
         if (iw0_ > 0.0 && iw1_ - iw0_ >= 2.0)
             fprintf(stderr, "[load-trace] %.1f idle %.1f ms (asked %ld, woke by %ld)\n", iw0_, iw1_ - iw0_, ms == INFINITE ? -1L : (long)ms, (long)wr_);

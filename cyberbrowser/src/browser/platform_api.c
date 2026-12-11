@@ -331,7 +331,7 @@ static void platform_api_run(JSContextHandle ctx, const char *src, const char *n
 
 /* (eval and new Function under a Content Security Policy: csp.js __cyberCspEval, which throws the EvalError) */
 extern int (*js_host_can_compile)(JSContextHandle ctx, GCValue source);
-extern int js_host_compile_trusted, js_host_compile_function;
+extern __thread int js_host_compile_trusted, js_host_compile_function;
 static int csp_can_compile(JSContextHandle ctx, GCValue source)
 {
     GCValue g = JS_GetGlobalObject(ctx);

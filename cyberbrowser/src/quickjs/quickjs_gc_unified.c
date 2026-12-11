@@ -94,8 +94,16 @@ __attribute__((constructor)) static void cyber_counters_init(void)
 }
 
 GCState g_gc;
+GCPool g_pool;
+extern struct GCCollector g_col_main;
+extern struct GCConc g_conc_main;
+GCDomain g_domains[GC_MAX_DOMAINS] = { [0] = { .id = 0, .col = &g_col_main, .conc = &g_conc_main, .used = true } };
+__thread GCDomain *gc_tl_dom = &g_domains[0];
+__thread GCDomRegs *gc_tl_regs = &g_domains[0].regs;
+__thread _Atomic uint32_t *gc_tl_poll = &g_gc_poll_flag;
 uint32_t g_gc_epoch;
-GCCore g_core;
+__thread uint32_t gc_tl_epoch;
+/* (g_core: the current domain's, gc_core.h) */
 
 /* ============================================================================
  * Bit helpers
@@ -140,7 +148,17 @@ bool gc_core_clear_handle(GCHandle h) {
     return atomic_fetch_and_explicit((_Atomic uint64_t *)&g_gc.alive[h >> 6], ~bit, memory_order_acq_rel) & bit;
 }
 
+static GCHandle gc_next_object_any(GCHandle prev);
+/* (this domain's: a region of another's skipped whole) */
 GCHandle gc_next_object(GCHandle prev) {
+    GCHandle h = gc_next_object_any(prev);
+    while (h != GC_HANDLE_NULL && !gc_core_handle_mine(h)) {
+        uint32_t next_region = ((h >> (GC_REGION_SHIFT - 4)) + 1) << (GC_REGION_SHIFT - 4);
+        h = gc_next_object_any(next_region - 1);
+    }
+    return h;
+}
+static GCHandle gc_next_object_any(GCHandle prev) {
     uint32_t limit = gc_handle_limit();
     uint32_t h = prev + 1;
     if (h >= limit) return GC_HANDLE_NULL;
@@ -309,13 +327,13 @@ static bool region_commit_metadata(GCRegion *r) {
 static bool region_prepare(GCRegion *r, bool fresh) {
     uint8_t *base = gc_core_region_start(r);
     if (!fresh && !r->decommitted && r->used_before)
-        atomic_fetch_sub_explicit(&g_core.free_committed, 1, memory_order_relaxed);
+        atomic_fetch_sub_explicit(&g_pool.free_committed, 1, memory_order_relaxed);
     if (fresh || r->decommitted) {
         if (!gc_os_commit(base, GC_REGION_SIZE)) return false;
         r->decommitted = false;
         if (fresh) {
-            atomic_fetch_add(&g_core.regions_committed, 1);
-            if (!region_commit_handles((uint32_t)(r - g_core.regions))) return false;
+            atomic_fetch_add(&g_pool.regions_committed, 1);
+            if (!region_commit_handles((uint32_t)(r - g_pool.regions))) return false;
         }
     } else if (r->used_before && !r->zeroed) {
         memset(base, 0, GC_REGION_SIZE);
@@ -336,6 +354,7 @@ static void region_activate(GCRegion *r, uint32_t space, uint32_t head, uint32_t
     uint8_t *base = gc_core_region_start(r);
     r->used_before = true;
     r->space = space;
+    r->dom = gc_tl_dom->id;
     r->alloc_owner = GC_OWNER_NONE;
     r->live_bytes = 0;
     r->tams = (uintptr_t)base;
@@ -349,23 +368,23 @@ static void region_activate(GCRegion *r, uint32_t space, uint32_t head, uint32_t
     r->humongous_count = count;
     atomic_store_explicit(&r->top, (uintptr_t)base + GC_HEADER_SIZE, memory_order_release);
     atomic_store_explicit(&r->state, space, memory_order_release);
-    atomic_fetch_add(&g_core.regions_in_use, 1);
+    atomic_fetch_add(&g_pool.regions_in_use, 1);
 }
 
 /* Claim a region for allocation.  Lock-free: CAS a FREE region, or take a
  * never-used one by bumping the high-water mark. */
 GCRegion *gc_core_region_acquire(uint32_t space) {
-    uint32_t hwm = atomic_load_explicit(&g_core.region_hwm, memory_order_acquire);
-    uint32_t hint = atomic_load_explicit((_Atomic uint32_t *)&g_core.region_hint, memory_order_relaxed);
+    uint32_t hwm = atomic_load_explicit(&g_pool.region_hwm, memory_order_acquire);
+    uint32_t hint = atomic_load_explicit((_Atomic uint32_t *)&g_pool.region_hint, memory_order_relaxed);
     if (hint >= hwm) hint = 0;
     for (uint32_t n = 0; n < hwm; n++) {
         uint32_t i = hint + n;
         if (i >= hwm) i -= hwm;
-        GCRegion *r = &g_core.regions[i];
+        GCRegion *r = &g_pool.regions[i];
         if (atomic_load_explicit(&r->state, memory_order_relaxed) != GC_RS_FREE) continue;
         uint32_t expect = GC_RS_FREE;
         if (!atomic_compare_exchange_strong(&r->state, &expect, GC_RS_CLAIMED)) continue;
-        atomic_store_explicit((_Atomic uint32_t *)&g_core.region_hint, i + 1, memory_order_relaxed);
+        atomic_store_explicit((_Atomic uint32_t *)&g_pool.region_hint, i + 1, memory_order_relaxed);
         if (!region_prepare(r, false)) {
             atomic_store(&r->state, GC_RS_FREE);
             return NULL;
@@ -373,12 +392,12 @@ GCRegion *gc_core_region_acquire(uint32_t space) {
         region_activate(r, space, i, 1);
         return r;
     }
-    uint32_t i = atomic_fetch_add(&g_core.region_hwm, 1);
+    uint32_t i = atomic_fetch_add(&g_pool.region_hwm, 1);
     if (i >= GC_MAX_REGIONS) {
         fprintf(stderr, "[GC] heap reservation exhausted\n");
         abort();
     }
-    GCRegion *r = &g_core.regions[i];
+    GCRegion *r = &g_pool.regions[i];
     atomic_store(&r->state, GC_RS_CLAIMED);
     if (!region_prepare(r, true)) {
         fprintf(stderr, "[GC] cannot commit region\n");
@@ -390,39 +409,39 @@ GCRegion *gc_core_region_acquire(uint32_t space) {
 
 /* Claim n contiguous regions for a humongous object. */
 static GCRegion *region_acquire_humongous(uint32_t n) {
-    uint32_t hwm = atomic_load_explicit(&g_core.region_hwm, memory_order_acquire);
+    uint32_t hwm = atomic_load_explicit(&g_pool.region_hwm, memory_order_acquire);
     for (uint32_t i = 0; i + n <= hwm; i++) {
         uint32_t k;
         for (k = 0; k < n; k++) {
             uint32_t expect = GC_RS_FREE;
-            if (!atomic_compare_exchange_strong(&g_core.regions[i + k].state, &expect, GC_RS_CLAIMED))
+            if (!atomic_compare_exchange_strong(&g_pool.regions[i + k].state, &expect, GC_RS_CLAIMED))
                 break;
         }
         if (k < n) {
             while (k > 0) {
                 k--;
-                atomic_store(&g_core.regions[i + k].state, GC_RS_FREE);
+                atomic_store(&g_pool.regions[i + k].state, GC_RS_FREE);
             }
             continue;
         }
         for (k = 0; k < n; k++) {
-            if (!region_prepare(&g_core.regions[i + k], false)) {
+            if (!region_prepare(&g_pool.regions[i + k], false)) {
                 fprintf(stderr, "[GC] cannot commit region\n");
                 abort();
             }
         }
         for (k = 0; k < n; k++)
-            region_activate(&g_core.regions[i + k], k == 0 ? GC_RS_HUMONGOUS : GC_RS_HUMONGOUS_CONT,
+            region_activate(&g_pool.regions[i + k], k == 0 ? GC_RS_HUMONGOUS : GC_RS_HUMONGOUS_CONT,
                             i, k == 0 ? n : 0);
-        return &g_core.regions[i];
+        return &g_pool.regions[i];
     }
-    uint32_t i = atomic_fetch_add(&g_core.region_hwm, n);
+    uint32_t i = atomic_fetch_add(&g_pool.region_hwm, n);
     if (i + n > GC_MAX_REGIONS) {
         fprintf(stderr, "[GC] heap reservation exhausted\n");
         abort();
     }
     for (uint32_t k = 0; k < n; k++) {
-        GCRegion *r = &g_core.regions[i + k];
+        GCRegion *r = &g_pool.regions[i + k];
         atomic_store(&r->state, GC_RS_CLAIMED);
         if (!region_prepare(r, true)) {
             fprintf(stderr, "[GC] cannot commit region\n");
@@ -430,9 +449,9 @@ static GCRegion *region_acquire_humongous(uint32_t n) {
         }
     }
     for (uint32_t k = 0; k < n; k++)
-        region_activate(&g_core.regions[i + k], k == 0 ? GC_RS_HUMONGOUS : GC_RS_HUMONGOUS_CONT,
+        region_activate(&g_pool.regions[i + k], k == 0 ? GC_RS_HUMONGOUS : GC_RS_HUMONGOUS_CONT,
                         i, k == 0 ? n : 0);
-    return &g_core.regions[i];
+    return &g_pool.regions[i];
 }
 
 /* Free regions kept committed, for a quick claim: the rest go back to the
@@ -442,22 +461,22 @@ static GCRegion *region_acquire_humongous(uint32_t n) {
 
 /* Return a region (or a whole humongous run) to the free pool. */
 void gc_core_region_release(GCRegion *r) {
-    uint32_t first = (uint32_t)(r - g_core.regions);
+    uint32_t first = (uint32_t)(r - g_pool.regions);
     uint32_t count = atomic_load(&r->state) == GC_RS_HUMONGOUS ? r->humongous_count : 1;
     for (uint32_t k = 0; k < count; k++) {
-        GCRegion *x = &g_core.regions[first + k];
+        GCRegion *x = &g_pool.regions[first + k];
         x->collecting = false;
         x->pinned = false;
         x->permanent = false;
         x->live_bytes = 0;
         x->alloc_owner = GC_OWNER_NONE;
         if (g_core.poison || x->pages_off_n ||
-            atomic_load_explicit(&g_core.free_committed, memory_order_relaxed) >= GC_FREE_COMMITTED_MAX) {
+            atomic_load_explicit(&g_pool.free_committed, memory_order_relaxed) >= GC_FREE_COMMITTED_MAX) {
             /* Pages inside its holes were given back, or enough free
              * regions are kept: give back all of it. */
             gc_os_decommit(gc_core_region_start(x), GC_REGION_SIZE);
             x->decommitted = true;
-            atomic_fetch_sub_explicit(&g_core.pages_decommitted, x->pages_off_n, memory_order_relaxed);
+            atomic_fetch_sub_explicit(&g_pool.pages_decommitted, x->pages_off_n, memory_order_relaxed);
             memset(x->pages_off, 0, sizeof(x->pages_off));
             x->pages_off_n = 0;
         } else if (x->used_before) {
@@ -471,10 +490,10 @@ void gc_core_region_release(GCRegion *r) {
                               ? (size_t)(top - (uintptr_t)base) : GC_REGION_SIZE;
             memset(base, 0, used);
             x->zeroed = true;
-            atomic_fetch_add_explicit(&g_core.free_committed, 1, memory_order_relaxed);
+            atomic_fetch_add_explicit(&g_pool.free_committed, 1, memory_order_relaxed);
         }
         atomic_store_explicit(&x->state, GC_RS_FREE, memory_order_release);
-        atomic_fetch_sub(&g_core.regions_in_use, 1);
+        atomic_fetch_sub(&g_pool.regions_in_use, 1);
     }
 }
 
@@ -539,7 +558,7 @@ static void decommit_hole_pages(GCRegion *r, uintptr_t hs, uintptr_t he) {
         }
         gc_os_decommit((void *)(base + (uintptr_t)pg * GC_OS_PAGE_SIZE), (size_t)(q - pg) * GC_OS_PAGE_SIZE);
         r->pages_off_n += q - pg;
-        atomic_fetch_add_explicit(&g_core.pages_decommitted, q - pg, memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_pool.pages_decommitted, q - pg, memory_order_relaxed);
         pg = q;
     }
 }
@@ -561,7 +580,7 @@ static void commit_hole_pages(GCRegion *r, uintptr_t lo, uintptr_t hi) {
             abort();
         }
         r->pages_off_n -= q - pg;
-        atomic_fetch_sub_explicit(&g_core.pages_decommitted, q - pg, memory_order_relaxed);
+        atomic_fetch_sub_explicit(&g_pool.pages_decommitted, q - pg, memory_order_relaxed);
         pg = q;
     }
 }
@@ -573,8 +592,8 @@ bool gc_core_page_is_off(const void *p) {
 }
 
 typedef struct { uintptr_t start, end; bool live; } HoleExtent;
-static HoleExtent *g_hole_ext;   /* sweeper-private scratch */
-static uint32_t g_hole_ext_cap;
+static __thread HoleExtent *g_hole_ext;   /* sweeper-private scratch */
+static __thread uint32_t g_hole_ext_cap;
 
 size_t gc_core_format_holes(GCRegion *r) {
     uintptr_t lb = gc_core_line_base(r);
@@ -658,8 +677,9 @@ void gc_core_offer_recyclable(GCRegion *r) {
         uint32_t *nr = (uint32_t *)realloc(g_core.recyclable, cap * sizeof(uint32_t));
         if (nr) { g_core.recyclable = nr; g_core.recyclable_cap = cap; }
     }
-    if (!r->in_recyclable && g_core.recyclable_n < g_core.recyclable_cap) {
-        g_core.recyclable[g_core.recyclable_n++] = (uint32_t)(r - g_core.regions);
+    if ((!r->in_recyclable || r->rec_dom != g_dom_id) && g_core.recyclable_n < g_core.recyclable_cap) {
+        g_core.recyclable[g_core.recyclable_n++] = (uint32_t)(r - g_pool.regions);
+        r->rec_dom = g_dom_id;
         r->in_recyclable = true;
     }
     atomic_flag_clear_explicit(&g_core.recyclable_lock, memory_order_release);
@@ -670,10 +690,10 @@ static GCRegion *take_recyclable(void) {
     GCRegion *got = NULL;
     while (atomic_flag_test_and_set_explicit(&g_core.recyclable_lock, memory_order_acquire)) {}
     while (g_core.recyclable_n && !got) {
-        GCRegion *r = &g_core.regions[g_core.recyclable[--g_core.recyclable_n]];
-        r->in_recyclable = false;
+        GCRegion *r = &g_pool.regions[g_core.recyclable[--g_core.recyclable_n]];
+        if (r->rec_dom == g_dom_id) r->in_recyclable = false;
         uint32_t expect = GC_RECYCLE_AVAILABLE;
-        if (atomic_load_explicit(&r->state, memory_order_acquire) == GC_RS_OLD &&
+        if (atomic_load_explicit(&r->state, memory_order_acquire) == GC_RS_OLD && r->dom == g_dom_id &&
             atomic_compare_exchange_strong(&r->recycle_state, &expect, GC_RECYCLE_OWNED))
             got = r;
     }
@@ -712,9 +732,10 @@ void gc_core_flag_context_holes(void) {
 }
 
 void gc_core_clear_new_lines(void) {
-    uint32_t hwm = atomic_load(&g_core.region_hwm);
+    uint32_t hwm = atomic_load(&g_pool.region_hwm);
     for (uint32_t i = 0; i < hwm; i++) {
-        GCRegion *r = &g_core.regions[i];
+        GCRegion *r = &g_pool.regions[i];
+        if (!gc_core_region_mine_live(r)) continue;   /* (another domain's, or not in use) */
         if (!atomic_load_explicit(&r->has_new_lines, memory_order_relaxed)) continue;
         atomic_store_explicit(&r->has_new_lines, false, memory_order_release);
         memset(r->new_lines, 0, GC_LINE_WORDS * sizeof(uint64_t));
@@ -1213,9 +1234,9 @@ GCHandle gc_alloc_ex(size_t size, JSGCObjectTypeEnum gc_obj_type, GCHandleArrayT
     GCHandle h = gc_alloc_in(size, gc_obj_type, atom || type_starts_old(gc_obj_type), atom);
     if (h == GC_HANDLE_NULL) return h;
     if (array_type == GC_HANDLE_ARRAY_ATOM)
-        gc_handle_array_add(&g_gc.atom_handles, h);
+        gc_handle_array_add(&g_gcr.atom_handles, h);
     else if (array_type == GC_HANDLE_ARRAY_WEAKREF)
-        gc_handle_array_add(&g_gc.weakref_handles, h);
+        gc_handle_array_add(&g_gcr.weakref_handles, h);
     return h;
 }
 
@@ -1288,7 +1309,7 @@ GCHeader *gc_core_object_containing(const void *p) {
     if (!r) return NULL;
     uint32_t st = atomic_load_explicit(&r->state, memory_order_acquire);
     if (st == GC_RS_HUMONGOUS_CONT) {
-        r = &g_core.regions[r->humongous_head];
+        r = &g_pool.regions[r->humongous_head];
         st = atomic_load_explicit(&r->state, memory_order_acquire);
     }
     if (!gc_core_region_in_use(st)) return NULL;
@@ -1356,8 +1377,8 @@ void gc_dirty_range_slow(const void *p, size_t size) {
  * Retired storage
  * ============================================================================ */
 
-static void **g_retired;
-static uint32_t g_retired_n, g_retired_cap;
+static __thread void **g_retired;
+static __thread uint32_t g_retired_n, g_retired_cap;
 
 void gc_core_retire(void *p) {
     if (!p) return;
@@ -1374,6 +1395,17 @@ void gc_core_retire(void *p) {
 void gc_core_free_retired(void) {
     for (uint32_t i = 0; i < g_retired_n; i++) free(g_retired[i]);
     g_retired_n = 0;
+}
+
+/* A thread that ran the GC ending (a worker's, or its collector): its scratch goes with it. */
+void gc_core_thread_scratch_free(void) {
+    gc_core_free_retired();
+    free(g_retired);
+    g_retired = NULL;
+    g_retired_cap = 0;
+    free(g_hole_ext);
+    g_hole_ext = NULL;
+    g_hole_ext_cap = 0;
 }
 
 /* Grow storage the GC thread may read: copy, publish, retire the old. */
@@ -1482,9 +1514,10 @@ void gc_for_each_object_of_type(JSGCObjectTypeEnum type, GCTypeIteratorFunc func
         return;
     }
     TypeWalk w = { type, func, user_data };
-    uint32_t hwm = atomic_load_explicit(&g_core.region_hwm, memory_order_acquire);
+    uint32_t hwm = atomic_load_explicit(&g_pool.region_hwm, memory_order_acquire);
     for (uint32_t i = 0; i < hwm; i++) {
-        GCRegion *r = &g_core.regions[i];
+        GCRegion *r = &g_pool.regions[i];
+        if (!gc_core_region_mine_live(r)) continue;   /* (another domain's, or not in use) */
         uint32_t st = atomic_load_explicit(&r->state, memory_order_acquire);
         if (!gc_core_region_in_use(st)) continue;
         gc_core_walk_region(r, (uintptr_t)gc_core_region_start(r) + GC_HEADER_SIZE,
@@ -1592,15 +1625,15 @@ void gc_keep_heap_once(void) { g_keep_next = true; }
 static bool gc_keep_heap(void) {
     if (!g_keep_next || g_handle_history || g_core.poison || g_core.trace_handle) return false;
     g_keep_next = false;
-    uint32_t hwm = atomic_load(&g_core.region_hwm), kept = 0;
+    uint32_t hwm = atomic_load(&g_pool.region_hwm), kept = 0;
     for (uint32_t i = 1; i < hwm; i++) {
-        GCRegion *x = &g_core.regions[i];
+        GCRegion *x = &g_pool.regions[i];
         if (x->decommitted) continue;
         uint8_t *base = gc_core_region_start(x);
         if (kept >= GC_KEEP_REGIONS) {
             gc_os_decommit(base, GC_REGION_SIZE);
             x->decommitted = true;
-            atomic_fetch_sub_explicit(&g_core.pages_decommitted, x->pages_off_n, memory_order_relaxed);
+            atomic_fetch_sub_explicit(&g_pool.pages_decommitted, x->pages_off_n, memory_order_relaxed);
             memset(x->pages_off, 0, sizeof(x->pages_off));
             x->pages_off_n = 0;
             continue;
@@ -1626,9 +1659,9 @@ static bool gc_keep_heap(void) {
         kept++;
     }
     g_kept.on = true;
-    g_kept.reservation = g_core.heap_reservation;
+    g_kept.reservation = g_pool.heap_reservation;
     g_kept.base = g_gc.heap_base;
-    g_kept.regions = g_core.regions;
+    g_kept.regions = g_pool.regions;
     g_kept.hwm = hwm;
     g_kept.committed = kept;
     g_kept.alive = g_gc.alive;
@@ -1639,15 +1672,15 @@ static bool gc_keep_heap(void) {
 /* (gc_init's part: the kept heap as the new one's, every region free) */
 static bool gc_take_kept_heap(void) {
     g_kept.on = false;
-    g_core.heap_reservation = g_kept.reservation;
+    g_pool.heap_reservation = g_kept.reservation;
     g_gc.heap_base = g_kept.base;
     g_gc.heap_reserved = GC_HEAP_RESERVE;
-    g_core.regions = g_kept.regions;
+    g_pool.regions = g_kept.regions;
     g_gc.alive = g_kept.alive;
     g_gc.cards = g_kept.cards;
     uint32_t hwm = g_kept.hwm;
     for (uint32_t i = 1; i < hwm; i++) {
-        GCRegion *x = &g_core.regions[i];
+        GCRegion *x = &g_pool.regions[i];
         x->space = 0;
         x->alloc_owner = GC_OWNER_NONE;
         x->humongous_head = x->humongous_count = 0;
@@ -1664,10 +1697,10 @@ static bool gc_take_kept_heap(void) {
 #if GC_SOFTWARE_DIRTY
     memset(g_gc.cards, 0, ((size_t)hwm * GC_REGION_SIZE) >> GC_CARD_SHIFT);
 #endif
-    atomic_store(&g_core.regions[0].state, GC_RS_CLAIMED);
-    atomic_store(&g_core.region_hwm, hwm);
-    atomic_store(&g_core.regions_committed, hwm - 1);
-    atomic_store(&g_core.free_committed, g_kept.committed);
+    atomic_store(&g_pool.regions[0].state, GC_RS_CLAIMED);
+    atomic_store(&g_pool.region_hwm, hwm);
+    atomic_store(&g_pool.regions_committed, hwm - 1);
+    atomic_store(&g_pool.free_committed, g_kept.committed);
     atomic_store(&g_gc.handle_limit, 0);
     for (uint32_t i = 0; i < hwm; i++)
         if (!region_commit_handles(i)) return false;
@@ -1713,23 +1746,23 @@ bool gc_init(void) {
     /* The OS write watch: the dirty tracking itself, or what the barrier
      * checker compares the cards with. */
     bool watch = gc_os_has_write_watch() && (!GC_SOFTWARE_DIRTY || getenv("QJS_GC_BARRIER_CHECK"));
-    g_core.heap_reservation = gc_os_reserve(reserve, watch);
-    if (!g_core.heap_reservation) {
+    g_pool.heap_reservation = gc_os_reserve(reserve, watch);
+    if (!g_pool.heap_reservation) {
         fprintf(stderr, "[GC] cannot reserve %zu bytes of address space\n", reserve);
         return false;
     }
-    uintptr_t b = (uintptr_t)g_core.heap_reservation;
+    uintptr_t b = (uintptr_t)g_pool.heap_reservation;
     g_gc.heap_base = (uint8_t *)((b + GC_REGION_SIZE - 1) & ~((uintptr_t)GC_REGION_SIZE - 1));
     g_gc.heap_reserved = GC_HEAP_RESERVE;
 
-    g_core.regions = (GCRegion *)calloc(GC_MAX_REGIONS, sizeof(GCRegion));
+    g_pool.regions = (GCRegion *)calloc(GC_MAX_REGIONS, sizeof(GCRegion));
 #if GC_SOFTWARE_DIRTY
     size_t card_bytes = GC_HEAP_RESERVE >> GC_CARD_SHIFT;
     g_gc.cards = (uint8_t *)gc_os_reserve(card_bytes, false);
     if (g_gc.cards && !gc_os_commit(g_gc.cards, card_bytes)) g_gc.cards = NULL;
 #endif
     g_gc.alive = (uint64_t *)gc_os_reserve((size_t)GC_MAX_HANDLES / 8, false);
-    if (!g_core.regions || !g_gc.alive
+    if (!g_pool.regions || !g_gc.alive
 #if GC_SOFTWARE_DIRTY
         || !g_gc.cards
 #endif
@@ -1739,12 +1772,27 @@ bool gc_init(void) {
     }
     /* Region 0 is never used: handle 0, its first header, is
      * GC_HANDLE_NULL.  Its handles still have (zero) liveness bits. */
-    atomic_store(&g_core.regions[0].state, GC_RS_CLAIMED);
-    atomic_store(&g_core.region_hwm, 1);
+    atomic_store(&g_pool.regions[0].state, GC_RS_CLAIMED);
+    atomic_store(&g_pool.region_hwm, 1);
     atomic_store(&g_gc.handle_limit, 0);
     if (!region_commit_handles(0)) return false;
 
 contexts:
+    gc_core_domain_init(NULL);
+    gc_core_config_defaults();
+    g_domains[0].epoch = gc_tl_epoch = __atomic_add_fetch(&g_gc_epoch, 1, __ATOMIC_SEQ_CST);
+    g_gc.initialized = true;
+    return true;
+}
+
+void gc_core_domain_init(const GCCore *from) {
+    if (from) {
+        g_core.log_level = from->log_level;
+        g_core.poison = from->poison;
+        g_core.holes = from->holes;
+        g_core.trace_handle = from->trace_handle;
+        g_core.config = from->config;
+    }
     /* Young objects are the unmarked ones, wherever they are: the young
      * context fills holes like the others. */
     g_core.js_young.space = GC_RS_OLD;
@@ -1771,17 +1819,40 @@ contexts:
     g_core.gc_copy_overflow.owner = GC_OWNER_GC;
     g_core.gc_copy.overflow = &g_core.gc_copy_overflow;
 
-    gc_handle_array_init(&g_gc.atom_handles, 1024);
-    gc_handle_array_init(&g_gc.weakmap_handles, 64);
-    gc_handle_array_init(&g_gc.weakref_handles, 64);
-    gc_handle_array_init(&g_gc.finrec_handles, 64);
-    gc_handle_array_init(&g_gc.viewed_buffers, 64);
+    gc_handle_array_init(&g_gcr.atom_handles, 1024);
+    gc_handle_array_init(&g_gcr.weakmap_handles, 64);
+    gc_handle_array_init(&g_gcr.weakref_handles, 64);
+    gc_handle_array_init(&g_gcr.finrec_handles, 64);
+    gc_handle_array_init(&g_gcr.viewed_buffers, 64);
 
     g_core.js_thread_id = gc_os_thread_id();
-    gc_core_config_defaults();
-    g_gc_epoch++;
-    g_gc.initialized = true;
-    return true;
+}
+
+void gc_core_domain_release_regions(void) {
+    uint32_t hwm = atomic_load(&g_pool.region_hwm);
+    for (uint32_t i = 1; i < hwm; i++) {
+        GCRegion *r = &g_pool.regions[i];
+        if (!gc_core_region_mine_live(r)) continue;
+        if (atomic_load(&r->state) == GC_RS_HUMONGOUS_CONT) continue;   /* (with its head) */
+        uint32_t count = atomic_load(&r->state) == GC_RS_HUMONGOUS ? r->humongous_count : 1;
+        memset(g_gc.alive + (size_t)i * ALIVE_REGION_WORDS, 0, (size_t)count * ALIVE_REGION_WORDS * sizeof(uint64_t));
+        atomic_store(&r->recycle_state, GC_RECYCLE_IDLE);
+        /* (its dom stays until another domain claims it: 0 would make it the main domain's meanwhile) */
+        gc_core_region_release(r);
+    }
+}
+
+void gc_core_domain_free_tables(void) {
+    gc_handle_array_free(&g_gcr.atom_handles);
+    gc_handle_array_free(&g_gcr.weakmap_handles);
+    gc_handle_array_free(&g_gcr.weakref_handles);
+    gc_handle_array_free(&g_gcr.finrec_handles);
+    gc_handle_array_free(&g_gcr.viewed_buffers);
+    free(g_core.contexts.items);
+    free(g_core.finalizers.items);
+    free(g_core.roots.items);
+    free(g_core.recyclable);
+    gc_core_free_retired();
 }
 
 bool gc_is_initialized(void) { return g_gc.initialized; }
@@ -1790,20 +1861,20 @@ void gc_cleanup(void) {
     if (!g_gc.initialized) return;
     gc_core_stop_thread();
     gc_core_free_internal();
-    gc_handle_array_free(&g_gc.atom_handles);
-    gc_handle_array_free(&g_gc.weakmap_handles);
-    gc_handle_array_free(&g_gc.weakref_handles);
-    gc_handle_array_free(&g_gc.finrec_handles);
-    gc_handle_array_free(&g_gc.viewed_buffers);
+    gc_handle_array_free(&g_gcr.atom_handles);
+    gc_handle_array_free(&g_gcr.weakmap_handles);
+    gc_handle_array_free(&g_gcr.weakref_handles);
+    gc_handle_array_free(&g_gcr.finrec_handles);
+    gc_handle_array_free(&g_gcr.viewed_buffers);
     bool kept = gc_keep_heap();
     for (uint32_t i = 0; i < GC_MAX_REGIONS && !kept; i++) {
-        GCRegion *r = &g_core.regions[i];
+        GCRegion *r = &g_pool.regions[i];
         free(r->line_first);
         free(r->new_lines);
         free(r->mark_bits[0]);
         free(r->mark_bits[1]);
     }
-    if (!kept) free(g_core.regions);
+    if (!kept) free(g_pool.regions);
     gc_core_free_retired();
     free(g_retired);
     g_retired = NULL;
@@ -1812,7 +1883,7 @@ void gc_cleanup(void) {
     free(g_core.finalizers.items);
     free(g_core.roots.items);
     if (!kept) {
-        gc_os_release(g_core.heap_reservation, GC_HEAP_RESERVE + GC_REGION_SIZE);
+        gc_os_release(g_pool.heap_reservation, GC_HEAP_RESERVE + GC_REGION_SIZE);
         gc_os_release(g_gc.alive, (size_t)GC_MAX_HANDLES / 8);
     }
     if (g_handle_history) {
@@ -1830,21 +1901,22 @@ void gc_cleanup(void) {
 void gc_set_runtime(JSRuntimeHandle rt) {
     if (rt == GC_HANDLE_NULL) {
         gc_core_stop_thread();
-        g_gc.rt = GC_HANDLE_NULL;
+        g_gcr.rt = GC_HANDLE_NULL;
         return;
     }
-    g_gc.rt = rt;
+    g_gcr.rt = rt;
     gc_core_start_thread();
 }
 
 void gc_background_stop(void) { gc_core_stop_thread(); }
-JSRuntimeHandle gc_get_runtime(void) { return (JSRuntimeHandle)g_gc.rt; }
+JSRuntimeHandle gc_get_runtime(void) { return (JSRuntimeHandle)g_gcr.rt; }
 
 /* (diagnostic) a word of an object in the heap pointing into [lo, hi): "type T off O" */
 int gc_snap_find_pointer(uintptr_t lo, uintptr_t hi, char *out, size_t cap) {
-    uint32_t hwm = atomic_load(&g_core.region_hwm);
+    uint32_t hwm = atomic_load(&g_pool.region_hwm);
     for (uint32_t i = 1; i < hwm; i++) {
-        GCRegion *r = &g_core.regions[i];
+        GCRegion *r = &g_pool.regions[i];
+        if (!gc_core_region_mine_live(r)) continue;   /* (another domain's, or not in use) */
         uint32_t st = atomic_load(&r->state);
         if (st == GC_RS_FREE || st == GC_RS_UNUSED || r->decommitted) continue;
         uint8_t *base = gc_core_region_start(r);
@@ -2058,6 +2130,8 @@ static struct {
     uint64_t *alive;       /* hwm regions' words */
     uint8_t *cards;        /* hwm regions' cards */
     GCState gc;
+    GCDomRegs dregs;
+    GCRegion *pool_regions;
     GCCore core;
     GCHandle *arr[5];
     uint32_t arr_n[5];
@@ -2067,7 +2141,7 @@ static struct {
     uint32_t recyc_n;
 } g_snap;
 
-static JSHandleArray *snap_arrays(GCState *g, int k) {
+static JSHandleArray *snap_arrays(GCDomRegs *g, int k) {
     JSHandleArray *a[5] = { &g->atom_handles, &g->weakmap_handles, &g->weakref_handles, &g->finrec_handles, &g->viewed_buffers };
     return a[k];
 }
@@ -2108,13 +2182,13 @@ bool gc_snap_take(void) {
         fprintf(stderr, "[snapshot] heap: history %d poison %d trace %u retired %u" "\n", g_handle_history != NULL, g_core.poison, g_core.trace_handle, g_retired_n);
         return false;
     }
-    uint32_t hwm = atomic_load(&g_core.region_hwm);
+    uint32_t hwm = atomic_load(&g_pool.region_hwm);
     g_snap.reg = (GCSnapRegion *)calloc(hwm, sizeof(GCSnapRegion));
     if (!g_snap.reg) return false;
     g_snap.hwm = hwm;
     bool ok = true;
     for (uint32_t i = 1; i < hwm && ok; i++) {
-        GCRegion *r = &g_core.regions[i];
+        GCRegion *r = &g_pool.regions[i];
         GCSnapRegion *x = &g_snap.reg[i];
         uint32_t st = atomic_load(&r->state);
         if (st != GC_RS_FREE && st != GC_RS_UNUSED) {
@@ -2122,7 +2196,7 @@ bool gc_snap_take(void) {
             /* (hole pages it gave back: there again, zero as free space is) */
             if (r->pages_off_n) {
                 if (!gc_os_commit(gc_core_region_start(r), GC_REGION_SIZE)) { ok = false; break; }
-                atomic_fetch_sub_explicit(&g_core.pages_decommitted, r->pages_off_n, memory_order_relaxed);
+                atomic_fetch_sub_explicit(&g_pool.pages_decommitted, r->pages_off_n, memory_order_relaxed);
                 memset(r->pages_off, 0, sizeof r->pages_off);
                 r->pages_off_n = 0;
             }
@@ -2150,9 +2224,11 @@ bool gc_snap_take(void) {
     ok = ok && (g_snap.cards = (uint8_t *)snap_dup(g_gc.cards, cn));
 #endif
     g_snap.gc = g_gc;
+    g_snap.dregs = g_gcr;
+    g_snap.pool_regions = g_pool.regions;
     g_snap.core = g_core;
     for (int k = 0; k < 5 && ok; k++) {
-        JSHandleArray *a = snap_arrays(&g_gc, k);
+        JSHandleArray *a = snap_arrays(&g_gcr, k);
         g_snap.arr_n[k] = a->count;
         if (a->count) ok &= !!(g_snap.arr[k] = (GCHandle *)snap_dup(a->handles, a->count * sizeof(GCHandle)));
     }
@@ -2205,12 +2281,12 @@ static bool snap_put_registry(GCRegistry *g, const GCRegistryEntry *src, uint32_
 
 bool gc_snap_restore(void) {
     if (!g_snap.have || !g_gc.initialized || g_kept.on) return false;
-    uint32_t hwm = atomic_load(&g_core.region_hwm);
+    uint32_t hwm = atomic_load(&g_pool.region_hwm);
     /* (the regions it names were committed in this heap: the high-water mark only rises) */
-    if (hwm < g_snap.hwm || g_core.regions != g_snap.core.regions || g_gc.heap_base != g_snap.gc.heap_base) return false;
+    if (hwm < g_snap.hwm || g_pool.regions != g_snap.pool_regions || g_gc.heap_base != g_snap.gc.heap_base) return false;
     /* Room for the bookkeeping first: from here on nothing fails. */
     for (int k = 0; k < 5; k++)
-        if (!snap_put_handles(snap_arrays(&g_gc, k), g_snap.arr[k], g_snap.arr_n[k])) return false;
+        if (!snap_put_handles(snap_arrays(&g_gcr, k), g_snap.arr[k], g_snap.arr_n[k])) return false;
     GCRegistry live_regs[3];
     for (int k = 0; k < 3; k++) {
         live_regs[k] = *snap_registry(&g_core, k);
@@ -2225,7 +2301,7 @@ bool gc_snap_restore(void) {
     }
     if (g_snap.recyc_n) memcpy(recyc, g_snap.recyc, g_snap.recyc_n * sizeof(uint32_t));
     for (uint32_t i = 1; i < hwm; i++) {
-        GCRegion *r = &g_core.regions[i];
+        GCRegion *r = &g_pool.regions[i];
         uint8_t *rb = gc_core_region_start(r);
         if (i < g_snap.hwm) {
             const GCSnapRegion *x = &g_snap.reg[i];
@@ -2305,8 +2381,10 @@ bool gc_snap_restore(void) {
         g_gc.heap_base = live.heap_base;
         g_gc.heap_reserved = live.heap_reserved;
         g_gc.cards = live.cards;
-        for (int k = 0; k < 5; k++) *snap_arrays(&g_gc, k) = *snap_arrays(&live, k);
-        g_gc.weak_step_active = false;
+        GCDomRegs live_r = g_gcr;
+        g_gcr = g_snap.dregs;
+        for (int k = 0; k < 5; k++) *snap_arrays(&g_gcr, k) = *snap_arrays(&live_r, k);
+        g_gcr.weak_step_active = false;
         g_gc.initialized = true;
         atomic_store(&g_gc.handle_limit, hwm * GC_REGION_HANDLES);
     }
@@ -2315,8 +2393,6 @@ bool gc_snap_restore(void) {
         GCCore live;
         memcpy(&live, &g_core, sizeof live);
         memcpy(&g_core, &g_snap.core, sizeof g_core);
-        g_core.regions = live.regions;
-        g_core.heap_reservation = live.heap_reservation;
         g_core.log_level = live.log_level;
         g_core.trace_handle = live.trace_handle;
         g_core.poison = live.poison;
@@ -2332,18 +2408,18 @@ bool gc_snap_restore(void) {
         atomic_store(&g_core.cycle_active, false);
         uint32_t in_use = 0, free_committed = 0, pages_off = 0;
         for (uint32_t i = 1; i < hwm; i++) {
-            GCRegion *r = &g_core.regions[i];
+            GCRegion *r = &g_pool.regions[i];
             uint32_t st = atomic_load(&r->state);
             if (gc_core_region_in_use(st)) in_use++;
             if (st == GC_RS_FREE && !r->decommitted) free_committed++;
             pages_off += r->pages_off_n;
         }
-        atomic_store(&g_core.region_hwm, hwm);
-        atomic_store(&g_core.regions_in_use, in_use);
-        atomic_store(&g_core.regions_committed, hwm - 1);
-        atomic_store(&g_core.free_committed, free_committed);
-        atomic_store(&g_core.pages_decommitted, pages_off);
+        atomic_store(&g_pool.region_hwm, hwm);
+        atomic_store(&g_pool.regions_in_use, in_use);
+        atomic_store(&g_pool.regions_committed, hwm - 1);
+        atomic_store(&g_pool.free_committed, free_committed);
+        atomic_store(&g_pool.pages_decommitted, pages_off);
     }
-    g_gc_epoch++;
+    g_domains[0].epoch = gc_tl_epoch = __atomic_add_fetch(&g_gc_epoch, 1, __ATOMIC_SEQ_CST);
     return true;
 }
