@@ -136,6 +136,8 @@ static GCValue js_wasm_factory(JSContextHandle ctx, GCValue this_val, int argc, 
 static const char *wasm_js =
 #include "wasm_js.inc"
 ;
+/* (wasm.js's text: a threaded worker's WebAssembly, worker_thread.c, compiled in its own runtime) */
+const char *platform_wasm_js(void) { return wasm_js; }
 
 static const char *webcrypto_js =
 #include "webcrypto_js.inc"

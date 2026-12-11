@@ -50,6 +50,7 @@ static struct {
     WThread **thr;              /* a worker on a thread of its own (worker_thread.c); NULL one on this thread */
 } W;
 
+static char *prefetch_thread_script(JSContextHandle owner, const char *url);
 static WorkerTask *g_tasks;
 static int g_ntasks, g_captasks;
 
@@ -145,7 +146,11 @@ static GCValue js_worker_start(JSContextHandle ctx, GCValue this_val, int argc, 
         const char *c = JS_ToCString(ctx, argv[5]);
         if (c) { W.csp[w] = strdup(c); JS_FreeCString(ctx, c); }
     }
-    /* (a dedicated classic worker of a blob: or data: script that needs only what worker_thread.js has: a thread of its own) */
+    /* (a dedicated classic worker of an http(s) script: fetched now, so that one needing only what worker_thread.js has
+     * runs on a thread of its own from its first message on) */
+    if (!W.shared[w] && !W.module[w] && !W.src[w] && !strncasecmp(W.url[w], "http", 4) && worker_thread_eligible(""))
+        W.src[w] = prefetch_thread_script(ctx, W.url[w]);
+    /* (a dedicated classic worker whose script needs only what worker_thread.js has: a thread of its own) */
     if (!W.shared[w] && !W.module[w] && W.src[w] && worker_thread_eligible(W.src[w])) {
         GCValue nm = argc > 6 ? argv[6] : JS_UNDEFINED;
         const char *nms = JS_IsString(nm) ? JS_ToCString(ctx, nm) : NULL;
@@ -324,6 +329,41 @@ static bool js_mime_ok(const char *headers, size_t n) {
     }
     return true;
 }
+/* (a dedicated classic worker's http(s) script, fetched when it is made: its text, for a thread of its own when it needs
+ * only what worker_thread.js has (else run here from it, not fetched again); NULL leaves the fetch, and its errors, to
+ * the start task: another origin's after redirects, not a JavaScript type, or a policy of its own to apply) */
+static char *prefetch_thread_script(JSContextHandle owner, const char *url) {
+    int csp = SAFE_VALID(owner) ? dom_csp_check(owner, "worker", url, JS_NULL, 4) : 0;
+    bool log = getenv("CYBER_WORKER_LOG") != NULL;
+    if (!csp) return NULL;
+    http_note_url_destination(url, "worker:same-origin");
+    HttpBuffer buf = { 0 };
+    char err[256] = "";
+    bool got = csp == 2 ? dom_csp_fetch(owner, "worker", JS_NULL, 4, url, &buf, err, sizeof err) : http_get_to_memory(url, &buf, err, sizeof err);
+    if (!got || !buf.data) { if (log) fprintf(stderr, "[worker] prefetch of %s failed: %s\n", url, err); http_free_buffer(&buf); return NULL; }
+    bool ok = !buf.headers || js_mime_ok(buf.headers, buf.headers_size);
+    if (!ok && log) fprintf(stderr, "[worker] prefetch of %s: not a JavaScript type\n", url);
+    for (size_t i = 0; ok && buf.headers && i + 25 <= buf.headers_size; i++)
+        if ((i == 0 || buf.headers[i - 1] == '\n') && !strncasecmp(buf.headers + i, "content-security-policy:", 24)) {   /* (an enforced one; -report-only enforces nothing) */
+            ok = false;
+            if (log) fprintf(stderr, "[worker] prefetch of %s: has a policy of its own\n", url);
+        }
+    if (ok && http_last_url()[0]) {
+        GCValue lo = JS_GetPropertyStr(owner, JS_GetGlobalObject(owner), "location");
+        GCValue org = JS_IsObject(lo) ? JS_GetPropertyStr(owner, lo, "origin") : JS_UNDEFINED;
+        const char *os = JS_IsString(org) ? JS_ToCString(owner, org) : NULL;
+        const char *fin = http_last_url();
+        size_t ol = os ? strlen(os) : 0;
+        ok = os && strcmp(os, "null") && !strncmp(fin, os, ol) && (fin[ol] == '/' || !fin[ol]);
+        if (!ok && log) fprintf(stderr, "[worker] prefetch of %s: ended at %s, another origin\n", url, fin);
+        if (os) JS_FreeCString(owner, os);
+    }
+    char *s = ok ? (char *)malloc(buf.size + 1) : NULL;
+    if (s) { memcpy(s, buf.data, buf.size); s[buf.size] = 0; }
+    http_free_buffer(&buf);
+    return s;
+}
+
 /* A script fetched and run in realm ctx (importScripts, the worker's own: owner its creator, else GC_HANDLE_NULL);
  * false with an exception thrown. */
 static bool run_script_of(JSContextHandle ctx, JSContextHandle owner, const char *url) {

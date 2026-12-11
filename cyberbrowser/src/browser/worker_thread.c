@@ -93,19 +93,30 @@ bool worker_thread_eligible(const char *src) {
     if (!gc_is_initialized() || gc_domains_alive() >= 24) return false;
     /* (what worker_thread.js does not have: the page's thread runs these) */
     static const char *const k_needs[] = {
-        "XMLHttpRequest", "WebAssembly", "OffscreenCanvas", "indexedDB", "IDBFactory", "caches",
-        "WebSocket", "WebTransport", "BroadcastChannel", "MessageChannel", "MessagePort", "createImageBitmap", "ImageBitmap",
-        "FileReader", "FileReaderSync", "Blob", "File", "URL", "URLSearchParams",
+        /* (ports: a MessagePort given it by the page, which cannot cross to a thread) */
+        "ports", "indexedDB", "IDBFactory", "caches",
+        "WebSocket", "WebTransport", "BroadcastChannel",
+        "FileReader", "FileReaderSync", "File", "URL", "URLSearchParams",
         "EventSource", "Notification", "locks", "SharedArrayBuffer", "Atomics", "ReadableStream", "WritableStream",
         "TransformStream", "CompressionStream", "DecompressionStream", "VideoFrame", "VideoDecoder", "VideoEncoder",
-        "AudioData", "AudioDecoder", "EncodedVideoChunk", "ImageData", "FontFace", "fonts", "subtle", "storage",
-        "AbortController", "AbortSignal", "CustomEvent", "Intl", "WorkerNavigator", "serviceWorker", "gpu", "ml",
-        "RTCPeerConnection", "RTCRtpScriptTransformer", "onrtctransform", "FormData", "PerformanceObserver",
+        "AudioData", "AudioDecoder", "EncodedVideoChunk", "FontFace", "fonts", "subtle", "storage",
+        "AbortController", "AbortSignal", "CustomEvent", "Intl", "WorkerNavigator", "serviceWorker", "gpu",
+        "RTCPeerConnection", "RTCRtpScriptTransformer", "onrtctransform", "PerformanceObserver",
         "Path2D", "DOMMatrix", "DOMPoint", "DOMRect", "DOMQuad", "CanvasGradient", "Temporal",
     };
-    for (size_t i = 0; i < sizeof k_needs / sizeof k_needs[0]; i++)
-        if (uses(src, k_needs[i])) return false;
-    return true;
+    /* (an OffscreenCanvas there draws only images and rects, on the CPU: text, paths and other contexts are the page's) */
+    static const char *const k_canvas_needs[] = {
+        "fillText", "strokeText", "beginPath", "moveTo", "lineTo", "arc", "arcTo", "ellipse", "bezierCurveTo", "quadraticCurveTo",
+        "createLinearGradient", "createRadialGradient", "createConicGradient", "createPattern", "strokeRect", "convertToBlob",
+        "webgl", "webgl2", "bitmaprenderer", "transferControlToOffscreen",
+    };
+    bool ok = true, why = getenv("CYBER_WT_WHY") != NULL;
+    for (size_t i = 0; i < sizeof k_needs / sizeof k_needs[0] && (ok || why); i++)
+        if (uses(src, k_needs[i])) { ok = false; if (why) fprintf(stderr, "[wt-why] %zu bytes uses %s\n", strlen(src), k_needs[i]); }
+    if (uses(src, "OffscreenCanvas"))
+        for (size_t i = 0; i < sizeof k_canvas_needs / sizeof k_canvas_needs[0] && (ok || why); i++)
+            if (uses(src, k_canvas_needs[i])) { ok = false; if (why) fprintf(stderr, "[wt-why] %zu bytes uses %s\n", strlen(src), k_canvas_needs[i]); }
+    return ok;
 }
 
 static void msg_free(WTMsg *m) {
@@ -445,6 +456,38 @@ static GCValue n_eval(JSContextHandle ctx, GCValue this_val, int argc, GCValue *
     return JS_Eval(ctx, s, len, u, JS_EVAL_TYPE_GLOBAL);
 }
 
+/* __wtDecode(bytes): an image's [width, height, RGBA buffer] (straight alpha), null when undecodable
+ * (createImageBitmap of a Blob, worker_thread.js; image_cache.c's decoders, safe on any thread) */
+extern uint8_t *image_decode_rgba(const uint8_t *d, size_t n, int *ow, int *oh);
+static GCValue n_decode(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    (void)this_val;
+    size_t len = 0;
+    uint8_t *p = argc > 0 && JS_IsObject(argv[0]) ? JS_GetArrayBuffer(ctx, &len, argv[0]) : NULL;
+    if (!p) { if (JS_HasException(ctx)) JS_GetException(ctx); return JS_NULL; }
+    int w = 0, h = 0;
+    uint8_t *px = image_decode_rgba(p, len, &w, &h);
+    if (!px || w <= 0 || h <= 0 || (size_t)w * (size_t)h > (size_t)1 << 28) { free(px); return JS_NULL; }
+    GCValue a = JS_NewArray(ctx);
+    JS_SetPropertyUint32(ctx, a, 0, JS_NewInt32(ctx, w));
+    JS_SetPropertyUint32(ctx, a, 1, JS_NewInt32(ctx, h));
+    JS_SetPropertyUint32(ctx, a, 2, JS_NewArrayBufferCopy(ctx, px, (size_t)w * (size_t)h * 4));
+    free(px);
+    return a;
+}
+
+/* __wtWasm(): WebAssembly made in this realm, wasm.js (platform_api.c's text) run with this global as its window */
+extern const char *platform_wasm_js(void);
+static GCValue n_wasm(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    (void)this_val; (void)argc; (void)argv;
+    const char *src = platform_wasm_js();
+    GCValue fn = JS_Eval(ctx, src, strlen(src), "<wasm>", JS_EVAL_TYPE_GLOBAL);
+    if (JS_IsException(fn)) return fn;
+    if (!JS_IsFunction(ctx, fn)) return JS_UNDEFINED;
+    GCValue g = JS_GetGlobalObject(ctx);
+    GCValue args[2] = { g, g };
+    return JS_Call(ctx, fn, JS_UNDEFINED, 2, args);
+}
+
 /* (terminate(): a script that never yields is stopped too) */
 static int wt_interrupt(JSRuntimeHandle rt, void *opaque) {
     (void)rt;
@@ -499,6 +542,7 @@ static DWORD WINAPI wt_main(LPVOID arg) {
         { "__wtPost", n_post, 2 }, { "__wtPrint", n_print, 2 }, { "__wtNow", n_now, 0 },
         { "__wtRandom", n_random, 1 }, { "__wtError", n_error, 4 }, { "__wtClose", n_close, 0 },
         { "__wtHttp", n_http, 7 }, { "__wtEval", n_eval, 2 },
+        { "__wtDecode", n_decode, 1 }, { "__wtWasm", n_wasm, 0 },
     };
     for (size_t i = 0; i < sizeof natives / sizeof natives[0]; i++)
         JS_DefinePropertyValueStr(ctx, g, natives[i].name, JS_NewCFunction(ctx, natives[i].fn, natives[i].name, natives[i].len),

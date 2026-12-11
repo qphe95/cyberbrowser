@@ -980,6 +980,44 @@ static ImagePixels *decode_bytes(ImageEntry *e, int ww, int wh)
     return px;
 }
 
+/* (encoded bytes to RGBA at their natural size, upright, sRGB, no image entry: a threaded worker's
+ * createImageBitmap, worker_thread.c; NULL when undecodable (SVG too: it has no pixels without a size); free() it) */
+uint8_t *image_decode_rgba(const uint8_t *d, size_t n, int *ow, int *oh)
+{
+    int w = 0, h = 0;
+    unsigned dims = 0;
+    float ratio = 0;
+    *ow = *oh = 0;
+    if (!d || n < 4) return NULL;
+    ImageFormat fmt = sniff(d, n, &w, &h, &dims, &ratio);
+    if (fmt == FMT_SVG) return NULL;
+    ImagePixels *px = NULL;
+    switch (fmt) {
+    case FMT_JPEG: px = decode_jpeg(d, n, 0, 0); break;
+    case FMT_WEBP: px = decode_webp(d, n, 0, 0); break;
+    case FMT_AVIF: {
+        int aw = 0, ah = 0;
+        uint8_t *rgba = avif_decode_rgba(d, n, &aw, &ah);
+        if (rgba && (px = (ImagePixels *)calloc(1, sizeof(ImagePixels))) != NULL) { px->width = aw; px->height = ah; px->data = rgba; }
+        else free(rgba);
+        break;
+    }
+    default: break;
+    }
+    t_icc_p3 = 0;
+    t_icc_done = 0;
+    bool via_stb = false;
+    if (!px && fmt != FMT_WEBP && fmt != FMT_AVIF) { px = decode_stb(d, n); via_stb = px != NULL; }
+    (void)via_stb;
+    if (px && px->data) px = pixels_orient(px, image_orientation(d, n, fmt));
+    if (!px || !px->data || px->big) { if (px) pixels_free(px); return NULL; }
+    uint8_t *out = px->data;
+    *ow = px->width; *oh = px->height;
+    px->data = NULL;
+    pixels_free(px);
+    return out;
+}
+
 /* ------------------------------------------------------------------------- */
 /* Fetching                                                                   */
 /* ------------------------------------------------------------------------- */
