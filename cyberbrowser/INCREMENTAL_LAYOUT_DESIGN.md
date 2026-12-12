@@ -207,7 +207,16 @@ box's x, y, clamp_y and multicol places before its first move (and its stamp) an
 its own; the next layout's settle puts back a box whose stamp is still that pass's, with its old stamp.
 Exact values restored, no float round trip.
 
-**Pseudo-element boxes** (index >= base_count) are made again with the tree each layout: never kept.
+**Pseudo-element boxes** (index >= base_count) are made again with the tree each layout; one taken back from
+the parked list at the index it had keeps its record (flow pkept) and is kept like any other box.
+
+**Moved back where it was.** A container laid out again often places a reused child at a trial place and
+then moves it (a grid's items: `layout_move_box` after the row pass), dragging its whole subtree through
+`layout_offset_subtree` and back (~27,500 boxes a layout on Wikipedia's page grid). Every move saves the
+box's place and stamp before its first move in a snapshot interval (`flow_sh_begin`); when the moves end
+with x, y, clamp_y and the multicol places bit for bit as saved (`flow_sh_end`), the stamp is put back.
+Any other write (`flow_wst_set`) drops the saved place. Exact by construction: it compares bytes.
+Wikipedia replay, nothing changed: snapshots copy 55.8k -> 16.6k boxes, relayout ~31.7 -> ~28.3 ms.
 
 **Post-flow fields.** `opacity_eff`, `rel_dx`, `rel_dy` and `LAYOUT_HAS_LAYOUT` are outputs of the passes after flow;
 the passes rewrite them every layout and the checker leaves them out (print code reads HAS_LAYOUT during flow, so box start does not keep it).

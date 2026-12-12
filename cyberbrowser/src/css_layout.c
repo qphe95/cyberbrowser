@@ -31654,9 +31654,23 @@ static int layout_fixed_ancestor(LayoutContext *ctx, int idx);
 static __thread int t_off_root = -1, t_off_depth;   /* (the box the move started at) */
 static void flow_stamp(LayoutContext *ctx, int c);
 static void flow_post_save(LayoutContext *ctx, int c);
-static void layout_offset_subtree(LayoutContext *ctx, int idx, double dx, double dy)
+static void flow_sh_begin(LayoutContext *ctx, int c);
+static void flow_sh_end(LayoutContext *ctx, int c);
+/* (CYBER_LAYOUT_INPLACE_LOG: boxes moved per call site, a pass) */
+static int g_os_line, g_os_tab[32][2];
+static void os_count(int line)
+{
+    for (int k = 0; k < 32; k++) {
+        if (g_os_tab[k][0] == line) { g_os_tab[k][1]++; return; }
+        if (!g_os_tab[k][0]) { g_os_tab[k][0] = line; g_os_tab[k][1] = 1; return; }
+    }
+}
+static void layout_offset_subtree_(LayoutContext *ctx, int idx, double dx, double dy, int line);
+#define layout_offset_subtree(c_, i_, x_, y_) layout_offset_subtree_(c_, i_, x_, y_, __LINE__)
+static void layout_offset_subtree_(LayoutContext *ctx, int idx, double dx, double dy, int line)
 {
     if (dx == 0.0 && dy == 0.0) return;
+    if (t_off_depth == 0) g_os_line = line;
     if (t_off_depth == 0) t_off_root = idx;
     LayoutNodeRef *node = layout_node_ref(ctx, idx);
     for (int c = node->first_child_idx; c >= 0; c = ctx->tree.nodes[c].next_sibling_idx) {
@@ -31676,12 +31690,14 @@ static void layout_offset_subtree(LayoutContext *ctx, int idx, double dx, double
             }
         }
         flow_post_save(ctx, c);
+        flow_sh_begin(ctx, c);
         child->x += cdx;
         child->y += cdy;
-        g_wsrc_cur = 1; flow_stamp(ctx, c);
         if (child->clamp_clip == 4) child->clamp_y += (float)cdy;   /* (a collapsed-row cell's cut, with it) */
         /* (a multicol run's place, with it) */
         if (child->mc_seg_h > 0.0f && !layout_box(ctx, idx)->mc_vert) { child->mc_src += (float)cdy; child->mc_dst += (float)cdy; }
+        g_wsrc_cur = 1; flow_sh_end(ctx, c);
+        if (g_wsrc) os_count(g_os_line);
         t_off_depth++;
         layout_offset_subtree(ctx, c, cdx, cdy);
         t_off_depth--;
@@ -34848,7 +34864,8 @@ static double mc_balance(LayoutContext *ctx, int idx, int first, int stop, doubl
     return best;
 }
 
-static void layout_move_box(LayoutContext *ctx, int idx, double x, double y);
+static void layout_move_box_(LayoutContext *ctx, int idx, double x, double y, int line);
+#define layout_move_box(c_, i_, x_, y_) layout_move_box_(c_, i_, x_, y_, __LINE__)
 static int mc_brk(LayoutContext *ctx, int c, bool after);
 /* (a repeating table's body in fragments of ck after c1 from s0: each forced break
  * in it, what follows moved to the next fragment's start; t the table, skip its
@@ -37677,7 +37694,7 @@ static __thread double t_clamp_lim = -1.0;   /* (line-clamp: auto: the room, fro
 
 
 static double layout_baseline_walk(LayoutContext *ctx, int i, int depth, bool first, bool atomic);
-static void layout_move_box(LayoutContext *ctx, int idx, double x, double y);
+
 static int layout_font_slot(const LayoutBox *box);
 
 /* The block whose line is box idx's first (or last) formatted line (CSS
@@ -45587,15 +45604,16 @@ static bool flex_indef_waits(LayoutContext *ctx, int idx, int depth)
 }
 
 /* Move an already laid out box (and its subtree) to a new border-box origin. */
-static void layout_move_box(LayoutContext *ctx, int idx, double x, double y)
+static void layout_move_box_(LayoutContext *ctx, int idx, double x, double y, int line)
 {
     LayoutBox *b = layout_box(ctx, idx);
     double dx = x - b->x, dy = y - b->y;
+    flow_sh_begin(ctx, idx);
     b->x = x;
     b->y = y;
-    g_wsrc_cur = 2; flow_stamp(ctx, idx);
     if (b->clamp_clip == 4) b->clamp_y += (float)dy;
-    layout_offset_subtree(ctx, idx, dx, dy);
+    g_wsrc_cur = 2; flow_sh_end(ctx, idx);
+    layout_offset_subtree_(ctx, idx, dx, dy, 100000 + line);
 }
 
 static double flex_clamp(double v, double mn, double mx)
@@ -54990,7 +55008,17 @@ typedef struct LayoutFlow {
     uint32_t pm_ev;
     bool pm_rec;
     uint8_t *pkept;             /* (a pseudo element's box taken back at the index it had: its record left as it was) */
+    /* (a box only moved since event ev: its place before the first move and its stamp then; moved back to exactly
+     * those bytes, the stamp put back. ev UINT32_MAX: none) */
+    struct FlowShiftSave { double x, y; float cy, ms, md; uint32_t w, ev; } *sh;
 } LayoutFlow;
+
+/* (box c changed now: not a move only) */
+static inline void flow_wst_set(LayoutFlow *F, int c)
+{
+    F->wst[c] = F->ev;
+    if (F->sh) F->sh[c].ev = UINT32_MAX;
+}
 
 static void flow_sty_drop(const LayoutStyle ***a, int *n)
 {
@@ -55094,7 +55122,7 @@ static void layout_flow_free(LayoutFlow *F)
     free(F->skip);
     free(F->depth);
     free(F->wst); free(F->unreset); free(F->eqx); free(F->eq1); free(F->eq2);
-    free(F->pm); free(F->pm_on); free(F->pm_list); free(F->pkept);
+    free(F->pm); free(F->pm_on); free(F->pm_list); free(F->pkept); free(F->sh);
     free(F);
 }
 
@@ -55106,6 +55134,8 @@ static void layout_flow_free(LayoutFlow *F)
  * CYBER_LAYOUT_INPLACE_LOG=1: per layout, what was kept and copied. */
 static int g_inpl_env = -1, g_inpl_verify, g_inpl_log;
 static int g_ks_[4];
+static uint64_t g_inpl_sh_back, g_tp_[4], g_tp_now_;
+static uint64_t g_snap_hist[3][16], g_snap_noeq[3];
 static uint64_t g_inpl_cp_off, g_inpl_cp_touched, g_inpl_cp_unplaced, g_inpl_p2;
 static uint64_t g_inpl_kept, g_inpl_copied, g_inpl_resets, g_inpl_snap_skip, g_inpl_snap_copy, g_inpl_ex_skip, g_inpl_ex_copy, g_inpl_bad;
 static void inpl_env_init(void)
@@ -55124,8 +55154,9 @@ static bool flow_st_ensure(LayoutFlow *F, int n)
     if (F->wst && F->st_cap >= n) return true;
     int nc = n + n / 4 + 64;
     free(F->wst); free(F->unreset); free(F->eqx); free(F->eq1); free(F->eq2);
-    free(F->pm); free(F->pm_on); free(F->pm_list); free(F->pkept);
+    free(F->pm); free(F->pm_on); free(F->pm_list); free(F->pkept); free(F->sh);
     F->pm_n = 0;
+    F->sh = (struct FlowShiftSave *)malloc(((size_t)nc + 1) * sizeof(*F->sh));
     F->pkept = (uint8_t *)calloc((size_t)nc + 1, 1);
     F->pm = (struct FlowPostSave *)malloc(((size_t)nc + 1) * sizeof(*F->pm));
     F->pm_on = (uint8_t *)calloc((size_t)nc + 1, 1);
@@ -55135,15 +55166,15 @@ static bool flow_st_ensure(LayoutFlow *F, int n)
     F->eqx = (uint8_t *)calloc((size_t)nc + 1, 1);
     F->eq1 = (uint8_t *)calloc((size_t)nc + 1, 1);
     F->eq2 = (uint8_t *)calloc((size_t)nc + 1, 1);
-    if (!F->wst || !F->unreset || !F->eqx || !F->eq1 || !F->eq2 || !F->pm || !F->pm_on || !F->pm_list || !F->pkept) {
+    if (!F->wst || !F->unreset || !F->eqx || !F->eq1 || !F->eq2 || !F->pm || !F->pm_on || !F->pm_list || !F->pkept || !F->sh) {
         free(F->wst); free(F->unreset); free(F->eqx); free(F->eq1); free(F->eq2);
-        free(F->pm); free(F->pm_on); free(F->pm_list); free(F->pkept);
-        F->pm = NULL; F->pm_on = NULL; F->pm_list = NULL; F->pkept = NULL;
+        free(F->pm); free(F->pm_on); free(F->pm_list); free(F->pkept); free(F->sh);
+        F->pm = NULL; F->pm_on = NULL; F->pm_list = NULL; F->pkept = NULL; F->sh = NULL;
         F->wst = NULL; F->unreset = F->eqx = F->eq1 = F->eq2 = NULL;
         F->st_cap = 0;
         return false;
     }
-    for (int i = 0; i <= nc; i++) F->wst[i] = F->ev;   /* (changed now: nothing is as a snapshot has it) */
+    for (int i = 0; i <= nc; i++) flow_wst_set(F, i);   /* (changed now: nothing is as a snapshot has it) */
     if (g_inpl_log && g_wsrc_cap < nc + 1) { free(g_wsrc); g_wsrc = (uint8_t *)calloc((size_t)nc + 1, 1); g_wsrc_cap = g_wsrc ? nc + 1 : 0; }
     F->st_cap = nc;
     return true;
@@ -55152,7 +55183,7 @@ static bool flow_st_ensure(LayoutFlow *F, int n)
 static void flow_stamp(LayoutContext *ctx, int c)
 {
     LayoutFlow *F = ctx->flow;
-    if (F && F->wst && (unsigned)c < (unsigned)F->st_cap) { F->wst[c] = F->ev; if (g_wsrc) g_wsrc[c] = (uint8_t)g_wsrc_cur; }
+    if (F && F->wst && (unsigned)c < (unsigned)F->st_cap) { flow_wst_set(F, c); if (g_wsrc) g_wsrc[c] = (uint8_t)g_wsrc_cur; }
 }
 
 /* (the flow's per-box "pseudo box taken back in place" flags, reaching index need-1; NULL when boxes are not kept) */
@@ -55162,6 +55193,37 @@ static uint8_t *flow_pkept_arr(LayoutContext *ctx, int need)
     inpl_env_init();
     if (!F || g_inpl_env <= 0 || !F->pkept || F->st_cap < need) return NULL;
     return F->pkept;
+}
+
+/* (before box c is moved: its place and stamp saved, once an event) */
+static void flow_sh_begin(LayoutContext *ctx, int c)
+{
+    LayoutFlow *F = ctx->flow;
+    if (!F || !F->sh || (unsigned)c >= (unsigned)F->st_cap) return;
+    struct FlowShiftSave *s = &F->sh[c];
+    if (s->ev == F->ev) return;
+    const LayoutBox *b = &ctx->boxes[c];
+    s->x = b->x; s->y = b->y; s->cy = b->clamp_y; s->ms = b->mc_src; s->md = b->mc_dst;
+    s->w = F->wst[c];
+    s->ev = F->ev;
+}
+
+/* (after: stamped, unless the moves since put it back where it was, bit for bit) */
+static void flow_sh_end(LayoutContext *ctx, int c)
+{
+    LayoutFlow *F = ctx->flow;
+    if (!F || !F->wst || (unsigned)c >= (unsigned)F->st_cap) return;
+    F->wst[c] = F->ev;
+    if (g_wsrc) g_wsrc[c] = (uint8_t)g_wsrc_cur;
+    if (!F->sh) return;
+    const struct FlowShiftSave *s = &F->sh[c];
+    if (s->ev != F->ev) return;
+    const LayoutBox *b = &ctx->boxes[c];
+    if (!memcmp(&s->x, &b->x, sizeof s->x) && !memcmp(&s->y, &b->y, sizeof s->y) && !memcmp(&s->cy, &b->clamp_y, sizeof s->cy) &&
+        !memcmp(&s->ms, &b->mc_src, sizeof s->ms) && !memcmp(&s->md, &b->mc_dst, sizeof s->md)) {
+        F->wst[c] = s->w;
+        if (g_inpl_log) g_inpl_sh_back++;
+    }
 }
 
 /* (before the offsets pass first moves box c: what it moves saved) */
@@ -55232,7 +55294,7 @@ static void flow_box_reset(LayoutContext *ctx, LayoutFlow *F, int i)
     } else layout_box_start(box);
     box->font_slot = fs;
     F->unreset[i] = 0;
-    F->wst[i] = F->ev; if (g_wsrc) g_wsrc[i] = 3;
+    flow_wst_set(F, i); if (g_wsrc) g_wsrc[i] = 3;
     if (g_inpl_log) __atomic_fetch_add(&g_inpl_resets, 1, __ATOMIC_RELAXED);
 }
 
@@ -55245,7 +55307,7 @@ static void flow_touch_kids(LayoutContext *ctx, LayoutFlow *F, int idx, int dept
     for (int c = ctx->tree.nodes[idx].first_child_idx; c >= 0; c = ctx->tree.nodes[c].next_sibling_idx) {
         if ((unsigned)c >= (unsigned)F->st_cap) continue;
         if (F->unreset[c]) { flow_box_reset(ctx, F, c); if (g_wsrc) g_wsrc[c] = 4; }
-        else { F->wst[c] = F->ev; if (g_wsrc) g_wsrc[c] = 4; }
+        else { flow_wst_set(F, c); if (g_wsrc) g_wsrc[c] = 4; }
         if (ctx->tree.nodes[c].first_child_idx < 0 || depth > 256) continue;
         bool deep = ctx->boxes[c].s->display == CSS_DISPLAY_INLINE;
         if (!deep && !F->coarse) {
@@ -55389,6 +55451,7 @@ static void flow_inplace_settle(LayoutContext *ctx)
             const struct FlowPostSave *s = &F->pm[c];
             b->x = s->x; b->y = s->y; b->top = s->it; b->left = s->il; b->right = s->ir; b->bottom = s->ib; b->clamp_y = s->cy; b->mc_src = s->ms; b->mc_dst = s->md;
             F->wst[c] = s->w;
+            if (F->sh) F->sh[c].ev = UINT32_MAX;
             back++;
         }
         if (g_inpl_log) fprintf(stderr, "[inpl] put back %d of %d boxes the offsets pass moved\n", back, F->pm_n);
@@ -55412,7 +55475,7 @@ static void flow_inplace_end(LayoutContext *ctx, LayoutFlow *F)
 {
     int n = ctx->tree.count;
     if (F->wst && F->st_cap >= n && (F->coarse || !F->inplace))
-        for (int i = 0; i < n; i++) if (F->coarse) { F->wst[i] = F->ev; if (g_wsrc) g_wsrc[i] = 5; }
+        for (int i = 0; i < n; i++) if (F->coarse) { flow_wst_set(F, i); if (g_wsrc) g_wsrc[i] = 5; }
     if (F->unreset && F->st_cap >= n) {
         /* (a kept box no call reached: as it was, which is what the snapshots hold) */
         int left = 0;
@@ -55432,6 +55495,19 @@ static void flow_inplace_end(LayoutContext *ctx, LayoutFlow *F)
         for (int k = 0; k < 16; k++) if (g_wsrc_hist[k]) fprintf(stderr, " %s %llu", wn_[k] ? wn_[k] : "?", (unsigned long long)g_wsrc_hist[k]);
         fprintf(stderr, "\n");
         memset(g_wsrc_hist, 0, sizeof g_wsrc_hist);
+        for (int p_ = 1; p_ <= 2; p_++) {
+            fprintf(stderr, "[inpl] snapshot %d copies: pair not equal %llu; changed by:", p_, (unsigned long long)g_snap_noeq[p_]);
+            for (int k = 0; k < 16; k++) if (g_snap_hist[p_][k]) fprintf(stderr, " %s %llu", wn_[k] ? wn_[k] : "?", (unsigned long long)g_snap_hist[p_][k]);
+            fprintf(stderr, "\n");
+        }
+        fprintf(stderr, "[inpl] moved back to where they were: %llu; touched copies in pass 1 %llu, pass 2 %llu, of them changed in this very interval %llu\n", (unsigned long long)g_inpl_sh_back,
+                (unsigned long long)g_tp_[1], (unsigned long long)g_tp_[2], (unsigned long long)g_tp_now_);
+        g_inpl_sh_back = 0; memset(g_tp_, 0, sizeof g_tp_); g_tp_now_ = 0;
+        fprintf(stderr, "[inpl] offset_subtree by line:");
+        for (int k = 0; k < 32 && g_os_tab[k][0]; k++) fprintf(stderr, " %d:%d", g_os_tab[k][0], g_os_tab[k][1]);
+        fprintf(stderr, "\n");
+        memset(g_os_tab, 0, sizeof g_os_tab);
+        memset(g_snap_hist, 0, sizeof g_snap_hist); memset(g_snap_noeq, 0, sizeof g_snap_noeq);
         g_inpl_cp_off = g_inpl_cp_touched = g_inpl_cp_unplaced = g_inpl_p2 = 0;
         g_inpl_kept = g_inpl_copied = g_inpl_resets = g_inpl_snap_skip = g_inpl_snap_copy = g_inpl_ex_skip = g_inpl_ex_copy = 0;
     }
@@ -55843,10 +55919,11 @@ static void flow_reuse_children(LayoutContext *ctx, LayoutFlow *F, const LayoutB
         } else if (inpl && st_ && F->wst[c] <= spe && !(snap[oc].x == mx && snap[oc].y == my)) {
             if (g_inpl_verify) inpl_check(ctx, b, &snap[oc], c, F->pass == 2 ? "kept (absolute pass)" : "kept");
             if (dx != 0.0 || dy != 0.0) {
+                flow_sh_begin(ctx, c);
                 flow_shift(b, dx, dy);
                 if (b->clamp_clip == 4) b->clamp_y += (float)dy;
                 if (b->mc_seg_h > 0.0f && !ctx->boxes[i].mc_vert) { b->mc_src += (float)dy; b->mc_dst += (float)dy; }
-                F->wst[c] = F->ev; if (g_wsrc) g_wsrc[c] = 6;
+                g_wsrc_cur = 6; flow_sh_end(ctx, c);
             }
             F->unreset[c] = 0;
             if (g_inpl_log) g_inpl_kept++;
@@ -55867,10 +55944,10 @@ static void flow_reuse_children(LayoutContext *ctx, LayoutFlow *F, const LayoutB
             if (g_inpl_log) {
                 g_inpl_copied++;
                 if (!inpl || !st_) g_inpl_cp_off++;
-                else if (F->wst[c] > spe) { g_inpl_cp_touched++; if (g_wsrc && c < g_wsrc_cap) g_wsrc_hist[g_wsrc[c] & 15]++; }
+                else if (F->wst[c] > spe) { g_inpl_cp_touched++; if (g_wsrc && c < g_wsrc_cap) g_wsrc_hist[g_wsrc[c] & 15]++; g_tp_[F->pass & 3]++; if (F->wst[c] == F->ev) g_tp_now_++; }
                 else g_inpl_cp_unplaced++;
             }
-            if (st_) { F->wst[c] = F->ev; if (g_wsrc) g_wsrc[c] = 7; }
+            if (st_) { flow_wst_set(F, c); if (g_wsrc) g_wsrc[c] = 7; }
         }
         C->entry[c] = R->entry[oc];
         C->fl[c] = R->fl[oc];
@@ -56017,6 +56094,7 @@ static void layout_flow_snap(LayoutContext *ctx, bool abs)
                     if (g_inpl_verify) inpl_check(ctx, &dst[c], &ctx->boxes[c], c, abs ? "snapshot 2" : "snapshot 1");
                     sk++;
                 } else {
+                    if (g_inpl_log) { if (!same) { g_snap_hist[p][g_wsrc && c < g_wsrc_cap ? g_wsrc[c] & 15 : 0]++; } else g_snap_noeq[p]++; }
                     eq[c] = same;
                     if (run0 < 0) run0 = c;
                     continue;
@@ -56424,7 +56502,7 @@ static void layout_node_serial2(LayoutContext *ctx, int idx)
     LayoutFlow *F = ctx->flow;
     if (F && F->pass) {
         uint64_t e;
-        if (F->wst && (unsigned)idx < (unsigned)F->st_cap) { F->wst[idx] = F->ev; if (g_wsrc) g_wsrc[idx] = 8; }
+        if (F->wst && (unsigned)idx < (unsigned)F->st_cap) { flow_wst_set(F, idx); if (g_wsrc) g_wsrc[idx] = 8; }
         {
             /* (what the box holds from the last layout is not what its container set: an auto-height block's
              * height in a plain block parent, any box's content height, a multicol field 0 in a fresh box and -1
@@ -60074,7 +60152,7 @@ bool css_layout_document(LayoutContext *ctx, CssStylesheet *sheet)
                     g_ks_[0] = nr_[0]; g_ks_[1] = nr_[1]; g_ks_[2] = nr_[2]; g_ks_[3] = nr_[3];
                 }
                 KF_->unreset[i] = 0;
-                if (!box->s->skipped || !ctx->style_left || !ctx->style_left[i]) { KF_->wst[i] = KF_->ev; if (g_wsrc) g_wsrc[i] = 9; }
+                if (!box->s->skipped || !ctx->style_left || !ctx->style_left[i]) { flow_wst_set(KF_, i); if (g_wsrc) g_wsrc[i] = 9; }
             }
             double *v = hot_ ? ctx->bstart + (size_t)i * 16 : NULL;
             if (hot_ && (ctx->hot[i] & HOT_BS) && !verify) {
