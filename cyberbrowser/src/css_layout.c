@@ -2158,6 +2158,7 @@ enum {
     HOT_SMG = 1u << 14,     /* (a scroll-marker-group) */
     HOT_LIGA = 1u << 15,    /* (ligatures asked for: font-feature or font-variant liga) */
     HOT_BS = 1u << 16,      /* (ctx->bstart holds its values before layout, as its style gives them) */
+    HOT_ANIM = 1u << 17,    /* (animation or transition rules: an anim_spec) */
     HOT_VALID = 1u << 30,   /* (set: kept with its style, from one layout to the next) */
 };
 /* CYBER_HOT=0: every pass looks at every box, as before (to check these against) */
@@ -15547,6 +15548,7 @@ static uint32_t hot_bits(const LayoutContext *ctx, int i, bool base_box)
     if (s->text_transform || s->wst) h |= HOT_TT;
     if (s->hyphens == 2) h |= HOT_HYPH;
     if (s->fv_emoji) h |= HOT_EMOJI;
+    if (s->anim_spec) h |= HOT_ANIM;
     if (s->table_role) h |= HOT_TABLE;
     if (s->ruby_role) h |= HOT_RUBY;
     int sd = s->disp_contents ? (int)s->contents_pd : (int)s->display;
@@ -28988,7 +28990,7 @@ static int anon_child_class(LayoutContext *ctx, int c, int kind)
     return role >= 2 && role <= 6 ? 1 : 2;
 }
 
-typedef struct { int cap, anon_cap; bool em_defer; bool tparts; } AnonFix;   /* (tparts: a table part anywhere) */
+typedef struct { int cap, anon_cap; bool em_defer; bool tparts; int sub_n; } AnonFix;   /* (sub_n: boxes below it ctx->hot_sub holds, 0 none) */   /* (tparts: a table part anywhere) */
 static int flow_old_anon(const LayoutContext *ctx, int p, int first);
 
 /* A new box wrapping children first..last of p (role: the table part it
@@ -29100,8 +29102,11 @@ static bool anon_fix(LayoutContext *ctx, AnonFix *F, int p, int depth)
         if (w < 0) return false;
         c = ctx->tree.nodes[w].next_sibling_idx;
     }
-    for (int c = ctx->tree.nodes[p].first_child_idx; c >= 0; c = ctx->tree.nodes[c].next_sibling_idx)
+    for (int c = ctx->tree.nodes[p].first_child_idx; c >= 0; c = ctx->tree.nodes[c].next_sibling_idx) {
+        /* (a subtree with no table part and no flex or grid container in it: no box in it fixes anything) */
+        if (c < F->sub_n && !(ctx->hot_sub[c] & (HOT_TABLE | HOT_FG))) continue;
         if (ctx->tree.nodes[c].first_child_idx >= 0 && !anon_fix(ctx, F, c, depth + 1)) return false;
+    }
     return true;
 }
 
@@ -29420,7 +29425,13 @@ static void layout_anon_tables(LayoutContext *ctx, bool em_defer)
         } else ctx->splice_n = -1;   /* (not recorded: not to be undone) */
         i = -1;   /* (from the start again: one inside another) */
     }
-    AnonFix F = { n + 1, 0, em_defer, true };
+    AnonFix F = { n + 1, 0, em_defer, true, 0 };
+    {
+        static int sub_env = -1;
+        if (sub_env < 0) { const char *e = cyber_getenv("CYBER_ANON_SUB"); sub_env = !(e && e[0] == '0'); }
+        if (spliced) hot_links_moved(ctx);
+        if (sub_env && hot_sync(ctx) && ctx->hot_sub_n == ctx->tree.count) F.sub_n = ctx->tree.count;
+    }
     {
         static int tp_env = -1;
         if (tp_env < 0) { const char *e = cyber_getenv("CYBER_ANON_TPARTS"); tp_env = !(e && e[0] == '0'); }
@@ -53533,8 +53544,14 @@ static void layout_animate(LayoutContext *ctx, const CssStyleSet *set)
         if (el && dom_kind(el) == DOM_K_ELEMENT) layout_animate_marker(ctx, &u, i, el, now);
         any = anim_any();
     }
+    /* (an element with no animation rules and nothing running on it: passed by its hot bits, its style not read.
+     * CYBER_ANIM_HOT=0: every box's style read) */
+    static int anim_hot_env_ = -1;
+    if (anim_hot_env_ < 0) { const char *e_ = cyber_getenv("CYBER_ANIM_HOT"); anim_hot_env_ = !(e_ && e_[0] == '0'); }
+    bool anim_hot_ = anim_hot_env_ && hot_sync(ctx);
     for (int i = 0; i < ctx->tree.count; i++) {
         LayoutBox *box = &ctx->boxes[i];
+        if (anim_hot_ && i < base && i < ctx->hot_n && !(ctx->hot[i] & HOT_ANIM) && (!any || !anim_has(ctx->ids[i], 0))) continue;
         if (!box->s->anim_spec && !any) continue;
         NodeId el;
         int ps = 0;
