@@ -1248,7 +1248,11 @@ typedef struct LayoutContext {
     unsigned char *flow_reused;
     int flow_reused_n;
     uint64_t layout_gen;
-    uint64_t geo_seq;   /* (changes whenever any box's place may have: each layout, each paint-only move; unique across contexts) */
+    uint64_t geo_seq;
+    /* (the boxes whose style a pass after the cascade wrote this layout: pd_touch while pd_track, css_layout.c layout_pd_build) */
+    unsigned char *pd_touch;
+    int pd_touch_cap;
+    bool pd_track;   /* (changes whenever any box's place may have: each layout, each paint-only move; unique across contexts) */
     /* (each box's few style facts the passes after the cascade pick their
      * boxes by, and each subtree's together (hot_sub): a style is ~4 KB, and
      * a pass reading one field of every box missed the cache at each;

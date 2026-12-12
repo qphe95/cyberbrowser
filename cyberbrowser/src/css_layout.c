@@ -463,8 +463,9 @@ static void layout_slots_trim(LayoutContext *ctx)
 static LayoutStyle *layout_style_own(LayoutContext *ctx, LayoutBox *b, bool copy)
 {
     LayoutStyle *s = b->s;
-    if (!style_share_is(s)) return s;
     int idx = (int)(b - ctx->boxes);
+    if (ctx->pd_track && idx >= 0 && idx < ctx->pd_touch_cap) ctx->pd_touch[idx] = 1;
+    if (!style_share_is(s)) return s;
     bool mine = ctx->slot && idx >= 0 && idx < ctx->tree.count;
     LayoutStyle *old = mine ? ctx->slot[idx] : NULL;
     LayoutStyle *ns = old && old != s && !style_share_is(old) ? old : layout_slot_take(ctx);
@@ -2213,10 +2214,111 @@ static bool hot_sync(LayoutContext *ctx)
 /* (a pass changed the tree's links: subtrees again on the next sync) */
 static void hot_links_moved(LayoutContext *ctx) { ctx->hot_sub_n = -1; }
 
+/* ---- Which boxes a pass after the cascade must look at (persistent layout) ----
+ * On a kept tree, a box whose style the cascade left as it was keeps what the passes made of it last time
+ * (what they wrote into its style, its block_in_inline): looking at it again finds the same.  A pass that
+ * decides a box from its own style, its parent's and its children's looks at the boxes this marks: one
+ * restyled, new (a pseudo-element's or anonymous box, made each layout), whose children or attributes
+ * changed, whose style a pass wrote this layout, or with animations; and their parents and children.
+ * NULL: every box (a tree just built, or CYBER_PASS_DIRTY=0).  CYBER_PASS_DIRTY_LOG=1 counts. */
+static unsigned char *layout_pd_build_(LayoutContext *ctx, int mode);
+static unsigned char *layout_pd_build(LayoutContext *ctx) { return layout_pd_build_(ctx, 0); }
+/* (mode 1, before the passes, on the cascade's boxes alone: [0, n) a box changed or under one, [n, 2n) one
+ * changed in its subtree; hot bits as the last layout left them, valid ones only) */
+static unsigned char *layout_pd_build_(LayoutContext *ctx, int mode)
+{
+    static int env = -1, log_ = -1;
+    if (env < 0) { const char *e = cyber_getenv("CYBER_PASS_DIRTY"); env = !(e && e[0] == '0'); log_ = cyber_getenv("CYBER_PASS_DIRTY_LOG") != NULL; }
+    int n = ctx->tree.count, base = ctx->base_count;
+    if (!env || !ctx->tree_kept || !ctx->style_left || !ctx->ids || base <= 0 || base > n) return NULL;
+    unsigned char *d = (unsigned char *)calloc((size_t)n + 1, 2);
+    if (!d) return NULL;
+    unsigned char *pd = d + n + 1;
+    if (mode == 1) {
+        free(d);
+        if (!ctx->tree.preorder || !ctx->hot) return NULL;
+        int hw = ctx->hot_base < n ? ctx->hot_base : n;
+        d = (unsigned char *)calloc((size_t)n + 1, 3);
+        if (!d) return NULL;
+        for (int i = 0; i < n; i++) {
+            const LayoutStyle *s_ = ctx->boxes[i].s;
+            bool hv = i < hw && (ctx->hot[i] & HOT_VALID);
+            if (i >= base || !hv || (ctx->hot[i] & (HOT_ANIM | HOT_RUBY)) || (!ctx->style_left[i] && !(s_ && s_->skipped)) ||
+                (anim_any() && ctx->ids[i] && anim_has(ctx->ids[i], 0)))
+                d[2 * n + i] = 1;
+        }
+        for (int k = 0; k < ctx->child_n; k++) {
+            int dd = html_mirror_index_of(ctx->doc, ctx->child_ids[k]);
+            int li = dd >= 0 && dd < ctx->dom_map_n ? ctx->dom_map[dd] : -1;
+            if (li < 0 || li >= n) continue;
+            d[2 * n + li] = 1;
+            for (int c = ctx->tree.nodes[li].first_child_idx; c >= 0; c = ctx->tree.nodes[c].next_sibling_idx) if (c < n) d[2 * n + c] = 1;
+        }
+        for (int k = 0; k < ctx->attr_n; k++) {
+            int dd = html_mirror_index_of(ctx->doc, ctx->attr_ids[k]);
+            int li = dd >= 0 && dd < ctx->dom_map_n ? ctx->dom_map[dd] : -1;
+            if (li >= 0 && li < n) d[2 * n + li] = 1;
+        }
+        int nd_ = 0, na_ = 0;
+        for (int k = 0; k < n; k++) {   /* (down: a box under a changed one) */
+            int i = ctx->tree.preorder[k];
+            if (i < 0 || i >= n) continue;
+            int p = ctx->tree.nodes[i].parent_idx;
+            d[i] = d[2 * n + i] || (p >= 0 && p < n && d[p]);
+            nd_ += d[2 * n + i]; na_ += d[i];
+        }
+        for (int k = n - 1; k >= 0; k--) {   /* (up: a subtree with a changed box in it) */
+            int i = ctx->tree.preorder[k];
+            if (i < 0 || i >= n) continue;
+            if (d[2 * n + i]) d[n + i] = 1;
+            int p = ctx->tree.nodes[i].parent_idx;
+            if (d[n + i] && p >= 0 && p < n) d[n + p] = 1;
+        }
+        if (log_) fprintf(stderr, "[pass-dirty] before the passes: %d boxes, %d changed, %d under a changed one\n", n, nd_, na_);
+        return d;
+    }
+    bool hot_ = hot_sync(ctx);
+    int why_[5] = { 0 };
+    for (int i = 0; i < n; i++) {
+        if (i >= base) { d[i] = 1; why_[0]++; continue; }
+        /* (under display: none, unstyled: nothing is laid out there, nothing to look at; a box shown again is restyled) */
+        if (!ctx->style_left[i] && !(ctx->boxes[i].s && ctx->boxes[i].s->skipped)) { d[i] = 1; why_[1]++; continue; }
+        if (ctx->pd_touch && i < ctx->pd_touch_cap && ctx->pd_touch[i]) { d[i] = 1; why_[2]++; continue; }
+        if (hot_ && i < ctx->hot_n && (ctx->hot[i] & HOT_ANIM)) { d[i] = 1; why_[3]++; continue; }
+        if (anim_any() && ctx->ids[i] && anim_has(ctx->ids[i], 0)) { d[i] = 1; why_[4]++; }
+    }
+    if (log_) fprintf(stderr, "[pass-dirty] why: new %d, restyled %d, written %d, anim rules %d, anim rows %d\n", why_[0], why_[1], why_[2], why_[3], why_[4]);
+    for (int k = 0; k < ctx->child_n; k++) {
+        int dd = html_mirror_index_of(ctx->doc, ctx->child_ids[k]);
+        int li = dd >= 0 && dd < ctx->dom_map_n ? ctx->dom_map[dd] : -1;
+        if (li < 0 || li >= n) continue;
+        d[li] = 1;
+        for (int c = ctx->tree.nodes[li].first_child_idx; c >= 0; c = ctx->tree.nodes[c].next_sibling_idx) d[c] = 1;
+    }
+    for (int k = 0; k < ctx->attr_n; k++) {
+        int dd = html_mirror_index_of(ctx->doc, ctx->attr_ids[k]);
+        int li = dd >= 0 && dd < ctx->dom_map_n ? ctx->dom_map[dd] : -1;
+        if (li >= 0 && li < n) d[li] = 1;
+    }
+    int nd = 0;
+    for (int i = 0; i < n; i++) {
+        if (!d[i]) continue;
+        nd++;
+        pd[i] = 1;
+        int p = ctx->tree.nodes[i].parent_idx;
+        if (p >= 0 && p < n) pd[p] = 1;
+        for (int c = ctx->tree.nodes[i].first_child_idx; c >= 0; c = ctx->tree.nodes[c].next_sibling_idx) pd[c] = 1;
+    }
+    if (log_) { int np = 0; for (int i = 0; i < n; i++) np += pd[i]; fprintf(stderr, "[pass-dirty] %d boxes: %d changed, %d to look at\n", n, nd, np); }
+    memmove(d, pd, (size_t)n + 1);   /* (the caller frees d: pd's bytes at its start) */
+    return d;
+}
+
 static void layout_blockify(LayoutContext *ctx)
 {
     bool hot_ = hot_sync(ctx);
-#define BLK_SKIP_(bits) if (hot_ && !(ctx->hot[i] & (bits))) continue
+    unsigned char *pd = layout_pd_build(ctx);
+#define BLK_SKIP_(bits) if ((hot_ && !(ctx->hot[i] & (bits))) || (pd && !pd[i])) continue
     /* (collapsed borders: no rounding of the table or its parts) */
     for (int i = 0; i < ctx->tree.count; i++) {
         BLK_SKIP_(HOT_TABLE);
@@ -2341,12 +2443,19 @@ static void layout_blockify(LayoutContext *ctx)
     ctx->pieces_n = 0;
     /* (the multicol segments no box indexes any more: given back) */
     { int top = 0; for (int k = 0; k < ctx->tree.count; k++) { const LayoutBox *b = &ctx->boxes[k]; if (b->mc_nseg > 0 && b->mc_seg0 + b->mc_nseg > top) top = b->mc_seg0 + b->mc_nseg; } if (top < ctx->mc_segs_n) ctx->mc_segs_n = top; }
-    if (!post) return;
+    if (!post) { free(pd); return; }
     bool split = false;
     for (int k = 0; k < ctx->tree.count; k++) {
         int i = post[k];
+        if (pd && !pd[i]) continue;
+        /* (what it decides changed: its parent decides again, after it in post-order) */
+        unsigned char bii_was_ = ctx->boxes[i].block_in_inline;
+        CssDisplay disp_was_ = ctx->boxes[i].s ? ctx->boxes[i].s->display : CSS_DISPLAY_NONE;
+        int par_ = ctx->tree.nodes[i].parent_idx;
+#define BLK_NOTE_() do { if (pd && par_ >= 0 && (ctx->boxes[i].block_in_inline != bii_was_ || (ctx->boxes[i].s && ctx->boxes[i].s->display != disp_was_))) pd[par_] = 1; } while (0)
         if (hot_ && i < ctx->hot_n && !(ctx->hot[i] & (HOT_INL | HOT_FG))) {
             if (ctx->boxes[i].block_in_inline) ctx->boxes[i].block_in_inline = 0;   /* (not an inline now) */
+            BLK_NOTE_();
             continue;
         }
         LayoutBox *box = layout_box(ctx, i);
@@ -2362,15 +2471,16 @@ static void layout_blockify(LayoutContext *ctx)
             if (gc && !strncasecmp(gc, "subgrid", 7)) layout_style_own(ctx, box, true)->grid_cols = NULL;
         }
         if (box->block_in_inline) box->block_in_inline = 0;   /* (the last pass's) */
-        if (box->s->display != CSS_DISPLAY_INLINE) continue;
+        if (box->s->display != CSS_DISPLAY_INLINE) { BLK_NOTE_(); continue; }
         HtmlNode *node = layout_node_dom(ctx, ctx->tree.nodes[i].dom_node_idx);
-        if (!node || node->type != HTML_NODE_ELEMENT) continue;
+        if (!node || node->type != HTML_NODE_ELEMENT) { BLK_NOTE_(); continue; }
         /* (an object of an HTML document: a box of its own size, as an iframe) */
         if (node->tag_name && !strcasecmp(node->tag_name, "object")) {
             const char *od = layout_node_attribute(node, "data"), *oty = layout_node_attribute(node, "type");
             size_t ol = od ? strcspn(od, "?#") : 0;
             if (od && ((oty && !strncasecmp(oty, "text/html", 9)) || (!oty && ol > 4 && (!strncasecmp(od + ol - 5, ".html", 5) || !strncasecmp(od + ol - 4, ".htm", 4) || !strncasecmp(od + ol - 4, ".xht", 4))))) {
                 layout_style_own(ctx, box, true)->display = CSS_DISPLAY_INLINE_BLOCK;
+                BLK_NOTE_();
                 continue;
             }
         }
@@ -2410,7 +2520,13 @@ static void layout_blockify(LayoutContext *ctx)
             split = true;
         }
         if (promote) layout_style_own(ctx, box, true)->display = CSS_DISPLAY_BLOCK;
+        BLK_NOTE_();
+#undef BLK_NOTE_
     }
+    /* (boxes it left as they were split last time: pieces for them too) */
+    for (int i = 0; pd && !split && i < ctx->tree.count; i++)
+        if ((!hot_ || i >= ctx->hot_n || (ctx->hot[i] & HOT_INL)) && ctx->boxes[i].block_in_inline == 2) split = true;
+    free(pd);
     if (split) {
         ctx->pieces = (LayoutPieceList *)calloc((size_t)ctx->tree.count, sizeof(LayoutPieceList));
         if (ctx->pieces) ctx->pieces_n = ctx->tree.count;
@@ -30008,9 +30124,21 @@ static void layout_apply_stylesheet(LayoutContext *ctx, CssStylesheet *sheet)
     /* The ::before / ::after boxes the styles call for, then (they are
      * children like any other) blockification. */
     STAGE("merge");
+    /* (from here on, which boxes' styles the passes write: layout_pd_build) */
+    if (ctx->pd_touch_cap < ctx->tree.count + 64) {
+        int nc_ = ctx->tree.count + ctx->tree.count / 2 + 256;
+        unsigned char *t_ = (unsigned char *)realloc(ctx->pd_touch, (size_t)nc_);
+        if (t_) { ctx->pd_touch = t_; ctx->pd_touch_cap = nc_; }
+    }
+    if (ctx->pd_touch) memset(ctx->pd_touch, 0, (size_t)ctx->pd_touch_cap);
+    ctx->pd_track = ctx->pd_touch != NULL;
     /* (a box whose style the pass left as it was keeps its entry: styles
      * the passes below changed last time only lost what they look for) */
     int hot_was_ = ctx->hot ? ctx->hot_base : 0;
+    /* (the boxes nothing changed in or above, their style, hot bits and node as the last layout left them:
+     * passed by, persistent layout; layout_pd_build_) */
+    unsigned char *md_ = ctx->tree.count == ctx->base_count ? layout_pd_build_(ctx, 1) : NULL;
+    int md_n_ = ctx->tree.count;
     bool hot_ok_ = hot_reserve(ctx, ctx->tree.count);
     ctx->hot_n = 0;
     ctx->hot_sub_n = -1;
@@ -30018,6 +30146,7 @@ static void layout_apply_stylesheet(LayoutContext *ctx, CssStylesheet *sheet)
     if (hot_keep_env_ < 0) { const char *e_ = cyber_getenv("CYBER_HOT_KEEP"); hot_keep_env_ = !(e_ && e_[0] == '0'); }
     /* (the elements an image replaces: layout and paint ask the node) */
     for (int i = 0; i < ctx->tree.count; i++) {
+        if (md_ && hot_ok_ && i < md_n_ && !md_[i]) continue;
         HtmlNode *cn = css_layout_box_node(ctx, i);
         if (cn && cn->type == HTML_NODE_ELEMENT) cn->content_img = NULL;
         LayoutStyle *cs = ctx->boxes[i].s;
@@ -30049,6 +30178,7 @@ static void layout_apply_stylesheet(LayoutContext *ctx, CssStylesheet *sheet)
     }
     if (hot_ok_) ctx->hot_n = ctx->hot_base = ctx->tree.count;
     for (int i = 0; i < ctx->tree.count; i++) {
+        if (md_ && hot_ok_ && i < md_n_ && !md_[md_n_ + i]) continue;
         const LayoutStyle *cs = ctx->boxes[i].s;
         if (!cs || cs->skipped || cs->display == CSS_DISPLAY_NONE || cs->disp_contents || !cs->content_img) continue;
         HtmlNode *cn = css_layout_box_node(ctx, i);
@@ -30068,6 +30198,7 @@ static void layout_apply_stylesheet(LayoutContext *ctx, CssStylesheet *sheet)
             if (c >= 0) c = ctx->tree.nodes[c].next_sibling_idx;
         }
     }
+    free(md_);
     STAGE("p: replaced");
     layout_pseudo_attach(ctx, P.em_defer);
  STAGE("p: pseudo_attach");    layout_counters(ctx);
@@ -30112,6 +30243,7 @@ static void layout_apply_stylesheet(LayoutContext *ctx, CssStylesheet *sheet)
         }
     }
 
+    ctx->pd_track = false;
     layout_styles_share(ctx);
     layout_style_check(ctx, "styles shared");
     STAGE("share styles");
