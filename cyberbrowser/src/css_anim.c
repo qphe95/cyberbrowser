@@ -74,6 +74,32 @@ static bool row_paint_only(int r);
  * a transform's does) */
 static uint64_t g_anim_rows_place_gen;
 uint64_t anim_rows_place_gen(void) { return g_anim_rows_place_gen; }
+/* (the element of each row that moved the place generation, by generation: what a place change since a
+ * layout can move is that element and what is inside it) */
+#define PLACE_RING 64
+static uint32_t g_place_el[PLACE_RING];
+static void place_bump(uint32_t el)
+{
+    g_anim_rows_place_gen++;
+    g_place_el[g_anim_rows_place_gen % PLACE_RING] = el;
+}
+/* Can the rows that came or went since place generation `since` move what a query of kind `ask` reads of
+ * element `who` (0: none, a hit test or the viewport's)?  CYBER_ANIM_PLACE_RING=0: any. */
+bool anim_place_moved_since(uint64_t since, uint32_t who, int ask)
+{
+    if (g_anim_rows_place_gen == since) return false;
+    static int env = -1;
+    if (env < 0) { extern const char *cyber_getenv(const char *); const char *e = cyber_getenv("CYBER_ANIM_PLACE_RING"); env = !(e && e[0] == '0'); }
+    if (!env || g_anim_rows_place_gen - since > PLACE_RING || !who || !dom_valid(who)) return true;
+    for (uint64_t g = since + 1; g <= g_anim_rows_place_gen; g++) {
+        uint32_t e = g_place_el[g % PLACE_RING];
+        if (!e || !dom_valid(e)) return true;
+        if (ask == ANIM_ASK_STYLE) { if (e == who) return true; continue; }   /* (its own transform, filter) */
+        for (uint32_t p = who; p; p = dom_parent(p)) if (p == e) return true;   /* (who in it) */
+        if (ask == ANIM_ASK_EXTENT) for (uint32_t p = e; p; p = dom_parent(p)) if (p == who) return true;   /* (it in who) */
+    }
+    return false;
+}
 static bool row_color_only(int r);
 
 static double (*g_clock)(void);
@@ -933,7 +959,7 @@ static int row_new(NodeId el, int ps, int kind, int prop)
     A.live_n++;
     g_anim_rows_gen++;
     if (!row_paint_only(r)) g_anim_rows_layout_gen++;
-    if (!row_color_only(r)) g_anim_rows_place_gen++;
+    if (!row_color_only(r)) place_bump(A.el[r]);
     return r;
 }
 
@@ -952,7 +978,7 @@ static void row_free(int r)
     A.live_n--;
     g_anim_rows_gen++;
     if (!row_paint_only(r)) g_anim_rows_layout_gen++;
-    if (!row_color_only(r)) g_anim_rows_place_gen++;
+    if (!row_color_only(r)) place_bump(A.el[r]);
 }
 
 /* An animation row and its tracks. */
@@ -1833,16 +1859,21 @@ void anim_debug_live(void)
 static bool row_paint_only(int r)
 {
     if (A.kind[r] == K_ANIM) return true;
+    /* (a base row only remembers a value for a transition to start from: no box or color sees it come or go --
+     * counted as a layout's, every thumbnail YouTube adds with transition: all made ~40, and each forced the
+     * next layout query to lay the page out anew) */
+    if (A.kind[r] == K_BASE) return true;
     if (A.kind[r] != K_TRACK && A.kind[r] != K_TRANS) return false;
     int p = A.prop[r];
     /* (a transform moves what is anchored to the box, once a page positions by anchors) */
-    extern bool g_anchor_used;
+    extern bool layout_anchor_moved_by(uint32_t e);
     return p == ANIM_OPACITY || p == ANIM_CLIP_PATH || p == ANIM_FILTER || p == ANIM_BACKDROP || ANIM_IS_COLOR(p) ||
-           (!g_anchor_used && (p == ANIM_TRANSFORM || p == ANIM_ROTATE || p == ANIM_SCALE));
+           ((p == ANIM_TRANSFORM || p == ANIM_ROTATE || p == ANIM_SCALE) && !layout_anchor_moved_by(A.el[r]));
 }
 
 static bool row_color_only(int r)
 {
+    if (A.kind[r] == K_BASE) return true;   /* (nothing seen: row_paint_only) */
     if (A.kind[r] != K_TRACK && A.kind[r] != K_TRANS) return false;
     int p = A.prop[r];
     /* (not a filter: one makes a containing block for fixed boxes in it) */
@@ -1867,7 +1898,7 @@ bool anim_live_affects_ex(NodeId who, int ask, bool (*skip)(NodeId el))
         if (p == ANIM_OPACITY || p == ANIM_CLIP_PATH || p == ANIM_FILTER || p == ANIM_BACKDROP || (ANIM_IS_COLOR(p) && p != ANIM_COLOR))
             continue;
         bool moves = p == ANIM_TRANSFORM || p == ANIM_ROTATE || p == ANIM_SCALE;   /* (the box and those inside it) */
-        { extern bool g_anchor_used; if (moves && g_anchor_used) return true; }   /* (and what is anchored to them, its size too: position-area) */
+        { extern bool layout_anchor_moved_by(uint32_t e); if (moves && layout_anchor_moved_by(e)) return true; }   /* (and what is anchored to them, its size too: position-area) */
         if (!moves && p != ANIM_COLOR) { if (dbg) fprintf(stderr, "[anim-why] prop %s on <%s>\n", k_props[p], dom_tag_name(e)); return true; }
         /* (a size: neither a transform nor a color changes one) */
         if (ask == ANIM_ASK_SIZE) continue;
@@ -2047,6 +2078,28 @@ bool anim_spec_may_transition(const char *spec, const char *prop)
         if ((dur > 0 ? dur : 0) + del > 0) return true;
     }
     return false;
+}
+
+bool anim_spec_compositor_only(const char *spec)
+{
+    if (!spec) return false;
+    const char *at[ANIM_NFIELD], *end[ANIM_NFIELD];
+    SpecList L[ANIM_NFIELD];
+    spec_split(spec, at, end);
+    for (int f = 0; f < ANIM_NFIELD; f++) list_split(at[f], end[f], &L[f]);
+    char buf[128];
+    for (int j = 0; j < L[ANIM_F_NAME].n; j++)
+        if (strcasecmp(list_item(&L[ANIM_F_NAME], j, "none", buf, sizeof buf), "none")) return false;
+    int tn = L[ANIM_F_TPROP].n ? L[ANIM_F_TPROP].n : 1;
+    for (int j = 0; j < tn; j++) {
+        const char *nm = list_item(&L[ANIM_F_TPROP], j, "all", buf, sizeof buf);
+        if (!strcasecmp(nm, "none") || !strcasecmp(nm, "transform") || !strcasecmp(nm, "opacity")) continue;
+        char b2[64];
+        double dur = parse_time(list_item(&L[ANIM_F_TDUR], j, "0s", b2, sizeof b2));
+        double del = parse_time(list_item(&L[ANIM_F_TDELAY], j, "0s", b2, sizeof b2));
+        if ((dur > 0 ? dur : 0) + del > 0) return false;   /* (all, or another property, that transitions) */
+    }
+    return true;
 }
 
 /* (anything whose values move from frame to frame: a transition, an animation not paused, ended or in its

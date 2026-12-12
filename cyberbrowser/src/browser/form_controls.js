@@ -1729,7 +1729,7 @@
                  * spent most of its main thread there) */
                 var hd_ = global.document;
                 if (!headsAll) return;
-                if (!hd_ || !(hd_.querySelector('[headingoffset], [headingreset]') || hd_.querySelector('[data-cyber-hl]'))) { headsAll = false; return; }
+                if (!hd_ || !headAttrsIn(hd_, recs)) { headsAll = false; return; }
             }
             /* (the selects reached, added to those of a run already due; null: all) */
             var rs_ = recs ? reachedSels(recs) : null;
@@ -1742,6 +1742,30 @@
             pending = true;
             Promise.resolve().then(renderAll);
         }
+        /* (whether the document has an element with headingoffset, headingreset or data-cyber-hl: searched once,
+         * then only what is added and those attributes set -- two searches of the whole document at every batch of
+         * tree changes were ~35 ms of a YouTube playlist switch.  One removed since: still counted, a render more) */
+        var HEAD_SEL = '[headingoffset], [headingreset], [data-cyber-hl]';
+        var headDoc = null, headHas = false;
+        function headAttrsIn(doc, recs) {
+            if (headDoc !== doc) { headDoc = doc; headHas = !!doc.querySelector(HEAD_SEL); return headHas; }
+            for (var r = 0; !headHas && r < recs.length; r++) {
+                var rec = recs[r];
+                if (rec.type === 'attributes') {
+                    var an_ = rec.attributeName;
+                    if (an_ === 'headingoffset' || an_ === 'headingreset' || an_ === 'data-cyber-hl') headHas = true;
+                } else if (rec.type === 'childList') {
+                    var ad = rec.addedNodes;
+                    for (var a = 0; a < ad.length && !headHas; a++)
+                        if (ad[a].nodeType === 1 && (ad[a].matches(HEAD_SEL) || ad[a].querySelector(HEAD_SEL))) headHas = true;
+                }
+            }
+            return headHas;
+        }
+        /* (the controls, kept from batch to batch: a new one comes only in a node added, which each batch looks
+         * into; a removed one stays listed, and nothing it holds or is inside changes.  A search of the whole
+         * document at every batch was ~20 ms of a YouTube playlist switch) */
+        var ctlDoc = null, ctlList = null;
         var WATCH_TAGS = ['select', 'details', 'datalist'];
         var WATCH_SEL = 'select, details, datalist, usermedia, geolocation, permission, camera, microphone';
         function mutationsReach(recs) {
@@ -1750,21 +1774,38 @@
             /* (a change in a control or to one, or an attribute of one holding a control: by the tree, not a list of the
              * controls -- past 32 of them every change counted, and Amazon's home page has 46 selects in its dialogs,
              * each re-rendered through a layout at every node the page added) */
+            /* (the controls there are now, looked up once for the batch: none, and no change can reach one -- a node
+             * added holding one is in the document now; a few, each asked whether it holds or is inside the change's
+             * element; each element asked once.  A closest() and a querySelector() over the element's subtree per record
+             * cost YouTube's playlist switches, hundreds of attribute changes high in the tree, ~85 ms each) */
+            for (var r0 = 0; r0 < recs.length; r0++) {
+                if (recs[r0].type !== 'childList') continue;
+                var ad0 = recs[r0].addedNodes;
+                for (var a0 = 0; a0 < ad0.length; a0++) {
+                    var an0 = ad0[a0];
+                    if (an0.nodeType === 1 && (an0.matches(WATCH_SEL) || an0.querySelector(WATCH_SEL))) { ctlList = null; return true; }
+                }
+            }
+            if (ctlDoc !== doc || !ctlList) { ctlDoc = doc; ctlList = Array.prototype.slice.call(doc.querySelectorAll(WATCH_SEL)); }
+            var ctls = ctlList;
+            if (!ctls.length) return false;
+            var few = ctls.length <= 64 ? ctls : null;
+            var asked = new Map();
             var touches = function (n, attr) {
                 var e = n && (n.nodeType === 1 ? n : n.parentElement);
                 if (!e) return false;
+                var k = asked.get(e) | 0, bit = attr ? 2 : 1;
+                if (k & bit) return false;   /* (asked already, and it was no) */
+                asked.set(e, k | bit);
+                if (few) {
+                    for (var c = 0; c < few.length; c++) if (few[c].contains(e) || (attr && e.contains(few[c]))) return true;
+                    return false;
+                }
                 if (e.closest(WATCH_SEL)) return true;
                 return !!attr && !!e.querySelector(WATCH_SEL);
             };
             for (var r = 0; r < recs.length; r++) {
                 var rec = recs[r];
-                if (rec.type === 'childList') {
-                    var ad = rec.addedNodes;
-                    for (var a = 0; a < ad.length; a++) {
-                        var an = ad[a];
-                        if (an.nodeType === 1 && (an.matches(WATCH_SEL) || an.querySelector(WATCH_SEL))) return true;
-                    }
-                }
                 if (touches(rec.target, rec.type === 'attributes')) return true;
             }
             return false;

@@ -495,7 +495,14 @@ NodeId dom_create_document(void) {
 }
 
 int g_dom_perm_seen;
+/* (base elements ever made, with any tag that may be one: no new one, and a document with none still has none --
+ * each layout asks the document's base URL, and every tree change searched the whole document for one) */
+uint64_t g_dom_base_made;
 void dom_note_perm_tag(CssAtom tag) {
+    if (!g_dom_base_made) {
+        const char *b_ = css_atom_str(tag);
+        if (b_ && (b_[0] == 'b' || b_[0] == 'B') && !strcasecmp(b_, "base")) g_dom_base_made = 1;
+    }
     if (g_dom_perm_seen) return;
     const char *s = css_atom_str(tag);
     if (!s || !strchr("ugpcmUGPCM", s[0])) return;
@@ -1446,6 +1453,7 @@ void dom_store_snap_restore(void) {
         else if (d->top) dom_top_state_set(s, d->top, true);
         g_dom.flags[s] = d->flags; g_dom.state[s] = d->state; g_dom.realm[s] = d->realm;
         g_dom.tag[s] = d->tag; g_dom.id_atom[s] = d->id_atom;
+        if (d->kind == DOM_K_ELEMENT) dom_note_perm_tag(d->tag);
         g_dom.parent[s] = d->parent; g_dom.first[s] = d->first; g_dom.last[s] = d->last;
         g_dom.next[s] = d->next; g_dom.prev[s] = d->prev;
         g_dom.host[s] = d->host; g_dom.shadow[s] = d->shadow; g_dom.content[s] = d->content;

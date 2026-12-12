@@ -114,6 +114,8 @@ static int lph_cmp(const void *a, const void *b)
     double x = *(const double *)a, y = *(const double *)b;
     return x < y ? -1 : x > y;
 }
+static int g_lph_layouts_n, g_lph_root_clean;
+static long long g_lph_clean_boxes, g_lph_boxes;
 void css_layout_bench_record(bool on)
 {
     g_lph_on = on;
@@ -122,7 +124,10 @@ void css_layout_bench_report(const char *label)
 {
     int layouts = 0;
     for (int i = 0; i < g_lph_n; i++) if (g_lph[i].n > layouts) layouts = g_lph[i].n;
-    fprintf(stderr, "[layout-bench] %s: %d layouts\n", label, layouts);
+    fprintf(stderr, "[layout-bench] %s: %d layouts; flow begun %d, whole tree clean %d, boxes clean %.1f%%\n", label, layouts, g_lph_layouts_n,
+            g_lph_root_clean, g_lph_boxes ? 100.0 * (double)g_lph_clean_boxes / (double)g_lph_boxes : 0.0);
+    g_lph_layouts_n = g_lph_root_clean = 0;
+    g_lph_clean_boxes = g_lph_boxes = 0;
     for (int i = 0; i < g_lph_n; i++) {
         /* (a phase first seen after some layouts: the earlier ones had none) */
         int n = g_lph[i].n;
@@ -130,8 +135,8 @@ void css_layout_bench_report(const char *label)
         double sum = 0.0;
         for (int k = 0; k < n; k++) sum += g_lph[i].v[k];
         qsort(g_lph[i].v, (size_t)n, sizeof(double), lph_cmp);
-        fprintf(stderr, "[layout-bench] %s: %-28s median %8.3f ms  mean %8.3f ms\n", label, g_lph[i].name,
-                layouts > n ? 0.0 : g_lph[i].v[n / 2], sum / (layouts ? layouts : 1));
+        fprintf(stderr, "[layout-bench] %s: %-28s median %8.3f ms  mean %8.3f ms  p90 %8.3f ms  sum %8.1f ms\n", label, g_lph[i].name,
+                layouts > n ? 0.0 : g_lph[i].v[n / 2], sum / (layouts ? layouts : 1), g_lph[i].v[(n * 9) / 10], sum);
     }
     for (int i = 0; i < g_lph_n; i++) {
         free(g_lph[i].v);
@@ -889,6 +894,17 @@ _Atomic size_t g_ctx_arena_cap;
 void css_layout_tree_free(LayoutContext *ctx)
 {
     if (!ctx) return;
+    /* (CYBER_TREE_FREE_LOG=<n>: a tree of n boxes or more freed, and from where: rvas for addr2line) */
+    {
+        static int tfl = -2;
+        if (tfl == -2) { const char *e_ = cyber_getenv("CYBER_TREE_FREE_LOG"); tfl = e_ ? atoi(e_) : -1; }
+        if (tfl >= 0 && ctx->tree.count >= tfl) {
+            extern char __ImageBase;
+            void *fr[4] = { __builtin_return_address(0), NULL, NULL, NULL };
+            fprintf(stderr, "[tree-free] %d boxes, ctx %p, from 0x%llx\n", ctx->tree.count, (void *)ctx,
+                    (unsigned long long)((char *)fr[0] - &__ImageBase) + 0x140000000ull);
+        }
+    }
     if (g_layout_ctx == ctx) g_layout_ctx = NULL;
     free((void *)ctx->custom_props);
     atomic_fetch_sub(&g_ctx_arena_cap, ctx->arena.cap);
@@ -39142,7 +39158,13 @@ static uint32_t layout_text_next_cp(const LayoutContext *ctx, int idx)
     return 0;
 }
 /* (seg_break_gone at a text node's start or end: the character beside from the text around it) */
-static __thread bool t_seg_cjk;   /* (the text's writing system Chinese, Japanese or Yi) */
+/* (the text's writing system Chinese, Japanese or Yi: of the box seg_break_gone_at was asked for, looked up
+ * only where it matters, ambiguous punctuation beside a wide character -- each white space run walked every
+ * ancestor's attributes for lang before, ~0.4 ms of a YouTube layout) */
+static __thread const LayoutContext *t_seg_ctx;
+static __thread int t_seg_box = -1;
+static bool seg_lang_cjk(const LayoutContext *ctx, int c);
+static bool seg_cjk_now(void) { return t_seg_ctx && t_seg_box >= 0 && seg_lang_cjk(t_seg_ctx, t_seg_box); }
 /* (a box's content language's writing system: Chinese, Japanese or Yi, by primary language or script subtag) */
 static bool seg_lang_cjk(const LayoutContext *ctx, int c)
 {
@@ -39179,7 +39201,8 @@ static bool seg_amb_punct(uint32_t c)
 static bool seg_break_gone_at(const LayoutContext *ctx, int i, const char *o, size_t k, const char *q)
 {
     bool nl = false;
-    t_seg_cjk = seg_lang_cjk(ctx, i);
+    t_seg_ctx = ctx;
+    t_seg_box = i;
     const char *r = q;
     for (; *r == ' ' || *r == '\n' || *r == '\t' || *r == '\r' || *r == '\f'; r++) if (*r == '\n') nl = true;
     if (!nl) return false;
@@ -39235,8 +39258,8 @@ static bool seg_break_gone(const char *o, size_t k, const char *q)
     #undef SEG_PUNCT
     /* (a CJK writing system: ambiguous punctuation beside a wide, non-Hangul character) */
     #define SEG_HANGUL(c) (((c) >= 0x1100 && (c) <= 0x11FF) || ((c) >= 0x3130 && (c) <= 0x318F) || ((c) >= 0xAC00 && (c) <= 0xD7AF))
-    if (t_seg_cjk && ((seg_amb_punct(before) && seg_wide(after) && !SEG_HANGUL(after)) ||
-                      (seg_amb_punct(after) && seg_wide(before) && !SEG_HANGUL(before)))) return true;
+    if (((seg_amb_punct(before) && seg_wide(after) && !SEG_HANGUL(after)) ||
+         (seg_amb_punct(after) && seg_wide(before) && !SEG_HANGUL(before))) && seg_cjk_now()) return true;
     #undef SEG_HANGUL
     return seg_wide(before) && seg_wide(after);
 }
@@ -52257,6 +52280,27 @@ int css_layout_paint_only_moved(const LayoutContext *ctx, const int **boxes)
     *boxes = g_po_moved;
     return ctx && ctx == g_po_moved_ctx ? g_po_nmoved : -1;
 }
+/* (a slot's or a compositor layer's timing again, its transition retargeted: false when it is one no longer) */
+static bool po_slot_refresh(uint32_t el, double now);
+static int layout_anim_keyframes(void *ud, const char *name, const float **offs, const void *const **decls, const int **counts);
+/* (only attributes nothing paints from changed: aria-*, data-*, role, title, tabindex) */
+static bool po_attr_paint_neutral(const char *n)
+{
+    return n && (!strncmp(n, "aria-", 5) || !strncmp(n, "data-", 5) || !strcmp(n, "role") || !strcmp(n, "title") || !strcmp(n, "tabindex"));
+}
+static bool po_attrs_paint_neutral(const HtmlMirrorChange *c)
+{
+    for (int side = 0; side < 2; side++)
+        for (const HtmlAttribute *a = side ? c->old_attrs : c->new_attrs; a; a = a->next) {
+            const HtmlAttribute *o = po_attr(side ? c->new_attrs : c->old_attrs, a->name);
+            if (o && ((!o->value && !a->value) || (o->value && a->value && !strcmp(o->value, a->value)))) continue;
+            if (!po_attr_paint_neutral(a->name)) return false;
+        }
+    return true;
+}
+/* (a transition of transform or opacity retargeted where the compositor draws it: its element, its box, its new base) */
+typedef struct { uint32_t el; int bi; AnimVal base[ANIM_NPROP]; char tf[2][256]; } PoRetarget;
+
 bool css_layout_paint_only(LayoutContext *ctx, HtmlDocument *doc, double vw, double vh)
 {
     g_po_nmoved = -1;
@@ -52286,6 +52330,8 @@ bool css_layout_paint_only(LayoutContext *ctx, HtmlDocument *doc, double vw, dou
     int nmv_ = 0;
     bool skipped_ = false;   /* (attributes no rule reads changed: the display list made again, not patched) */
     bool baked_ = false;     /* (a translation in the boxes' places moved them: the list made again too) */
+    PoRetarget rts_[8];
+    int nrt_ = 0;
     bool ok = true;
     for (size_t i = 0; i < nch && ok; i++) {
         const HtmlMirrorChange *c = &ch[i];
@@ -52307,7 +52353,9 @@ bool css_layout_paint_only(LayoutContext *ctx, HtmlDocument *doc, double vw, dou
                     }
                     fputc('\n', stderr);
                 }
-                skipped_ = true;   /* (what it paints may still differ: an SVG's d or transform, drawn from its attributes) */
+                /* (what it paints may still differ: an SVG's d or transform, drawn from its attributes; not from aria-,
+                 * data- and the like: YouTube's navigation bar, its aria-valuenow each frame, the list made again for it) */
+                if (!po_attrs_paint_neutral(c)) skipped_ = true;
                 continue;
             }
         }
@@ -52319,9 +52367,36 @@ bool css_layout_paint_only(LayoutContext *ctx, HtmlDocument *doc, double vw, dou
          * CYBER_PAINT_ONLY_SPEC=0: any transition or animation it has, even idle, refused) */
         static int spec_env_ = -1;
         if (spec_env_ < 0) { const char *e_ = cyber_getenv("CYBER_PAINT_ONLY_SPEC"); spec_env_ = !(e_ && e_[0] == '0'); }
-        if (spec_env_ ? anim_has_moving(c->id, 0, anim_now()) : (anim_has(c->id, 0) || box->s->anim_spec)) { PO_WHY("animation or transition", nch, c->id); ok = false; break; }
         /* (one the tab's compositor moves, a slot or a layer: its transform and opacity are the table's, painted at rest) */
         bool moved_ = css_layout_slot_mark(ctx, bi) || css_layout_comp_mark(ctx, bi);
+        /* (a transition of transform or opacity on one the compositor draws, painted at rest, whose spec runs no other:
+         * retargeted here, anim_box as the layout's animation pass would, its slot's timing again -- YouTube's navigation
+         * bar, a scaleX each frame under a .08 s transition, was a full layout and list each frame, nothing in them moved.
+         * CYBER_PO_RETARGET=0: the layout's) */
+        static int rt_env_ = -1;
+        if (rt_env_ < 0) { const char *e_ = cyber_getenv("CYBER_PO_RETARGET"); rt_env_ = !(e_ && e_[0] == '0'); }
+        bool rt_ok_ = false;
+        if (rt_env_ && spec_env_ && moved_ && box->s->anim_spec && nrt_ < 8 && anim_spec_compositor_only(box->s->anim_spec)) {
+            AnimVal rv_[ANIM_NPROP];
+            layout_anim_read(box->s, rv_);
+            /* (at rest: no transform but a zero translation, as the animation pass writes it, opacity 1) */
+            rt_ok_ = !rv_[ANIM_TRANSFORM].tf && rv_[ANIM_TRANSFORM].x == 0.0f && rv_[ANIM_TRANSFORM].y == 0.0f &&
+                     (!box->s->has_translate || (box->s->translate_xpct == 0 && box->s->translate_ypct == 0)) &&
+                     !box->s->tf_rotate && !box->s->tf_scale && rv_[ANIM_OPACITY].x >= 1.0f;
+        }
+        bool moving_ = spec_env_ ? anim_has_moving(c->id, 0, anim_now()) : (anim_has(c->id, 0) || box->s->anim_spec);
+        if (moving_ && !rt_ok_ && cyber_getenv("CYBER_PAINT_ONLY_LOG")) {
+            AnimVal rv_[ANIM_NPROP];
+            layout_anim_read(box->s, rv_);
+            char sp_[160];
+            snprintf(sp_, sizeof sp_, "%s", box->s->anim_spec ? box->s->anim_spec : "-");
+            for (char *z_ = sp_; *z_; z_++) if (*z_ == 0x1F) *z_ = '|';
+            fprintf(stderr, "[paint-only] no retarget: moved %d (slot %d comp %d), spec [%s] comp-only %d, tf %s x %g y %g translate %d rot %d scale %d opacity %g\n", moved_,
+                    css_layout_slot_mark(ctx, bi), css_layout_comp_mark(ctx, bi), sp_, box->s->anim_spec ? anim_spec_compositor_only(box->s->anim_spec) : -1,
+                    rv_[ANIM_TRANSFORM].tf ? rv_[ANIM_TRANSFORM].tf : "-", rv_[ANIM_TRANSFORM].x, rv_[ANIM_TRANSFORM].y, box->s->has_translate, box->s->tf_rotate, box->s->tf_scale, box->s->opacity);
+        }
+        if (moving_ && !rt_ok_) { PO_WHY("animation or transition", nch, c->id); ok = false; break; }
+        bool need_rt_ = false;
         /* (what differs: opacity, color and transform alone) */
         char *t0 = po_style_text(c->old_attrs), *t1 = po_style_text(c->new_attrs);
         int n0 = 0, n1 = 0;
@@ -52340,6 +52415,7 @@ bool css_layout_paint_only(LayoutContext *ctx, HtmlDocument *doc, double vw, dou
                 if ((!strcasecmp(p, "translate") || !strcasecmp(p, "rotate") || !strcasecmp(p, "scale")) &&
                     (!va || !strcasecmp(va, "none")) && (!vb || !strcasecmp(vb, "none"))) continue;
                 if (spec_env_ && box->s->anim_spec && anim_spec_may_transition(box->s->anim_spec, p)) {
+                    if (rt_ok_ && (!strcasecmp(p, "transform") || !strcasecmp(p, "opacity"))) { need_rt_ = true; chg[!strcasecmp(p, "opacity") ? 0 : 2] = true; continue; }
                     if (cyber_getenv("CYBER_PAINT_ONLY_LOG")) {
                         char sp_[200];
                         snprintf(sp_, sizeof sp_, "%s", box->s->anim_spec);
@@ -52375,6 +52451,50 @@ bool css_layout_paint_only(LayoutContext *ctx, HtmlDocument *doc, double vw, dou
                 if (k < 0) { PO_WHY(p, nch, c->id); ok = false; }
                 else chg[k] = true;
             }
+        }
+        if (ok && moving_ && !need_rt_) { PO_WHY("animation, no transition retargeted", nch, c->id); ok = false; }
+        if (ok && need_rt_) {
+            /* (its new base: transform and opacity as the cascade has them with the new inline style, the rest its style's) */
+            PoCasc rc_;
+            memset(&rc_, 0, sizeof rc_);
+            css_layout_dom_cascade(ctx, di, bi, po_casc, &rc_);
+            PoRetarget *r_ = &rts_[nrt_];
+            memset(r_, 0, sizeof *r_);
+            r_->el = c->id;
+            r_->bi = bi;
+            layout_anim_read(box->s, r_->base);
+            for (int z = 0; z < 2 && ok; z++) {
+                int k = z ? 2 : 0;
+                const char *iv = NULL;
+                bool iimp = false;
+                for (int q = 0; q < n1; q++)
+                    if (d1[q].property && !strcasecmp(d1[q].property, k_po_prop[k]) && (!iimp || d1[q].important)) { iv = d1[q].value; iimp = d1[q].important; }
+                const char *v = iv && (iimp || !rc_.imp[k]) ? iv : rc_.val[k];
+                if (!v) v = k == 0 ? "1" : "none";
+                if (po_keyword(v)) { PO_WHY("retarget keyword", nch, c->id); ok = false; break; }
+                CssDeclaration dd;
+                memset(&dd, 0, sizeof dd);
+                dd.property = (char *)k_po_prop[k];
+                dd.value = (char *)v;
+                AnimVal vals[ANIM_NPROP];
+                bool has[ANIM_NPROP];
+                memset(vals, 0, sizeof vals);
+                memset(has, 0, sizeof has);
+                LayoutAnimUd u;
+                memset(&u, 0, sizeof u);
+                u.ctx = ctx;
+                u.box = box;
+                layout_anim_frame(&u, &dd, 1, vals, has);
+                int ap = k_po_anim[k];
+                if (!has[ap]) { PO_WHY("retarget value", nch, c->id); ok = false; break; }
+                r_->base[ap] = vals[ap];
+                if (vals[ap].tf) {
+                    if (strlen(vals[ap].tf) >= sizeof r_->tf[z]) { PO_WHY("retarget transform", nch, c->id); ok = false; break; }
+                    snprintf(r_->tf[z], sizeof r_->tf[z], "%s", vals[ap].tf);
+                    r_->base[ap].tf = r_->tf[z];
+                }
+            }
+            if (ok) nrt_++;
         }
         if (ok && moved_) {
             if (chg[1]) { PO_WHY("color of a slot", nch, c->id); ok = false; }
@@ -52458,6 +52578,21 @@ bool css_layout_paint_only(LayoutContext *ctx, HtmlDocument *doc, double vw, dou
         css_declarations_free(d1, n1);
         free(t0);
         free(t1);
+    }
+    for (int i = 0; ok && i < nrt_; i++) {
+        double now_ = anim_now();
+        LayoutBox *bx_ = &ctx->boxes[rts_[i].bi];
+        LayoutAnimUd u;
+        memset(&u, 0, sizeof u);
+        u.ctx = ctx;
+        u.box = bx_;
+        AnimVal cur_[ANIM_NPROP];
+        bool set_[ANIM_NPROP];
+        anim_flow_set(bx_->s->writing_mode, bx_->s->direction == 1);
+        anim_box(rts_[i].el, 0, bx_->s->anim_spec, rts_[i].base, true, now_, layout_anim_keyframes, layout_anim_frame, &u, cur_, set_);
+        for (int p = 0; p < ANIM_NPROP && ok; p++) if (set_[p] && p != ANIM_TRANSFORM && p != ANIM_OPACITY) { PO_WHY("retarget sets another property", nch, rts_[i].el); ok = false; }
+        if (ok && !po_slot_refresh(rts_[i].el, now_)) { PO_WHY("retarget: not a slot now", nch, rts_[i].el); ok = false; }
+        if (cyber_getenv("CYBER_PAINT_ONLY_LOG")) fprintf(stderr, "[paint-only] retargeted <%s> %s\n", dom_tag_name(rts_[i].el), ok ? "ok" : "refused");
     }
     if (ok) {
         for (int i = 0; i < nw; i++) {
@@ -52925,6 +53060,29 @@ static int g_layer_blocked_n;
 /* (the slots: animations the GPU process draws in the page's own list, tab_main.c) */
 static LayoutSlot g_slot[LAYOUT_SLOT_MAX];
 static int g_slot_n;
+static bool po_slot_refresh(uint32_t el, double now)
+{
+    bool found = false;
+    for (int k = 0; k < g_slot_n; k++) {
+        if (g_slot[k].el != el || g_slot[k].ps != 0) continue;
+        if (g_slot[k].script || g_slot[k].inl || g_slot[k].svg) return false;
+        double span = 0.0;
+        bool loop = false;
+        if (!anim_slottable(el, 0, now, &span, &loop)) return false;
+        g_slot[k].span = span;
+        g_slot[k].loop = loop;
+        g_slot[k].t0 = now;
+        found = true;
+    }
+    for (int k = 0; k < g_comp_n; k++) {
+        if (g_comp[k].el != el || g_comp[k].ps != 0) continue;
+        double cyc = 0.0;
+        if (!anim_compositable(el, 0, &cyc)) return false;
+        g_comp[k].cycle = cyc;
+        found = true;
+    }
+    return found;
+}
 /* (whether el (pseudo ps) would be a slot inside another, or have one inside it: a command is marked with
  * one slot, its nearest one's, dl_slot_note, so an inner one's moves were lost -- YouTube's red play bar,
  * painted at rest full width and narrowed by its own slot, drawn full width while the progress list around
@@ -55041,6 +55199,21 @@ static void layout_flow_begin(LayoutContext *ctx)
         clean[i] = c;
     }
     free(nsattr);
+    if (cyber_getenv("CYBER_WTC_LOG")) {
+        int r_ = ctx->tree.root_idx, nc_ = 0, sl_ = 0, ss_ = 0;
+        for (int i = 0; i < n; i++) { nc_ += clean[i]; sl_ += ctx->style_left[i] != 0; ss_ += ctx->style_same && ctx->style_same[i]; }
+        fprintf(stderr, "[wtc] root clean %d: %d boxes, clean %d, style left %d same %d; attrs %d (ns %d, layout %d), children %d, old map %d\n",
+                r_ >= 0 && r_ < n && clean[r_], n, nc_, sl_, ss_, ctx->attr_n, ctx->nsattr_n, ctx->lattr_n, ctx->child_n, ctx->flow_old != NULL);
+    }
+    if (g_lph_on) {
+        /* (the bench report's count: layouts whose whole tree came out clean, and boxes clean) */
+        int r_ = ctx->tree.root_idx, nc_ = 0;
+        for (int i = 0; i < n; i++) nc_ += clean[i];
+        g_lph_layouts_n++;
+        if (r_ >= 0 && r_ < n && clean[r_]) g_lph_root_clean++;
+        g_lph_clean_boxes += nc_;
+        g_lph_boxes += n;
+    }
     {
         static int why = -1;
         if (why < 0) { const char *e = cyber_getenv("CYBER_FLOW_WHY"); why = e && atoi(e) > 0; }
@@ -56834,7 +57007,56 @@ static int anchor_top_layer_of(LayoutContext *ctx, int i)
 }
 
 bool g_anchor_used;
+/* (the elements a box was anchored to, ever: a transform moves what is anchored only from one of them or
+ * an ancestor -- once YouTube anchored a box anywhere, every transform transition it ran (its navigation
+ * progress bar, ~13 a video switch) counted as moving boxes, and the next layout query laid the page out
+ * anew.  Past the list's room: any element.  CYBER_ANCHOR_SET=0: any element) */
+#define ANCHOR_SET_MAX 64
+static uint32_t g_anchor_set[ANCHOR_SET_MAX];
+static int g_anchor_set_n;
+static bool g_anchor_set_full;
+static pthread_mutex_t g_anchor_set_mu = PTHREAD_MUTEX_INITIALIZER;   /* (layouts run on several threads) */
+static void anchor_set_note(LayoutContext *ctx, int a)
+{
+    HtmlNode *n = a >= 0 ? layout_node_dom(ctx, ctx->tree.nodes[a].dom_node_idx) : NULL;
+    uint32_t id = n ? n->store_id : 0;
+    pthread_mutex_lock(&g_anchor_set_mu);
+    if (!id) g_anchor_set_full = true;
+    else {
+        int k = 0;
+        while (k < g_anchor_set_n && g_anchor_set[k] != id) k++;
+        if (k == g_anchor_set_n) {
+            if (g_anchor_set_n == ANCHOR_SET_MAX) g_anchor_set_full = true;
+            else g_anchor_set[g_anchor_set_n++] = id;
+        }
+    }
+    pthread_mutex_unlock(&g_anchor_set_mu);
+}
+/* Can a transform on element e move a box anchored to something? */
+bool layout_anchor_moved_by(uint32_t e)
+{
+    if (!g_anchor_used) return false;
+    static int env = -1;
+    if (env < 0) { const char *v = getenv("CYBER_ANCHOR_SET"); env = !(v && v[0] == '0'); }
+    if (!env || !e || !dom_valid(e)) return true;
+    pthread_mutex_lock(&g_anchor_set_mu);
+    bool r = g_anchor_set_full;
+    for (int k = 0; k < g_anchor_set_n && !r; k++) {
+        uint32_t a = g_anchor_set[k];
+        if (!dom_valid(a)) continue;
+        for (uint32_t p = a; p && !r; p = dom_parent(p)) r = p == e;
+    }
+    pthread_mutex_unlock(&g_anchor_set_mu);
+    return r;
+}
+static int layout_anchor_find_(LayoutContext *ctx, int self, const char *name, size_t nl);
 static int layout_anchor_find(LayoutContext *ctx, int self, const char *name, size_t nl)
+{
+    int a = layout_anchor_find_(ctx, self, name, nl);
+    if (a >= 0) anchor_set_note(ctx, a);
+    return a;
+}
+static int layout_anchor_find_(LayoutContext *ctx, int self, const char *name, size_t nl)
 {
     g_anchor_used = true;   /* (a box positioned by an anchor: an anchor's transform moves it, css_anim.c) */
     if (g_anchor_ctx != ctx) layout_anchor_collect(ctx);   /* (a multicol's boxes placed during the flow: before the list was made) */
@@ -59176,6 +59398,15 @@ bool css_layout_document(LayoutContext *ctx, CssStylesheet *sheet)
         if (g_css_log > 0)
             fprintf(stderr, "[css] %d subtrees left out%s\n", ctx->pruned_n,
                     failed_has ? ", :has() rules changed: again" : failed ? ", one shown: again" : "");
+        if (failed && cyber_getenv("CYBER_PRUNE_LOG")) {
+            int sh = -1;
+            for (int i = 0; !failed_has && i < ctx->tree.count; i++) if (ctx->pruned[i] && ctx->boxes[i].s->display != CSS_DISPLAY_NONE) { sh = i; break; }
+            HtmlNode *dn_ = sh >= 0 ? layout_node_dom(ctx, ctx->tree.nodes[sh].dom_node_idx) : NULL;
+            const char *id_ = dn_ && dn_->type == HTML_NODE_ELEMENT ? layout_node_attribute(dn_, "id") : NULL;
+            const char *cl_ = dn_ && dn_->type == HTML_NODE_ELEMENT ? layout_node_attribute(dn_, "class") : NULL;
+            fprintf(stderr, "[prune] failed (%s): %d left out, %d boxes; shown <%s#%s.%.60s> %.2f ms in\n", failed_has ? (ctx->prune_has_gen != g_has_content ? "has gen" : "has target") : "shown",
+                    ctx->pruned_n, ctx->tree.count, dn_ && dn_->tag_name ? dn_->tag_name : "-", id_ ? id_ : "", cl_ ? cl_ : "", layout_now_ms() - _st_t);
+        }
         if (failed) { ctx->prune_failed = true; g_prune_failed_has = failed_has; return false; }
     }
     _st_t = layout_now_ms();

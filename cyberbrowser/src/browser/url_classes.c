@@ -667,7 +667,10 @@ static const WUrl *base_url(JSContextHandle ctx, NodeId el) {
         static NodeId bl_ids[8];
         static uint32_t bl_n;
         static bool bl_more;
-        if (!bl_env || bl_doc != d || bl_ver != g_dom.structure_version || bl_more) {
+        extern uint64_t g_dom_base_made;
+        /* (none found, and no base element ever made, in this document or out of one: none still) */
+        bool none_still = bl_doc == d && bl_n == 0 && !bl_more && g_dom_base_made == 0;
+        if (!bl_env || (!none_still && (bl_doc != d || bl_ver != g_dom.structure_version || bl_more))) {
             DomNodeList l = dom_query_by_tag(d, "base", 4);
             bl_n = 0;
             bl_more = false;

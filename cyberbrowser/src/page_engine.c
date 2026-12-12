@@ -1555,6 +1555,9 @@ void page_frame_build(PageFrame *f, HtmlDocument *doc, ImageCache *images, int w
                         const DisplayListCmd *a_ = &f->dl.cmds[bad_], *b_ = &ref_.cmds[bad_];
                         fprintf(stderr, ": type %d / %d, at %.2f,%.2f / %.2f,%.2f", a_->type, b_->type, a_->x, a_->y, b_->x, b_->y);
                         if (a_->type == DL_XFORM && b_->type == DL_XFORM) fprintf(stderr, ", xf e,f %.3f,%.3f / %.3f,%.3f", a_->u.xf[4], a_->u.xf[5], b_->u.xf[4], b_->u.xf[5]);
+                        int nd_ = 0, last_ = bad_;
+                        for (int q = bad_; q < ref_.count; q++) if (memcmp(&ref_.cmds[q], &f->dl.cmds[q], sizeof ref_.cmds[q])) { nd_++; last_ = q; }
+                        fprintf(stderr, ", size %.1fx%.1f rgba %.2f,%.2f,%.2f,%.2f slot %d comp %d fix %d; %d differ, to %d", a_->w, a_->h, a_->r, a_->g, a_->b, a_->a, a_->slot, a_->comp, a_->fix, nd_, last_);
                     }
                     fprintf(stderr, "\n");
                 } else fprintf(stderr, "[dl-patch] CHECK same (%d commands)\n", ref_.count);

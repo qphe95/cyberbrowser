@@ -861,6 +861,19 @@ static int lq_containing_block(int i)
     return p;
 }
 
+/* The change stays inside the box the checks below walk up from (false: it may restyle that box's later
+ * siblings too): then an out-of-flow box on the way holds it all, and its containing block, flow and
+ * intrinsic sizes outside it keep theirs -- YouTube's player (absolute, height 100%) asked for its
+ * clientWidth after each class change on it or its overlays laid the whole page out again.
+ * CYBER_LQ_OOF_CUT=0: walked to the region's top as before. */
+static bool g_lq_confined = true;
+static bool lq_oof_cut(void)
+{
+    static int env = -1;
+    if (env < 0) { const char *e = cyber_getenv("CYBER_LQ_OOF_CUT"); env = !(e && e[0] == '0'); }
+    return env && g_lq_confined;
+}
+
 /* Does box i's height stay what it was whatever its content: set, or a
  * percentage of (or, out of flow between top and bottom, the whole of) a
  * height that stays?  Heights outside `bound` (-1: none) do not change. */
@@ -872,6 +885,7 @@ static bool lq_height_free(int i, int bound)
         bool stretched = lq_oof(b) && !b->s->height_set && (b->s->positioned_sides & LAYOUT_SIDE_TOP) &&
                          (b->s->positioned_sides & LAYOUT_SIDE_BOTTOM);
         if (!(b->s->height_percent > 0.0 || stretched)) return false;
+        if (lq_oof(b) && lq_oof_cut()) return true;         /* (its containing block cannot see the change) */
         int ref = lq_oof(b) ? lq_containing_block(i) : lq_parent(i);
         if (ref < 0) return true;                           /* the viewport */
         if (bound >= 0 && !lq_anchor_is_ancestor_or_self(bound, ref)) return true;
@@ -980,6 +994,8 @@ static bool lq_chain_free(int a, int bound)
 {
     for (; a >= 0; a = lq_parent(a)) {
         if (!lq_width_free(a)) return false;
+        /* (out of flow: placed by a containing block and a static position the change inside cannot move) */
+        if (lq_oof(lq_box(a)) && lq_oof_cut()) return true;
         int p = lq_parent(a);
         if (p >= 0 && !lq_place_free(p, a, true)) return false;
         if (a == bound) break;
@@ -1176,7 +1192,10 @@ static bool lq_anchor_independent(int qi, int i)
          * may restyle its later siblings, which a flex container sizes it by. */
         int p = lq_parent(qi);
         if (g_lq_anchor_sib[i] && p >= 0 && lq_box(p)->s->display == CSS_DISPLAY_FLEX) LQ_NO("restyled flex siblings");
-        return lq_contains_independent(qi, ci, bound, g_lq_anchor_has[i]);
+        g_lq_confined = !g_lq_anchor_sib[i];
+        bool r_ = lq_contains_independent(qi, ci, bound, g_lq_anchor_has[i]);
+        g_lq_confined = true;
+        return r_;
     }
     LQ_NO("after or at the change");
 }
@@ -1256,6 +1275,30 @@ static bool lq_who_affected(void)
     return affected;
 }
 
+/* (a region that only moved, whose boxes a box below qi clips on both axes: what it moves stays inside that box, and
+ * the box keeps its size, so qi's scroll extent holds -- YouTube's progress bars move ~20 times a switch, inside the
+ * player's clipped chrome, and each read of the page's scroll size after one laid the page out again.
+ * CYBER_LQ_EXTENT_CLIP=0: counted as before) */
+static bool is_tag(NodeId id, const char *tag);
+static bool is_root_element(NodeId id);
+static bool lq_extent_clipped(int qi, int r)
+{
+    static int env = -1;
+    if (env < 0) { const char *e = cyber_getenv("CYBER_LQ_EXTENT_CLIP"); env = !(e && e[0] == '0'); }
+    if (!env || !g_lq_ids) return false;
+    for (int b = r, k = 0; k < 256; k++) {
+        int n = lq_oof(lq_box(b)) ? lq_containing_block(b) : lq_parent(b);
+        if (n < 0 || n == qi || !lq_is_ancestor_or_self(qi, n)) return false;
+        const LayoutStyle *s = lq_box(n)->s;
+        NodeId id = g_lq_ids[n];
+        bool both = s->ovf_axv ? ((s->ovf_axv & 15) != 0 && (s->ovf_axv >> 4) != 0) : s->overflow != 0;
+        if (both && !(s->overflow_clip && s->overflow_clip_margin > 0.0f) && id && dom_valid(id) &&
+            !is_root_element(id) && !is_tag(id, "body")) return true;
+        b = n;
+    }
+    return false;
+}
+
 static bool lq_who_affected_at(int qi)
 {
     if (g_lq_ndirty) {
@@ -1267,7 +1310,8 @@ static bool lq_who_affected_at(int qi)
             for (int i = 0; i < g_lq_ndirty; i++) if (g_lq_dirty[i] == qi) return true;
         /* An extent covers the boxes below: a region under it moves them. */
         for (int i = 0; g_lq_ask == LQ_ASK_EXTENT && i < g_lq_ndirty; i++)
-            if (g_lq_dirty[i] != qi && lq_is_ancestor_or_self(qi, g_lq_dirty[i])) return true;
+            if (g_lq_dirty[i] != qi && lq_is_ancestor_or_self(qi, g_lq_dirty[i]) &&
+                !(g_lq_dirty_move[i] && lq_extent_clipped(qi, g_lq_dirty[i]))) return true;
     }
     if (g_lq_nanchor) {
         /* The same query against the same anchors: the same answer. */
@@ -1341,7 +1385,10 @@ static bool lq_anim_moved(void)
     if (anim_rows_layout_gen() != g_lq_anim_rows_layout) return true;
     /* (one that only colors: only a style asked for can see it come or go) */
     if (anim_rows_gen() != g_lq_anim_rows && g_lq_ask == LQ_ASK_STYLE) return true;
-    if (anim_rows_place_gen() != g_lq_anim_rows_place && g_lq_ask != LQ_ASK_SIZE) return true;
+    /* (a transform came or went: it moves its element and what is inside it -- YouTube's navigation progress
+     * bar transitions ~13 times a switch, and every getBoundingClientRect after one laid the page out anew) */
+    if (anim_rows_place_gen() != g_lq_anim_rows_place && g_lq_ask != LQ_ASK_SIZE &&
+        anim_place_moved_since(g_lq_anim_rows_place, g_lq_who, (int)g_lq_ask)) return true;
     if (!anim_any()) return false;
     static int all_env = -1;
     if (all_env < 0) { const char *e = cyber_getenv("CYBER_LQ_ANIM_ALL"); all_env = e && e[0] == '1'; }

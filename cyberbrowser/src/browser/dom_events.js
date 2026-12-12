@@ -3720,11 +3720,13 @@
     function keyScrollsViewport(from) {
         var d = global.document;
         if (!d) return false;
+        /* (its overflow first, a style: the scroll extent only of a box that can scroll -- asked with every frame
+         * (tab_main.c, every 300 ms), each ancestor's extent laid the page out during YouTube's video switches) */
         for (var e = from; e && e.nodeType === 1 && e !== d.body && e !== d.documentElement; e = flatParent(e)) {
-            if (e.scrollHeight <= e.clientHeight + 1) continue;
             var oy = '';
             try { oy = global.getComputedStyle(e).overflowY; } catch (x) { }
-            if (oy === 'auto' || oy === 'scroll') return false;
+            if (oy !== 'auto' && oy !== 'scroll') continue;
+            if (e.scrollHeight > e.clientHeight + 1) return false;
         }
         return true;
     }

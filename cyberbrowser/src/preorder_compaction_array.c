@@ -203,8 +203,9 @@ size_t po_array_reorder(PreOrderCompactionArray *array) {
 
 static size_t po_array_rewrite(PreOrderCompactionArray *array) {
 
-    size_t new_capacity = array->active_count;
-    if (new_capacity < 16) new_capacity = 16;
+    /* (room to grow: at exactly its count, the next node added copied the whole buffer to a new one, at every
+     * change of a page whose mirror is rewritten each layout) */
+    size_t new_capacity = array->active_count + array->active_count / 8 + 64;
 
     char *new_buffer = (char*)malloc(new_capacity * array->node_size);
     if (!new_buffer) return 0;

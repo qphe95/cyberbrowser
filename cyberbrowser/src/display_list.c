@@ -4105,6 +4105,14 @@ static bool svg_text_cacheable(LayoutContext *ctx, PreOrderCompactionArray *arr,
     int why = 0;
     bool ok = svg_text_cacheable_in(ctx, arr, idx, attrs, &why);
     if (!ok && (why == 1 || why == 2)) dlp_dyn("svg animating");
+    if (!ok && (why == 1 || why == 2) && getenv("CYBER_DLP_SVG_LOG")) {
+        HtmlNode *n_ = (HtmlNode *)po_array_payload(arr, idx);
+        int p_ = po_array_parent(arr, idx);
+        HtmlNode *pn_ = p_ >= 0 ? (HtmlNode *)po_array_payload(arr, p_) : NULL;
+        const char *cl_ = NULL;
+        for (HtmlAttribute *a_ = pn_ && pn_->type == HTML_NODE_ELEMENT ? pn_->attributes : NULL; a_; a_ = a_->next) if (a_->name && !strcmp(a_->name, "class")) cl_ = a_->value;
+        fprintf(stderr, "[dlp-svg] why %d node %d parent <%s.%.50s>\n", why, n_ ? (int)n_->store_id : -1, pn_ && pn_->tag_name ? pn_->tag_name : "?", cl_ ? cl_ : "");
+    }
     if (lg && !ok) {
         nr[why & 7]++;
         if (++tot % 200 == 0) {
@@ -4134,8 +4142,12 @@ static bool svg_text_cacheable_in(LayoutContext *ctx, PreOrderCompactionArray *a
         HtmlNode *n = (HtmlNode *)po_array_payload(arr, c);
         if (n && n->type == HTML_NODE_ELEMENT) {
             const char *t = n->tag_name ? n->tag_name : "";
-            if (!strcasecmp(t, "use") || !strcasecmp(t, "animate") || !strcasecmp(t, "set") || !strcasecmp(t, "animateTransform") ||
-                !strcasecmp(t, "animateMotion") || !strcasecmp(t, "animateColor") || !strcasecmp(t, "foreignObject"))
+            /* (a <use> or foreignObject: not kept, but still with no DOM change -- what it shows changes only with the DOM,
+             * which a patched list never sees (css_layout_paint_only refuses SVG attributes); SMIL's elements move by
+             * themselves.  YouTube's like button, a lottie <use>, had every frame's list made again) */
+            if (!strcasecmp(t, "use") || !strcasecmp(t, "foreignObject")) { *why = 5; return false; }
+            if (!strcasecmp(t, "animate") || !strcasecmp(t, "set") || !strcasecmp(t, "animateTransform") ||
+                !strcasecmp(t, "animateMotion") || !strcasecmp(t, "animateColor"))
                 { *why = 1; return false; }
             if (!strcasecmp(t, "image") || !strcasecmp(t, "feImage")) t_svg_img = true;
             int sk_ = n->store_id ? css_layout_slot_of_el(comp_, n->store_id) : 0;
@@ -9999,6 +10011,9 @@ static __thread struct {
     int nvid;
     uint32_t vid[DLP_VID];
     int vw[DLP_VID], vh[DLP_VID];
+    int ncv;                         /* (2D canvases: their bitmaps' keys, the same target drawn on since) */
+    uint32_t cv[DLP_VID];
+    char cvk[DLP_VID][40];
 } t_dlp;
 static __thread const LayoutContext *t_dlp_target;   /* (the page's layout: the one recorded) */
 static __thread bool t_dlp_rec;
@@ -10046,6 +10061,16 @@ static void dlp_note_video(uint32_t node, int w, int h)
     if (!t_dlp_rec) return;
     if (t_dlp.nvid >= DLP_VID) { dlp_dyn("videos"); return; }
     t_dlp.vid[t_dlp.nvid] = node; t_dlp.vw[t_dlp.nvid] = w; t_dlp.vh[t_dlp.nvid] = h; t_dlp.nvid++;
+}
+static void dlp_note_canvas(uint32_t node, const char *key)
+{
+    if (!t_dlp_rec) return;
+    static int on_ = -1;
+    if (on_ < 0) { const char *e_ = getenv("CYBER_DLP_CANVAS"); on_ = !(e_ && e_[0] == '0'); }
+    if (!on_ || t_dlp.ncv >= DLP_VID || strlen(key) >= sizeof t_dlp.cvk[0]) { dlp_dyn("canvas"); return; }
+    t_dlp.cv[t_dlp.ncv] = node;
+    snprintf(t_dlp.cvk[t_dlp.ncv], sizeof t_dlp.cvk[0], "%s", key);
+    t_dlp.ncv++;
 }
 static void dl_video_put(const LayoutContext *ctx, uint32_t node, const uint8_t *px, int vw, int vh, uint64_t frame_id);
 
@@ -10137,6 +10162,10 @@ bool display_list_patch(LayoutContext *ctx, DisplayList *dl, const int *bx, int 
             continue;
         }
         if (w_ != t_dlp.vw[v] || h_ != t_dlp.vh[v]) DLP_FAIL("video");
+    }
+    for (int v = 0; v < t_dlp.ncv; v++) {
+        char k_[48];
+        if (!canvas2d_paint_key(t_dlp.cv[v], k_, sizeof k_) || strcmp(k_, t_dlp.cvk[v])) DLP_FAIL("canvas bitmap");
     }
     int nw = 0;
     if (nb > 0) {
@@ -10319,7 +10348,7 @@ static bool build_display_list_once(LayoutContext *ctx, DisplayList *dl)
     display_list_init(dl);
     t_dlp_rec = dlp_env() && ctx == t_dlp_target;
     if (t_dlp_rec) {
-        t_dlp.ctx = NULL; t_dlp.n = 0; t_dlp.ok = true; t_dlp.dyn = false; t_dlp.why = NULL; t_dlp.nvid = 0; t_dlp.end = 0;
+        t_dlp.ctx = NULL; t_dlp.n = 0; t_dlp.ok = true; t_dlp.dyn = false; t_dlp.why = NULL; t_dlp.nvid = 0; t_dlp.ncv = 0; t_dlp.end = 0;
     }
     /* (the sticky groups numbered on from the page's compositor animations,
      * after the init, which starts them at 0: numbered from 1 they took the
@@ -13747,9 +13776,12 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
         /* (a 2D canvas with a bitmap (browser/canvas2d.c): that image, placed as an image is) */
         if (node && node->type == HTML_NODE_ELEMENT && node->store_id && g_image_cache && !box->s->cv_hidden &&
             strcasecmp(node->tag_name, "canvas") == 0 && canvas2d_has(node->store_id)) {
-            dlp_dyn("canvas");
+            /* (its bitmap a GPU target drawn on in place: the list patched while it keeps the same one, display_list_patch.
+             * CYBER_DLP_CANVAS=0: the list made again each frame on a page with one, YouTube's ambient glow) */
             char key[48];
-            if (canvas2d_paint_key(node->store_id, key, sizeof key)) {
+            if (!canvas2d_paint_key(node->store_id, key, sizeof key)) dlp_dyn("canvas");
+            else {
+                dlp_note_canvas(node->store_id, key);
                 LayoutBox cbox = *box;
                 LayoutStyle cstyle = *box->s;
                 cbox.s = &cstyle;

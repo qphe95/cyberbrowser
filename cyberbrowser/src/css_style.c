@@ -561,6 +561,53 @@ static CssStyleDocStats g_sdc_stats;
 
 static _Atomic uint64_t g_style_pass;
 
+/* (only text changed since d was built: every element at the same index, with the same parent and element
+ * siblings -- the indices are in tree order, so a text node replaced by another keeps them all.  Then only the
+ * other nodes' links and the elements' has-children bits are read again; a text change built it afresh, copying
+ * every element's features, ~0.7 ms a layout on YouTube's watch page.  False: build it.  CYBER_SD_TEXT=0: never) */
+static bool sd_text_only(CssStyleDoc *d, HtmlDocument *doc, int n)
+{
+    static int env = -1;
+    if (env < 0) { const char *e = getenv("CYBER_SD_TEXT"); env = !(e && e[0] == '0'); }
+    if (!env || !d || d->count != n || !d->store_id) return false;
+#define SD_N(i) ((HtmlNode *)(doc->array.buffer + (size_t)(i) * doc->array.node_size))
+    for (int i = 0; i < n; i++) {
+        HtmlNode *node = SD_N(i);
+        bool el = node->type == HTML_NODE_ELEMENT;
+        if (el != (d->is_elem[i] != 0)) return false;
+        int p = node->array_node.parent;
+        if (p >= n) return false;
+        /* (a child of a slot: its parent for selectors is worked out apart) */
+        if (p >= 0) { HtmlNode *pn = SD_N(p); if (pn->type == HTML_NODE_ELEMENT && pn->tag_name && !strcmp(pn->tag_name, "slot")) return false; }
+        if (!el) continue;
+        if (node->store_id != d->store_id[i] || d->parent[i] != p || node->attr_gen > g_sdc.attr_gen) return false;
+        int nx = node->array_node.next_sibling;
+        while (nx >= 0 && nx < n && SD_N(nx)->type != HTML_NODE_ELEMENT) nx = SD_N(nx)->array_node.next_sibling;
+        if (nx >= n || nx != d->next_elem[i]) return false;
+        /* (the first element child: the chain from it is checked at it) */
+        int fc = node->array_node.first_child;
+        while (fc >= 0 && fc < n && SD_N(fc)->type != HTML_NODE_ELEMENT) fc = SD_N(fc)->array_node.next_sibling;
+        if (fc >= n || (fc >= 0 && (d->parent[fc] != i || d->prev_elem[fc] != -1))) return false;
+    }
+    for (int i = 0; i < n; i++) {
+        HtmlNode *node = SD_N(i);
+        if (node->type == HTML_NODE_ELEMENT) {
+            if (node->array_node.first_child >= 0) d->flags[i] |= DF_HAS_CHILD;
+            else d->flags[i] &= (uint8_t)~DF_HAS_CHILD;
+        } else {
+            d->parent[i] = node->array_node.parent;
+            d->store_id[i] = node->store_id;
+        }
+        d->sub_end[i] = i + 1;
+    }
+    for (int i = n - 1; i >= 0; i--) {
+        int p = d->parent[i];
+        if (p >= 0 && p < i && d->sub_end[i] > d->sub_end[p]) d->sub_end[p] = d->sub_end[i];
+    }
+#undef SD_N
+    return true;
+}
+
 const CssStyleDoc *css_styledoc_get(HtmlDocument *doc)
 {
     int n = (int)po_array_count(&doc->array);
@@ -589,6 +636,11 @@ const CssStyleDoc *css_styledoc_get(HtmlDocument *doc)
         if (d->pool_n > 2 * d->pool_live + 65536) same = false;
     } else if (same) {
         g_sdc_stats.reused++;
+    }
+    if (!same && d && g_sdc.serial == doc->serial && g_sdc.attr_gen == doc->attr_gen && sd_text_only(d, doc, n)) {
+        g_sdc.struct_gen = doc->struct_gen;
+        g_sdc_stats.reused++;
+        same = true;
     }
     if (!same) {
         /* The same document with nodes added, removed or moved: the

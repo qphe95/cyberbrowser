@@ -340,6 +340,17 @@ void cyber_sampler_mark(const char *msg) {
     static int init;
     if (!init) { init = 1; until = getenv("CYBER_SAMPLE_UNTIL"); from = getenv("CYBER_SAMPLE_FROM"); }
     if (from && from[0] && msg && !strncmp(msg, from, strlen(from))) InterlockedExchange(&g_from_wait, 0);
+    /* (CYBER_LPH_FROM / CYBER_LPH_UNTIL=<prefix>: each layout pass timed between two console messages, the
+     * layout bench's per-pass report at the second -- what layouts cost in a page's own window, without CSS_LOG) */
+    {
+        static const char *lf, *lu;
+        static int li;
+        if (!li) { li = 1; lf = getenv("CYBER_LPH_FROM"); lu = getenv("CYBER_LPH_UNTIL"); }
+        extern void css_layout_bench_record(bool on);
+        extern void css_layout_bench_report(const char *label);
+        if (lf && lf[0] && msg && !strncmp(msg, lf, strlen(lf))) css_layout_bench_record(true);
+        if (lu && lu[0] && msg && !strncmp(msg, lu, strlen(lu))) { css_layout_bench_record(false); css_layout_bench_report("window"); }
+    }
     if (!until || !until[0] || !g_thread || !msg || strncmp(msg, until, strlen(until))) return;
     InterlockedExchange(&g_stop, 1);
     write_samples();

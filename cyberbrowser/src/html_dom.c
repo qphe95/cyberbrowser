@@ -1313,12 +1313,20 @@ static char *js_object_get_string_atom(JSContextHandle ctx, GCValue obj, JSAtom 
 /* Elements whose script-only properties (value, a video's src, ...) live in
  * native accessors rather than attributes. */
 static bool ser_has_native_props(const char *tag) {
-    static const char *const tags[] = {
-        "input", "textarea", "select", "option", "button", "video", "audio",
-        "source", "img", "canvas", "iframe", "embed", "object", NULL
-    };
-    for (int i = 0; tags[i]; i++) if (strcmp(tag, tags[i]) == 0) return true;
-    return false;
+    /* (by the first letter, then the names it can start: asked of every element at each scan of the mirror,
+     * thirteen strcmps an element was most of mir_natives_scan) */
+    switch (tag[0]) {
+    case 'i': return !strcmp(tag, "input") || !strcmp(tag, "img") || !strcmp(tag, "iframe");
+    case 't': return !strcmp(tag, "textarea");
+    case 's': return !strcmp(tag, "select") || !strcmp(tag, "source");
+    case 'o': return !strcmp(tag, "option") || !strcmp(tag, "object");
+    case 'b': return !strcmp(tag, "button");
+    case 'v': return !strcmp(tag, "video");
+    case 'a': return !strcmp(tag, "audio");
+    case 'c': return !strcmp(tag, "canvas");
+    case 'e': return !strcmp(tag, "embed");
+    default: return false;
+    }
 }
 
 /* A node as the serializer sees it: a store node (with its wrapper, if it
@@ -3186,6 +3194,7 @@ static int mir_build_inner(NodeId s, int idx, const char *tag_lower, bool in_svg
 static void mir_update_element(NodeId s, int m, bool in_svg);
 
 /* Make mirror node m's children the rendering of s's children. */
+static bool mir_text_slot_on(void);
 static void mir_reconcile(NodeId s, int m, bool child_svg) {
     HtmlDocument *d = g_mir.doc;
     NodeList items = {0};
@@ -3243,6 +3252,21 @@ static void mir_reconcile(NodeId s, int m, bool child_svg) {
                     g_mir.changed = here = true;
                 }
                 po_array_append(&d->array, m, ti);
+            } else if (mir_text_slot_on() && pos < nold && po_array_is_active(&d->array, old[pos]) &&
+                       po_array_parent(&d->array, old[pos]) == PO_ARRAY_DETACHED &&
+                       (tn = po_array_payload(&d->array, old[pos])) && tn->type == HTML_NODE_TEXT) {
+                /* (a text run whose first node is new where one was: the old run's node takes it, in its place --
+                 * a node added went to the array's end and the whole array was put back in order, every
+                 * textContent set.  Its old node's id no longer maps to it: mir_map_get checks the id) */
+                ti = old[pos];
+                free(tn->text_content);
+                tn->text_content = (char *)malloc(run.n + 1);
+                if (tn->text_content) memcpy(tn->text_content, run.s, run.n + 1);
+                tn->text_len = run.n;
+                tn->store_id = run_first;
+                mir_map_put(run_first, ti);
+                po_array_append(&d->array, m, ti);
+                g_mir.changed = here = true;
             } else {
                 ti = html_document_add(d, m, HTML_NODE_TEXT);
                 if (ti >= 0) {
@@ -3395,6 +3419,13 @@ static void mir_note_sheets(void) {
     if (g_mir.sheet_sig_valid && sig != g_mir.sheet_sig) mir_log(HTML_MIRROR_SHEETS, 0, NULL, NULL);
     g_mir.sheet_sig = sig;
     g_mir.sheet_sig_valid = true;
+}
+
+/* CYBER_MIR_TEXT_SLOT=0: a new text node always goes to the array's end */
+static bool mir_text_slot_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = cyber_getenv("CYBER_MIR_TEXT_SLOT"); on = !(e && e[0] == '0'); }
+    return on;
 }
 
 static void mir_reorder(void) {

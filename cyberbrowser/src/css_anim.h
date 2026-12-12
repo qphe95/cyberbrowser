@@ -80,7 +80,10 @@ int anim_running_ps(NodeId el, int ps, const char **names, double *progress, int
 bool anim_any(void);
 bool anim_moving_any(void);
 bool anim_has_moving(NodeId el, int ps, double now);   /* (a transition, or an animation whose values move now, on el) */
-bool anim_spec_may_transition(const char *spec, const char *prop);   /* (a change of prop can start a transition, or the spec names an animation) */   /* (a transition, or an animation whose values move now: not idle transitions' bases) */
+bool anim_spec_may_transition(const char *spec, const char *prop);
+/* (spec names no animation, and every transition it can run is of transform or opacity: what a change of
+ * those starts runs where the compositor draws it, nothing a layout reads) */
+bool anim_spec_compositor_only(const char *spec);   /* (a change of prop can start a transition, or the spec names an animation) */   /* (a transition, or an animation whose values move now: not idle transitions' bases) */
 
 /* Resolves keyframe frame (its declarations) against the box's style:
  * the values it sets (has[p]). */
@@ -178,6 +181,7 @@ bool anim_live_affects(NodeId who, int ask);
 bool anim_live_affects_ex(NodeId who, int ask, bool (*skip)(NodeId el));
 /* Moves whenever an animation or transition row starts or ends. */
 uint64_t anim_rows_gen(void);
+bool anim_place_moved_since(uint64_t since, uint32_t who, int ask);
 uint64_t anim_rows_place_gen(void);    /* (rows that can move where a box is drawn: not opacity, a color, a clip-path) */
 uint64_t anim_rows_layout_gen(void);   /* (rows that can move a box: not a paint-only property's) */
 
