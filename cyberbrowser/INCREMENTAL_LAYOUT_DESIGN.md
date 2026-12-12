@@ -169,3 +169,50 @@ on a fresh tree and compares what shows: place and size of every box non-empty o
 lines. Boxes under a moving animation, or moved by the compositor (slots, layers, painted at rest), are left
 out. Baseline on a playlist switch: 625 layouts, 0 differ. (`=1`, the byte comparison, flags pointer
 differences between equal styles and ~half of all layouts.)
+
+## 7. Boxes kept in place: change stamps (2026-12-12)
+
+After milestone 1 (9de1d19) a YouTube forced layout's median is ~6 ms, of which ~1.5 ms is copying 416-byte
+box records over all ~12,500 boxes: box start clears every box, a reused subtree is copied back from the
+snapshot (`*b = snap[oc]`) with its exit record (`C->exit[c] = R->exit[oc]`), and both snapshots copy every
+box. Parents write into children after their calls without telling anyone, so nothing knows which boxes a
+layout really changed. Routing every write through setters (~1,300 `ctx->boxes[...]` sites) is not needed:
+what changes a box is a short list of operations, each stamped.
+
+**Stamps.** `F->ev` counts snapshot events (two per layout). `wst[c] = F->ev` whenever an operation may change
+box c: a reset (box start, or a lazy one), its own call (`layout_node_serial2`), a reuse that copies or shifts
+it, `layout_offset_subtree`, and the post-flow passes where they change a value. A box whose stamp is no later
+than the last snapshot of pass p (`F->sp_ev[p]`) still holds what that snapshot holds.
+
+**Box start skips.** On an identity layout (kept tree, same indices, `P` mode) a box whose parent is clean is
+not cleared: it keeps the last layout's final values and is marked unreset. When a box's call is not reused
+(`flow_try` fails or is not tried), its unreset children are reset right then, before its layout touches
+them; an inline child's subtree goes with it (its container's lines walk into it). `flow_begin` resets the
+skipped boxes whose parent came out not clean. A reset keeps what the passes before flow wrote (font slot,
+block-in-inline).
+
+**Reuse in place.** `flow_reuse_children` copies `snap[c]` into box c only when the box was reset or written
+since that snapshot; otherwise box c already holds it. A shift moves x, y (and what `layout_offset_subtree`
+moves) in place, stamped.
+
+**Snapshots and exits lazy.** The record buffers still swap each layout. Snapshot p copies box c only when
+`wst[c]` is past `sp_ev[p]` or the buffer it writes (two layouts old) differs from the last one at c (a
+per-box stamp of the layout that last changed it). Exit records the same. As built: per-box pair-equality
+flags (eq1, eq2, eqx: both buffers hold the same bytes) instead of the per-buffer stamp, cleared when a
+buffer is reallocated; the copies left are done in runs, one memcpy each.
+
+**Post-flow moves put back.** The offsets pass (relative offsets, translations) moves boxes after the last
+snapshot, so every translated subtree looked written each layout (~900 boxes on YouTube). It saves each
+box's x, y, clamp_y and multicol places before its first move (and its stamp) and ends with an event of
+its own; the next layout's settle puts back a box whose stamp is still that pass's, with its old stamp.
+Exact values restored, no float round trip.
+
+**Pseudo-element boxes** (index >= base_count) are made again with the tree each layout: never kept.
+
+**Post-flow fields.** `opacity_eff`, `rel_dx`, `rel_dy` and `LAYOUT_HAS_LAYOUT` are outputs of the passes after flow;
+the passes rewrite them every layout and the checker leaves them out (print code reads HAS_LAYOUT during flow, so box start does not keep it).
+
+**Off** (full path, as before): a rebuilt tree (indices moved), vertical writing modes, run-ins, ruby,
+`CYBER_LAYOUT_INPLACE=0`. **Checks:** `CYBER_LAYOUT_INPLACE_VERIFY=1` compares every skipped copy with what
+it skipped (box against snapshot; snapshot against the box at each snapshot event) and names the field;
+`CYBER_LAYOUT_KEEP_VERIFY=2` compares the result with a fresh layout.

@@ -31488,8 +31488,11 @@ static int style_font_slot_memo(const LayoutStyle *s)
     return style_font_slot(s);
 }
 
+static void flow_stamp(LayoutContext *ctx, int c);
 static void layout_resolve_fonts_pass(LayoutContext *ctx)
 {
+    /* (a box whose slot changes, a face loaded say: changed since the snapshots, INCREMENTAL_LAYOUT_DESIGN.md section 7) */
+#define FSLOT_SET(v_) do { int nv_ = (v_); if (b->font_slot != nv_) { b->font_slot = nv_; flow_stamp(ctx, i); } } while (0)
     g_fsm_pass++;
     const LayoutBox *last = NULL;
     /* (a style seen before in the pass: its slot again, its fields not read: most boxes share a style with others,
@@ -31507,7 +31510,7 @@ static void layout_resolve_fonts_pass(LayoutContext *ctx)
         unsigned fh_ = 0;
         if (sm_env) {
             fh_ = ((uint32_t)((uintptr_t)b->s >> 4) * 2654435761u) >> 23;
-            if (fsm[fh_].s == b->s) { b->font_slot = fsm[fh_].slot; continue; }
+            if (fsm[fh_].s == b->s) { FSLOT_SET(fsm[fh_].slot); continue; }
             if (b->s->ws_pct_set) any_ws_pct = true;
         }
         /* (float, clear: inline-start, inline-end by the direction of the block it is in) */
@@ -31519,20 +31522,21 @@ static void layout_resolve_fonts_pass(LayoutContext *ctx)
             if (b->s->clear_logical && b->s->clear) LAYOUT_STYLE_PUT(ctx, b, clear, (b->s->clear_logical == 1) != rtl_ ? 1 : 2);
         }
         if (b->s->fsa > 0.0f) {
-            b->font_slot = style_font_slot(b->s);
+            FSLOT_SET(style_font_slot(b->s));
             layout_font_size_adjust(layout_style_own(ctx, b, true), b->font_slot);
             continue;
         }
         if (last && b->s->font_weight == last->s->font_weight && b->s->font_italic == last->s->font_italic &&
             b->s->font_is_oblique == last->s->font_is_oblique && b->s->font_oblique_deg == last->s->font_oblique_deg &&
             b->s->font_stretch == last->s->font_stretch && b->s->fvs == last->s->fvs && b->s->font_size == last->s->font_size && b->s->fos_none == last->s->fos_none && strcmp(b->s->font_family, last->s->font_family) == 0) {
-            b->font_slot = last->font_slot;
+            FSLOT_SET(last->font_slot);
             continue;
         }
-        b->font_slot = style_font_slot_memo(b->s);
+        FSLOT_SET(style_font_slot_memo(b->s));
         last = b;
         if (sm_env && !b->s->ws_pct_set && !b->s->float_logical && !b->s->clear_logical) { fsm[fh_].s = b->s; fsm[fh_].slot = b->font_slot; }
     }
+#undef FSLOT_SET
     /* (word-spacing percentages: of each box's own font size) */
     for (int i = 0; any_ws_pct && i < ctx->tree.count; i++) {
         LayoutBox *b = &ctx->boxes[i];
@@ -31635,6 +31639,8 @@ static void layout_node_serial_impl(LayoutContext *ctx, int idx);
  * (they position against the viewport). */
 static int layout_fixed_ancestor(LayoutContext *ctx, int idx);
 static __thread int t_off_root = -1, t_off_depth;   /* (the box the move started at) */
+static void flow_stamp(LayoutContext *ctx, int c);
+static void flow_post_save(LayoutContext *ctx, int c);
 static void layout_offset_subtree(LayoutContext *ctx, int idx, double dx, double dy)
 {
     if (dx == 0.0 && dy == 0.0) return;
@@ -31656,8 +31662,10 @@ static void layout_offset_subtree(LayoutContext *ctx, int idx, double dx, double
                 if (cdx == 0.0 && cdy == 0.0) continue;
             }
         }
+        flow_post_save(ctx, c);
         child->x += cdx;
         child->y += cdy;
+        flow_stamp(ctx, c);
         if (child->clamp_clip == 4) child->clamp_y += (float)cdy;   /* (a collapsed-row cell's cut, with it) */
         /* (a multicol run's place, with it) */
         if (child->mc_seg_h > 0.0f && !layout_box(ctx, idx)->mc_vert) { child->mc_src += (float)cdy; child->mc_dst += (float)cdy; }
@@ -45572,6 +45580,7 @@ static void layout_move_box(LayoutContext *ctx, int idx, double x, double y)
     double dx = x - b->x, dy = y - b->y;
     b->x = x;
     b->y = y;
+    flow_stamp(ctx, idx);
     if (b->clamp_clip == 4) b->clamp_y += (float)dy;
     layout_offset_subtree(ctx, idx, dx, dy);
 }
@@ -54947,6 +54956,26 @@ typedef struct LayoutFlow {
     uint64_t *img_sig, img_gen;
     int img_n;
     double img_vw, img_vh;
+    /* Boxes kept in place (INCREMENTAL_LAYOUT_DESIGN.md section 7): per box, the interval between snapshot
+     * events it last changed in (wst: ev counts the events, sp_ev[p] the last snapshot of pass p's); kept by
+     * box start as the last layout left it, to be cleared before a call lays it out (unreset); the two record
+     * buffers holding the same exit record, snapshot 1, snapshot 2 of it (eqx, eq1, eq2). */
+    uint32_t *wst;
+    uint8_t *unreset, *eqx, *eq1, *eq2;
+    int st_cap;
+    uint32_t ev, sp_ev[3];
+    int kept_n;                 /* (boxes box start kept) */
+    bool inplace;               /* (this layout: the record's boxes at the same indices, untouched ones kept) */
+    bool hot_ok;                /* (box start's: ctx->hot and bstart to clear a box from) */
+    bool doc_off;               /* (the last layout's tree moves boxes outside the stamps: vertical writing, ruby, tcy, run-ins) */
+    bool coarse;                /* (no record to tell which children a call lays out: every box stamped at the end) */
+    /* (what the post-flow offsets pass moved, saved before its first move of each box: put back at the next
+     * layout's start, the box then as the snapshots hold it, when nothing else wrote it since) */
+    struct FlowPostSave { double x, y, it, il, ir, ib; float cy, ms, md; uint32_t w; } *pm;
+    uint8_t *pm_on;
+    int *pm_list, pm_n;
+    uint32_t pm_ev;
+    bool pm_rec;
 } LayoutFlow;
 
 static void flow_sty_drop(const LayoutStyle ***a, int *n)
@@ -55050,7 +55079,155 @@ static void layout_flow_free(LayoutFlow *F)
     free(F->intr_prev);
     free(F->skip);
     free(F->depth);
+    free(F->wst); free(F->unreset); free(F->eqx); free(F->eq1); free(F->eq2);
+    free(F->pm); free(F->pm_on); free(F->pm_list);
     free(F);
+}
+
+/* ---- Boxes kept in place (INCREMENTAL_LAYOUT_DESIGN.md section 7) ----
+ * Box start leaves a box whose parent may come out clean as the last layout left it; a reuse leaves a
+ * box no operation changed since the record's snapshot of the pass as it is; the snapshots and exit
+ * records copy only what changed.  CYBER_LAYOUT_INPLACE=0: off.  CYBER_LAYOUT_INPLACE_VERIFY=1: every
+ * copy left out compared with what it left out, the first differing field named.
+ * CYBER_LAYOUT_INPLACE_LOG=1: per layout, what was kept and copied. */
+static int g_inpl_env = -1, g_inpl_verify, g_inpl_log;
+static uint64_t g_inpl_cp_off, g_inpl_cp_touched, g_inpl_cp_unplaced, g_inpl_p2;
+static uint64_t g_inpl_kept, g_inpl_copied, g_inpl_resets, g_inpl_snap_skip, g_inpl_snap_copy, g_inpl_ex_skip, g_inpl_ex_copy, g_inpl_bad;
+static void inpl_env_init(void)
+{
+    if (g_inpl_env >= 0) return;
+    const char *e = cyber_getenv("CYBER_LAYOUT_INPLACE");
+    g_inpl_env = !(e && e[0] == '0');
+    e = cyber_getenv("CYBER_LAYOUT_INPLACE_VERIFY");
+    g_inpl_verify = e && e[0] == '1';
+    e = cyber_getenv("CYBER_LAYOUT_INPLACE_LOG");
+    g_inpl_log = (e && e[0] == '1') || g_inpl_verify;
+}
+
+static bool flow_st_ensure(LayoutFlow *F, int n)
+{
+    if (F->wst && F->st_cap >= n) return true;
+    int nc = n + n / 4 + 64;
+    free(F->wst); free(F->unreset); free(F->eqx); free(F->eq1); free(F->eq2);
+    free(F->pm); free(F->pm_on); free(F->pm_list);
+    F->pm_n = 0;
+    F->pm = (struct FlowPostSave *)malloc(((size_t)nc + 1) * sizeof(*F->pm));
+    F->pm_on = (uint8_t *)calloc((size_t)nc + 1, 1);
+    F->pm_list = (int *)malloc(((size_t)nc + 1) * sizeof(int));
+    F->wst = (uint32_t *)malloc(((size_t)nc + 1) * sizeof(uint32_t));
+    F->unreset = (uint8_t *)calloc((size_t)nc + 1, 1);
+    F->eqx = (uint8_t *)calloc((size_t)nc + 1, 1);
+    F->eq1 = (uint8_t *)calloc((size_t)nc + 1, 1);
+    F->eq2 = (uint8_t *)calloc((size_t)nc + 1, 1);
+    if (!F->wst || !F->unreset || !F->eqx || !F->eq1 || !F->eq2 || !F->pm || !F->pm_on || !F->pm_list) {
+        free(F->wst); free(F->unreset); free(F->eqx); free(F->eq1); free(F->eq2);
+        free(F->pm); free(F->pm_on); free(F->pm_list);
+        F->pm = NULL; F->pm_on = NULL; F->pm_list = NULL;
+        F->wst = NULL; F->unreset = F->eqx = F->eq1 = F->eq2 = NULL;
+        F->st_cap = 0;
+        return false;
+    }
+    for (int i = 0; i <= nc; i++) F->wst[i] = F->ev;   /* (changed now: nothing is as a snapshot has it) */
+    F->st_cap = nc;
+    return true;
+}
+
+static void flow_stamp(LayoutContext *ctx, int c)
+{
+    LayoutFlow *F = ctx->flow;
+    if (F && F->wst && (unsigned)c < (unsigned)F->st_cap) F->wst[c] = F->ev;
+}
+
+/* (before the offsets pass first moves box c: what it moves saved) */
+static void flow_post_save(LayoutContext *ctx, int c)
+{
+    LayoutFlow *F = ctx->flow;
+    if (!F || !F->pm_rec || (unsigned)c >= (unsigned)F->st_cap || F->pm_on[c]) return;
+    const LayoutBox *b = &ctx->boxes[c];
+    struct FlowPostSave *s = &F->pm[c];
+    s->x = b->x; s->y = b->y; s->it = b->top; s->il = b->left; s->ir = b->right; s->ib = b->bottom; s->cy = b->clamp_y; s->ms = b->mc_src; s->md = b->mc_dst; s->w = F->wst[c];
+    F->pm_on[c] = 1;
+    F->pm_list[F->pm_n++] = c;
+}
+
+/* (the first field where two boxes differ, the post-flow outputs left out: opacity_eff, rel_dx, rel_dy,
+ * LAYOUT_HAS_LAYOUT; NULL none) */
+static const char *inpl_box_diff(const LayoutBox *a, const LayoutBox *b, double *va, double *vb)
+{
+    LayoutBox x = *a, y = *b;
+    x.s = y.s = NULL;
+    x.opacity_eff = y.opacity_eff = 0.0;
+    x.rel_dx = y.rel_dx = x.rel_dy = y.rel_dy = 0.0f;
+    x.flags &= ~(uint32_t)LAYOUT_HAS_LAYOUT;
+    y.flags &= ~(uint32_t)LAYOUT_HAS_LAYOUT;
+/* (two NaNs: the same, whatever their bits) */
+#define IBD(f_) if (x.f_ != x.f_ && y.f_ != y.f_) y.f_ = x.f_; if (memcmp(&x.f_, &y.f_, sizeof x.f_)) { *va = (double)x.f_; *vb = (double)y.f_; return #f_; }
+    IBD(x) IBD(y) IBD(width) IBD(height) IBD(margin_top) IBD(margin_right) IBD(margin_bottom) IBD(margin_left)
+    IBD(padding_top) IBD(padding_right) IBD(padding_bottom) IBD(padding_left) IBD(content_width) IBD(content_height)
+    IBD(baseline) IBD(min_width) IBD(max_width) IBD(min_height) IBD(max_height) IBD(top) IBD(left) IBD(right) IBD(bottom)
+    IBD(flags) IBD(font_slot) IBD(static_dx) IBD(static_dy) IBD(has_static) IBD(mc_n) IBD(mc_used) IBD(mc_src) IBD(mc_dst)
+    IBD(mc_seg_h) IBD(clamp_y) IBD(clamp_clip) IBD(ac_dy) IBD(bs_added) IBD(grid_r) IBD(grid_rs) IBD(flex_def_h) IBD(flex_given)
+    IBD(pct_indef) IBD(height_pct_unresolved) IBD(strut_cross) IBD(ell_start) IBD(ell_end) IBD(marker_dx) IBD(run_in_prev)
+    IBD(pv_anchor) IBD(anc_used) IBD(pv_hidden) IBD(block_in_inline) IBD(fs_legend) IBD(mc_rgap) IBD(mc_grow) IBD(clr_empty)
+#undef IBD
+    if (memcmp(&x, &y, sizeof x)) { *va = *vb = 0.0; return "(another field)"; }
+    return NULL;
+}
+
+static void inpl_check(LayoutContext *ctx, const LayoutBox *have, const LayoutBox *want, int c, const char *what)
+{
+    double va, vb;
+    const char *fd = inpl_box_diff(have, want, &va, &vb);
+    if (!fd) return;
+    if (g_inpl_bad++ < 400) {
+        HtmlNode *dn = layout_node_dom(ctx, ctx->tree.nodes[c].dom_node_idx);
+        const char *cl = dn && dn->type == HTML_NODE_ELEMENT ? layout_node_attribute(dn, "class") : NULL;
+        int p = ctx->tree.nodes[c].parent_idx;
+        fprintf(stderr, "[inpl] %s: box %d <%s.%.40s> parent %d: %s is %g, should be %g (wst %u, ev %u, sp %u/%u, unreset %d)\n", what, c,
+                dn && dn->tag_name ? dn->tag_name : (dn ? "#text" : "-"), cl ? cl : "", p, fd, va, vb,
+                ctx->flow->wst[c], ctx->flow->ev, ctx->flow->sp_ev[1], ctx->flow->sp_ev[2], ctx->flow->unreset[c]);
+    }
+}
+
+/* Box i to the values it starts from, as box start gives them, with what the passes since gave it (its font slot). */
+static void flow_box_reset(LayoutContext *ctx, LayoutFlow *F, int i)
+{
+    LayoutBox *box = &ctx->boxes[i];
+    int fs = box->font_slot;
+    if (F->hot_ok && ctx->hot && i < ctx->hot_n && (ctx->hot[i] & HOT_BS) && ctx->bstart && i < ctx->bstart_cap && !box->s->skipped) {
+        const double *v = ctx->bstart + (size_t)i * 16;
+        unsigned char bii = box->block_in_inline;
+        memset((char *)box + sizeof(LayoutStyle *), 0, sizeof(LayoutBox) - sizeof(LayoutStyle *));
+        box->block_in_inline = bii;
+        box->margin_top = v[0]; box->margin_right = v[1]; box->margin_bottom = v[2]; box->margin_left = v[3];
+        box->padding_top = v[4]; box->padding_right = v[5]; box->padding_bottom = v[6]; box->padding_left = v[7];
+        box->min_width = v[8]; box->max_width = v[9]; box->min_height = v[10]; box->max_height = v[11];
+        box->top = v[12]; box->left = v[13]; box->right = v[14]; box->bottom = v[15];
+    } else layout_box_start(box);
+    box->font_slot = fs;
+    F->unreset[i] = 0;
+    F->wst[i] = F->ev;
+    if (g_inpl_log) __atomic_fetch_add(&g_inpl_resets, 1, __ATOMIC_RELAXED);
+}
+
+/* (a box laid out by a call of its own: its children are what that layout starts from, a kept one cleared
+ * first, and what the layout writes into them stamped; through an inline child, whose subtree its
+ * container's lines lay out, and through one no call of its own laid out in the record) */
+static void flow_touch_kids(LayoutContext *ctx, LayoutFlow *F, int idx, int depth)
+{
+    const LayoutFlowBuf *R = &F->rec;
+    for (int c = ctx->tree.nodes[idx].first_child_idx; c >= 0; c = ctx->tree.nodes[c].next_sibling_idx) {
+        if ((unsigned)c >= (unsigned)F->st_cap) continue;
+        if (F->unreset[c]) flow_box_reset(ctx, F, c);
+        else F->wst[c] = F->ev;
+        if (ctx->tree.nodes[c].first_child_idx < 0 || depth > 256) continue;
+        bool deep = ctx->boxes[c].s->display == CSS_DISPLAY_INLINE;
+        if (!deep && !F->coarse) {
+            int o = ctx->flow_old ? ctx->flow_old[c] : c;
+            deep = o < 0 || o >= R->n || R->pass[o] == 0;
+        }
+        if (deep) flow_touch_kids(ctx, F, c, depth + 1);
+    }
 }
 
 /* What a container sets before laying out a box: its geometry, but where. */
@@ -55166,6 +55343,68 @@ static void flow_sty_take(LayoutContext *ctx, LayoutFlow *F)
 /* (the layout bench's check: the next layouts lay every subtree out, recording as usual) */
 bool g_flow_reuse_off;
 
+/* After flow begin: whether this layout keeps boxes in place, and the kept boxes whose parent did not come
+ * out clean (or none, when it does not) cleared, as box start would have. */
+static void flow_inplace_settle(LayoutContext *ctx)
+{
+    LayoutFlow *F = ctx->flow;
+    if (!F) return;
+    int n = ctx->tree.count;
+    bool ok = g_inpl_env > 0 && F->pass && F->reuse && F->clean && !ctx->flow_old && F->rec.n == n && F->wst && F->st_cap >= n;
+    F->inplace = ok;
+    F->coarse = F->pass && !F->reuse;
+    if (F->pm_n > 0) {
+        int back = 0;
+        for (int k = 0; k < F->pm_n; k++) {
+            int c = F->pm_list[k];
+            F->pm_on[c] = 0;
+            if (!ok || c >= n || F->wst[c] != F->pm_ev) continue;
+            LayoutBox *b = &ctx->boxes[c];
+            const struct FlowPostSave *s = &F->pm[c];
+            b->x = s->x; b->y = s->y; b->top = s->it; b->left = s->il; b->right = s->ir; b->bottom = s->ib; b->clamp_y = s->cy; b->mc_src = s->ms; b->mc_dst = s->md;
+            F->wst[c] = s->w;
+            back++;
+        }
+        if (g_inpl_log) fprintf(stderr, "[inpl] put back %d of %d boxes the offsets pass moved\n", back, F->pm_n);
+        F->pm_n = 0;
+    }
+    if (!F->unreset || !F->kept_n) return;
+    int fixed = 0;
+    for (int i = 0; i < n; i++) {
+        if (!F->unreset[i]) continue;
+        int p = ctx->tree.nodes[i].parent_idx;
+        if (ok && p >= 0 && F->clean[p]) continue;
+        flow_box_reset(ctx, F, i);
+        fixed++;
+    }
+    if (g_inpl_log) fprintf(stderr, "[inpl] begin: %d boxes, %d kept by box start, %d of them cleared (parent not clean), in place %d\n", n, F->kept_n, fixed, ok);
+}
+
+/* At flow end: a layout that could not tell which children its calls laid out stamps every box; the log. */
+static void flow_inplace_end(LayoutContext *ctx, LayoutFlow *F)
+{
+    int n = ctx->tree.count;
+    if (F->wst && F->st_cap >= n && (F->coarse || !F->inplace))
+        for (int i = 0; i < n; i++) if (F->coarse) F->wst[i] = F->ev;
+    if (F->unreset && F->st_cap >= n) {
+        /* (a kept box no call reached: as it was, which is what the snapshots hold) */
+        int left = 0;
+        for (int i = 0; i < n; i++) left += F->unreset[i] != 0;
+        if (g_inpl_log && left) fprintf(stderr, "[inpl] end: %d kept boxes no call reached\n", left);
+        memset(F->unreset, 0, (size_t)n);
+    }
+    if (g_inpl_log) {
+        fprintf(stderr, "[inpl] layout: in place %d, box start kept %d, kept %llu copied %llu (off %llu, touched %llu, unplaced %llu), left for pass 2 %llu, resets %llu, snapshots skipped %llu copied %llu, exits skipped %llu copied %llu, differ %llu\n",
+                F->inplace, F->kept_n, (unsigned long long)g_inpl_kept, (unsigned long long)g_inpl_copied, (unsigned long long)g_inpl_cp_off,
+                (unsigned long long)g_inpl_cp_touched, (unsigned long long)g_inpl_cp_unplaced, (unsigned long long)g_inpl_p2, (unsigned long long)g_inpl_resets,
+                (unsigned long long)g_inpl_snap_skip, (unsigned long long)g_inpl_snap_copy, (unsigned long long)g_inpl_ex_skip,
+                (unsigned long long)g_inpl_ex_copy, (unsigned long long)g_inpl_bad);
+        g_inpl_cp_off = g_inpl_cp_touched = g_inpl_cp_unplaced = g_inpl_p2 = 0;
+        g_inpl_kept = g_inpl_copied = g_inpl_resets = g_inpl_snap_skip = g_inpl_snap_copy = g_inpl_ex_skip = g_inpl_ex_copy = 0;
+    }
+    F->inplace = false;
+}
+
 static void layout_flow_begin(LayoutContext *ctx)
 {
     double _st_t = layout_now_ms();
@@ -55180,7 +55419,14 @@ static void layout_flow_begin(LayoutContext *ctx)
     if (!env || !(ctx->tree_kept || ctx->flow_rec_built) || n <= 0) return;
     LayoutFlow *F = ctx->flow;
     if (!F) F = ctx->flow = (LayoutFlow *)calloc(1, sizeof(LayoutFlow));
+    LayoutBox *cur_was_ = F ? F->cur.exit : NULL;
     if (!F || !flow_buf_ensure(&F->cur, n)) return;
+    /* (a buffer made again holds nothing: neither buffer's records known to be the other's) */
+    if (F->cur.exit != cur_was_ && F->eqx && F->st_cap > 0) {
+        memset(F->eqx, 0, (size_t)F->st_cap + 1);
+        memset(F->eq1, 0, (size_t)F->st_cap + 1);
+        memset(F->eq2, 0, (size_t)F->st_cap + 1);
+    }
     if (F->clean_cap < n) {
         free(F->clean); free(F->skip); free(F->depth);
         F->clean = (uint8_t *)malloc((size_t)n + 1);
@@ -55544,26 +55790,67 @@ static void flow_reuse_children(LayoutContext *ctx, LayoutFlow *F, const LayoutB
 {
     const LayoutFlowBuf *R = &F->rec;
     LayoutFlowBuf *C = &F->cur;
+    /* (kept in place: a box no operation changed since the record's snapshot of this pass holds that
+     * snapshot already, INCREMENTAL_LAYOUT_DESIGN.md section 7) */
+    int scap = F->wst ? F->st_cap : 0;
+    bool inpl = F->inplace && scap;
+    uint32_t spe = F->sp_ev[F->pass];
+    /* (what the absolute pass lays out, under a box reused in the flow pass: what that pass's call starts
+     * from is the box cleared, the record's state after the flow pass being only that, moved) */
+    bool p2 = F->pass == 1 && R->pass[o] == 2 && scap;
     int oc = R->first_child[o];
     for (int c = ctx->tree.nodes[i].first_child_idx; c >= 0 && oc >= 0;
          c = ctx->tree.nodes[c].next_sibling_idx, oc = R->next_sibling[oc]) {
         LayoutBox *b = &ctx->boxes[c];
-        LayoutStyle *s = b->s;
-        double px = b->x, py = b->y;
-        bool unplaced = snap[oc].x == mx && snap[oc].y == my && px == 0.0 && py == 0.0;
-        *b = snap[oc];
-        b->s = s;
-        if (unplaced) { b->x = px; b->y = py; }
-        else {
-            flow_shift(b, dx, dy);
-            /* (what layout_offset_subtree moves with a box besides its place) */
-            if (b->clamp_clip == 4) b->clamp_y += (float)dy;
-            if (b->mc_seg_h > 0.0f && !ctx->boxes[i].mc_vert) { b->mc_src += (float)dy; b->mc_dst += (float)dy; }
+        bool st_ = c < scap;
+        if (p2 && st_) {
+            if (g_inpl_log) g_inpl_p2++;
+            if (inpl && !F->unreset[c] && F->wst[c] <= spe) F->unreset[c] = 1;
+            else if (!F->unreset[c]) flow_box_reset(ctx, F, c);
+        } else if (inpl && st_ && F->wst[c] <= spe && !(snap[oc].x == mx && snap[oc].y == my)) {
+            if (g_inpl_verify) inpl_check(ctx, b, &snap[oc], c, F->pass == 2 ? "kept (absolute pass)" : "kept");
+            if (dx != 0.0 || dy != 0.0) {
+                flow_shift(b, dx, dy);
+                if (b->clamp_clip == 4) b->clamp_y += (float)dy;
+                if (b->mc_seg_h > 0.0f && !ctx->boxes[i].mc_vert) { b->mc_src += (float)dy; b->mc_dst += (float)dy; }
+                F->wst[c] = F->ev;
+            }
+            F->unreset[c] = 0;
+            if (g_inpl_log) g_inpl_kept++;
+        } else {
+            LayoutStyle *s = b->s;
+            double px = b->x, py = b->y;
+            if (st_ && F->unreset[c]) { px = 0.0; py = 0.0; F->unreset[c] = 0; }   /* (as box start would have left it) */
+            bool unplaced = snap[oc].x == mx && snap[oc].y == my && px == 0.0 && py == 0.0;
+            *b = snap[oc];
+            b->s = s;
+            if (unplaced) { b->x = px; b->y = py; }
+            else {
+                flow_shift(b, dx, dy);
+                /* (what layout_offset_subtree moves with a box besides its place) */
+                if (b->clamp_clip == 4) b->clamp_y += (float)dy;
+                if (b->mc_seg_h > 0.0f && !ctx->boxes[i].mc_vert) { b->mc_src += (float)dy; b->mc_dst += (float)dy; }
+            }
+            if (g_inpl_log) {
+                g_inpl_copied++;
+                if (!inpl || !st_) g_inpl_cp_off++;
+                else if (F->wst[c] > spe) g_inpl_cp_touched++;
+                else g_inpl_cp_unplaced++;
+            }
+            if (st_) F->wst[c] = F->ev;
         }
         C->entry[c] = R->entry[oc];
         C->fl[c] = R->fl[oc];
-        C->exit[c] = R->exit[oc];
-        flow_shift(&C->exit[c], dx, dy);
+        if (st_ && F->eqx[c] && oc == c && dx == 0.0 && dy == 0.0) {
+            /* (both buffers hold it) */
+            if (g_inpl_verify && memcmp(&C->exit[c], &R->exit[oc], sizeof(LayoutBox))) inpl_check(ctx, &C->exit[c], &R->exit[oc], c, "exit record");
+            if (g_inpl_log) g_inpl_ex_skip++;
+        } else {
+            C->exit[c] = R->exit[oc];
+            flow_shift(&C->exit[c], dx, dy);
+            if (st_) F->eqx[c] = oc == c && dx == 0.0 && dy == 0.0;
+            if (g_inpl_log) g_inpl_ex_copy++;
+        }
         C->pass[c] = R->pass[oc];
         C->noreuse[c] = R->noreuse[oc];
         if (F->pass == 2) { C->ok[c] = R->ok[oc]; C->cb[c] = R->cb[oc]; C->copied[c] = 1; }
@@ -55627,7 +55914,13 @@ static bool flow_try(LayoutContext *ctx, LayoutFlow *F, int idx, uint64_t entry)
      * the absolute pass, against its containing block) and may be moved
      * after it, as any box; a fixed one is not, against the viewport. */
     if (st->display == CSS_DISPLAY_INLINE || ctx->tree.nodes[idx].first_child_idx < 0) return false;
-    if (st->position == CSS_POSITION_FIXED) return false;
+    /* (in the absolute pass a fixed box is sized and placed before its call, against the viewport, as an
+     * absolutely positioned one against its containing block: its subtree as recorded where its entry is.
+     * YouTube's masthead and guide, ~700 boxes, were laid out again at every forced layout.
+     * CYBER_FLOW_FIXED2=0: never, as before) */
+    static int fixed2 = -1;
+    if (fixed2 < 0) { const char *e = cyber_getenv("CYBER_FLOW_FIXED2"); fixed2 = !(e && e[0] == '0'); }
+    if (st->position == CSS_POSITION_FIXED && (F->pass != 2 || !fixed2)) return false;
     if (flow_parent_is_row(ctx, idx)) return false;
     const LayoutFlowBuf *R = &F->rec;
     int o = ctx->flow_old ? ctx->flow_old[idx] : idx;
@@ -55652,6 +55945,7 @@ static bool flow_try(LayoutContext *ctx, LayoutFlow *F, int idx, uint64_t entry)
     F->cur.entry[idx] = entry;
     F->cur.fl[idx] = fk;
     F->cur.exit[idx] = *r;
+    if (F->eqx && (unsigned)idx < (unsigned)F->st_cap) F->eqx[idx] = 0;
     F->cur.pass[idx] = pass;
     if (pass == 2) {
         F->cur.ok[idx] = R->ok[o];
@@ -55670,7 +55964,38 @@ static void layout_flow_snap(LayoutContext *ctx, bool abs)
 {
     LayoutFlow *F = ctx->flow;
     if (!F || !F->pass) return;
-    memcpy(abs ? F->cur.snap2 : F->cur.snap1, ctx->boxes, (size_t)ctx->tree.count * sizeof(LayoutBox));
+    int n = ctx->tree.count, p = abs ? 2 : 1;
+    LayoutBox *dst = abs ? F->cur.snap2 : F->cur.snap1;
+    /* (a box no operation changed since the last snapshot of this pass, the two buffers holding the same
+     * of it: as it is already; INCREMENTAL_LAYOUT_DESIGN.md section 7) */
+    uint8_t *eq = abs ? F->eq2 : F->eq1;
+    if (!F->wst || F->st_cap < n || !eq) memcpy(dst, ctx->boxes, (size_t)n * sizeof(LayoutBox));
+    else {
+        uint32_t spe = F->sp_ev[p];
+        uint64_t sk = 0;
+        /* (runs of boxes to copy, each one memcpy) */
+        int run0 = -1;
+        for (int c = 0; c <= n; c++) {
+            bool skip = false;
+            if (c < n) {
+                bool same = F->wst[c] <= spe;
+                skip = same && eq[c];
+                if (skip) {
+                    if (g_inpl_verify) inpl_check(ctx, &dst[c], &ctx->boxes[c], c, abs ? "snapshot 2" : "snapshot 1");
+                    sk++;
+                } else {
+                    eq[c] = same;
+                    if (run0 < 0) run0 = c;
+                    continue;
+                }
+            }
+            if (run0 >= 0) { memcpy(dst + run0, ctx->boxes + run0, (size_t)(c - run0) * sizeof(LayoutBox)); run0 = -1; }
+            (void)skip;
+        }
+        if (g_inpl_log) { g_inpl_snap_skip += sk; g_inpl_snap_copy += (uint64_t)n - sk; }
+    }
+    F->sp_ev[p] = F->ev;
+    F->ev++;
 }
 
 /* An empty or hidden box c outside its parent p in snapshot g, moved from
@@ -55697,6 +56022,22 @@ static bool flow_stray(const LayoutBox *g, int p, int c, CssDisplay display)
  * absolute pass also no absolutely positioned box below it (bit 1: they are
  * placed after its call); nor an empty or hidden box left outside its
  * parent (flow_stray). */
+/* A fixed child c of a box whose subtree may be reused in the absolute pass, in place (pinned): placed
+ * against the viewport, which reuse needs as recorded, or against a fixed containing block (a transform),
+ * then as an absolutely positioned box's; not one placed by anchors (what it is placed against is
+ * elsewhere, the root's box too).  -2: not; -1: against the viewport; else its containing block.
+ * CYBER_FLOW_FIXED2=0: never, as before. */
+static int flow_fixed2_cb(LayoutContext *ctx, int c)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = cyber_getenv("CYBER_FLOW_FIXED2"); on = !(e && e[0] == '0'); }
+    if (!on) return -2;
+    const LayoutStyle *cs = ctx->boxes[c].s;
+    if (cs->position_anchor || cs->position_area || cs->try_list || cs->self_anchor || cs->pos_vis > 1) return -2;
+    for (int k = 0; k < 14; k++) if (cs->anchor_expr[k]) return -2;
+    return layout_fixed_ancestor(ctx, c);
+}
+
 static void layout_flow_end(LayoutContext *ctx)
 {
     flow_env_init();
@@ -55708,11 +56049,17 @@ static void layout_flow_end(LayoutContext *ctx)
     int n = ctx->tree.count;
     LayoutFlowBuf *C = &F->cur;
     size_t nf = 0, np = 0;
+    bool doc_off_ = false;
+    flow_inplace_end(ctx, F);
     for (int i = 0; i < n; i++) {
         C->first_child[i] = ctx->tree.nodes[i].first_child_idx;
         C->next_sibling[i] = ctx->tree.nodes[i].next_sibling_idx;
         C->gen[i] = layout_gen_hash(ctx, i);
         C->hid[i] = ctx->boxes[i].s && ctx->boxes[i].s->display == CSS_DISPLAY_NONE;
+        if (ctx->boxes[i].s && !(ctx->boxes[i].flags & LAYOUT_STYLE_SKIPPED)) {
+            const LayoutStyle *s_ = ctx->boxes[i].s;
+            if (s_->writing_mode || s_->ruby_role || s_->tcy || s_->run_in) doc_off_ = true;
+        }
         C->frag_n[i] = ctx->text_frags && i < ctx->text_frags_n ? ctx->text_frags[i].n : 0;
         C->pc_n[i] = ctx->pieces && i < ctx->pieces_n ? ctx->pieces[i].n : 0;
         C->frag0[i] = (int)nf;
@@ -55733,6 +56080,7 @@ static void layout_flow_end(LayoutContext *ctx)
             return;
         }
     }
+    F->doc_off = doc_off_;
     C->fpool_n = nf;
     for (int i = 0; i < n; i++) {
         if (C->frag_n[i]) memcpy(C->fpool + C->frag0[i], ctx->text_frags[i].f, (size_t)C->frag_n[i] * sizeof(LayoutTextFrag));
@@ -55764,6 +56112,7 @@ static void layout_flow_end(LayoutContext *ctx)
             if (ctx->boxes[c].flags & LAYOUT_STYLE_SKIPPED) continue;
             const LayoutStyle *cs = ctx->boxes[c].s;
             bool fixed = cs->position == CSS_POSITION_FIXED;
+            int fcb_ = fixed ? flow_fixed2_cb(ctx, c) : -2;   /* (reusable in the absolute pass, in place) */
             /* (an empty box left outside its parent where a measuring call put it:
              * where it is as recorded, it is where that call would put it again;
              * moved with the rest, it would not be) */
@@ -55772,9 +56121,13 @@ static void layout_flow_end(LayoutContext *ctx)
              * it was called before, is as recorded: reused only in place. CYBER_FLOW_FIXED_PIN=0: never) */
             ok = ok && (C->ok[c] & 1) && (!fixed || g_flow_fixed_pin);
             if (fixed && g_flow_fixed_pin && !pin) { pin = true; pin_kid = -1; }
-            ok_abs = ok_abs && (C->ok[c] & 2) && !fixed;
+            ok_abs = ok_abs && (C->ok[c] & 2) && (!fixed || fcb_ >= -1);
             nf = nf && (C->ok[c] & 17) && (!fixed || g_flow_fixed_pin);
-            nf_abs = nf_abs && (C->ok[c] & 34) && !fixed;
+            nf_abs = nf_abs && (C->ok[c] & 34) && (!fixed || fcb_ >= -1);
+            if (fixed && fcb_ >= -1) {
+                pin = true;
+                if (fcb_ >= 0) { int v = depth[fcb_] - depth[i]; if (v < cb) cb = v; }
+            }
             if (!pin && (C->ok[c] & 8)) pin_kid = c;
             pin = pin || (C->ok[c] & 8);
             if (C->cb[c] != FLOW_NO_CB && C->cb[c] + 1 < cb) cb = C->cb[c] + 1;
@@ -56038,6 +56391,7 @@ static void layout_node_serial2(LayoutContext *ctx, int idx)
     LayoutFlow *F = ctx->flow;
     if (F && F->pass) {
         uint64_t e;
+        if (F->wst && (unsigned)idx < (unsigned)F->st_cap) F->wst[idx] = F->ev;
         {
             /* (what the box holds from the last layout is not what its container set: an auto-height block's
              * height in a plain block parent, any box's content height, a multicol field 0 in a fresh box and -1
@@ -56063,6 +56417,7 @@ static void layout_node_serial2(LayoutContext *ctx, int idx)
             }
         }
         if (F->reuse && ctx->boxes[idx].s->writing_mode == 0 && t_wm_nest == 0 && flow_try(ctx, F, idx, e)) return;
+        if (F->wst) flow_touch_kids(ctx, F, idx, 0);
         flow_why(ctx, F, idx, e);
         uint64_t fk_ = flow_floats_key(ctx, idx);
         if (fk_ == ~0ull || ctx->boxes[idx].s->writing_mode != 0 || t_wm_nest != 0) F->cur.noreuse[idx] |= 1;
@@ -56090,6 +56445,7 @@ static void layout_node_serial2(LayoutContext *ctx, int idx)
         F->cur.entry[idx] = e;
         F->cur.fl[idx] = fk_;
         F->cur.exit[idx] = ctx->boxes[idx];
+        if (F->eqx && (unsigned)idx < (unsigned)F->st_cap) F->eqx[idx] = 0;
         return;
     }
     layout_node_serial_impl(ctx, idx);
@@ -59179,7 +59535,23 @@ static void layout_position_absolute_subtree(LayoutContext *ctx, int idx)
     /* (reused in this pass: what is absolutely positioned in it is placed) */
     if (ctx->flow && ctx->flow->pass == 2 && ctx->flow->skip[idx]) return;
     if (box->s->position == CSS_POSITION_ABSOLUTE || box->s->position == CSS_POSITION_FIXED) {
+        /* (CYBER_ABS_TIME=<ms>: each placed box that took longer, with whether it was reused) */
+        static double abs_time = -1.0;
+        if (abs_time < 0.0) { const char *e = cyber_getenv("CYBER_ABS_TIME"); abs_time = e ? atof(e) : 0.0; }
+        double t0_ = abs_time > 0.0 ? layout_now_ms() : 0.0;
         layout_position_absolute_box(ctx, idx);
+        if (abs_time > 0.0) {
+            double dt_ = layout_now_ms() - t0_;
+            if (dt_ >= abs_time) {
+                HtmlNode *dn = layout_node_dom(ctx, ctx->tree.nodes[idx].dom_node_idx);
+                const char *id = dn && dn->type == HTML_NODE_ELEMENT ? layout_node_attribute(dn, "id") : NULL;
+                const char *cl = dn && dn->type == HTML_NODE_ELEMENT ? layout_node_attribute(dn, "class") : NULL;
+                fprintf(stderr, "[abs-time] %.3f ms box %d (%d boxes) <%s#%s.%.40s> pos %d reused %d\n", dt_, idx, g_lpar.subtree[idx],
+                        dn && dn->tag_name ? dn->tag_name : "-", id ? id : "", cl ? cl : "", (int)box->s->position,
+                        ctx->flow && ctx->flow->pass == 2 ? (int)ctx->flow->skip[idx] : -1);
+            }
+        }
+        box = layout_box(ctx, idx);
         if (ctx->flow && ctx->flow->pass == 2 && ctx->flow->skip[idx]) return;   /* (its call was reused) */
     }
     for (int c = ctx->tree.nodes[idx].first_child_idx; c >= 0;
@@ -59200,7 +59572,9 @@ static void layout_flow_job(Job *j)
     g_anchor_boxes = NULL;
     g_anchor_n = 0;
     g_anchor_ctx = NULL;
+    STAGE_BEGIN();
     if (ctx->tree.root_idx >= 0) layout_node_serial(ctx, ctx->tree.root_idx);
+    STAGE("fj: in flow");
     /* (a right-to-left block flow at the root: its block start the viewport's right edge) */
     if (ctx->tree.root_idx >= 0) {
         LayoutBox *rb = layout_box(ctx, ctx->tree.root_idx);
@@ -59232,15 +59606,20 @@ static void layout_flow_job(Job *j)
             }
         }
     }
+    STAGE("fj: root");
     layout_flow_snap(ctx, false);
+    STAGE("fj: snap");
     if (ctx->flow && ctx->flow->pass) ctx->flow->pass = 2;
     layout_anchor_collect(ctx);
+    STAGE("fj: anchors");
     if (ctx->tree.count > 0) layout_position_absolute_subtree(ctx, ctx->tree.root_idx);
+    STAGE("fj: absolute");
     free(g_anchor_boxes);
     g_anchor_boxes = anchor_was;
     g_anchor_n = anchor_n_was;
     g_anchor_ctx = anchor_ctx_was;
     layout_flow_snap(ctx, true);
+    STAGE("fj: snap2");
 }
 
 /* Ruby (CSS Ruby 1, simply): each <rt> laid out on its own (the UA sheet
@@ -59619,8 +59998,35 @@ bool css_layout_document(LayoutContext *ctx, CssStylesheet *sheet)
         static int verify = -1;
         if (verify < 0) verify = cyber_getenv("CYBER_BSTART_VERIFY") ? 1 : 0;
         static uint64_t v_checked, v_bad;
+        /* (kept in place: on a tree as the record's, a box whose style and its parent's were left as they
+         * were keeps what the last layout left in it; flow_inplace_settle clears those whose parent is not
+         * clean, a call that lays the parent out the others. INCREMENTAL_LAYOUT_DESIGN.md section 7) */
+        LayoutFlow *KF_ = ctx->flow;
+        inpl_env_init();
+        bool keep_ = false;
+        if (KF_ && (g_inpl_env <= 0 || !flow_st_ensure(KF_, n_))) KF_ = NULL;
+        if (KF_) {
+            extern bool g_flow_reuse_off;
+            keep_ = g_inpl_env && KF_->rec_valid && ctx->tree_kept && ctx->style_left && !g_flow_reuse_off && KF_->rec.n == n_ &&
+                    !t_pold_shift && KF_->epoch == g_flow_epoch && KF_->vw == ctx->viewport_width && KF_->vh == ctx->viewport_height &&
+                    !KF_->doc_off;
+            for (int i = 0; keep_ && i < n_; i++) {
+                if (ctx->style_left[i]) continue;
+                const LayoutStyle *s_ = ctx->boxes[i].s;
+                if (s_ && (s_->writing_mode || s_->ruby_role || s_->tcy || s_->run_in)) keep_ = false;
+            }
+            KF_->kept_n = 0;
+            KF_->hot_ok = hot_ && !verify;
+        }
         for (int i = 0; i < n_; i++) {
             LayoutBox *box = &ctx->boxes[i];
+            if (KF_) {
+                int p_ = ctx->tree.nodes[i].parent_idx;
+                /* (not a pseudo element's box: made again with the tree each layout) */
+                if (keep_ && p_ >= 0 && i < ctx->base_count && ctx->style_left[p_] && ctx->style_left[i] && !box->s->skipped) { KF_->unreset[i] = 1; KF_->kept_n++; continue; }
+                KF_->unreset[i] = 0;
+                if (!box->s->skipped || !ctx->style_left || !ctx->style_left[i]) KF_->wst[i] = KF_->ev;
+            }
             double *v = hot_ ? ctx->bstart + (size_t)i * 16 : NULL;
             if (hot_ && (ctx->hot[i] & HOT_BS) && !verify) {
                 unsigned char bii = box->block_in_inline;
@@ -59815,6 +60221,8 @@ bool css_layout_document(LayoutContext *ctx, CssStylesheet *sheet)
     }
     layout_flow_begin(ctx);
     STAGE("f: begin");
+    flow_inplace_settle(ctx);
+    STAGE("f: settle");
     layout_intr_carry(ctx);
     STAGE("f: intr carry");
     job_graph_run(job_new(layout_flow_job, NULL, ctx, 0, 0));
@@ -59836,6 +60244,8 @@ bool css_layout_document(LayoutContext *ctx, CssStylesheet *sheet)
         any_dcanvas_ = n_ && n_->type == HTML_NODE_ELEMENT && n_->tag_name && (n_->tag_name[0] | 32) == 'c' && !strcasecmp(n_->tag_name, "canvas") &&
                        n_->store_id && (layout_node_attribute((HtmlNode *)n_, "content") || layout_node_attribute((HtmlNode *)n_, "layoutsubtree"));
     }
+    LayoutFlow *PF_ = ctx->flow;
+    if (PF_ && PF_->wst && PF_->pm && PF_->st_cap >= ctx->tree.count) { for (int k_ = 0; k_ < PF_->pm_n; k_++) PF_->pm_on[PF_->pm_list[k_]] = 0; PF_->pm_n = 0; PF_->pm_rec = true; PF_->pm_ev = PF_->ev; }
     for (int k = 0; k < ctx->tree.count; k++) {
         int i = ctx->tree.preorder[k];
         LayoutBox *b = &ctx->boxes[i];
@@ -59892,6 +60302,8 @@ bool css_layout_document(LayoutContext *ctx, CssStylesheet *sheet)
             if (b->s->table_role >= 2 && b->s->table_role <= 4 && par >= 0 && ctx->boxes[par].s->table_role >= 1 && ctx->boxes[par].s->table_role <= 3 &&
                 ctx->boxes[par].s->height_set && !(ctx->boxes[par].s->height_percent > 0.0) && ctx->boxes[par].s->css_height >= 0.0)
                 ph = ctx->boxes[par].s->css_height;
+            /* (the insets it resolves: written here, put back with the moves) */
+            if (b->s->inset_pct_bits) { flow_post_save(ctx, i); flow_stamp(ctx, i); }
             layout_resolve_insets(b, pw, ph);
             if (b->s->position == CSS_POSITION_RELATIVE) {
                 /* (a percentage top or bottom of a box whose containing
@@ -59923,17 +60335,23 @@ bool css_layout_document(LayoutContext *ctx, CssStylesheet *sheet)
         if (dx == 0.0 && dy == 0.0) continue;
         b->rel_dx = (float)dx;
         b->rel_dy = (float)dy;
+        flow_post_save(ctx, i);
         b->x += dx;
         b->y += dy;
+        flow_stamp(ctx, i);
         layout_offset_subtree(ctx, i, dx, dy);
         if (b->run_in_prev > 0 && b->run_in_prev - 1 < ctx->tree.count && ctx->boxes[b->run_in_prev - 1].s->run_in_merge) {
             /* (the run-in in its first line: moved with it) */
             LayoutBox *rb = &ctx->boxes[b->run_in_prev - 1];
+            flow_post_save(ctx, b->run_in_prev - 1);
             rb->x += dx;
             rb->y += dy;
+            flow_stamp(ctx, b->run_in_prev - 1);
             layout_offset_subtree(ctx, b->run_in_prev - 1, dx, dy);
         }
     }
+    /* (what writes boxes from here on: a later event than the moves saved) */
+    if (PF_ && PF_->pm_rec) { PF_->pm_rec = false; PF_->ev++; }
     STAGE("f: offsets, opacity");
     layout_ruby_pass(ctx);
     layout_sideways_lr_pass(ctx);
@@ -59955,6 +60373,7 @@ bool css_layout_document(LayoutContext *ctx, CssStylesheet *sheet)
                 double dx = ctx->viewport_width - (bb->x + bb->width + bb->margin_right);
                 if (dx > 0.0) {
                     bb->x += dx;
+                    flow_stamp(ctx, body);
                     layout_offset_subtree(ctx, body, dx, 0.0);
                 }
             }
