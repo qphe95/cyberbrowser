@@ -2844,7 +2844,8 @@ int frame_api_resize_tick(void) {
         seen_rendered = changes;
         for (Frame *f = g_frames; f; f = f->next) {
             if (f->dead || f->popup || !f->ctx || f->state != FRAME_LOADED) continue;
-            layout_api_update(f->parent);
+            /* (what it reads are sizes: rendered, its content box, its zoom -- a transform elsewhere changes none) */
+            layout_api_update_sizes(f->parent);
             if (layout_query_valid()) {
                 f->hidden = !layout_query_rendered(f->iframe);
                 f->box_w = f->box_h = 0.0;

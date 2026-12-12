@@ -25900,7 +25900,8 @@ static int layout_colmark_count(const LayoutContext *ctx, int i)
 static bool layout_in_top_layer(const LayoutContext *ctx, int i)
 {
     const HtmlNode *n = layout_node_dom((LayoutContext *)ctx, ctx->tree.nodes[i].dom_node_idx);
-    return n && n->type == HTML_NODE_ELEMENT && n->store_id && (dom_element_state(n->store_id) & (DOM_ST_POPOVER_OPEN | DOM_ST_MODAL));
+    extern bool dom_in_top_layer(NodeId el);
+    return n && n->type == HTML_NODE_ELEMENT && n->store_id && dom_in_top_layer(n->store_id);
 }
 
 /* (box i an HTML option: what has a ::checkmark) */
@@ -28523,9 +28524,18 @@ static void layout_hangul_compose(LayoutContext *ctx)
         const char *t = css_layout_node_text(ctx, hn);
         if (!t) continue;
         bool any = false;
-        for (const unsigned char *p = (const unsigned char *)t; *p && !any; p++) any = p[0] == 0xE1 && (p[1] == 0x84 || p[1] == 0x85);
-        if (!any) continue;
         size_t tl = strlen(t);
+        /* (ASCII eight bytes at a time: a jamo's lead byte is 0xE1) */
+        for (size_t o_ = 0; o_ < tl && !any;) {
+            if (o_ + 8 <= tl) {
+                uint64_t w_;
+                memcpy(&w_, t + o_, 8);
+                if (!(w_ & 0x8080808080808080ull)) { o_ += 8; continue; }
+            }
+            const unsigned char *p = (const unsigned char *)t + o_++;
+            any = p[0] == 0xE1 && (p[1] == 0x84 || p[1] == 0x85);
+        }
+        if (!any) continue;
         char *buf = (char *)malloc(tl + 1);
         if (!buf) continue;
         size_t o = 0;
@@ -28978,7 +28988,7 @@ static int anon_child_class(LayoutContext *ctx, int c, int kind)
     return role >= 2 && role <= 6 ? 1 : 2;
 }
 
-typedef struct { int cap, anon_cap; bool em_defer; } AnonFix;
+typedef struct { int cap, anon_cap; bool em_defer; bool tparts; } AnonFix;   /* (tparts: a table part anywhere) */
 static int flow_old_anon(const LayoutContext *ctx, int p, int first);
 
 /* A new box wrapping children first..last of p (role: the table part it
@@ -29058,6 +29068,19 @@ static bool anon_fix(LayoutContext *ctx, AnonFix *F, int p, int depth)
 {
     if (depth > 400 || ctx->boxes[p].s->display == CSS_DISPLAY_NONE) return true;
     int kind = anon_parent_kind(ctx, p);
+    /* (any other box: a run starts only at a table part, anon_child_class; with none anywhere, nothing to wrap
+     * and its text not looked at -- every child of every box was, each text scanned for white space.
+     * CYBER_ANON_TPARTS=0: looked at) */
+    if (kind == 4 && !F->tparts) kind = 0;
+    /* (and with none among its own children: only an element's role can start one, read before any text) */
+    if (kind == 4) {
+        bool part_ = false;
+        for (int c = ctx->tree.nodes[p].first_child_idx; c >= 0 && !part_; c = ctx->tree.nodes[c].next_sibling_idx) {
+            const LayoutBox *cb_ = &ctx->boxes[c];
+            part_ = cb_->s->table_role >= 2 && cb_->s->table_role <= 6;
+        }
+        if (!part_) kind = 0;
+    }
     for (int c = kind ? ctx->tree.nodes[p].first_child_idx : -1; c >= 0;) {
         if (anon_child_class(ctx, c, kind) != 1) { c = ctx->tree.nodes[c].next_sibling_idx; continue; }
         int last = c;
@@ -29354,6 +29377,8 @@ static void layout_anon_tables(LayoutContext *ctx, bool em_defer)
             any = cn && cn->type == HTML_NODE_TEXT && !layout_text_is_whitespace(css_layout_node_text(ctx, cn));
         }
     }
+    double at0_ = g_lph_on ? layout_now_ms() : 0.0;
+    if (g_lph_on) lph_note("at: scan", 0.0);
     if ((!any && !ruby) || ctx->tree.root_idx < 0) return;
     int target = ctx->has_target_first >= 0 && ctx->has_target_first < n && ctx->tree.preorder
                  ? ctx->tree.preorder[ctx->has_target_first] : -1;
@@ -29395,9 +29420,23 @@ static void layout_anon_tables(LayoutContext *ctx, bool em_defer)
         } else ctx->splice_n = -1;   /* (not recorded: not to be undone) */
         i = -1;   /* (from the start again: one inside another) */
     }
-    AnonFix F = { n + 1, 0, em_defer };
+    AnonFix F = { n + 1, 0, em_defer, true };
+    {
+        static int tp_env = -1;
+        if (tp_env < 0) { const char *e = cyber_getenv("CYBER_ANON_TPARTS"); tp_env = !(e && e[0] == '0'); }
+        if (tp_env) {
+            F.tparts = false;
+            for (int i = 0; i < n && !F.tparts; i++) {
+                if (hot_ && !(ctx->hot[i] & (HOT_TABLE | HOT_FG))) continue;
+                const LayoutStyle *s_ = ctx->boxes[i].s;
+                F.tparts = s_->table_role >= 2 && s_->table_role <= 6;
+            }
+        }
+    }
+    double at1_ = g_lph_on ? layout_now_ms() : 0.0;
     if (any) anon_fix(ctx, &F, ctx->tree.root_idx, 0);
     if (ruby) ruby_fix(ctx, &F, ctx->tree.root_idx, 0);
+    if (g_lph_on) { double t_ = layout_now_ms(); lph_note(F.tparts ? "at: drop+splice (parts)" : "at: drop+splice", at1_ - at0_); lph_note(F.tparts ? "at: fix (parts)" : "at: fix", t_ - at1_); }
     if (ctx->tree.count == n && !spliced) return;
     if (g_css_log > 0) fprintf(stderr, "[css] anonymous table boxes: %d\n", ctx->tree.count - n);
     layout_rebuild_orders(ctx);
@@ -52647,6 +52686,7 @@ bool css_layout_paint_only(LayoutContext *ctx, HtmlDocument *doc, double vw, dou
             if (ctx->slot_ver && mvs_[i].box < ctx->base_count) ctx->slot_ver[mvs_[i].box] = 0;
         }
         ctx->layout_gen++;
+        css_layout_geo_bump(ctx);
         ctx->po_base = ctx->tree_seq;
         ctx->po_seq = from + nch;
         g_po_nmoved = nmv_ || skipped_ ? -1 : 0;
@@ -55658,6 +55698,7 @@ static void layout_flow_end(LayoutContext *ctx)
     F->sty_cur = NULL;
     F->sty_cur_n = 0;
     ctx->layout_gen = ++F->layouts;
+    css_layout_geo_bump(ctx);
     /* (the intrinsic sizes this layout measured, for the next, layout_intr_carry) */
     free(F->intr_prev);
     F->intr_prev = NULL;
@@ -60643,9 +60684,30 @@ static void layout_keep_verify(LayoutContext *ctx, HtmlDocument *doc, CssStylesh
             }
             const LayoutBox *a = &ctx->boxes[i], *b = j >= 0 ? &fresh.boxes[j] : NULL;
             if ((a->flags & LAYOUT_STYLE_SKIPPED) || !b || (b->flags & LAYOUT_STYLE_SKIPPED)) continue;
-            bool same_style = memcmp(a->s, b->s, sizeof(LayoutStyle)) == 0;
-            bool same = same_style && (memcmp((const char *)a + g0, (const char *)b + g0, sizeof(LayoutBox) - g0) == 0 ||
-                                       layout_geom_close(a, b));
+            /* (CYBER_LAYOUT_KEEP_VERIFY=2: only what shows -- a box's place and size where either has one, its lines;
+             * an empty box's place and the style's bytes (pointers to equal values) left out) */
+            static int vmode_ = -1;
+            if (vmode_ < 0) { const char *e_ = cyber_getenv("CYBER_LAYOUT_KEEP_VERIFY"); vmode_ = e_ ? atoi(e_) : 1; }
+            bool same_style, same;
+            if (vmode_ == 2) {
+                bool empty_ = a->width <= 0.0 && a->height <= 0.0 && b->width <= 0.0 && b->height <= 0.0;
+                same_style = true;
+                /* (under an element whose animation or transition moves: the fresh layout starts it anew) */
+                bool moving_ = false;
+                if (!empty_) {
+                    extern bool anim_has_moving(NodeId el, int ps, double now);
+                    for (int q_ = i; q_ >= 0 && !moving_; q_ = ctx->tree.nodes[q_].parent_idx) {
+                        HtmlNode *qn_ = layout_node_dom(ctx, ctx->tree.nodes[q_].dom_node_idx);
+                        moving_ = qn_ && qn_->type == HTML_NODE_ELEMENT && qn_->store_id && (anim_has_moving(qn_->store_id, 0, anim_now()) ||
+                                  css_layout_slot_mark(ctx, q_) || css_layout_comp_mark(ctx, q_));   /* (or the compositor moves it: painted at rest) */
+                    }
+                }
+                same = empty_ || moving_ || (fabs(a->x - b->x) < 0.01 && fabs(a->y - b->y) < 0.01 && fabs(a->width - b->width) < 0.01 && fabs(a->height - b->height) < 0.01);
+            } else {
+                same_style = memcmp(a->s, b->s, sizeof(LayoutStyle)) == 0;
+                same = same_style && (memcmp((const char *)a + g0, (const char *)b + g0, sizeof(LayoutBox) - g0) == 0 ||
+                                      layout_geom_close(a, b));
+            }
             bool lines = !same || layout_lines_same(ctx, i, &fresh, j);
             if ((!same || !lines) && bad++ == 0) {
                 first = i;
@@ -60659,9 +60721,12 @@ static void layout_keep_verify(LayoutContext *ctx, HtmlDocument *doc, CssStylesh
     if (bad) {
         bad_layouts++;
         HtmlNode *dn = first >= 0 ? layout_node_dom(ctx, ctx->tree.nodes[first].dom_node_idx) : NULL;
-        fprintf(stderr, "[keep-verify] layout %llu: %d boxes differ (%d vs %d boxes; first %d <%s>)\n",
+        const char *dcl_ = dn && dn->type == HTML_NODE_ELEMENT ? layout_node_attribute(dn, "class") : NULL;
+        HtmlNode *pn_ = first >= 0 && ctx->tree.nodes[first].parent_idx >= 0 ? layout_node_dom(ctx, ctx->tree.nodes[ctx->tree.nodes[first].parent_idx].dom_node_idx) : NULL;
+        const char *pcl_ = pn_ && pn_->type == HTML_NODE_ELEMENT ? layout_node_attribute(pn_, "class") : NULL;
+        fprintf(stderr, "[keep-verify] layout %llu: %d boxes differ (%d vs %d boxes; first %d <%s.%.50s> in <%s.%.50s>)\n",
                 (unsigned long long)layouts, bad, ctx->tree.count, fresh.tree.count, first,
-                dn && dn->tag_name ? dn->tag_name : "?");
+                dn && dn->tag_name ? dn->tag_name : "?", dcl_ ? dcl_ : "", pn_ && pn_->tag_name ? pn_->tag_name : "?", pcl_ ? pcl_ : "");
     }
     fprintf(stderr, "[keep-verify] %llu layouts on kept trees, %llu differ\n", (unsigned long long)layouts,
             (unsigned long long)bad_layouts);
@@ -62283,7 +62348,36 @@ bool css_layout_box_clips(const LayoutContext *ctx, int idx)
     return p >= 0 && ctx->boxes[p].s->overflow != 0;
 }
 
+/* (a scroller's scroll range, kept until a box may have moved: display lists and scroll reads ask for the
+ * same few scrollers many times, and each walked all that is in it.  CYBER_EXTENT_CACHE=0: walked each time) */
+#define EXT_CACHE_N 32
+static __thread struct { const LayoutContext *ctx; uint64_t seq; int n, next; int idx[EXT_CACHE_N]; double x[EXT_CACHE_N], y[EXT_CACHE_N]; } t_ext_cache;
+static uint64_t g_geo_seq;
+void css_layout_geo_bump(LayoutContext *ctx) { ctx->geo_seq = __atomic_add_fetch(&g_geo_seq, 1, __ATOMIC_RELAXED); }
+static void css_layout_box_max_(const LayoutContext *ctx, int idx, double *x, double *y);
 void css_layout_box_max(const LayoutContext *ctx, int idx, double *x, double *y)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = cyber_getenv("CYBER_EXTENT_CACHE"); on = !(e && e[0] == '0') ? (e && e[0] == '2' ? 2 : 1) : 0; }
+    if (!on || !ctx->geo_seq) { css_layout_box_max_(ctx, idx, x, y); return; }
+    if (t_ext_cache.ctx != ctx || t_ext_cache.seq != ctx->geo_seq) { t_ext_cache.ctx = ctx; t_ext_cache.seq = ctx->geo_seq; t_ext_cache.n = 0; t_ext_cache.next = 0; }
+    for (int i = 0; i < t_ext_cache.n; i++)
+        if (t_ext_cache.idx[i] == idx) {
+            *x = t_ext_cache.x[i]; *y = t_ext_cache.y[i];
+            if (on == 2) {   /* (checked: walked again and compared) */
+                double fx, fy;
+                css_layout_box_max_(ctx, idx, &fx, &fy);
+                if (fabs(fx - *x) > 0.01 || fabs(fy - *y) > 0.01) fprintf(stderr, "[extent-cache] box %d: kept %.2f,%.2f, now %.2f,%.2f\n", idx, *x, *y, fx, fy);
+                else if (g_css_log > 0) fprintf(stderr, "[extent-cache] box %d same\n", idx);
+            }
+            return;
+        }
+    css_layout_box_max_(ctx, idx, x, y);
+    int k = t_ext_cache.n < EXT_CACHE_N ? t_ext_cache.n++ : (t_ext_cache.next++ % EXT_CACHE_N);
+    t_ext_cache.idx[k] = idx; t_ext_cache.x[k] = *x; t_ext_cache.y[k] = *y;
+}
+
+static void css_layout_box_max_(const LayoutContext *ctx, int idx, double *x, double *y)
 {
     const LayoutBox *b = &ctx->boxes[idx];
     double left = b->x + b->s->border_left, top = b->y + b->s->border_top;

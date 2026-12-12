@@ -1262,6 +1262,24 @@ static bool lq_who_affected(void)
     if (g_lq_scroll_read) return true;
     int qi = g_lq_who ? lq_box_index(g_lq_who) : -1;
     LqAsk ask = g_lq_ask;
+    /* (the sizes of whatever is observed, no element asked: regions that only moved keep every size, inside them and
+     * out -- YouTube's navigation bar, a transform each frame, laid the page out for each resize-observer pass and
+     * frame check.  CYBER_LQ_SIZE_MOVES=0: any region) */
+    if (!g_lq_who && ask == LQ_ASK_SIZE && !g_lq_nanchor) {
+        static int env_ = -1;
+        if (env_ < 0) { const char *e_ = cyber_getenv("CYBER_LQ_SIZE_MOVES"); env_ = !(e_ && e_[0] == '0'); }
+        bool moves_ = env_;
+        for (int i = 0; i < g_lq_ndirty && moves_; i++) moves_ = g_lq_dirty_move[i];
+        if (moves_) return false;
+    }
+    /* (an element in no document: no box whatever changed, its answers zeros -- YouTube's images, asked about
+     * before they are put in.  CYBER_LQ_DETACHED=0: laid out) */
+    if (qi < 0 && g_lq_who && dom_valid(g_lq_who) && !dom_is_connected(g_lq_who)) {
+        static int env_ = -1;
+        if (env_ < 0) { const char *e_ = cyber_getenv("CYBER_LQ_DETACHED"); env_ = !(e_ && e_[0] == '0'); }
+        if (env_) return false;
+    }
+    if (g_lq_log > 1 && qi < 0 && g_lq_who) fprintf(stderr, "[LQ] no box for <%s>: connected %d, hidden holder %d\n", dom_tag_name(g_lq_who), (int)dom_is_connected(g_lq_who), lq_hidden_holder(g_lq_who));
     if (qi < 0) {
         /* Left out of the layout inside a display:none subtree (or put in one
          * since): unrendered while the box holding it stays hidden, so it is
@@ -1382,13 +1400,13 @@ static bool lq_anim_moved(void)
     if (g_anim_frame == g_lq_anim_frame) return false;
     /* (one started or ended since: its value came or went, whatever it moves;
      * one of a property that only paints: no size, and no box but its own) */
-    if (anim_rows_layout_gen() != g_lq_anim_rows_layout) return true;
+    if (anim_rows_layout_gen() != g_lq_anim_rows_layout) { if (g_lq_log > 1) { extern void anim_debug_layout_rows(void); fprintf(stderr, "[LQ] anim: layout rows came or went\n"); anim_debug_layout_rows(); } return true; }
     /* (one that only colors: only a style asked for can see it come or go) */
     if (anim_rows_gen() != g_lq_anim_rows && g_lq_ask == LQ_ASK_STYLE) return true;
     /* (a transform came or went: it moves its element and what is inside it -- YouTube's navigation progress
      * bar transitions ~13 times a switch, and every getBoundingClientRect after one laid the page out anew) */
     if (anim_rows_place_gen() != g_lq_anim_rows_place && g_lq_ask != LQ_ASK_SIZE &&
-        anim_place_moved_since(g_lq_anim_rows_place, g_lq_who, (int)g_lq_ask)) return true;
+        anim_place_moved_since(g_lq_anim_rows_place, g_lq_who, (int)g_lq_ask)) { if (g_lq_log > 1) fprintf(stderr, "[LQ] anim: placed moved\n"); return true; }
     if (!anim_any()) return false;
     static int all_env = -1;
     if (all_env < 0) { const char *e = cyber_getenv("CYBER_LQ_ANIM_ALL"); all_env = e && e[0] == '1'; }
@@ -1717,6 +1735,14 @@ static __attribute__((noinline)) bool lq_ensure(JSContextHandle ctx)
             {
                 CP_ACC("forced layout: change check");
                 bounded = lq_note_changes(doc, why, sizeof(why));
+            }
+            /* (CYBER_INC_LOG: what a relayout of only the changed regions would cover -- the regions' subtrees, each
+             * held in a size boundary where lq_note_changes found one; anchors reach the boxes after them) */
+            if (cyber_getenv("CYBER_INC_LOG") && g_lq_pos_ok) {
+                int tot_ = g_lq_layout.tree.count, cov_ = 0;
+                for (int q = 0; bounded && q < g_lq_ndirty; q++) cov_ += g_lq_end[g_lq_dirty[q]] - g_lq_pos[g_lq_dirty[q]];
+                fprintf(stderr, "[inc] bounded %d (%s): %d regions, %d anchors, %d of %d boxes in regions\n", (int)bounded, bounded ? "-" : why,
+                        g_lq_ndirty, g_lq_nanchor, cov_, tot_);
             }
             g_lq_change_pos = html_mirror_change_seq();
             if (bounded) {

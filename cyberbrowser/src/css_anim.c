@@ -1871,6 +1871,16 @@ static bool row_paint_only(int r)
            ((p == ANIM_TRANSFORM || p == ANIM_ROTATE || p == ANIM_SCALE) && !layout_anchor_moved_by(A.el[r]));
 }
 
+void anim_debug_layout_rows(void)
+{
+    for (int r = 0; r < A.n; r++) {
+        if (!bit(A.alive, r) || row_paint_only(r) || !dom_valid(A.el[r])) continue;
+        const char *cl = dom_get_attr_str(A.el[r], "class");
+        fprintf(stderr, "[LQ]   layout row %d: kind %d prop %s on <%s.%.40s>\n", r, (int)A.kind[r], A.prop[r] >= 0 && A.prop[r] < ANIM_NPROP ? k_props[A.prop[r]] : "?",
+                dom_tag_name(A.el[r]), cl ? cl : "");
+    }
+}
+
 static bool row_color_only(int r)
 {
     if (A.kind[r] == K_BASE) return true;   /* (nothing seen: row_paint_only) */

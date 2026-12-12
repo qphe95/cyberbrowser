@@ -153,3 +153,19 @@ version matches, ~1-2 ms a layout across threads), so I2+I3 would save at most ~
 is real restyling of the new reply's elements. The "subtrees of N boxes reused" counts in the [LQ]
 lines are global counters that include the render layouts between forced ones, not repeated copies.
 Chat 3 (~3.1 s) is ~2.2 s of Gemini's JavaScript; layout work cannot close its gap.
+
+## 6. YouTube playlist switch (2026-12-11)
+
+A switch (~12,500 boxes) runs ~50-70 forced layouts, median ~10 ms. Per layout, median (`CYBER_LPH_FROM` /
+`CYBER_LPH_UNTIL` with console prefixes bracket a window and print every stage): flow 2.4, style (parallel)
+0.65, restyle prepare 0.65, tree keep 0.9, box start 0.4, anon_tables 0.4, offsets 0.37, replaced 0.33,
+blockify 0.31, animate 0.29, f: begin 0.27, pseudo_attach 0.21, white space 0.22, fonts 0.18, arabic 0.18,
+f: end 0.18, and ~15 more at 0.05-0.15. Unlike Gemini, the changes are tiny: `CYBER_INC_LOG=1` shows the
+regions a forced layout follows covering 1-16 boxes, or a single anchor (YouTube's description text, whose
+expander takes its height from it). So here I4 and I5 are the payoff; I3 matters less.
+
+**Exactness checker for every milestone:** `CYBER_LAYOUT_KEEP_VERIFY=2` lays each kept-tree layout out again
+on a fresh tree and compares what shows: place and size of every box non-empty on either side, and its text
+lines. Boxes under a moving animation, or moved by the compositor (slots, layers, painted at rest), are left
+out. Baseline on a playlist switch: 625 layouts, 0 differ. (`=1`, the byte comparison, flags pointer
+differences between equal styles and ~half of all layouts.)

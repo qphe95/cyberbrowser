@@ -1156,6 +1156,14 @@ bool (*g_dom_animated_image)(NodeId el);
 bool (*g_dom_ce_defined)(NodeId el);
 bool (*g_dom_slot_flattened_match)(NodeId el, const char *sel);
 
+/* (in the top layer: a modal dialog or a showing popover; the bits dom_element_state reads, without the rest of it) */
+bool dom_in_top_layer(NodeId el)
+{
+    if (!dom_valid(el)) return false;
+    uint32_t s = dom_slot(el);
+    return s < g_dom_top_cap && (g_dom_top[s] & 3);
+}
+
 uint32_t dom_element_state(NodeId el)
 {
     if (!dom_valid(el)) return 0;

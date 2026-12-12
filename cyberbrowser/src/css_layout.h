@@ -1248,6 +1248,7 @@ typedef struct LayoutContext {
     unsigned char *flow_reused;
     int flow_reused_n;
     uint64_t layout_gen;
+    uint64_t geo_seq;   /* (changes whenever any box's place may have: each layout, each paint-only move; unique across contexts) */
     /* (each box's few style facts the passes after the cascade pick their
      * boxes by, and each subtree's together (hot_sub): a style is ~4 KB, and
      * a pass reading one field of every box missed the cache at each;
@@ -1422,6 +1423,7 @@ extern volatile int g_css_scroll_pseudos;
 /* Some style has said zoom. */
 extern volatile int g_layout_zoom_any;
 void css_layout_box_max(const LayoutContext *ctx, int idx, double *x, double *y);
+void css_layout_geo_bump(LayoutContext *ctx);
 bool css_layout_box_offset(const LayoutContext *ctx, int idx, float *x, float *y);
 void css_layout_box_scrolled(const LayoutContext *ctx, int idx, double *dx, double *dy, bool *fixed);
 /* What idx's transforms and its ancestors' (up to, not with, stop) make of points
