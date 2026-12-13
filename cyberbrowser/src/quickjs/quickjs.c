@@ -730,6 +730,10 @@ static void free_function_bytecode(JSRuntimeHandle rt, JSFunctionBytecodeHandle 
 static GCValue js_call_c_function(JSContextHandle ctx, GCValue func_obj,
                                   GCValue this_obj,
                                   int argc, GCValue *argv, int flags);
+static GCValue js_string_constructor(JSContextHandle ctx, GCValue this_val,
+                                     int argc, GCValue *argv);
+static GCValue js_number_constructor(JSContextHandle ctx, GCValue this_val,
+                                     int argc, GCValue *argv);
 static GCValue js_call_bound_function(JSContextHandle ctx, GCValue func_obj,
                                       GCValue this_obj,
                                       int argc, GCValue *argv, int flags);
@@ -10712,6 +10716,16 @@ static GCValue JS_GetPropertyValue(JSContextHandle ctx, GCValue this_obj,
             }
             snprintf(g_last_undefined_prop, sizeof(g_last_undefined_prop), "?");
             return JS_ThrowTypeError(ctx, "cannot read property of %s", what);
+        }
+        /* an atom's own string (a literal, a for-in key) names its atom:
+         * no number test, hash or sanity check */
+        if (JS_VALUE_GET_TAG(prop) == JS_TAG_STRING) {
+            JSString *ps = GC_DEREF_H(JS_VALUE_GET_STRING(prop), JSStringHandle);
+            if (ps && ps->atom_type == JS_ATOM_TYPE_STRING) {
+                JSAtom a = ps->hash_next;
+                if (likely(a != JS_ATOM_NULL && a < (JSAtom)js_rt_atom_size(ctx_rt)))
+                    return JS_GetProperty(ctx, this_obj, a);
+            }
         }
         if (unlikely(JS_VALUE_GET_TAG(prop) == JS_TAG_STRING && !js_string_value_is_sane(ctx, prop)))
             return JS_ThrowInternalError(ctx, "invalid string property key");
@@ -22336,6 +22350,23 @@ static GCValue JS_CallInternal(JSContextHandle caller_ctx, GCValue func_obj,
             {
                 call_argc = get_u16(pc);
                 pc += 2;
+                /* String(s) of a string and Number(n) of a number are the
+                 * argument itself: no native call (CNN's sort comparators
+                 * call String() on both sides of every comparison) */
+                if (call_argc == 1 && opcode == OP_call) {
+                    int at = JS_VALUE_GET_NORM_TAG(sp[-1]);
+                    if ((at == JS_TAG_STRING || at == JS_TAG_INT || at == JS_TAG_FLOAT64) &&
+                        JS_VALUE_GET_TAG(sp[-2]) == JS_TAG_OBJECT) {
+                        JSObject *fo = GC_DEREF_H(JS_VALUE_GET_OBJ(sp[-2]), JSObjectHandle);
+                        if (fo && fo->class_id == JS_CLASS_C_FUNCTION &&
+                            fo->u.cfunc.c_function.generic ==
+                                (at == JS_TAG_STRING ? js_string_constructor : js_number_constructor)) {
+                            sp[-2] = sp[-1];
+                            sp--;
+                            BREAK;
+                        }
+                    }
+                }
                 goto has_call_argc;
             has_call_argc:
                 call_argv = sp - call_argc;
@@ -25962,6 +25993,21 @@ void *jit_call_prepare_kind(JSInterpFrame *F, JSInterpFrame *F2, int argc, int k
         GCValue ret;
         if (class_id != JS_CLASS_C_FUNCTION)
             return NULL;
+        /* String(s) of a string, Number(n) of a number: the argument (as
+         * the interpreter's call) */
+        if (kind == JIT_CALL_PLAIN && argc == 1) {
+            GCValue a0 = jit_value_load(&call_argv[0]);
+            int at = JS_VALUE_GET_NORM_TAG(a0);
+            if (at == JS_TAG_STRING || at == JS_TAG_INT || at == JS_TAG_FLOAT64) {
+                JSObject *fo = GC_DEREF_H(p, JSObjectHandle);
+                if (fo->u.cfunc.c_function.generic ==
+                    (at == JS_TAG_STRING ? js_string_constructor : js_number_constructor)) {
+                    jit_call_push_result(F, argc, kind, a0);
+                    F2->jit_exit = JSOP_DONE;
+                    return NULL;
+                }
+            }
+        }
         call_func = ((JSClass *)rt_class_array)[class_id].call;
         if (!call_func)
             return NULL;
