@@ -1891,6 +1891,14 @@ static bool row_color_only(int r)
 }
 
 bool anim_live_affects(NodeId who, int ask) { return anim_live_affects_ex(who, ask, NULL); }
+/* (opacity, filters, clip-path and colors that don't inherit: no box
+ * moves, and the animated element's own computed value is read live) */
+static bool row_query_blind(int r)
+{
+    if (A.kind[r] != K_TRACK && A.kind[r] != K_TRANS) return true;
+    int p = A.prop[r];
+    return p == ANIM_OPACITY || p == ANIM_CLIP_PATH || p == ANIM_FILTER || p == ANIM_BACKDROP || (ANIM_IS_COLOR(p) && p != ANIM_COLOR);
+}
 bool anim_live_affects_ex(NodeId who, int ask, bool (*skip)(NodeId el))
 {
     /* (no element asked about (the viewport's, every observed size): what
@@ -1898,15 +1906,35 @@ bool anim_live_affects_ex(NodeId who, int ask, bool (*skip)(NodeId el))
     bool nowho = !dom_valid(who);
     static int dbg = -1;
     if (dbg < 0) { extern const char *cyber_getenv(const char *); dbg = cyber_getenv("CYBER_ANIM_WHY") ? 1 : 0; }
-    for (int r = 0; r < A.n; r++) {
+    /* (the rows a query can see, found again only after rows came or went: each layout query of an
+     * intersection observer walked every row, YouTube's thousands of idle transition bases included --
+     * 15% of the watch page's load.  A row's kind, property and element never change.
+     * CYBER_ANIM_LQ_MEMO=0: every row each time) */
+    static int memo_env = -1;
+    if (memo_env < 0) { const char *e_ = getenv("CYBER_ANIM_LQ_MEMO"); memo_env = !(e_ && e_[0] == '0'); }
+    static int *m_rows, m_n, m_cap;
+    static uint64_t m_gen = ~0ull;
+    if (memo_env && m_gen != g_anim_rows_gen) {
+        m_n = 0;
+        for (int r = 0; r < A.n; r++) {
+            if (!bit(A.alive, r) || row_query_blind(r)) continue;
+            if (m_n == m_cap) {
+                int c = m_cap ? m_cap * 2 : 64;
+                int *q = (int *)realloc(m_rows, (size_t)c * sizeof(int));
+                if (!q) { m_gen = ~0ull; memo_env = 0; break; }
+                m_rows = q; m_cap = c;
+            }
+            m_rows[m_n++] = r;
+        }
+        if (memo_env) m_gen = g_anim_rows_gen;
+    }
+    int lim = memo_env ? m_n : A.n;
+    for (int i = 0; i < lim; i++) {
+        int r = memo_env ? m_rows[i] : i;
         if (!bit(A.alive, r) || !dom_valid(A.el[r])) continue;
-        if (A.kind[r] != K_TRACK && A.kind[r] != K_TRANS) continue;
+        if (row_query_blind(r)) continue;
         int p = A.prop[r];
         NodeId e = A.el[r];
-        /* (opacity, filters, clip-path and colors that don't inherit: no box
-         * moves, and the animated element's own computed value is read live) */
-        if (p == ANIM_OPACITY || p == ANIM_CLIP_PATH || p == ANIM_FILTER || p == ANIM_BACKDROP || (ANIM_IS_COLOR(p) && p != ANIM_COLOR))
-            continue;
         bool moves = p == ANIM_TRANSFORM || p == ANIM_ROTATE || p == ANIM_SCALE;   /* (the box and those inside it) */
         { extern bool layout_anchor_moved_by(uint32_t e); if (moves && layout_anchor_moved_by(e)) return true; }   /* (and what is anchored to them, its size too: position-area) */
         if (!moves && p != ANIM_COLOR) { if (dbg) fprintf(stderr, "[anim-why] prop %s on <%s>\n", k_props[p], dom_tag_name(e)); return true; }

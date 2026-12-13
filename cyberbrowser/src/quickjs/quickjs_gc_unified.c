@@ -1460,6 +1460,25 @@ GCFinalizerFunc *gc_get_handle_finalizer(GCHandle handle) {
     return NULL;
 }
 
+/* One-character strings (charAt, str[i], one-character slices), made once per heap domain and kept
+ * as roots: each was a new allocation, ~45 ms of YouTube's watch page load.  Strings are shared
+ * without copies already (atoms, constants), so handing out the same one is safe.  The table is
+ * the current domain's; a domain made anew (a new epoch) starts empty.  QJS_CHAR_CACHE=0: off. */
+GCHandle *gc_char1_cache(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("QJS_CHAR_CACHE"); on = !(e && e[0] == '0'); }
+    if (!on || !gc_tl_dom) return NULL;
+    static GCHandle cache[GC_MAX_DOMAINS][256];
+    static uint32_t epoch[GC_MAX_DOMAINS];
+    uint32_t id = gc_tl_dom->id;
+    if (id >= GC_MAX_DOMAINS) return NULL;
+    if (epoch[id] != gc_tl_epoch) {
+        memset(cache[id], 0, sizeof cache[id]);
+        epoch[id] = gc_tl_epoch;
+    }
+    return cache[id];
+}
+
 bool gc_add_root(GCHandle handle) {
     gc_forbid_check("gc_add_root");
     if (handle == GC_HANDLE_NULL) return true;

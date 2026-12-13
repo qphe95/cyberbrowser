@@ -22,6 +22,7 @@
 #include "dom_js.h"
 #include "dom_wrap.h"
 #include "dom_store.h"
+#include "cb_strtod.h"
 
 /* CYBER_CE_LOG=1: per-element custom-element diagnostics (define, upgrade,
  * every callback that throws). */
@@ -3964,7 +3965,8 @@ static void io_root_margin(const char *m, double rw, double rh, double out[4]) {
         while (*p == ' ' || *p == '\t') p++;
         if (!*p) break;
         char *end = NULL;
-        double d = strtod(p, &end);
+        /* (not the C runtime's: its lock made this ~3% of YouTube's watch page load, once per target per tick) */
+        double d = cb_strtod(p, &end);
         if (end == p) break;
         bool pct = *end == '%';
         while (*end && *end != ' ' && *end != '\t') end++;

@@ -1340,7 +1340,9 @@ function CollatorImpl(locales, options) {
     s.numeric = o.numeric !== undefined ? Boolean(o.numeric) : kn;
     s.caseFirst = getOpt(o, 'caseFirst', ['upper', 'lower', 'false'], 'false');
     s.sensitivity = getOpt(o, 'sensitivity', ['base', 'accent', 'case', 'variant'], 'variant');
-    s.ignorePunctuation = getOpt(o, 'ignorePunctuation', 'boolean', false);
+    /* (Thai's collation ignores punctuation unless asked not to: ICU's, as Chrome resolves it) */
+    s.ignorePunctuation = getOpt(o, 'ignorePunctuation', 'boolean', undefined);
+    if (s.ignorePunctuation === undefined) s.ignorePunctuation = /^th(?:-|$)/i.test(s.locale);
     s.collation = 'default';
     return s;
 }
@@ -1389,6 +1391,9 @@ function cmpPrimary(a, b, numeric) {
 function collate(s, x, y) {
     x = String(x); y = String(y);
     if (x === y) return 0;
+    /* (ICU's collator when there is one, as Chrome: icu_api.c collOpen; this script's order otherwise) */
+    if (s.icu === undefined) s.icu = ICU && ICU.collOpen ? ICU.collOpen(s.locale, s.sensitivity, s.numeric, s.caseFirst, s.ignorePunctuation) : -1;
+    if (s.icu >= 0) { var ir = ICU.coll(s.icu, x, y); if (ir !== null) return ir; }
     var r = cmpPrimary(ckey(x, s, 1), ckey(y, s, 1), s.numeric);
     if (r || s.sensitivity === 'base') return r;
     if (s.sensitivity !== 'case') { r = cmpPrimary(ckey(x, s, 2).toLowerCase(), ckey(y, s, 2).toLowerCase(), s.numeric); if (r) return r; }
@@ -1912,6 +1917,15 @@ method(String.prototype, 'localeCompare', 1, function (that, l, o) {
     if (this === null || this === undefined) throw TE('String.prototype.localeCompare called on null or undefined');
     return collate(cached('co', 0, l, o, function () { return CollatorImpl(l, o); }), String(this), that);
 });
+/* (with no locales and no options, in C: icu_api.c js_locale_compare; this one for the rest) */
+if (ICU && ICU.lcNative) {
+    var lcFast = ICU.lcNative(String.prototype.localeCompare);
+    if (lcFast) {
+        Object.defineProperty(lcFast, 'name', { value: 'localeCompare', configurable: true });
+        Object.defineProperty(lcFast, 'length', { value: 1, configurable: true });
+        def(String.prototype, 'localeCompare', lcFast);
+    }
+}
 /* (temporal.js, installed next, reads the zone table and tells intl.js about its objects; it deletes this) */
 global.__cyberIntlInternals = { ZONES: ZONES, ICU: ICU, setTemporal: function (f, ops) { temporalSlot = f; temporalOps = ops; } };
 })

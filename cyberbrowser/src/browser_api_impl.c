@@ -387,6 +387,12 @@ GCValue js_match_media(JSContextHandle ctx, GCValue this_val, int argc, GCValue 
     GCValue result = JS_NewObject(ctx);
     JS_SetPropertyStr(ctx, result, "matches", JS_NewBool(ctx, matches));
     JS_SetPropertyStr(ctx, result, "media", JS_NewString(ctx, q));
+    /* (dom_events.js wraps this in the page's MediaQueryList and reads only matches and media: the five
+     * functions made for each answer were a third of its time, and __cyberMediaCheck asks each live query
+     * at every check.  CYBER_MQL_NATIVE_FNS=1: still made) */
+    static int fns_env = -1;
+    if (fns_env < 0) { const char *e = getenv("CYBER_MQL_NATIVE_FNS"); fns_env = e && e[0] == '1'; }
+    if (!fns_env) return result;
     JS_SetPropertyStr(ctx, result, "addListener", JS_NewCFunction(ctx, js_match_media_add_listener, "addListener", 1));
     JS_SetPropertyStr(ctx, result, "removeListener", JS_NewCFunction(ctx, js_match_media_remove_listener, "removeListener", 1));
     JS_SetPropertyStr(ctx, result, "addEventListener", JS_NewCFunction(ctx, js_match_media_add_event_listener, "addEventListener", 2));

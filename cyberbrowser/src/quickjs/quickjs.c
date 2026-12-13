@@ -4322,7 +4322,16 @@ static GCValue js_new_string_char(JSContextHandle ctx, uint16_t c)
 {
     if (c < 0x100) {
         uint8_t ch8 = c;
-        return js_new_string8_len(ctx, (const char *)&ch8, 1);
+        /* (made once per heap: gc_char1_cache) */
+        GCHandle *cc = gc_char1_cache();
+        if (cc && cc[c] != GC_HANDLE_NULL)
+            return GC_MKHANDLE(JS_TAG_STRING, cc[c]);
+        GCValue v = js_new_string8_len(ctx, (const char *)&ch8, 1);
+        if (cc && JS_VALUE_GET_TAG(v) == JS_TAG_STRING) {
+            GCHandle h = GC_VALUE_GET_HANDLE(v);
+            if (gc_add_root(h)) cc[c] = h;
+        }
+        return v;
     } else {
         uint16_t ch16 = c;
         return js_new_string16_len(ctx, &ch16, 1);
@@ -4335,6 +4344,8 @@ static GCValue js_sub_string(JSContextHandle ctx, JSStringHandle p, int start, i
     if (start == 0 && end == SAFE_GET_OR(p, JSStringHandle, len, 0)) {
         return GC_MKHANDLE(JS_TAG_STRING, SAFE_HANDLE(p));
     }
+    if (len == 1)
+        return js_new_string_char(ctx, string_get(p, start));
     if (SAFE_GET_OR(p, JSStringHandle, is_wide_char, 0) && len > 0) {
         JSStringHandle str = GC_HANDLE_NULL;
         int i;

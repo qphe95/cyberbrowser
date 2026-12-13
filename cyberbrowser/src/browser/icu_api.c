@@ -918,6 +918,191 @@ static GCValue js_list_format(JSContextHandle ctx, GCValue this_val, int argc, G
 #endif
 }
 
+/* ---- collation: Intl.Collator and String.prototype.localeCompare over ICU's collator, as Chrome's ----
+ * collOpen(locale, sensitivity, numeric, caseFirst, ignorePunctuation): a collator's number (or -1 without
+ * ICU); coll(n, a, b): -1, 0 or 1.  intl.js compared in script before, normalizing both strings and testing
+ * regular expressions per character: ~4.6 us a call, and cnn.com sorts a 918-item list with localeCompare
+ * over and over at its load (40 s of a minute's main thread).  The collators are per thread (an ICU
+ * collator is not shared across threads without a clone): workers run on their own. */
+typedef void UCollator;
+static struct {
+    int tried, ok;
+    UCollator *(*open)(const char *, UErrorCode *);
+    void (*setAttr)(UCollator *, int, int, UErrorCode *);
+    int (*collUtf8)(const UCollator *, const char *, int32_t, const char *, int32_t, UErrorCode *);
+} co;
+static int co_load(void)
+{
+    if (co.tried) return co.ok;
+    co.tried = 1;
+#ifdef _WIN32
+    { const char *ev = getenv("CYBER_ICU_COLLATE"); if (ev && ev[0] == '0') return 0; }
+    if (!icu_load()) return 0;
+    HMODULE m = GetModuleHandleA("icu.dll");
+#define SYM(f, n) if (!(*(FARPROC *)&co.f = GetProcAddress(m, n))) return 0
+    SYM(open, "ucol_open"); SYM(setAttr, "ucol_setAttribute"); SYM(collUtf8, "ucol_strcollUTF8");
+#undef SYM
+    co.ok = 1;
+#endif
+    return co.ok;
+}
+enum { UCOL_ALTERNATE_HANDLING = 1, UCOL_CASE_FIRST = 2, UCOL_CASE_LEVEL = 3, UCOL_NORMALIZATION_MODE = 4, UCOL_STRENGTH = 5,
+       UCOL_NUMERIC_COLLATION = 7 };
+enum { UCOL_PRIMARY = 0, UCOL_SECONDARY = 1, UCOL_TERTIARY = 2, UCOL_OFF = 16, UCOL_ON = 17, UCOL_SHIFTED = 20, UCOL_NON_IGNORABLE = 21,
+       UCOL_LOWER_FIRST = 24, UCOL_UPPER_FIRST = 25 };
+#define NCOLL 32
+static __thread struct { char key[160]; UCollator *c; } g_coll[NCOLL];
+static __thread int g_ncoll;
+static GCValue js_coll_open(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv)
+{
+    (void)this_val;
+    if (!co_load()) return JS_NewInt32(ctx, -1);
+    const char *tag = arg_str(ctx, argc, argv, 0), *sens = arg_str(ctx, argc, argv, 1), *cf = arg_str(ctx, argc, argv, 3);
+    int numeric = argc > 2 && JS_ToBool(ctx, argv[2]), ignp = argc > 4 && JS_ToBool(ctx, argv[4]);
+    char key[160];
+    snprintf(key, sizeof key, "%s|%s|%d|%s|%d", tag ? tag : "", sens ? sens : "", numeric, cf ? cf : "", ignp);
+    int found = -1;
+    for (int i = 0; i < g_ncoll; i++) if (!strcmp(g_coll[i].key, key)) { found = i; break; }
+    if (found < 0 && g_ncoll < NCOLL) {
+        char id[256] = "";
+        int32_t parsed = 0;
+        UErrorCode e = 0;
+        if (tag && tag[0] && lc_load()) lc.forTag(tag, id, 256, &parsed, &e);
+        if (U_FAILURE(e)) id[0] = 0;
+        e = 0;
+        UCollator *c = co.open(id, &e);
+        if (c && !U_FAILURE(e)) {
+            /* (ECMA-402 10.1.1 sensitivity: base primary, accent secondary, case primary + case level,
+             * variant tertiary) */
+            int st = UCOL_TERTIARY, cl = UCOL_OFF;
+            if (sens && !strcmp(sens, "base")) st = UCOL_PRIMARY;
+            else if (sens && !strcmp(sens, "accent")) st = UCOL_SECONDARY;
+            else if (sens && !strcmp(sens, "case")) { st = UCOL_PRIMARY; cl = UCOL_ON; }
+            e = 0; co.setAttr(c, UCOL_STRENGTH, st, &e);
+            e = 0; co.setAttr(c, UCOL_CASE_LEVEL, cl, &e);
+            e = 0; co.setAttr(c, UCOL_NUMERIC_COLLATION, numeric ? UCOL_ON : UCOL_OFF, &e);
+            if (cf && !strcmp(cf, "upper")) { e = 0; co.setAttr(c, UCOL_CASE_FIRST, UCOL_UPPER_FIRST, &e); }
+            else if (cf && !strcmp(cf, "lower")) { e = 0; co.setAttr(c, UCOL_CASE_FIRST, UCOL_LOWER_FIRST, &e); }
+            e = 0; co.setAttr(c, UCOL_ALTERNATE_HANDLING, ignp ? UCOL_SHIFTED : UCOL_NON_IGNORABLE, &e);
+            /* (canonically equivalent strings compare equal, as V8 sets it) */
+            e = 0; co.setAttr(c, UCOL_NORMALIZATION_MODE, UCOL_ON, &e);
+            snprintf(g_coll[g_ncoll].key, sizeof g_coll[0].key, "%s", key);
+            g_coll[g_ncoll].c = c;
+            found = g_ncoll++;
+        }
+    }
+    return JS_NewInt32(ctx, found);
+}
+static GCValue js_coll(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv)
+{
+    (void)this_val;
+    int32_t n = -1;
+    if (argc < 3 || JS_ToInt32(ctx, &n, argv[0]) || n < 0 || n >= g_ncoll) return JS_NULL;
+    size_t la = 0, lb = 0;
+    const char *a = JS_ToCStringLen(ctx, &la, argv[1]);
+    if (!a) return JS_EXCEPTION;
+    const char *b = JS_ToCStringLen(ctx, &lb, argv[2]);
+    if (!b) return JS_EXCEPTION;
+    UErrorCode e = 0;
+    int r = co.collUtf8(g_coll[n].c, a, (int32_t)la, b, (int32_t)lb, &e);
+    if (U_FAILURE(e)) return JS_NULL;
+    return JS_NewInt32(ctx, r < 0 ? -1 : r > 0 ? 1 : 0);
+}
+
+/* String.prototype.localeCompare with no locales and no options (what pages call: cnn.com sorts 15 million
+ * pairs of date strings at its load), in C.  Printable ASCII is compared by tables read from ICU's own
+ * collator once (each such character is one collation element in the root order: primary weights over the
+ * whole string, then tertiary, case), as V8's fast path does; other strings go to that collator.  With
+ * locales or options: intl.js's own (func_data[0]).  CYBER_LC_FAST=0: tables off (ICU for all). */
+static __thread int g_lc_ready;   /* 0 not tried, 1 ok, -1 none */
+static __thread int g_lc_coll = -1;
+static __thread uint8_t g_lc_p[128], g_lc_t[128];
+static int lc_tables(JSContextHandle ctx)
+{
+    if (g_lc_ready) return g_lc_ready > 0;
+    g_lc_ready = -1;
+    GCValue a[5] = { JS_NewString(ctx, "en-US"), JS_NewString(ctx, "variant"), JS_FALSE, JS_NewString(ctx, "false"), JS_FALSE };
+    int32_t id = -1;
+    JS_ToInt32(ctx, &id, js_coll_open(ctx, JS_UNDEFINED, 5, a));
+    if (id < 0) return 0;
+    g_lc_coll = id;
+    a[1] = JS_NewString(ctx, "base");
+    int32_t pid = -1;
+    JS_ToInt32(ctx, &pid, js_coll_open(ctx, JS_UNDEFINED, 5, a));
+    const char *fe = getenv("CYBER_LC_FAST");
+    if (pid >= 0 && !(fe && fe[0] == '0')) {
+        UCollator *full = g_coll[id].c, *prim = g_coll[pid].c;
+        for (int c = 0x20; c < 0x7F; c++) {
+            int p = 0, t = 0;
+            char sc = (char)c;
+            for (int d = 0x20; d < 0x7F; d++) {
+                char sd = (char)d;
+                UErrorCode er = 0;
+                int rp = co.collUtf8(prim, &sd, 1, &sc, 1, &er);
+                if (rp < 0) p++;
+                else if (rp == 0) { er = 0; if (co.collUtf8(full, &sd, 1, &sc, 1, &er) < 0) t++; }
+            }
+            g_lc_p[c] = (uint8_t)(p + 1);   /* (0: not in the table) */
+            g_lc_t[c] = (uint8_t)t;
+        }
+    }
+    g_lc_ready = 1;
+    return 1;
+}
+static int lc_ascii(const unsigned char *a, size_t la, const unsigned char *b, size_t lb, int *out)
+{
+    size_t n = la < lb ? la : lb, i;
+    for (i = 0; i < n; i++) {
+        uint8_t pa = a[i] < 128 ? g_lc_p[a[i]] : 0, pb = b[i] < 128 ? g_lc_p[b[i]] : 0;
+        if (!pa || !pb) return 0;
+        if (pa != pb) {
+            /* (the rest must be in the table too: a character outside it may be ignorable) */
+            for (size_t k = i + 1; k < la; k++) if (a[k] >= 128 || !g_lc_p[a[k]]) return 0;
+            for (size_t k = i + 1; k < lb; k++) if (b[k] >= 128 || !g_lc_p[b[k]]) return 0;
+            *out = pa < pb ? -1 : 1;
+            return 1;
+        }
+    }
+    for (size_t k = n; k < la; k++) if (a[k] >= 128 || !g_lc_p[a[k]]) return 0;
+    for (size_t k = n; k < lb; k++) if (b[k] >= 128 || !g_lc_p[b[k]]) return 0;
+    if (la != lb) { *out = la < lb ? -1 : 1; return 1; }
+    for (i = 0; i < n; i++)
+        if (g_lc_t[a[i]] != g_lc_t[b[i]]) { *out = g_lc_t[a[i]] < g_lc_t[b[i]] ? -1 : 1; return 1; }
+    *out = 0;
+    return 1;
+}
+static GCValue js_locale_compare(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv, int magic, GCValue *data)
+{
+    (void)magic;
+    if ((argc > 1 && !JS_IsUndefined(argv[1])) || (argc > 2 && !JS_IsUndefined(argv[2])) || !lc_tables(ctx))
+        return JS_Call(ctx, data[0], this_val, argc, argv);
+    if (JS_IsUndefined(this_val) || JS_IsNull(this_val))
+        return JS_ThrowTypeError(ctx, "String.prototype.localeCompare called on null or undefined");
+    GCValue sa = JS_ToString(ctx, this_val);
+    if (JS_IsException(sa)) return sa;
+    GCValue sb = JS_ToString(ctx, argc > 0 ? argv[0] : JS_UNDEFINED);
+    if (JS_IsException(sb)) return sb;
+    size_t la = 0, lb = 0;
+    const char *a = JS_ToCStringLen(ctx, &la, sa);
+    if (!a) return JS_EXCEPTION;
+    const char *b = JS_ToCStringLen(ctx, &lb, sb);
+    if (!b) return JS_EXCEPTION;
+    int r = 0;
+    if (la == lb && !memcmp(a, b, la)) return JS_NewInt32(ctx, 0);
+    if (g_lc_p[0x61] && lc_ascii((const unsigned char *)a, la, (const unsigned char *)b, lb, &r)) return JS_NewInt32(ctx, r);
+    UErrorCode er = 0;
+    r = co.collUtf8(g_coll[g_lc_coll].c, a, (int32_t)la, b, (int32_t)lb, &er);
+    if (U_FAILURE(er)) return JS_Call(ctx, data[0], this_val, argc, argv);
+    return JS_NewInt32(ctx, r < 0 ? -1 : r > 0 ? 1 : 0);
+}
+/* lcNative(fallback): the native localeCompare, or null without ICU's collator */
+static GCValue js_lc_native(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv)
+{
+    (void)this_val;
+    if (argc < 1 || !JS_IsFunction(ctx, argv[0]) || !co_load()) return JS_NULL;
+    return JS_NewCFunctionData(ctx, js_locale_compare, 1, 0, 1, argv);
+}
+
 /* __cyberUsingHelpers(obj): es_extras.js hands the engine its using-declaration helpers (then deletes this) */
 static GCValue js_using_helpers(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv)
 {
@@ -953,6 +1138,9 @@ void icu_api_install(JSContextHandle ctx, GCValue global)
     JS_SetPropertyStr(ctx, o, "locInfo", JS_NewCFunction(ctx, js_loc_info, "locInfo", 2));
     JS_SetPropertyStr(ctx, o, "rtFormat", JS_NewCFunction(ctx, js_rt_format, "rtFormat", 5));
     JS_SetPropertyStr(ctx, o, "listFormat", JS_NewCFunction(ctx, js_list_format, "listFormat", 4));
+    JS_SetPropertyStr(ctx, o, "collOpen", JS_NewCFunction(ctx, js_coll_open, "collOpen", 5));
+    JS_SetPropertyStr(ctx, o, "coll", JS_NewCFunction(ctx, js_coll, "coll", 3));
+    JS_SetPropertyStr(ctx, o, "lcNative", JS_NewCFunction(ctx, js_lc_native, "lcNative", 1));
     JS_SetPropertyStr(ctx, global, "__cyberICU", o);
 }
 
