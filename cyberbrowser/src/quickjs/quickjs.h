@@ -1384,6 +1384,7 @@ GCValue JS_NewAtomString(JSContextHandle ctx, const char *str);
 GCValue JS_ToString(JSContextHandle ctx, GCValue val);
 GCValue JS_ToPropertyKey(JSContextHandle ctx, GCValue val);
 const char *JS_ToCStringLen2(JSContextHandle ctx, size_t *plen, GCValue val1, JS_BOOL cesu8);
+JS_BOOL JS_StringLatin1View(JSContextHandle ctx, GCValue v, const uint8_t **pp, size_t *plen);
 static inline const char *JS_ToCStringLen(JSContextHandle ctx, size_t *plen, GCValue val1)
 {
     return JS_ToCStringLen2(ctx, plen, val1, 0);

@@ -1056,9 +1056,11 @@ static int lc_ascii(const unsigned char *a, size_t la, const unsigned char *b, s
         uint8_t pa = a[i] < 128 ? g_lc_p[a[i]] : 0, pb = b[i] < 128 ? g_lc_p[b[i]] : 0;
         if (!pa || !pb) return 0;
         if (pa != pb) {
-            /* (the rest must be in the table too: a character outside it may be ignorable) */
-            for (size_t k = i + 1; k < la; k++) if (a[k] >= 128 || !g_lc_p[a[k]]) return 0;
-            for (size_t k = i + 1; k < lb; k++) if (b[k] >= 128 || !g_lc_p[b[k]]) return 0;
+            /* (what follows can't reorder them, unless the next character is
+             * outside the table: a combining mark composes with the one
+             * before it, '<' + U+0338 is a different character) */
+            if (i + 1 < la && (a[i + 1] >= 128 || !g_lc_p[a[i + 1]])) return 0;
+            if (i + 1 < lb && (b[i + 1] >= 128 || !g_lc_p[b[i + 1]])) return 0;
             *out = pa < pb ? -1 : 1;
             return 1;
         }
@@ -1083,11 +1085,18 @@ static GCValue js_locale_compare(JSContextHandle ctx, GCValue this_val, int argc
     GCValue sb = JS_ToString(ctx, argc > 0 ? argv[0] : JS_UNDEFINED);
     if (JS_IsException(sb)) return sb;
     size_t la = 0, lb = 0;
+    int r = 0;
+    /* (one-byte strings read in place: the whole of a long string isn't
+     * scanned when the first characters decide) */
+    const uint8_t *va, *vb;
+    if (JS_StringLatin1View(ctx, sa, &va, &la) && JS_StringLatin1View(ctx, sb, &vb, &lb)) {
+        if (la == lb && !memcmp(va, vb, la)) return JS_NewInt32(ctx, 0);
+        if (g_lc_p[0x61] && lc_ascii(va, la, vb, lb, &r)) return JS_NewInt32(ctx, r);
+    }
     const char *a = JS_ToCStringLen(ctx, &la, sa);
     if (!a) return JS_EXCEPTION;
     const char *b = JS_ToCStringLen(ctx, &lb, sb);
     if (!b) return JS_EXCEPTION;
-    int r = 0;
     if (la == lb && !memcmp(a, b, la)) return JS_NewInt32(ctx, 0);
     if (g_lc_p[0x61] && lc_ascii((const unsigned char *)a, la, (const unsigned char *)b, lb, &r)) return JS_NewInt32(ctx, r);
     UErrorCode er = 0;

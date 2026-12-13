@@ -4836,6 +4836,19 @@ GCValue JS_NewAtomString(JSContextHandle ctx, const char *str)
 /* return (NULL, 0) if exception. */
 /* return pointer into a JSString with a live ref_count */
 /* cesu8 determines if non-BMP1 codepoints are encoded as 1 or 2 utf-8 sequences */
+/* The bytes of a one-byte (Latin-1) string, in place: no scan, no copy.
+ * FALSE for anything else.  Good until the next allocation. */
+BOOL JS_StringLatin1View(JSContextHandle ctx, GCValue v, const uint8_t **pp, size_t *plen)
+{
+    (void)ctx;
+    if (JS_VALUE_GET_TAG(v) != JS_TAG_STRING) return FALSE;
+    JSStringHandle s = JS_VALUE_GET_STRING(v);
+    if (SAFE_GET_OR(s, JSStringHandle, is_wide_char, 1)) return FALSE;
+    *pp = SAFE_GET_OR(s, JSStringHandle, u.str8, NULL);
+    *plen = SAFE_GET_OR(s, JSStringHandle, len, 0);
+    return *pp != NULL;
+}
+
 const char *JS_ToCStringLen2(JSContextHandle ctx, size_t *plen, GCValue val1, BOOL cesu8)
 {
     GCValue val = GC_UNDEFINED;
@@ -14930,6 +14943,42 @@ done:
     goto done;
 }
 
+/* A short plain decimal ("3.12", "-42", "007.5"), converted exactly: at
+ * most 15 digits (an integer below 2^53) and 22 places, so one division
+ * or multiplication by an exact power of ten rounds once, correctly
+ * (Clinger's fast path).  FALSE for anything else (spaces, exponents,
+ * hex, Infinity, more digits), which js_atof takes. */
+static BOOL js_fast_decimal(const uint8_t *p, size_t n, double *out)
+{
+    static const double p10[23] = { 1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11,
+                                    1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22 };
+    if (n == 0 || n > 24) return FALSE;
+    size_t i = 0;
+    BOOL neg = FALSE;
+    if (p[0] == '-' || p[0] == '+') { neg = p[0] == '-'; i = 1; }
+    uint64_t m = 0;
+    int digits = 0, places = 0, any = 0;
+    BOOL dot = FALSE;
+    for (; i < n; i++) {
+        unsigned c = p[i];
+        if (c - '0' < 10) {
+            any = 1;
+            if (m || c != '0') { if (++digits > 15) return FALSE; }
+            m = m * 10 + (c - '0');
+            if (dot) places++;
+        } else if (c == '.' && !dot) {
+            dot = TRUE;
+        } else {
+            return FALSE;
+        }
+    }
+    if (!any || places > 22) return FALSE;
+    double d = (double)m;
+    if (places) d /= p10[places];
+    *out = neg ? -d : d;
+    return TRUE;
+}
+
 typedef enum JSToNumberHintEnum {
     TON_FLAG_NUMBER,
     TON_FLAG_NUMERIC,
@@ -14975,6 +15024,14 @@ static GCValue JS_ToNumberHintFree(JSContextHandle ctx, GCValue val,
             const char *str;
             const char *p;
             size_t len;
+            {
+                const uint8_t *s8;
+                double fd;
+                if (tag == JS_TAG_STRING && JS_StringLatin1View(ctx, val, &s8, &len) && js_fast_decimal(s8, len, &fd)) {
+                    ret = JS_NewFloat64(ctx, fd);
+                    break;
+                }
+            }
 
             str = JS_ToCStringLen(ctx, &len, val);
             
@@ -30595,7 +30652,9 @@ static int json_parse_number(JSParseState *s, const uint8_t **pp)
         while (is_digit(*p))
             p++;
     }
-    d = js_atod((const char *)p_start, NULL, 10, 0, &atod_mem);
+    /* (a short plain decimal exactly, without js_atod's general case) */
+    if (!js_fast_decimal(p_start, (size_t)(p - p_start), &d))
+        d = js_atod((const char *)p_start, NULL, 10, 0, &atod_mem);
  done:
     s->token.val = TOK_NUMBER;
     s->token.u.num.val = JS_NewFloat64(s->ctx, d);
