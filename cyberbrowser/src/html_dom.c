@@ -2372,7 +2372,7 @@ typedef struct MirrorMap {
     uint32_t cap, n;
 } MirrorMap;
 
-static struct {
+typedef struct MirState {
     HtmlDocument *doc;
     NodeId root_id;
     bool valid;
@@ -2399,7 +2399,26 @@ static struct {
     uint64_t sheet_sig;         /* style/link elements and their parents, in order */
     bool sheet_sig_valid;
     uint64_t cssom_seen;        /* g_dom_cssom_relayouts at the last mirror_update */
-} g_mir;
+} MirState;
+/* Two mirrors: the page's and the last other document's of this process (an ad frame's: CNN's frames and the page
+ * took turns, each rebuilding the other's mirror and so its whole layout, ~50 ms a turn).  g_mir is the one being
+ * updated; mirror_update picks the slot of its document's root, else takes over the other one.  Versions come from
+ * one sequence, so a key of one document never matches the other's.  CYBER_MIR_SLOTS=0: one mirror, as before. */
+/* (the second's change-log positions far from the first's: one document's position is never inside the other's log) */
+static MirState g_mir_slot[2] = { { .log_base = 0 }, { .log_base = 1ull << 60, .log_reset = 1ull << 60 } };
+static MirState *g_mirp = &g_mir_slot[0];
+static uint64_t g_mir_vseq;
+#define g_mir (*g_mirp)
+static bool mir_slots_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = cyber_getenv("CYBER_MIR_SLOTS"); on = !(e && e[0] == '0'); }
+    return on;
+}
+static MirState *mir_slot_of(const HtmlDocument *doc) {
+    for (int i = 0; i < 2 && doc; i++)
+        if (g_mir_slot[i].doc == doc) return &g_mir_slot[i];
+    return NULL;
+}
 
 /* CSSOM edits (insertRule, deleteRule, replaceSync, ...) through __cyberRelayout:
  * mirror_update logs them as a SHEETS change, as it does an edited <style>. */
@@ -2445,10 +2464,11 @@ uint64_t html_mirror_change_seq(void) { return g_mir.log_base + g_mir.nlog; }
 bool html_mirror_changes(const HtmlDocument *doc, uint64_t since, const HtmlMirrorChange **out, size_t *n) {
     *out = NULL;
     *n = 0;
-    if (!doc || doc != g_mir.doc || !g_mir.valid) return false;
-    if (since < g_mir.log_reset || since < g_mir.log_base || since > g_mir.log_base + g_mir.nlog) return false;
-    *out = g_mir.log + (since - g_mir.log_base);
-    *n = (size_t)(g_mir.log_base + g_mir.nlog - since);
+    MirState *s = mir_slot_of(doc);
+    if (!s || !s->valid) return false;
+    if (since < s->log_reset || since < s->log_base || since > s->log_base + s->nlog) return false;
+    *out = s->log + (since - s->log_base);
+    *n = (size_t)(s->log_base + s->nlog - since);
     return true;
 }
 
@@ -2514,8 +2534,12 @@ static int mir_map_get(NodeId id) {
 }
 
 int html_mirror_index_of(const HtmlDocument *doc, uint32_t id) {
-    if (!doc || doc != g_mir.doc || !g_mir.valid) return -1;
-    return mir_map_get(id);
+    MirState *s = mir_slot_of(doc), *was = g_mirp;
+    if (!s || !s->valid) return -1;
+    g_mirp = s;
+    int r = mir_map_get(id);
+    g_mirp = was;
+    return r;
 }
 
 static void mir_map_clear(MirrorMap *m) {
@@ -3493,6 +3517,16 @@ static HtmlDocument *mirror_update(JSContextHandle ctx, GCValue js_doc, bool ful
     if (!root || dom_kind(root) != DOM_K_ELEMENT) {
         return NULL;
     }
+    MirState *o_ = g_mirp == &g_mir_slot[0] ? &g_mir_slot[1] : &g_mir_slot[0];
+    if (mir_slots_on() && !(g_mir.doc && g_mir.root_id == root) && (g_mir.doc || (o_->doc && o_->root_id == root))) {
+        MirState *o = o_;
+        /* (the other document's slot, kept; else the other slot -- this one was used last -- takes this document,
+         * mir_rebuild below dropping what it held; an empty one is used as it is; a frame's dirty-update shortcut
+         * needs the slot's own scan) */
+        g_mirp = o;
+        if (!(o->doc && o->valid && o->root_id == root)) full = true;
+        if (frame_ && (full || !o->natives_ok)) { full = true; frame_ = false; }
+    }
     g_mir.ctx = ctx;
     g_mir.full = full;
     g_mir.changed = false;
@@ -3573,7 +3607,7 @@ static HtmlDocument *mirror_update(JSContextHandle ctx, GCValue js_doc, bool ful
         if (g_dom.dirty_version == dirty0) dom_clear_dirty(dn);
         else if (mlog) fprintf(stderr, "[mirror] dirty bits kept: version %llu -> %llu during the update\n", (unsigned long long)dirty0, (unsigned long long)g_dom.dirty_version);
     }
-    if (g_mir.changed) g_mir.version++;
+    if (g_mir.changed) g_mir.version = ++g_mir_vseq;
     if (changed) *changed = g_mir.changed;
     if (mlog) fprintf(stderr, "[mirror] %.2f ms%s: %d elements, %d child lists (%d items)%s\n", platform_get_time_ms() - mt0, full ? " full" : frame_ ? " frame" : "", g_mir.n_upd, g_mir.n_rec, g_mir.n_items, g_mir.structure ? ", structure" : "");
     static int verify = -1;
@@ -3596,7 +3630,10 @@ HtmlDocument *html_mirror_document(JSContextHandle ctx, GCValue js_doc, bool ful
     return d;
 }
 
-void html_mirror_forget(void) { mir_drop(); }
+void html_mirror_forget(void) {
+    for (int i = 0; i < 2; i++) { g_mirp = &g_mir_slot[i]; mir_drop(); }
+    g_mirp = &g_mir_slot[0];
+}
 
 void html_mirror_stats(uint64_t *updates, uint64_t *rebuilds, uint64_t *nodes_built) {
     if (updates) *updates = g_mir.updates;

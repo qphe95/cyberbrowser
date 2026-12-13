@@ -69,6 +69,17 @@
  * another realm's.  Off unless CYBER_SHARED_LAYOUT=1: measured no faster. */
 static LayoutContext g_lq_own;
 static LayoutContext *g_lq_lc = &g_lq_own;
+/* The other document's layout, parked (lq_park): its context (g_lq_own or g_lq_alt, whichever g_lq_lc is not),
+ * its document's reference and the style maps' generation it was styled in.  CNN's ad frames and the page took
+ * turns at forced layouts, the page's laid out from nothing each turn (~50 ms, 72 times a load). */
+static LayoutContext g_lq_alt;
+static HtmlDocument *g_lq_park_doc;
+static uint64_t g_lq_park_maps_gen;
+/* (and what it was laid out at: its mirror version, viewport, relayout requests, image sizes, animation frame --
+ * all the same when it is back, its layout is taken as it is) */
+static struct { uint64_t key, relayouts, cssom, img_gen, anim_frame; double vw, vh; } g_lq_park;
+static uint64_t g_lq_park_same;
+#define LQ_IS_OWN(lc) ((lc) == &g_lq_own || (lc) == &g_lq_alt)
 static bool g_lq_shared;
 /* CYBER_SHARED_LAYOUT=1: queries lay out the page frame's own LayoutContext (off by default, see lq_ensure).
  * CYBER_SHARED_LAYOUT=2: only while the main button is held (a drag: dom_events.js __cyberLqHeld), the frame and the
@@ -211,8 +222,24 @@ static void lq_free(void)
     lq_free_keeping(false);
 }
 
+static void lq_park_drop(void)
+{
+    LayoutContext *o = g_lq_lc == &g_lq_own ? &g_lq_alt : &g_lq_own;
+    if (g_lq_park_doc || o->tree.count) css_layout_tree_free(o);
+    if (g_lq_park_doc) html_document_free(g_lq_park_doc);
+    g_lq_park_doc = NULL;
+}
+
+static bool lq_park_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = cyber_getenv("CYBER_LQ_PARK"); on = !(e && e[0] == '0'); }
+    return on;
+}
+
 void layout_api_invalidate(void)
 {
+    lq_park_drop();
     /* (the page's layout, shared: its tree kept, the next layout is ours anew) */
     if (g_lq_shared) lq_free_keeping(true);
     else lq_free();
@@ -1632,12 +1659,13 @@ static __attribute__((noinline)) bool lq_ensure(JSContextHandle ctx)
          * and failed 6 reftests (contain-layout-baseline-005, grid replaced-element-015, image-orientation-none-cross-origin...)) */
         extern LayoutContext *page_shared_layout(JSContextHandle ctx);
         LayoutContext *want = shared_env ? page_shared_layout(ctx) : NULL;
-        if (!want) want = &g_lq_own;
+        if (!want) want = LQ_IS_OWN(g_lq_lc) ? g_lq_lc : &g_lq_own;
         if (want != g_lq_lc) {
             lq_free_keeping(true);
-            if (g_lq_lc == &g_lq_own) css_layout_tree_free(&g_lq_own);
+            lq_park_drop();
+            if (LQ_IS_OWN(g_lq_lc)) css_layout_tree_free(g_lq_lc);
             g_lq_lc = want;
-            g_lq_shared = want != &g_lq_own;
+            g_lq_shared = !LQ_IS_OWN(want);
             g_lq_key = 0;
             g_lq_cheap_ok = false;
             g_lq_ndirty = 0;
@@ -1667,6 +1695,8 @@ static __attribute__((noinline)) bool lq_ensure(JSContextHandle ctx)
     }
     /* (it holds one document: another realm's asks for a layout of its own,
      * whatever has or hasn't changed) */
+    uint64_t lq_key_was = g_lq_valid ? g_lq_key : 0;   /* (what a parked layout is of) */
+    double lq_vw_was = g_lq_vw, lq_vh_was = g_lq_vh;
     if (g_lq_valid && g_lq_layout.js_ctx != ctx) { g_lq_key = 0; g_lq_cheap_ok = false; }
     double vw = window_number(ctx, "innerWidth", 1024.0);
     double vh = window_number(ctx, "innerHeight", 768.0);
@@ -1837,6 +1867,40 @@ static __attribute__((noinline)) bool lq_ensure(JSContextHandle ctx)
         if (oi >= 0 && lq_rendered(oi)) { asked_was = g_lq_layout.boxes[oi]; asked_had = true; }
     }
     lq_anchors_note(ctx);
+    /* (another document's: the cached one parked with its tree, and the parked one taken back when it is this one --
+     * laid out again from its kept tree, as for a relayout request: what changed while it was parked, images and
+     * sheets as well as its DOM, isn't known here) */
+    bool unparked = false, unparked_same = false;
+    if (doc && g_lq_doc && doc != g_lq_doc && !g_lq_shared && lq_park_on()) {
+        LayoutContext *o = g_lq_lc == &g_lq_own ? &g_lq_alt : &g_lq_own;
+        HtmlDocument *pd = g_lq_park_doc;
+        uint64_t pgen = g_lq_park_maps_gen;
+        if (pd != doc) {
+            lq_park_drop();
+            pd = NULL;
+        }
+        g_lq_park_doc = g_lq_doc;   /* (its reference) */
+        g_lq_park_maps_gen = g_lq_maps_gen;
+        __typeof__(g_lq_park) back = g_lq_park;
+        g_lq_park.key = g_lq_valid ? lq_key_was : 0;
+        g_lq_park.relayouts = g_lq_relayouts;
+        g_lq_park.cssom = g_lq_cssom;
+        g_lq_park.img_gen = g_lq_img_gen;
+        g_lq_park.anim_frame = g_lq_anim_frame;
+        g_lq_park.vw = lq_vw_was;
+        g_lq_park.vh = lq_vh_was;
+        g_lq_doc = pd;              /* (the parked reference, or none) */
+        g_lq_lc = o;
+        if (pd) {
+            unparked = true;
+            g_lq_maps_gen = pgen;
+            if (css_layout_maps_gen() != pgen) g_lq_style_all = true;   /* (its records may be gone) */
+            unparked_same = back.key && back.key == key && !g_lq_style_all && back.vw == vw && back.vh == vh &&
+                            back.relayouts == g_dom_relayout_requests && back.cssom == g_dom_cssom_relayouts &&
+                            back.img_gen == img_gen && back.anim_frame == g_anim_frame;
+            if (g_lq_log) fprintf(stderr, "[LQ] parked document back (%d boxes kept%s)\n", g_lq_layout.tree.count, unparked_same ? ", unchanged" : "");
+        }
+    }
     extern const HtmlDocument *page_shared_doc(void);
     /* (a layout from nothing, or restyling all: as long as a frame's, and in parallel as a frame's is) */
     bool lq_fresh = doc != g_lq_doc || !g_lq_layout.tree.count || g_lq_style_all;
@@ -1866,10 +1930,40 @@ static __attribute__((noinline)) bool lq_ensure(JSContextHandle ctx)
         extern bool page_shared_current(int by, const HtmlDocument *doc, double vw, double vh);
         extern void page_shared_note(int by, const HtmlDocument *doc, double vw, double vh);
         if (g_lq_shared && !g_lq_layout.style_all && page_shared_current(1, doc, vw, vh)) g_lq_valid = true;
+        /* (the parked document back as it was laid out: nothing to do) */
+        else if (unparked_same) {
+            g_lq_valid = true;
+            g_lq_park_same++;
+            /* (CYBER_PARK_VERIFY=1: laid out anyway, each box compared with what was kept) */
+            static int pv_ = -1;
+            if (pv_ < 0) pv_ = cyber_getenv("CYBER_PARK_VERIFY") ? 1 : 0;
+            int nb_ = g_lq_layout.tree.count;
+            double *bx_ = pv_ && nb_ > 0 ? (double *)malloc((size_t)nb_ * 4 * sizeof(double)) : NULL;
+            if (bx_) {
+                for (int q = 0; q < nb_; q++) { const LayoutBox *b_ = &g_lq_layout.boxes[q]; bx_[q * 4] = b_->x; bx_[q * 4 + 1] = b_->y; bx_[q * 4 + 2] = b_->width; bx_[q * 4 + 3] = b_->height; }
+                g_lq_valid = css_layout_run(&g_lq_layout, doc, NULL, vw, vh);
+                int bad_ = 0;
+                if (g_lq_layout.tree.count != nb_) { fprintf(stderr, "[park-verify] box count %d -> %d\n", nb_, g_lq_layout.tree.count); bad_ = 1; }
+                else for (int q = 0; q < nb_; q++) {
+                    const LayoutBox *b_ = &g_lq_layout.boxes[q];
+                    if (b_->width == 0.0 && b_->height == 0.0 && bx_[q * 4 + 2] == 0.0 && bx_[q * 4 + 3] == 0.0) continue;
+                    if (!lq_rendered(q)) continue;
+                    if (fabs(bx_[q * 4] - b_->x) > 0.01 || fabs(bx_[q * 4 + 1] - b_->y) > 0.01 || fabs(bx_[q * 4 + 2] - b_->width) > 0.01 || fabs(bx_[q * 4 + 3] - b_->height) > 0.01) {
+                        if (bad_++ < 4) {
+                            HtmlNode *n_ = css_layout_box_node(&g_lq_layout, q);
+                            fprintf(stderr, "[park-verify] box %d <%s> kept %.2f,%.2f %.2fx%.2f, laid out %.2f,%.2f %.2fx%.2f\n", q, n_ && n_->tag_name ? n_->tag_name : "?",
+                                    bx_[q * 4], bx_[q * 4 + 1], bx_[q * 4 + 2], bx_[q * 4 + 3], b_->x, b_->y, b_->width, b_->height);
+                        }
+                    }
+                }
+                fprintf(stderr, "[park-verify] %d of %d boxes differ\n", bad_, nb_);
+                free(bx_);
+            }
+        }
         /* (only repainting changes since, a script's tween of opacity, color or transform: those boxes'
          * styles made again in place, no layout (css_layout_paint_only); github.com's observers and style
          * reads laid the page out again at each step of its hero's animation) */
-        else if (!g_lq_shared && !lq_fresh && !relayout && css_layout_paint_only(&g_lq_layout, doc, vw, vh)) {
+        else if (!g_lq_shared && !lq_fresh && !relayout && !unparked && css_layout_paint_only(&g_lq_layout, doc, vw, vh)) {
             g_lq_valid = true;
             /* (CYBER_PO_VERIFY=1: laid out in full after, each box's place compared with what paint-only left) */
             static int pov_ = -1;
