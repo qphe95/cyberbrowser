@@ -225,3 +225,20 @@ the passes rewrite them every layout and the checker leaves them out (print code
 `CYBER_LAYOUT_INPLACE=0`. **Checks:** `CYBER_LAYOUT_INPLACE_VERIFY=1` compares every skipped copy with what
 it skipped (box against snapshot; snapshot against the box at each snapshot event) and names the field;
 `CYBER_LAYOUT_KEEP_VERIFY=2` compares the result with a fresh layout.
+
+**Where in place stops on YouTube (2026-12-12, later).** In one playlist switch (73 layouts, `CYBER_LAYOUT_INPLACE_LOG=1`)
+35 layouts follow a child-list change: the tree is built again, `ctx->flow_old` maps new indices to the record's,
+and in place is off. Each copies every box into both snapshots (~22k box records) plus ~9.5k reuse copies; the
+15 in-place layouts right after copy every snapshot too, until the pair-equality flags are set again. Of 1.25M
+snapshot copies in the switch, ~1.06M come from these 50 layouts. Moving the records to the new indices at each
+rebuild would copy about as much as it saves (six box arrays of n). What would pay is records at stable slots: the
+record buffers, stamps and pair flags indexed by a slot that survives rebuilds (today's `flow_old` lookups read
+through it; ~120 sites write `C->...[c]` by tree index), with only `ctx->boxes` in tree order, carried whole by
+`layout_tree_carry`. Estimated ~30-40 ms per switch (~2%).
+
+**Whole-tree passes, per-box reads.** After the copies, much of a Wikipedia relayout is passes that read each box's
+large record or DOM node only to skip it (a cache miss per box). Cut so far: the offsets pass's canvas and
+text-clip tests read hot bits (`HOT_CANVAS`, `HOT_CLIPTEXT`) instead of every box's node and style
+(1.48 -> 0.73 ms a layout); Arabic joining walks only the block containers holding a box a run can start at
+(`CYBER_ARJ_RANGES=0` off, `CYBER_ARJ_LOG=1` prints ranges and a hash of the rewritten text; same hashes on
+ar.wikipedia either way). Its scan of every text box for Arabic is the rest (~1.3 ms on Wikipedia).

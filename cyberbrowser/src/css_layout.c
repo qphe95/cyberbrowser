@@ -2160,6 +2160,8 @@ enum {
     HOT_LIGA = 1u << 15,    /* (ligatures asked for: font-feature or font-variant liga) */
     HOT_BS = 1u << 16,      /* (ctx->bstart holds its values before layout, as its style gives them) */
     HOT_ANIM = 1u << 17,    /* (animation or transition rules: an anim_spec) */
+    HOT_CANVAS = 1u << 18,  /* (a canvas element) */
+    HOT_CLIPTEXT = 1u << 19,   /* (a background clipped to its text) */
     HOT_VALID = 1u << 30,   /* (set: kept with its style, from one layout to the next) */
 };
 /* CYBER_HOT=0: every pass looks at every box, as before (to check these against) */
@@ -15638,6 +15640,7 @@ static uint32_t hot_bits(const LayoutContext *ctx, int i, bool base_box)
     uint32_t h = HOT_VALID;
     if (n && n->type == HTML_NODE_TEXT) h |= HOT_TEXT;
     if (n && n->type == HTML_NODE_ELEMENT && n->tag_name && (n->tag_name[0] | 32) == 0x74 && !strcasecmp(n->tag_name, "textarea")) h |= HOT_TA;
+    if (n && n->type == HTML_NODE_ELEMENT && n->tag_name && (n->tag_name[0] | 32) == 'c' && !strcasecmp(n->tag_name, "canvas")) h |= HOT_CANVAS;
     if (!base_box) h |= HOT_PSEUDO;
     if (base_box && ctx->pseudo_rec && ctx->pseudo_rec[i]) {
         const PseudoRec *r = (const PseudoRec *)ctx->pseudo_rec[i];
@@ -15658,6 +15661,7 @@ static uint32_t hot_bits(const LayoutContext *ctx, int i, bool base_box)
     if (s->display == CSS_DISPLAY_INLINE || s->table_role) h |= HOT_INL;
     if (s->position == CSS_POSITION_ABSOLUTE || s->position == CSS_POSITION_FIXED) h |= HOT_ABS;
     if (s->scroll_marker_group) h |= HOT_SMG;
+    if (s->bg_clip == 3) h |= HOT_CLIPTEXT;
     for (int k = 0; k < s->ot_n && k < 18; k++) if (s->ot_tags[k] == 0x6c696761u) { h |= HOT_LIGA; break; }
     if (CSS_IS_LI(s) || s->inl_li) h |= HOT_LI;
     if (s->counter_reset || s->counter_increment || s->counter_set || s->contain_style) h |= HOT_CTR;
@@ -28708,7 +28712,15 @@ static void layout_arabic_joining(LayoutContext *ctx)
     /* (any Arabic letter at all?) */
     bool any = false, fend = false;
     bool hot_ = hot_sync(ctx);
-    for (int k = 0; k < n && !any; k++) {
+    static int rg_env_ = -1, rg_log_ = -1;
+    if (rg_env_ < 0) { const char *e_ = cyber_getenv("CYBER_ARJ_RANGES"); rg_env_ = !(e_ && e_[0] == '0'); rg_log_ = cyber_getenv("CYBER_ARJ_LOG") != NULL; }
+    /* (the text boxes a run can start at: an Arabic letter or a ZWJ in it, or an f at its end) */
+    unsigned char *cand_ = rg_env_ ? (unsigned char *)calloc((size_t)n, 1) : NULL;
+    int ncand_ = 0;
+    double t0_ = rg_log_ ? layout_now_ms() : 0.0;
+    size_t tb_ = 0;
+    int ntx_ = 0;
+    for (int k = 0; k < n && !(any && !cand_); k++) {
         int i = ctx->tree.preorder[k];
         if (hot_ && !(ctx->hot[i] & HOT_TEXT)) continue;
         if (ctx->boxes[i].flags & LAYOUT_STYLE_SKIPPED) continue;   /* (not styled: its slot may still hold a freed style) */
@@ -28716,18 +28728,23 @@ static void layout_arabic_joining(LayoutContext *ctx)
         if (!hn || hn->type != HTML_NODE_TEXT) continue;
         const char *t = css_layout_node_text(ctx, hn);
         size_t tl_ = t ? strlen(t) : 0;
+        tb_ += tl_; ntx_++;
+        bool hit_ = false;
         /* (ASCII eight bytes at a time: Arabic letters' lead bytes are past 0x7F) */
-        for (size_t o_ = 0; o_ < tl_ && !any;) {
+        for (size_t o_ = 0; o_ < tl_ && !(any && (hit_ || !cand_));) {
             if (o_ + 8 <= tl_) {
                 uint64_t w_;
                 memcpy(&w_, t + o_, 8);
                 if (!(w_ & 0x8080808080808080ull)) { o_ += 8; continue; }
             }
             unsigned char c_ = (unsigned char)t[o_++];
-            any = c_ == 0xD8 || c_ == 0xD9;
+            if (c_ == 0xD8 || c_ == 0xD9) any = true;
+            if ((c_ >= 0xD8 && c_ <= 0xDB) || (c_ == 0xE2 && o_ + 1 < tl_ && (unsigned char)t[o_] == 0x80 && (unsigned char)t[o_ + 1] == 0x8D)) hit_ = true;
         }
         /* (an f at a text box's end, or a box that is one: a ligature may cross into the next) */
-        if (!any && tl_ > 0 && t[tl_ - 1] == 'f') fend = true;
+        bool fe_ = tl_ > 0 && t[tl_ - 1] == 'f';
+        if (fe_) fend = true;
+        if (cand_ && (hit_ || fe_) && !ctx->boxes[i].s->skipped && ctx->boxes[i].s->display != CSS_DISPLAY_NONE) { cand_[i] = 1; ncand_++; }
     }
     /* (only f-ligatures across boxes, which need ligatures asked for: none, nothing to do) */
     if (!any && fend) {
@@ -28735,7 +28752,51 @@ static void layout_arabic_joining(LayoutContext *ctx)
         for (int i = 0; i < n && !liga; i++) liga = (ctx->hot[i] & HOT_LIGA) != 0;
         any = liga;
     }
-    if (!any) return;
+    if (!any) { free(cand_); return; }
+    /* (the runs, each in one block container: only those of the containers holding such a box, each as a range
+     * of the preorder; a run starting nowhere else, the rest would come to nothing.  CYBER_ARJ_RANGES=0: all) */
+    int r_all_[2] = { 0, n }, *rg_ = r_all_, nr_ = 1;
+    int *rg_buf_ = NULL;
+    if (cand_ && ncand_ <= n / 4) {
+        unsigned char *cont_ = (unsigned char *)calloc((size_t)n, 1);
+        int *sz_ = (int *)malloc((size_t)n * sizeof(int));
+        rg_buf_ = (int *)malloc(((size_t)ncand_ + 1) * 2 * sizeof(int));
+        bool ok_ = cont_ && sz_ && rg_buf_;
+        for (int i = 0; i < n && ok_; i++) {
+            if (!cand_[i]) continue;
+            int c = ctx->tree.nodes[i].parent_idx;
+            while (c >= 0 && c < n && !(ctx->boxes[c].flags & LAYOUT_STYLE_SKIPPED) && ctx->boxes[c].s->display == CSS_DISPLAY_INLINE) c = ctx->tree.nodes[c].parent_idx;
+            if (c < 0 || c >= n || (ctx->boxes[c].flags & LAYOUT_STYLE_SKIPPED) || ctx->boxes[c].s->skipped || ctx->boxes[c].s->display == CSS_DISPLAY_NONE) ok_ = false;
+            else cont_[c] = 1;
+        }
+        if (ok_) {
+            for (int i = 0; i < n; i++) sz_[i] = 1;
+            for (int k = n - 1; k >= 0; k--) {
+                int i = ctx->tree.preorder[k], p = i >= 0 && i < n ? ctx->tree.nodes[i].parent_idx : -1;
+                if (p >= 0 && p < n) sz_[p] += sz_[i];
+            }
+            int nr2_ = 0;
+            for (int k = 0; k < n && ok_;) {
+                int i = ctx->tree.preorder[k];
+                if (!cont_[i]) { k++; continue; }
+                int e_ = k + sz_[i];
+                if (e_ > n || nr2_ > ncand_) { ok_ = false; break; }
+                rg_buf_[2 * nr2_] = k; rg_buf_[2 * nr2_ + 1] = e_; nr2_++;
+                k = e_;
+            }
+            if (ok_) { rg_ = rg_buf_; nr_ = nr2_; }
+        }
+        free(cont_);
+        free(sz_);
+    }
+    if (rg_log_) {
+        int cov_ = 0;
+        for (int r_ = 0; r_ < nr_; r_++) cov_ += rg_[2 * r_ + 1] - rg_[2 * r_];
+        fprintf(stderr, "[arj] %d boxes, %d candidates, %d ranges covering %d; scan %d texts %zu bytes %.3f ms\n", n, ncand_, nr_, cov_, ntx_, tb_, layout_now_ms() - t0_);
+    }
+    free(cand_);
+    uint64_t rw_hash_ = 0;
+    int rw_n_ = 0;
     /* (the text of a run of inline content: code points, each's text box) */
     int cap = 256, m = 0;
     uint32_t *cps = (uint32_t *)malloc((size_t)cap * sizeof(uint32_t));
@@ -28747,8 +28808,10 @@ static void layout_arabic_joining(LayoutContext *ctx)
      * ZWJ, or a text box ending with an f that the run goes on past; a run with
      * none of them is dropped, its boxes left as they are) */
     bool run_int = false;
-    for (int k = 0; k <= n; k++) {
-        int i = k < n ? ctx->tree.preorder[k] : -1;
+    bool stop_ = false;
+    for (int r_ = 0; r_ < nr_ && !stop_; r_++)
+    for (int k = rg_[2 * r_]; k <= rg_[2 * r_ + 1]; k++) {
+        int i = k < rg_[2 * r_ + 1] ? ctx->tree.preorder[k] : -1;
         /* (a box under a display:none one, not styled this pass: its slot may still point at a style block freed
          * since (a kept tree's), so neither text nor read; hidden, as display:none is, the run goes on past it; and
          * one with the placeholder style (s->skipped: display:none and nothing else, its font no font) the same) */
@@ -28801,7 +28864,7 @@ static void layout_arabic_joining(LayoutContext *ctx)
             /* (the run ends: each letter's form, then its text box rewritten) */
             bool any_change = false;
             uint32_t *out = (uint32_t *)malloc((size_t)m * sizeof(uint32_t));
-            if (!out) break;
+            if (!out) { stop_ = true; break; }
             for (int a = 0; a < m; a++) {
                 int row;
                 char jt = ar_join_type(cps[a], &row);
@@ -28882,6 +28945,11 @@ static void layout_arabic_joining(LayoutContext *ctx)
                             size_t o = 0;
                             for (int q = a; q < e; q++) o += utf8_put(buf + o, out[q]);
                             buf[o] = 0;
+                            if (rg_log_) {
+                                uint64_t h_ = 1469598103934665603ull ^ (uint64_t)box;
+                                for (size_t q = 0; q < o; q++) h_ = (h_ ^ (unsigned char)buf[q]) * 1099511628211ull;
+                                rw_hash_ += h_; rw_n_++;
+                            }
                             if (d >= LAYOUT_PSEUDO_DOM0) { free(tn->text_content); tn->text_content = buf; tn->text_len = o; buf = NULL; }
                             else layout_set_node_text(ctx, d, buf, o);
                             changed = true;
@@ -28926,6 +28994,8 @@ static void layout_arabic_joining(LayoutContext *ctx)
     }
     free(cps);
     free(own);
+    free(rg_buf_);
+    if (rg_log_) fprintf(stderr, "[arj] rewritten %d, hash %016llx, all %.3f ms\n", rw_n_, (unsigned long long)rw_hash_, layout_now_ms() - t0_);
     if (changed) layout_drop_text_caches(ctx);
 }
 
@@ -60359,18 +60429,25 @@ bool css_layout_document(LayoutContext *ctx, CssStylesheet *sheet)
     /* Translations (transform) shift boxes and their subtrees after layout;
      * preorder so nested translations accumulate. */
     bool any_ct_ = false;   /* (any background clipped to its text) */
-    for (int i = 0; i < ctx->tree.count && !any_ct_; i++) any_ct_ = ctx->boxes[i].s && ctx->boxes[i].s->bg_clip == 3;
+    /* (from the hot bits when they hold: a box's canvas or text clip without its node or style read) */
+    bool hof_ = hot_sync(ctx) && ctx->hot_n >= ctx->tree.count;
+    for (int i = 0; i < ctx->tree.count && !any_ct_; i++) {
+        if (hof_ && !(ctx->hot[i] & HOT_CLIPTEXT)) continue;
+        any_ct_ = ctx->boxes[i].s && ctx->boxes[i].s->bg_clip == 3;
+    }
     /* (any canvas whose elements it draws, with content or layoutsubtree: drawable elements looked for only then, each
      * element box's attributes searched for one otherwise.  CYBER_OFFS_CANVAS_GATE=0: every box) */
     static int cg_env_ = -1;
     if (cg_env_ < 0) { const char *e_ = cyber_getenv("CYBER_OFFS_CANVAS_GATE"); cg_env_ = !(e_ && e_[0] == '0'); }
     bool any_dcanvas_ = !cg_env_;
     for (int i = 0; i < ctx->tree.count && !any_dcanvas_; i++) {
+        if (hof_ && !(ctx->hot[i] & HOT_CANVAS)) continue;
         if (ctx->boxes[i].flags & LAYOUT_STYLE_SKIPPED) continue;
         const HtmlNode *n_ = css_layout_box_node(ctx, i);
         any_dcanvas_ = n_ && n_->type == HTML_NODE_ELEMENT && n_->tag_name && (n_->tag_name[0] | 32) == 'c' && !strcasecmp(n_->tag_name, "canvas") &&
                        n_->store_id && (layout_node_attribute((HtmlNode *)n_, "content") || layout_node_attribute((HtmlNode *)n_, "layoutsubtree"));
     }
+    STAGE("f: offsets scans");
     LayoutFlow *PF_ = ctx->flow;
     if (PF_ && PF_->wst && PF_->pm && PF_->st_cap >= ctx->tree.count) { for (int k_ = 0; k_ < PF_->pm_n; k_++) PF_->pm_on[PF_->pm_list[k_]] = 0; PF_->pm_n = 0; PF_->pm_rec = true; PF_->pm_ev = PF_->ev; }
     for (int k = 0; k < ctx->tree.count; k++) {
@@ -60386,7 +60463,7 @@ bool css_layout_document(LayoutContext *ctx, CssStylesheet *sheet)
         bool tl_ = (b->s->position == CSS_POSITION_FIXED || b->s->position == CSS_POSITION_ABSOLUTE) && layout_top_layer_box(ctx, i);
         /* (a canvas's child drawn with drawElementImage: the global alpha it was drawn with) */
         double dca_ = 1.0;
-        if (par >= 0 && ctx->boxes[par].s->display != CSS_DISPLAY_NONE) {
+        if (par >= 0 && (!hof_ || (ctx->hot[par] & HOT_CANVAS)) && ctx->boxes[par].s->display != CSS_DISPLAY_NONE) {
             const HtmlNode *pn_ = css_layout_box_node(ctx, par), *cn_ = css_layout_box_node(ctx, i);
             if (pn_ && cn_ && pn_->type == HTML_NODE_ELEMENT && pn_->tag_name && (pn_->tag_name[0] | 32) == 'c' && !strcasecmp(pn_->tag_name, "canvas") && pn_->store_id && cn_->store_id) {
                 extern float canvas2d_elem_alpha(uint32_t canvas, uint32_t el);
