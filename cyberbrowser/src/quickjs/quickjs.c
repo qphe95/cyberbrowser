@@ -861,6 +861,7 @@ static int JS_ToInt32Free(JSContextHandle ctx, int32_t *pres, GCValue val);
 static int JS_ToFloat64Free(JSContextHandle ctx, double *pres, GCValue val);
 static int JS_ToUint8ClampFree(JSContextHandle ctx, int32_t *pres, GCValue val);
 static GCValue js_new_string8_len(JSContextHandle ctx, const char *buf, int len);
+static GCValue js_new_uint_string(JSContextHandle ctx, uint32_t n);
 static GCValue js_compile_regexp(JSContextHandle ctx, GCValue pattern,
                                  GCValue flags);
 static GCValue JS_NewRegexp(JSContextHandle ctx, GCValue pattern, GCValue bc);
@@ -3824,8 +3825,8 @@ static GCValue __JS_AtomToValue(JSContextHandle ctx, JSAtom atom, BOOL force_str
     char buf[ATOM_GET_STR_BUF_SIZE];
 
     if (__JS_AtomIsTaggedInt(atom)) {
-        size_t len = u32toa(buf, __JS_AtomToUInt32(atom));
-        return js_new_string8_len(ctx, buf, len);
+        (void)buf;
+        return js_new_uint_string(ctx, __JS_AtomToUInt32(atom));
     } else {
         JSRuntimeHandle rt = ctx_rt;
         JSStringHandle p = GC_HANDLE_NULL;
@@ -4340,6 +4341,21 @@ static GCValue js_new_string_char(JSContextHandle ctx, uint16_t c)
         uint16_t ch16 = c;
         return js_new_string16_len(ctx, &ch16, 1);
     }
+}
+
+/* the decimal string of n (made once per heap below GC_INT_STR_N: gc_int_str_cache) */
+static GCValue js_new_uint_string(JSContextHandle ctx, uint32_t n)
+{
+    char buf[16];
+    GCHandle *cc = n < GC_INT_STR_N ? gc_int_str_cache() : NULL;
+    if (cc && cc[n] != GC_HANDLE_NULL)
+        return GC_MKHANDLE(JS_TAG_STRING, cc[n]);
+    GCValue v = js_new_string8_len(ctx, buf, u32toa(buf, n));
+    if (cc && JS_VALUE_GET_TAG(v) == JS_TAG_STRING) {
+        GCHandle h = GC_VALUE_GET_HANDLE(v);
+        if (gc_add_root(h)) cc[n] = h;
+    }
+    return v;
 }
 
 static GCValue js_sub_string(JSContextHandle ctx, JSStringHandle p, int start, int end)
@@ -15666,6 +15682,8 @@ static GCValue JS_ToStringInternal(JSContextHandle ctx, GCValue val, BOOL is_ToP
     case JS_TAG_INT:
         {
             size_t len;
+            if (JS_VALUE_GET_INT(val) >= 0)
+                return js_new_uint_string(ctx, (uint32_t)JS_VALUE_GET_INT(val));
             len = i32toa(buf, JS_VALUE_GET_INT(val));
             return js_new_string8_len(ctx, buf, len);
         }

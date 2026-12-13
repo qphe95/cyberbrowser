@@ -1479,6 +1479,20 @@ GCHandle *gc_char1_cache(void) {
     return cache[id];
 }
 
+/* The decimal strings of 0..GC_INT_STR_N-1 (String(i), i + "px", array keys), the same way
+ * (String(int) allocated each time, ~25 ns).  QJS_CHAR_CACHE=0: off too. */
+GCHandle *gc_int_str_cache(void) {
+    static GCHandle cache[GC_MAX_DOMAINS][GC_INT_STR_N];
+    static uint32_t epoch[GC_MAX_DOMAINS];
+    if (!gc_char1_cache()) return NULL;
+    uint32_t id = gc_tl_dom->id;
+    if (epoch[id] != gc_tl_epoch) {
+        memset(cache[id], 0, sizeof cache[id]);
+        epoch[id] = gc_tl_epoch;
+    }
+    return cache[id];
+}
+
 bool gc_add_root(GCHandle handle) {
     gc_forbid_check("gc_add_root");
     if (handle == GC_HANDLE_NULL) return true;

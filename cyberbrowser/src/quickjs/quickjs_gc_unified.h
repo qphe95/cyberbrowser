@@ -660,6 +660,8 @@ uint32_t gc_count_objects_of_type(JSGCObjectTypeEnum type);
 bool gc_add_root(GCHandle handle);
 /* (the current heap domain's 256 one-character strings, filled by the caller and rooted; NULL: none) */
 GCHandle *gc_char1_cache(void);
+#define GC_INT_STR_N 1024
+GCHandle *gc_int_str_cache(void);
 void gc_remove_root(GCHandle handle);
 
 /* Debug guard (CYBER_GC_FORBID_CHECK=1): a stencil compile
