@@ -21627,8 +21627,7 @@ static void opstats_hit(int op, JSFunctionBytecodeHandle b, const uint8_t *pc)
 static __thread JSAtom g_last_field_atom = JS_ATOM_NULL;
 
 /* CYBER_TRACE_GV: trace writes of specific named functions into var_refs. */
-static void gv_trace_put(JSContextHandle ctx, GCHandle vrh, GCValue v, int idx) {
-    if (!CYBER_ENV(CYBER_T_GV)) return;
+static __attribute__((noinline)) void gv_trace_put_slow(JSContextHandle ctx, GCHandle vrh, GCValue v, int idx) {
     if (!JS_IsFunction(ctx, v)) return;
     GCValue nm = JS_GetPropertyStr(ctx, v, "name");
     const char *s = JS_ToCString(ctx, nm);
@@ -21638,6 +21637,10 @@ static void gv_trace_put(JSContextHandle ctx, GCHandle vrh, GCValue v, int idx) 
         fflush(stderr);
     }
 }
+/* (the switch tested where it is used: in JS_CallInternal CYBER_ENV reads the call's copy of the flags, and every
+ * closure-variable write called this, ~4% of a write-heavy loop) */
+#define gv_trace_put(ctx, vrh, v, idx) \
+    do { if (unlikely(CYBER_ENV(CYBER_T_GV))) gv_trace_put_slow((ctx), (vrh), (v), (idx)); } while (0)
 
 /* CYBER_TRACE_GV: trace var_ref reads inside script_40 functions. */
 /* CYBER_TRACE_GV: closure reads of the app-load functions.  The test is at
@@ -23428,13 +23431,23 @@ static GCValue JS_CallInternal(JSContextHandle caller_ctx, GCValue func_obj,
                         /* the site's inline cache: way 0 inline, the   \
                            rest (and filling) in js_feedback_get_field */ \
                         JSObject *o_ = GC_DEREF_H(p, JSObjectHandle);   \
-                        const GCValue *v_;                              \
+                        const GCValue *v_ = NULL;                       \
                         GCHandle getter_;                               \
-                        if (likely(ic->n && ic->holder[0] == GC_HANDLE_NULL && \
-                                   ic->shape[0] == o_->shape_handle &&  \
+                        /* (way 0 inline: an own slot, or a prototype's  \
+                           -- methods -- while jit_proto_epoch holds, as \
+                           jit_ic_way_value; JIT_IC_ABSENT has the       \
+                           getter bit) */                               \
+                        if (likely(ic->n && ic->shape[0] == o_->shape_handle && \
                                    !(ic->slot[0] & JIT_IC_GETTER))) {   \
+                            if (ic->holder[0] == GC_HANDLE_NULL)        \
+                                v_ = &js_obj_props_of(o_)[ic->slot[0]].u.value; \
+                            else if (ic->epoch == jit_proto_epoch(atom) && !o_->is_exotic) \
+                                v_ = &js_obj_props_of(GC_DEREF_H((JSObjectHandle)ic->holder[0], \
+                                                                 JSObjectHandle))[ic->slot[0]].u.value; \
+                        }                                               \
+                        if (likely(v_ != NULL)) {                       \
                             CC_INC(ic_hit);                             \
-                            val = js_obj_props_of(o_)[ic->slot[0]].u.value; \
+                            val = *v_;                                  \
                         } else if ((v_ = js_feedback_get_field(ic, &obj, atom, &getter_))) { \
                             val = *v_;                                  \
                         } else if (getter_ != GC_HANDLE_NULL) {         \
@@ -65759,7 +65772,9 @@ static GCHandle map_find_record_handle(JSContextHandle ctx, JSMapStateHandle s,
         mr = SAFE_PTR(mr_h, JSMapRecordHandle);
         if (mr) {
             if (!mr->empty && !(SAFE_GET_OR(s, JSMapStateHandle, is_weak, false) && !js_weakref_is_live(mr->key))) {
-                if (js_same_value_zero(ctx, mr->key, key))
+                /* (the same bits are the same value -- NaN is SameValueZero to itself -- the same string handle
+                 * among them, compared without reading the strings) */
+                if (!memcmp(&mr->key, &key, sizeof(GCValue)) || js_same_value_zero(ctx, mr->key, key))
                     return mr_handle;
             }
             mr_handle = SAFE_GET_OR(mr_h, JSMapRecordHandle, hash_next_handle, GC_HANDLE_NULL);

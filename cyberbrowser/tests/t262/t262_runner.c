@@ -21,6 +21,7 @@
 #include <windows.h>
 #include "quickjs.h"
 #include "quickjs_gc_unified.h"
+#include "cyber_sampler.h"
 
 static const char *es_extras_js =
 #include "browser/es_extras_js.inc"
@@ -478,6 +479,7 @@ int main(int argc, char **argv) {
     JS_SetMaxStackSize(g_rt, 32 * 1024 * 1024);
     JS_SetModuleLoaderFunc2(g_rt, t262_normalize, t262_loader, NULL, NULL);
     JS_SetInterruptHandler(g_rt, t262_interrupt, NULL);
+    cyber_sampler_start();      /* (CYBER_SAMPLE=<file>: profiles the run, as the browser's) */
     JS_SetCanBlock(g_rt, true);
     size_t ll;
     char *list = read_file(argv[2], &ll);
@@ -515,5 +517,6 @@ int main(int argc, char **argv) {
         free(src);
         if (++n_since_gc >= 50) { JS_RunGC(g_rt); n_since_gc = 0; }
     }
+    cyber_sampler_stop();
     return 0;
 }
