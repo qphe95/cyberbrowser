@@ -305,6 +305,28 @@ else()
     )
 endif()
 
+# Profile-guided optimization (gcc): CYBER_PGO=gen builds the library to write profiles into
+# CYBER_PGO_DIR (at a process's exit, or __gcov_dump: tab_main.c); CYBER_PGO=use builds with them.
+set(CYBER_PGO "" CACHE STRING "profile-guided optimization: gen, use or empty")
+set(CYBER_PGO_DIR "" CACHE PATH "where gen writes and use reads the profiles")
+if(NOT MSVC AND CYBER_PGO STREQUAL "gen")
+    target_compile_options(cyberbrowser_lib PRIVATE -fprofile-generate -fprofile-update=atomic "-fprofile-dir=${CYBER_PGO_DIR}")
+    target_link_options(cyberbrowser_lib PUBLIC -fprofile-generate)
+    target_compile_definitions(cyberbrowser_lib PRIVATE CYBER_PGO_GEN=1)
+endif()
+# CYBER_LTO=ON: link-time optimization of the library into the browser (inlining across its files)
+option(CYBER_LTO "link-time optimization of cyberbrowser_lib" OFF)
+if(NOT MSVC AND CYBER_LTO)
+    target_compile_options(cyberbrowser_lib PRIVATE -flto=auto)
+    target_link_options(cyberbrowser_lib PUBLIC -flto=auto)
+    set(CMAKE_AR gcc-ar)
+    set(CMAKE_C_ARCHIVE_CREATE "<CMAKE_AR> qcs <TARGET> <LINK_FLAGS> <OBJECTS>")
+    set(CMAKE_C_ARCHIVE_FINISH "")
+endif()
+if(NOT MSVC AND CYBER_PGO STREQUAL "use")
+    target_compile_options(cyberbrowser_lib PRIVATE -fprofile-use -fprofile-partial-training -fprofile-correction -Wno-missing-profile -Wno-coverage-mismatch "-fprofile-dir=${CYBER_PGO_DIR}")
+endif()
+
 # Disable some warnings for QuickJS
 if(NOT MSVC)
     set_source_files_properties(${QUICKJS_SOURCES} PROPERTIES

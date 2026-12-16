@@ -1558,13 +1558,15 @@
     function absUrl(u) { try { return new URL(u, global.document && global.document.baseURI).href; } catch (e) { return u; } }
     /* {src, w, h} for drawImage/createPattern: src a url or a bitmap id; null: nothing to draw;
      * throws for a broken or unusable image */
+    /* (the drawing canvas's image-orientation: a function asked only for a source it can turn, an image's) */
+    function cioOf(cio) { return typeof cio === 'function' ? cio() : cio; }
     function sourceOf(image, what, cio) {
         if (image === null || typeof image !== 'object')
             throw new TypeError("Failed to execute '" + what + "': The provided value is not of type '(CSSImageValue or HTMLCanvasElement or HTMLImageElement or HTMLVideoElement or ImageBitmap or OffscreenCanvas or SVGImageElement or VideoFrame)'.");
         if (image[BMID] !== undefined) {
             if (image[BMID] === null) throw domErr('The image source is detached.', 'InvalidStateError');
             /* (a whole image's bitmap drawn by a canvas whose image-orientation is none: the image's pixels as stored) */
-            if (cio === 'none' && image._noexif && HAVE) {
+            if (image._noexif && HAVE && cioOf(cio) === 'none') {
                 var bns = N.size(image._noexif);
                 if (bns) return { src: image._noexif, w: bns[0], h: bns[1] };
             }
@@ -1591,7 +1593,7 @@
             var io = '';
             try { if (image.isConnected) io = global.getComputedStyle(image).imageOrientation; } catch (e) { }
             /* (the canvas's own image-orientation: none, its drawn images unturned too) */
-            if (cio === 'none') io = 'none';
+            if (cioOf(cio) === 'none') io = 'none';
             var key = absUrl(u);
             /* (image-orientation: none on a same-origin image: its pixels as stored, unturned) */
             try {
@@ -1649,8 +1651,15 @@
         if (n !== 3 && n !== 5 && n !== 9)
             throw new TypeError("Failed to execute 'drawImage': Valid arities are: [3, 5, 9], but " + n + " arguments provided.");
         if (this._legacy) { legacyDrawImage.apply(this, arguments); return; }
-        var cio_ = '';
-        try { var cel_ = this.canvas; if (cel_ && isCanvasEl(cel_) && cel_.isConnected) cio_ = global.getComputedStyle(cel_).imageOrientation; } catch (e) { }
+        /* (asked only for an image source: a canvas or video drawn each frame read the canvas's style each time) */
+        var cel_ = this.canvas, cioV_;
+        var cio_ = function () {
+            if (cioV_ === undefined) {
+                cioV_ = '';
+                try { if (cel_ && isCanvasEl(cel_) && cel_.isConnected) cioV_ = global.getComputedStyle(cel_).imageOrientation; } catch (e) { }
+            }
+            return cioV_;
+        };
         var info = sourceOf(image, 'drawImage', cio_);
         if (!info || !HAVE) return;
         if (sourceTainted(image)) taint(this);

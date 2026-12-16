@@ -916,6 +916,21 @@ void frame_spare_realms_warm(void) {
     g_spare_n++;
 }
 
+/* After the load, idle: the spares used are made again (a single-page app's next view makes frames too --
+ * YouTube's playlist switch, ~40 ms each in its scripts).  One per call, at most 16 a page.
+ * CYBER_SPARE_REFILL=0: not made again. */
+bool frame_spare_realms_refill(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("CYBER_SPARE_REFILL"); on = !(e && e[0] == '0'); }
+    if (!on || g_spare_n >= SPARE_REALMS || g_spare_made < SPARE_REALMS || g_spare_made >= 16) return false;
+    int made = g_spare_made;
+    g_spare_made = 0;
+    int n0 = g_spare_n;
+    frame_spare_realms_warm();
+    g_spare_made = made + (g_spare_n > n0 ? 1 : 16);   /* (none made: not tried again) */
+    return g_spare_n > n0;
+}
+
 static JSContextHandle frame_new_realm(Frame *f) {
     JSRuntimeHandle rt = JS_GetRuntime(f->parent);
     JSContextHandle ctx = GC_HANDLE_NULL;
@@ -2836,7 +2851,9 @@ int frame_api_resize_tick(void) {
      * up to now.  Done first, and at most every 100 ms: the query layout holds
      * one document, and a frame's own, below, replaces it. */
     unsigned long long now = (unsigned long long)page_clock_now_ms();
-    bool check = seen_rendered != changes && now - last >= 100;
+    static int every = -1;
+    if (every < 0) { const char *e = getenv("CYBER_FRAME_CHECK_MS"); every = e && *e ? atoi(e) : 100; }
+    bool check = seen_rendered != changes && now - last >= (unsigned long long)every;
     /* (too soon: a turn must still come for it, on an idle page too) */
     if (seen_rendered != changes && !check) timer_anim_wake(g_frames->parent);
     if (check) {

@@ -1204,10 +1204,17 @@ typedef struct LayoutContext {
     /* A context whose trees are kept (layout_api's queries): its flow pass
      * leaves a record on a tree just built too, for the next run to reuse. */
     bool flow_rec_built;
+    /* (set before a run, kept by it: the mirror index of an element, plus 1, whose subtree alone, under its
+     * ancestors' chain, is laid out -- layout_api's lq_sub_try; 0: the whole document) */
+    int sub_dom1;
     /* This run kept the tree, and the store ids of the elements whose
      * attributes, and whose children, changed since the last (from the
      * mirror's change log). */
     bool tree_kept;
+    /* (each text box's scan for the script passes, Arabic joining and Hangul composing: of its node and text as
+     * they were, layout_txm_scan; a kept tree's, moved over by layout_tree_carry) */
+    struct LayoutTxm *txm;
+    int txm_cap;
     uint32_t *attr_ids;
     int attr_n, attr_cap;
     uint32_t *child_ids;
@@ -1271,6 +1278,10 @@ typedef struct LayoutContext {
     int *flow_old;
     /* DOM index -> layout index (-1: not in the tree), dom_map_n of them. */
     uint64_t po_img_gen, po_font_gen;   /* (css_layout_paint_only: what the last full layout saw) */
+    /* (the images' sizes and fonts the last css_layout_run started from, run_gens set: a size that came in while it
+     * ran, from the decoding thread, is not in it, and what notes it as current must not count it) */
+    uint64_t run_img_gen, run_font_gen;
+    bool run_gens;
     uint64_t po_seq, po_base;           /* (css_layout_paint_only: the change log as far as it has written, from tree_seq po_base) */
     int *dom_map;
     int dom_map_n;
@@ -1348,6 +1359,7 @@ bool css_layout_attr_change_matters(const LayoutContext *ctx, const LayoutAttrOw
  * compound names the attribute, the class tokens or ids that changed, or
  * layout reads it): no means only other elements (descendants, later
  * siblings) may restyle. */
+bool css_layout_attr_change_reaches_later(const LayoutContext *ctx, const char *name, const char *old_v, const char *new_v);
 bool css_layout_attr_change_restyles_self(const LayoutContext *ctx, const LayoutAttrOwner *owner, const char *name,
                                           const char *old_v, const char *new_v);
 bool css_layout_uses_empty(const LayoutContext *ctx);
@@ -1363,6 +1375,8 @@ bool css_layout_uses_last_of(const LayoutContext *ctx);
  * had in `ctx`?  Its cascade alone runs (on demand); false when not known
  * (a style pass ran since, or its parent changed). */
 bool css_layout_style_unchanged(LayoutContext *ctx, int idx, int dom_now);
+/* (after a false from it: whether the styles differed only in colors, no geometry) */
+bool css_layout_style_unchanged_but_colors(void);
 bool css_layout_has_any(const LayoutContext *ctx);
 bool css_layout_has_sibling_relative(const LayoutContext *ctx);
 bool css_layout_has_sibling_deep(const LayoutContext *ctx);   /* (one also reaching into a sibling's subtree) */

@@ -118,6 +118,12 @@ struct MediaBuffer {
     size_t init_len;
     uint8_t *pending;           /* incomplete trailing box / element */
     size_t pending_len;
+    /* (WebM: a cluster still arriving, whose complete blocks were demuxed: what of its body is left, and its
+     * Timecode element, for the blocks still to come; webm_cluster_part) */
+    bool in_cluster;
+    uint64_t cluster_left;
+    uint8_t cluster_tc[16];
+    int cluster_tc_len;
 
     Sample *s;                  /* decode order */
     int n, cap;
@@ -600,21 +606,111 @@ bool media_buffer_load_whole(MediaBuffer *mb, const uint8_t *data, size_t len)
     return mb->init && demux_media(mb, data, len, 0.0) && mb->par && avcodec_find_decoder(mb->par->codec_id);
 }
 
+/* WebM: the complete blocks of a cluster still arriving, demuxed now as a cluster of their own (its Timecode and
+ * those blocks), so that a stream of long clusters has samples as they come, as browsers' stream parsers do:
+ * YouTube's audio clusters are 10 s (~140 KB), and the first one had to arrive whole before the audio had any
+ * samples and the video could play.  pos: where a cluster that does not end in buf may start, or (in_cluster)
+ * where its next child does.  Returns how much of buf is taken.  CYBER_WEBM_PARTIAL=0: whole clusters only. */
+static bool webm_partial_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("CYBER_WEBM_PARTIAL"); on = !(e && e[0] == '0'); }
+    return on;
+}
+
+static size_t webm_cluster_part(MediaBuffer *mb, const uint8_t *buf, size_t n, size_t pos, double offset, bool *ok)
+{
+    uint64_t id, size;
+    bool unk;
+    if (!mb->in_cluster) {
+        int h = pos < n ? ebml_elem(buf + pos, n - pos, &id, &size, &unk) : 0;
+        if (!h || id != EBML_CLUSTER || unk || pos + h + size <= n) return pos;
+        mb->in_cluster = true;
+        mb->cluster_left = size;
+        mb->cluster_tc_len = 0;
+        pos += (size_t)h;
+    }
+    size_t start = pos, end = pos;
+    uint64_t left = mb->cluster_left;
+    bool tc_here = false;
+    while (end < n && left > 0) {
+        int h = ebml_elem(buf + end, n - end, &id, &size, &unk);
+        if (!h || unk || end + h + size > n || (uint64_t)h + size > left) break;
+        if (id == 0xE7 && (size_t)h + size <= sizeof mb->cluster_tc) {
+            memcpy(mb->cluster_tc, buf + end, (size_t)h + (size_t)size);
+            mb->cluster_tc_len = h + (int)size;
+            tc_here = true;
+        }
+        end += (size_t)h + (size_t)size;
+        left -= (uint64_t)h + size;
+    }
+    if (end == start)
+        return start;
+    if (!mb->cluster_tc_len || !mb->init) {
+        /* (no timecode to place them by: not taken; a cluster without one is not one this can split) */
+        mb->in_cluster = false;
+        return start;
+    }
+    size_t tc = tc_here ? 0 : (size_t)mb->cluster_tc_len, body = tc + (end - start);
+    uint8_t *c = malloc(12 + body);
+    if (c) {
+        c[0] = 0x1F; c[1] = 0x43; c[2] = 0xB6; c[3] = 0x75;
+        c[4] = 0x01;                                    /* (an 8-byte size) */
+        for (int i = 0; i < 7; i++) c[5 + i] = (uint8_t)(body >> (8 * (6 - i)));
+        if (tc) memcpy(c + 12, mb->cluster_tc, tc);
+        memcpy(c + 12 + tc, buf + start, end - start);
+        if (!demux_media(mb, c, 12 + body, offset)) *ok = false;
+        free(c);
+    }
+    mb->cluster_left = left;
+    if (left == 0) mb->in_cluster = false;
+    return end;
+}
+
 bool media_buffer_append(MediaBuffer *mb, const uint8_t *data, size_t len, double offset)
 {
     if (!mb || !data || !len) return true;
-    uint8_t *buf = realloc(mb->pending, mb->pending_len + len);
-    if (!buf) return false;
-    memcpy(buf + mb->pending_len, data, len);
+    /* (CYBER_MSE_DUMP=<dir>: each buffer's appended bytes, one file per buffer, in order) */
+    {
+        static const char *dd = (const char *)1;
+        if (dd == (const char *)1) dd = getenv("CYBER_MSE_DUMP");
+        if (dd && dd[0]) {
+            char path[512];
+            snprintf(path, sizeof path, "%s/mse_%p_%s.bin", dd, (void *)mb, mb->kind == MEDIA_KIND_VIDEO ? "v" : "a");
+            FILE *fp = fopen(path, "ab");
+            if (fp) { fwrite(data, 1, len, fp); fclose(fp); }
+        }
+    }
+    uint8_t *buf0 = realloc(mb->pending, mb->pending_len + len);
+    if (!buf0) return false;
+    memcpy(buf0 + mb->pending_len, data, len);
     size_t n = mb->pending_len + len;
     mb->pending = NULL;
     mb->pending_len = 0;
+    uint8_t *buf = buf0;
+    bool ok = true;
+
+    /* (the rest of a cluster begun in an earlier append first: what follows it is framed as usual) */
+    if (mb->webm && mb->in_cluster) {
+        size_t took = webm_cluster_part(mb, buf, n, 0, offset, &ok);
+        if (mb->in_cluster) {
+            if (took < n) {
+                mb->pending_len = n - took;
+                mb->pending = malloc(mb->pending_len);
+                if (mb->pending) memcpy(mb->pending, buf + took, mb->pending_len);
+                else mb->pending_len = 0;
+            }
+            free(buf0);
+            return ok;
+        }
+        buf += took;
+        n -= took;
+    }
 
     size_t init_end, mbeg, mend;
     if (mb->webm) frame_webm(buf, n, &init_end, &mbeg, &mend);
     else frame_mp4(buf, n, &init_end, &mbeg, &mend);
 
-    bool ok = true;
     if (init_end) {
         free(mb->init);
         mb->init = malloc(init_end);
@@ -622,6 +718,7 @@ bool media_buffer_append(MediaBuffer *mb, const uint8_t *data, size_t len, doubl
             memcpy(mb->init, buf, init_end);
             mb->init_len = init_end;
             /* a new stream: the worker's decoder and frames go */
+            mb->in_cluster = false;
             worker_stop(mb);
             decoder_free(mb);
             slots_clear(mb);
@@ -630,13 +727,15 @@ bool media_buffer_append(MediaBuffer *mb, const uint8_t *data, size_t len, doubl
     }
     size_t keep_from = mend ? mend : init_end;
     if (mend > mbeg && mb->init) ok = demux_media(mb, buf + mbeg, mend - mbeg, offset);
+    if (mb->webm && webm_partial_on() && mb->init && keep_from < n)
+        keep_from = webm_cluster_part(mb, buf, n, keep_from, offset, &ok);
     if (keep_from < n) {
         mb->pending_len = n - keep_from;
         mb->pending = malloc(mb->pending_len);
         if (mb->pending) memcpy(mb->pending, buf + keep_from, mb->pending_len);
         else mb->pending_len = 0;
     }
-    free(buf);
+    free(buf0);
     return ok;
 }
 
@@ -646,6 +745,7 @@ void media_buffer_reset_parser(MediaBuffer *mb)
     free(mb->pending);
     mb->pending = NULL;
     mb->pending_len = 0;
+    mb->in_cluster = false;
 }
 
 void media_buffer_remove(MediaBuffer *mb, double start, double end)

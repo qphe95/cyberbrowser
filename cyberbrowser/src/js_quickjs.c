@@ -2076,11 +2076,39 @@ typedef struct NetReq {
     bool background;    /* not in g_net_inflight */
     unsigned gen;       /* g_net_gen when it started */
     bool raw;           /* __cyberHttp's: one hop, settled with a plain record */
+    /* (opts.stream: fetch()'s body as it comes.  The network process sends a cors read's pieces (NT_PART) once its
+     * headers pass; they are kept here (under g_net_mutex) and handed to the page by its poll: the record resolved at
+     * the first, then stream(0, ArrayBuffer) for each, stream(1) at the end, stream(2, message) on an error) */
+    bool stream;
+    GCValue stream_fn;
+    bool queued;                /* in g_net_parts */
+    struct NetReq *pnext;
+    char *sbuf;                 /* pieces not yet handed over */
+    size_t sbuf_n, sbuf_cap;
+    char *shead;                /* the first piece's header block */
+    size_t shead_n;
+    bool head_given;            /* (main thread) the record resolved with a stream */
+    size_t delivered;           /* (main thread) bytes handed to the page */
+    uint64_t t_start_ns, t_first_ns;   /* (CYBER_FETCH_TIMING: started, first piece or reply on its thread) */
 } NetReq;
+/* CYBER_FETCH_TIMING=1: per request, start -> first bytes (network) -> handed to the page (its thread busy) */
+static int fetch_timing_on(void) { static int on = -1; if (on < 0) on = getenv("CYBER_FETCH_TIMING") ? 1 : 0; return on; }
+extern uint64_t gc_os_now_ns(void);
+static void fetch_timing_log(NetReq *r, const char *what) {
+    if (!fetch_timing_on() || !r->t_start_ns) return;
+    uint64_t now = gc_os_now_ns();
+    uint64_t first = r->t_first_ns ? r->t_first_ns : now;
+    size_t ul = strcspn(r->url, "?");
+    if (ul > 90) ul = 90;
+    fprintf(stderr, "[fetch-t] %s %.0f ms net, %.0f ms waiting for the page: %.*s\n", what, (double)(first - r->t_start_ns) / 1e6,
+            (double)(now - first) / 1e6, (int)ul, r->url);
+    r->t_start_ns = 0;
+}
 
 static pthread_mutex_t g_net_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_net_cond = PTHREAD_COND_INITIALIZER;
 static NetReq *g_net_done;          /* finished, waiting to be settled */
+static NetReq *g_net_parts;         /* with body pieces waiting to be handed over (NetReq.stream) */
 static int g_net_inflight;          /* started and not yet settled */
 static unsigned g_net_gen;          /* the document (js_quickjs_net_forget) */
 
@@ -2093,7 +2121,37 @@ static void net_req_free(NetReq *r)
     for (int i = 0; i < r->nheaders; i++) free(r->headers[i]);
     free(r->headers);
     platform_http_free_buffer(&r->resp);
+    free(r->sbuf);
+    free(r->shead);
     free(r);
+}
+
+/* (a piece of a streamed fetch's body, on its request's thread: kept for the page's poll) */
+static void net_req_part(void *user, const char *data, size_t len) {
+    NetReq *r = (NetReq *)user;
+    if (!len) return;
+    extern const char *http_last_headers(size_t *n);
+    pthread_mutex_lock(&g_net_mutex);
+    if (!r->t_first_ns && fetch_timing_on()) r->t_first_ns = gc_os_now_ns();
+    if (!r->shead) {
+        size_t hn = 0;
+        const char *h = http_last_headers(&hn);
+        r->shead = (char *)malloc(hn + 1);
+        if (r->shead) { if (h && hn) memcpy(r->shead, h, hn); else hn = 0; r->shead[hn] = 0; r->shead_n = hn; }
+    }
+    if (r->sbuf_n + len > r->sbuf_cap) {
+        size_t nc = r->sbuf_cap ? r->sbuf_cap : 65536;
+        while (nc < r->sbuf_n + len) nc *= 2;
+        char *nb = (char *)realloc(r->sbuf, nc);
+        if (!nb) { pthread_mutex_unlock(&g_net_mutex); return; }   /* (the reply has it all: given at the end) */
+        r->sbuf = nb;
+        r->sbuf_cap = nc;
+    }
+    memcpy(r->sbuf + r->sbuf_n, data, len);
+    r->sbuf_n += len;
+    if (!r->queued) { r->queued = true; r->pnext = g_net_parts; g_net_parts = r; }
+    pthread_cond_broadcast(&g_net_cond);
+    pthread_mutex_unlock(&g_net_mutex);
 }
 
 static NetReq *net_req_new(const char *url, const char *method, const char *body, size_t body_len,
@@ -2149,9 +2207,20 @@ static void net_req_run(NetReq *r)
         http_request_context_set(was.mode, was.initiator);
         return;
     }
+    void *sfn_ = NULL, *sus_ = NULL;
+    if (r->stream) {
+        extern void http_body_observer_pause(void **saved_fn, void **saved_user);
+        extern void http_body_observer_resume(void *saved_fn, void *saved_user);
+        http_body_observer_pause(&sfn_, &sus_);
+        http_body_observer_resume((void *)net_req_part, r);
+    }
     r->ok = platform_http_request(r->url, r->method, r->body, r->body_len,
                                   (const char **)r->headers, (size_t)r->nheaders,
                                   &r->resp, &r->status, r->err, sizeof(r->err));
+    if (r->stream) {
+        extern void http_body_observer_resume(void *saved_fn, void *saved_user);
+        http_body_observer_resume(sfn_, sus_);
+    }
     http_request_context_set(was.mode, was.initiator);
 }
 
@@ -2162,6 +2231,7 @@ static void *net_req_thread(void *arg)
     if (log < 0) log = cyber_getenv("CYBER_LOOP_LOG") ? 1 : 0;
     unsigned long long t0 = log ? platform_get_time_ms() : 0;
     net_req_run(r);
+    if (!r->t_first_ns && fetch_timing_on()) r->t_first_ns = gc_os_now_ns();
     if (log)
         fprintf(stderr, "[net] %s %.160s: %llu ms, status %d\n", r->method, r->url,
                 platform_get_time_ms() - t0, r->status);
@@ -2191,6 +2261,7 @@ static GCValue net_type_error(JSContextHandle ctx, const char *msg)
 /* Settle one finished request's promise (main thread). */
 static void net_req_settle(JSContextHandle ctx, NetReq *r)
 {
+    fetch_timing_log(r, "whole");
     if (r->resp.headers && http_headers_set_cookie(r->resp.headers, r->resp.headers_size)) http_doc_cookies_changed();
     if (r->done) {
         r->done(ctx, r->done_user, r->url, r->ok, r->status, &r->resp, r->err);
@@ -2198,6 +2269,22 @@ static void net_req_settle(JSContextHandle ctx, NetReq *r)
     }
     GCValue value;
     bool ok = false;
+    if (r->raw && r->head_given) {
+        /* (its record went with the first piece: the rest of the body, then the end, or the error) */
+        bool fine = r->ok && r->status >= 200 && r->status < 300 && r->resp.data;
+        if (fine && r->resp.size > r->delivered) {
+            GCValue a[2] = { JS_NewInt32(ctx, 0), JS_NewArrayBufferCopy(ctx, (const uint8_t *)r->resp.data + r->delivered, r->resp.size - r->delivered) };
+            JS_Call(ctx, r->stream_fn, JS_UNDEFINED, 2, a);
+            r->delivered = r->resp.size;
+        }
+        GCValue a[2] = { JS_NewInt32(ctx, fine ? 1 : 2), JS_NewString(ctx, fine ? "" : r->err[0] ? r->err : "network error") };
+        JS_Call(ctx, r->stream_fn, JS_UNDEFINED, 2, a);
+        net_root(r->stream_fn, false);
+        net_root(r->resolve, false);
+        net_root(r->reject, false);
+        return;
+    }
+    if (r->stream) net_root(r->stream_fn, false);
     if (r->raw) {
         /* (any answer at all: the record; else a network error) */
         if (r->status >= 100 && r->status < 1000 && (r->ok || r->resp.headers)) {
@@ -2273,6 +2360,7 @@ static GCValue net_req_start(JSContextHandle ctx, NetReq *r)
         sync = e && e[0] == '1';
     }
     pthread_t th;
+    if (fetch_timing_on()) r->t_start_ns = gc_os_now_ns();
     pthread_mutex_lock(&g_net_mutex);
     g_net_inflight++;
     pthread_mutex_unlock(&g_net_mutex);
@@ -2366,13 +2454,55 @@ void js_quickjs_net_forget(void) {
     pthread_mutex_unlock(&g_net_mutex);
 }
 
+/* (a streamed request's pieces that came: its record at the first (main thread)) */
+static void net_req_give(JSContextHandle ctx, NetReq *r, char *buf, size_t n, char *head, size_t head_n)
+{
+    if (!r->head_given) {
+        fetch_timing_log(r, "stream");
+        int st = 200;
+        if (head && head_n > 9 && !strncmp(head, "HTTP/", 5)) { const char *sp = strchr(head, ' '); if (sp) st = atoi(sp + 1); }
+        GCValue value = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, value, "status", JS_NewInt32(ctx, st));
+        JS_SetPropertyStr(ctx, value, "url", JS_NewString(ctx, r->url));
+        JS_SetPropertyStr(ctx, value, "head", JS_NewArrayBufferCopy(ctx, (const uint8_t *)(head ? head : ""), head ? head_n : 0));
+        JS_SetPropertyStr(ctx, value, "body", JS_NewArrayBufferCopy(ctx, (const uint8_t *)"", 0));
+        JS_SetPropertyStr(ctx, value, "streamed", JS_TRUE);
+        r->head_given = true;
+        JS_Call(ctx, r->resolve, JS_UNDEFINED, 1, &value);
+    }
+    if (n) {
+        GCValue a[2] = { JS_NewInt32(ctx, 0), JS_NewArrayBufferCopy(ctx, (const uint8_t *)buf, n) };
+        JS_Call(ctx, r->stream_fn, JS_UNDEFINED, 2, a);
+        r->delivered += n;
+    }
+}
+
 int js_quickjs_net_poll(JSContextHandle ctx)
 {
     pthread_mutex_lock(&g_net_mutex);
     NetReq *list = g_net_done;
     g_net_done = NULL;
+    /* (taken with the finished ones: a finished request's pieces all came before it finished, on its thread) */
+    NetReq *pl = g_net_parts;
+    g_net_parts = NULL;
+    typedef struct { NetReq *r; char *buf; size_t n; char *head; size_t head_n; } Give;
+    Give gv[64];
+    int ng = 0;
+    for (NetReq *r = pl; r; r = r->pnext) {
+        r->queued = false;
+        if (ng < 64) {
+            gv[ng].r = r; gv[ng].buf = r->sbuf; gv[ng].n = r->sbuf_n;
+            gv[ng].head = r->head_given ? NULL : r->shead; gv[ng].head_n = r->shead_n;
+            r->sbuf = NULL; r->sbuf_n = r->sbuf_cap = 0;
+            ng++;
+        }   /* (more than 64 at once: the rest come with the reply's whole body) */
+    }
     pthread_mutex_unlock(&g_net_mutex);
-    if (!list) return 0;
+    for (int i = 0; i < ng; i++) {
+        if (gv[i].r->gen == g_net_gen) net_req_give(ctx, gv[i].r, gv[i].buf, gv[i].n, gv[i].head, gv[i].head_n);
+        free(gv[i].buf);
+    }
+    if (!list) return ng;
     /* Settle in start order (the list is newest first). */
     NetReq *rev = NULL;
     while (list) { NetReq *n = list->next; list->next = rev; rev = list; list = n; }
@@ -2394,10 +2524,19 @@ int js_quickjs_net_poll(JSContextHandle ctx)
     return count;
 }
 
+/* (a finished request or a streamed piece waiting to be handed to the page) */
+bool js_quickjs_net_ready(void)
+{
+    pthread_mutex_lock(&g_net_mutex);
+    bool r = g_net_done != NULL || g_net_parts != NULL;
+    pthread_mutex_unlock(&g_net_mutex);
+    return r;
+}
+
 void js_quickjs_net_wait(unsigned int ms)
 {
     pthread_mutex_lock(&g_net_mutex);
-    if (!g_net_done && g_net_inflight > 0) {
+    if (!g_net_done && !g_net_parts && g_net_inflight > 0) {
 #ifdef _WIN32
         SleepConditionVariableSRW(&g_net_cond, &g_net_mutex, (DWORD)ms, 0);
 #else
@@ -2448,7 +2587,7 @@ GCValue js_cyber_http(JSContextHandle ctx, GCValue this_val, int argc, GCValue *
     if (!url || !method) return reject_type_error(ctx, "__cyberHttp: arguments");
     record_captured_url(url);
     enum { MAXH = 60 };
-    const char *hs[MAXH + 1];
+    const char *hs[MAXH + 2];
     char *own[MAXH];
     int nh = 0;
     if (argc > 2 && JS_IsObject(argv[2])) {
@@ -2494,10 +2633,21 @@ GCValue js_cyber_http(JSContextHandle ctx, GCValue this_val, int argc, GCValue *
             } else JS_GetException(ctx);
         }
     }
-    NetReq *req = net_req_new(url, method, (const char *)bytes, blen, hs, nh + 1);
+    /* (opts.stream, a function: the body as it comes, NetReq.stream; X-Cyber-Stream asks the network process) */
+    GCValue sfn = argc > 4 && JS_IsObject(argv[4]) ? JS_GetPropertyStr(ctx, argv[4], "stream") : JS_UNDEFINED;
+    bool want_stream = JS_IsFunction(ctx, sfn) && !(argc > 4 && JS_IsObject(argv[4]) && JS_ToBool(ctx, JS_GetPropertyStr(ctx, argv[4], "sync")) > 0);
+    static int stream_env = -1;
+    if (stream_env < 0) { const char *e_ = cyber_getenv("CYBER_FETCH_STREAM"); stream_env = !(e_ && e_[0] == '0'); }
+    if (!stream_env) want_stream = false;
+    static const char sflag[] = "X-Cyber-Stream: 1";
+    int nall = nh + 1;
+    if (want_stream) hs[nall++] = sflag;
+    NetReq *req = net_req_new(url, method, (const char *)bytes, blen, hs, nall);
     for (int i = 0; i < nh; i++) free(own[i]);
     if (!req) return reject_type_error(ctx, "Failed to fetch");
     req->raw = true;
+    req->stream_fn = JS_UNDEFINED;
+    if (want_stream) { req->stream = true; req->stream_fn = sfn; net_root(sfn, true); }
     if (argc > 4 && JS_IsObject(argv[4])) {
         req->cors_check = JS_ToBool(ctx, JS_GetPropertyStr(ctx, argv[4], "cors"));
         req->frame_doc = JS_ToBool(ctx, JS_GetPropertyStr(ctx, argv[4], "frame")) > 0;

@@ -1240,6 +1240,7 @@ bool page_dcl_now(void) {
 /* (when the load event's listeners were done: loadEventEnd, the load time tab_main logs; the due work
  * page_load runs after it is not the load's) */
 static unsigned long long g_load_end_tick;
+static unsigned g_load_end_inits = ~0u;   /* (the document whose load event that was: g_inits then) */
 unsigned long long page_load_end_tick(void) { return g_load_end_tick; }
 static unsigned long long page_tick_now(void);
 static void dispatch_page_lifecycle_events(JSContextHandle ctx) {
@@ -1318,6 +1319,7 @@ static void dispatch_page_lifecycle_events(JSContextHandle ctx) {
         "document.dispatchEvent(loadEvt);";
     JS_Eval(ctx, load_js, strlen(load_js), "<lifecycle>", JS_EVAL_TYPE_GLOBAL);
     g_load_end_tick = page_tick_now();
+    g_load_end_inits = g_inits;
 }
 
 static GCValue get_global_document(JSContextHandle ctx) {
@@ -1346,11 +1348,18 @@ static void register_font_table(void)
 }
 
 /* CYBER_LAYOUT_DUMP=1 (or a path): write the final layout's boxes to
- * layout_dump.txt (or that path).  Off by default: 40 ms a write. */
+ * layout_dump.txt (or that path; %p in it: the process id, each process
+ * its own, as the browser's UI page writes one too).  Off by default: 40 ms a write. */
 static const char *layout_dump_path(void) {
     const char *e = cyber_getenv("CYBER_LAYOUT_DUMP");
     if (!e || !e[0] || strcmp(e, "0") == 0) return NULL;
-    return strcmp(e, "1") == 0 ? "layout_dump.txt" : e;
+    if (strcmp(e, "1") == 0) return "layout_dump.txt";
+    const char *p = strstr(e, "%p");
+    if (!p) return e;
+    static char buf[1024];
+    extern int _getpid(void);
+    snprintf(buf, sizeof buf, "%.*s%d%s", (int)(p - e), e, _getpid(), p + 2);
+    return buf;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1844,7 +1853,8 @@ void page_shared_note(int by, const HtmlDocument *doc, double vw, double vh) {
     extern uint64_t g_dom_relayout_requests;
     g_shared_laid.gen = g_frame.layout.layout_gen;
     g_shared_laid.version = page_dom_version();
-    g_shared_laid.img_gen = image_cache_size_generation();
+    /* (as of its layout's start: a size that came in while it ran is not in it) */
+    g_shared_laid.img_gen = g_frame.layout.run_gens ? g_frame.layout.run_img_gen : image_cache_size_generation();
     g_shared_laid.relayouts = g_dom_relayout_requests;
     g_shared_laid.doc = doc;
     g_shared_laid.vw = vw;
@@ -2328,6 +2338,8 @@ static double load_trace_now(void) {
     ULARGE_INTEGER t = { .LowPart = ft.dwLowDateTime, .HighPart = ft.dwHighDateTime };
     return (double)(t.QuadPart % 1000000000ull) / 1e4;
 }
+/* (the same clock, for other files' logs: CYBER_MEDIA_LOG) */
+double cyber_wall_ms_now(void) { return load_trace_now(); }
 /* CYBER_STATIC_DIFF=<file> (diagnostic): the image's writable sections before
  * and after a reset's init_browser_context, and the words it changed, as
  * "<rva hex> <before hex> <after hex>" lines appended to the file. */
@@ -2643,6 +2655,11 @@ static double g_last_layout_ms;
 static unsigned long long g_anim_layout_at, g_input_at, g_anim_due_at;
 void page_set_anim_throttle(bool on) { g_page_anim_throttle = on; }
 void page_note_input(void) { g_input_at = gc_os_now_ns() / 1000000ull; }
+/* (ms since the last input the page was given; huge before any) */
+/* (a same-document navigation: history.pushState of the top document, dom_events.js via __cyberNavNote) */
+static unsigned long long g_nav_at;
+void page_note_nav(void) { g_nav_at = gc_os_now_ns() / 1000000ull; }
+unsigned long long page_ms_since_input(void) { return g_input_at ? gc_os_now_ns() / 1000000ull - g_input_at : ~0ull >> 1; }
 
 void page_turn(bool run_timers, bool wait, int width, int height, PageTurn *out) {
     { extern void timer_task_mark(void); timer_task_mark(); }
@@ -2655,10 +2672,12 @@ void page_turn(bool run_timers, bool wait, int width, int height, PageTurn *out)
     static int turn_log = -1;
     if (turn_log < 0) turn_log = cyber_getenv("CYBER_TURN_LOG") ? atoi(cyber_getenv("CYBER_TURN_LOG")) : 0;
     uint64_t tl0_ = turn_log ? gc_os_now_ns() : 0, tl1_ = 0;
+    unsigned long long pump_cpu0_ = platform_thread_cpu_us();
     {
         CP_SCOPE("pump-timers");
         if (run_timers) had_timers = pump_event_loop(g_ctx, wait);
     }
+    unsigned long long pump_cpu_ = platform_thread_cpu_us() - pump_cpu0_;
     if (turn_log) tl1_ = gc_os_now_ns();
     {
         CP_SCOPE("process-images");
@@ -2712,7 +2731,57 @@ void page_turn(bool run_timers, bool wait, int width, int height, PageTurn *out)
             image_api_scan(g_ctx);
         }
     }
-    if (g_dom_needs_layout && g_rendering) {
+    /* (a page busy with script, turn after turn: its frames at most every CYBER_BUSY_FRAME_MS (100 ms, as Chrome's
+     * rendering-starvation threshold), the script going on in between; with input in the last 500 ms, or a turn
+     * that ran under 30 ms of script, each as before.  A YouTube playlist switch drew ~45 frames, each ~8 ms of
+     * layout and display list on the page thread, between the jobs that start the next video.  0: off) */
+    static int busy_ms_ = -1;
+    static unsigned long long busy_frame_at_;
+    if (busy_ms_ < 0) { const char *e_ = cyber_getenv("CYBER_BUSY_FRAME_MS"); busy_ms_ = e_ ? atoi(e_) : 100; }
+    unsigned long long bnow_ = gc_os_now_ns() / 1000000ull;
+    /* (only after the document's load event: its load's frames as they were -- held, YouTube's watch page loaded
+     * ~75-170 ms later; and a document's first frames never) */
+    static unsigned long long busy_inits_ = ~0ull;
+    static int busy_doc_frames_;
+    if (busy_inits_ != (unsigned long long)g_inits) { busy_inits_ = (unsigned long long)g_inits; busy_doc_frames_ = 0; }
+    /* (CYBER_BUSY_ACCUM=1: the script of every turn since the last frame counts, not the one turn's -- YouTube's
+     * scheduler runs its jobs in slices under 30 ms) */
+    static int busy_acc_env_ = -1;
+    static unsigned long long busy_acc_;
+    if (busy_acc_env_ < 0) { const char *e_ = cyber_getenv("CYBER_BUSY_ACCUM"); busy_acc_env_ = e_ && e_[0] == '1'; }
+    busy_acc_ += pump_cpu_;
+    unsigned long long busy_cpu_ = busy_acc_env_ ? busy_acc_ : pump_cpu_;
+    bool busy_hold_ = busy_ms_ > 0 && g_load_end_inits == g_inits && busy_doc_frames_ >= 3 && busy_cpu_ >= 30000 && bnow_ - g_input_at >= 500 &&
+                      bnow_ - busy_frame_at_ < (unsigned long long)busy_ms_;
+    /* (CYBER_FRAME_SHARE=<percent>: frames at most that share of the page thread -- after one that took C ms, the next
+     * waits until the rest has had its part.  YouTube's video switch spent 40-80% of its first 1.5 s building
+     * frames, each a whole layout and display list, while the jobs that start the next video waited.  Not with
+     * input in the last 500 ms, before the load event, nor after a frame under 4 ms (a patched one); and only with
+     * other work waiting (a timer due, a network reply or piece to hand over): a page drawing with rAF alone, a game,
+     * draws as before.  0: off) */
+    static int share_ = -1;
+    if (share_ < 0) { const char *e_ = cyber_getenv("CYBER_FRAME_SHARE"); share_ = e_ ? atoi(e_) : 0; if (share_ >= 100) share_ = 0; }
+    extern bool js_quickjs_net_ready(void);
+    /* (and in the 2.5 s after a same-document navigation, CYBER_NAV_FRAME_SHARE (33) whether or not other work waits:
+     * an SPA's switch to new content -- YouTube's next video built ~16% of its first 0.75 s as frames of a page half
+     * changed, the jobs that start the video waiting.  A game draws as before: it doesn't navigate.  0: off) */
+    static int nav_share_ = -1;
+    if (nav_share_ < 0) { const char *e_ = cyber_getenv("CYBER_NAV_FRAME_SHARE"); nav_share_ = e_ ? atoi(e_) : 33; if (nav_share_ >= 100) nav_share_ = 0; }
+    bool in_nav_ = nav_share_ > 0 && g_nav_at && bnow_ - g_nav_at < 2500;
+    int eff_share_ = in_nav_ ? nav_share_ : share_;
+    /* (the click that navigated doesn't count as input here; input after the navigation does) */
+    if (!busy_hold_ && eff_share_ > 0 && g_load_end_inits == g_inits && busy_doc_frames_ >= 3 &&
+        (bnow_ - g_input_at >= 500 || (in_nav_ && g_input_at <= g_nav_at)) && g_last_layout_ms >= 4.0 &&
+        (in_nav_ || timer_next_due_ms() <= page_time_ms() || js_quickjs_net_ready())) {
+        double since_end_ = (double)(bnow_ - busy_frame_at_) - g_last_layout_ms;
+        if (since_end_ < g_last_layout_ms * (100 - eff_share_) / eff_share_) busy_hold_ = true;
+    }
+    /* (held: its images found all the same, as a frame would, their loads not waiting for the next one) */
+    if (busy_hold_ && g_dom_needs_layout && g_rendering) image_api_scan(g_ctx);
+    if (g_dom_needs_layout && g_rendering && !busy_hold_) {
+        busy_frame_at_ = bnow_;
+        busy_acc_ = 0;
+        busy_doc_frames_++;
         g_dom_needs_layout = 0;
         unsigned long long wall0 = gc_os_now_ns() / 1000, cpu0 = platform_thread_cpu_us();
 

@@ -2270,6 +2270,11 @@ static bool keys_scroll_viewport(void) {
     static bool last;
     ULONGLONG now = GetTickCount64();
     if (at && now - at < 300) return last;
+    /* (what it reads -- the focused element, the one last pressed, the scrollers above it -- changes with input: without
+     * any since the last answer, every 2 s.  Asked every 300 ms it read each ancestor's style during YouTube's video
+     * switch, ~20 ms of the page thread and the layouts those reads forced) */
+    extern unsigned long long page_ms_since_input(void);
+    if (at && now - at < 2000 && page_ms_since_input() >= now - at) return last;
     at = now;
     GCValue fn = JS_GetPropertyStr(ctx, JS_GetGlobalObject(ctx), "__cyberKeyScrollsViewport");
     if (!JS_IsFunction(ctx, fn)) return false;
@@ -3699,6 +3704,17 @@ load:
          * for time to pass never would see it) */
         if (virtual_time && t.had_timers) page_time_advance(1);
         static ULONGLONG waiting_since;
+        /* Idle a while after the load, no input lately: a frame realm made again for the page's next frames */
+        {
+            extern bool frame_spare_realms_refill(void);
+            extern unsigned long long page_load_end_tick(void);
+            extern unsigned long long page_ms_since_input(void);
+            static ULONGLONG last_try_;
+            ULONGLONG nw_ = GetTickCount64();
+            if (page_load_end_tick() && page_ms_since_input() >= 3000 && nw_ - last_try_ >= 200 && (last_try_ = nw_) &&
+                !input && frame_spare_realms_refill())
+                continue;
+        }
         if (input || t.had_timers || t.had_images) { waiting_since = 0; continue; }
         if ((t.new_frame || page_needs_layout()) && !virtual_time) continue;
         /* Idle: a script this page compiled goes into the bytecode cache

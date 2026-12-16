@@ -13,7 +13,8 @@ const fs = require('fs'), path = require('path');
 const [build, out, W, nArg, portArg] = process.argv.slice(2);
 const n = +nArg, js = !!portArg;
 const lines = fs.readFileSync(path.join(out, 'pages.txt'), 'utf8').split('\n').filter(Boolean);
-const exes = fs.readdirSync(build).filter(f => /^cb_.*\.exe$/.test(f) && !/^cb_(harness|webgpu_fuzz)\.exe$/.test(f));
+/* (the browser is one cyberbrowser.exe since 2026-12-05, its roles as children of itself; older builds' cb_*.exe too) */
+const exes = fs.readdirSync(build).filter(f => (f === 'cyberbrowser.exe' || /^cb_.*\.exe$/.test(f)) && !/^cb_(harness|webgpu_fuzz)\.exe$/.test(f));
 /* Shard of each page: every n-th, or with times from an earlier run (testharness
  * pages), the longest first to the shard with the least so far: a run lasts as
  * long as its slowest shard. */

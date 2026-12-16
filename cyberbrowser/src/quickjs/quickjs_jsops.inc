@@ -197,7 +197,7 @@ static JSOP_HELPER int jsop_push_atom_value(JSInterpFrame *F)
     (void)caller_ctx; (void)ctx; (void)rt; (void)p; (void)b; (void)sf; (void)stack_buf; (void)var_buf; (void)arg_buf; (void)var_refs; (void)var_refs_handle; (void)sf_var_refs; (void)func_obj; (void)this_obj; (void)new_target; (void)argc; (void)argv; (void)flags;
     switch (opcode) {
         CASE(OP_push_atom_value):
-            *sp++ = JS_AtomToValue(ctx, get_u32(pc));
+            *sp++ = js_atom_literal_value(ctx, get_u32(pc));
             pc += 4;
             BREAK;
     }
@@ -613,6 +613,18 @@ static JSOP_HELPER int jsop_special_object(JSInterpFrame *F)
                     *sp++ = js_import_meta(ctx);
                     if (unlikely(JS_IsException(sp[-1])))
                         goto exception;
+                    break;
+                case OP_SPECIAL_OBJECT_USING:
+                    {
+                        GCValue h = JS_GetProperty(ctx, SAFE_GET_OR(ctx, JSContextHandle, global_obj, GC_UNDEFINED), JS_ATOM_Private_using);
+                        if (JS_IsException(h))
+                            goto exception;
+                        if (!JS_IsObject(h)) {
+                            JS_ThrowTypeError(ctx, "using declarations are not available in this realm");
+                            goto exception;
+                        }
+                        *sp++ = h;
+                    }
                     break;
                 default:
                     abort();
@@ -1798,10 +1810,32 @@ static JSOP_HELPER int jsop_call(JSInterpFrame *F)
             {
                 call_argc = get_u16(pc);
                 pc += 2;
+                /* String(s) of a string and Number(n) of a number are the
+                 * argument itself: no native call (CNN's sort comparators
+                 * call String() on both sides of every comparison) */
+                if (call_argc == 1 && opcode == OP_call) {
+                    int at = JS_VALUE_GET_NORM_TAG(sp[-1]);
+                    if ((at == JS_TAG_STRING || at == JS_TAG_INT || at == JS_TAG_FLOAT64) &&
+                        JS_VALUE_GET_TAG(sp[-2]) == JS_TAG_OBJECT) {
+                        JSObject *fo = GC_DEREF_H(JS_VALUE_GET_OBJ(sp[-2]), JSObjectHandle);
+                        if (fo && fo->class_id == JS_CLASS_C_FUNCTION &&
+                            fo->u.cfunc.c_function.generic ==
+                                (at == JS_TAG_STRING ? js_string_constructor : js_number_constructor)) {
+                            sp[-2] = sp[-1];
+                            sp--;
+                            BREAK;
+                        }
+                    }
+                }
                 goto has_call_argc;
             has_call_argc:
                 call_argv = sp - call_argc;
                 JS_SF_SET_PC(sf, pc);
+                if (fb && (opcode == OP_call || opcode == OP_tail_call)) {
+                    JitIC *cic = js_feedback_site(fb, (uint32_t)(pc - 3 - fb_bc));
+                    if (cic)
+                        js_feedback_note_call(cic, call_argv[-1]);
+                }
                 ret_val = JS_CallInternal(ctx, call_argv[-1], JS_UNDEFINED,
                                           JS_UNDEFINED, call_argc, call_argv, 0);
                 if (unlikely(JS_IsException(ret_val)))
@@ -1863,10 +1897,32 @@ static JSOP_HELPER int jsop_tail_call(JSInterpFrame *F)
             {
                 call_argc = get_u16(pc);
                 pc += 2;
+                /* String(s) of a string and Number(n) of a number are the
+                 * argument itself: no native call (CNN's sort comparators
+                 * call String() on both sides of every comparison) */
+                if (call_argc == 1 && opcode == OP_call) {
+                    int at = JS_VALUE_GET_NORM_TAG(sp[-1]);
+                    if ((at == JS_TAG_STRING || at == JS_TAG_INT || at == JS_TAG_FLOAT64) &&
+                        JS_VALUE_GET_TAG(sp[-2]) == JS_TAG_OBJECT) {
+                        JSObject *fo = GC_DEREF_H(JS_VALUE_GET_OBJ(sp[-2]), JSObjectHandle);
+                        if (fo && fo->class_id == JS_CLASS_C_FUNCTION &&
+                            fo->u.cfunc.c_function.generic ==
+                                (at == JS_TAG_STRING ? js_string_constructor : js_number_constructor)) {
+                            sp[-2] = sp[-1];
+                            sp--;
+                            BREAK;
+                        }
+                    }
+                }
                 goto has_call_argc;
             has_call_argc:
                 call_argv = sp - call_argc;
                 JS_SF_SET_PC(sf, pc);
+                if (fb && (opcode == OP_call || opcode == OP_tail_call)) {
+                    JitIC *cic = js_feedback_site(fb, (uint32_t)(pc - 3 - fb_bc));
+                    if (cic)
+                        js_feedback_note_call(cic, call_argv[-1]);
+                }
                 ret_val = JS_CallInternal(ctx, call_argv[-1], JS_UNDEFINED,
                                           JS_UNDEFINED, call_argc, call_argv, 0);
                 if (unlikely(JS_IsException(ret_val)))
@@ -1996,6 +2052,11 @@ static JSOP_HELPER int jsop_call_method(JSInterpFrame *F)
                 pc += 2;
                 call_argv = sp - call_argc;
                 JS_SF_SET_PC(sf, pc);
+                if (fb && (opcode == OP_call_method || opcode == OP_tail_call_method)) {
+                    JitIC *cic = js_feedback_site(fb, (uint32_t)(pc - 3 - fb_bc));
+                    if (cic)
+                        js_feedback_note_call(cic, call_argv[-1]);
+                }
                 ret_val = JS_CallInternal(ctx, call_argv[-1], call_argv[-2],
                                           JS_UNDEFINED, call_argc, call_argv, 0);
                 if (unlikely(JS_IsException(ret_val)))
@@ -2064,6 +2125,11 @@ static JSOP_HELPER int jsop_tail_call_method(JSInterpFrame *F)
                 pc += 2;
                 call_argv = sp - call_argc;
                 JS_SF_SET_PC(sf, pc);
+                if (fb && (opcode == OP_call_method || opcode == OP_tail_call_method)) {
+                    JitIC *cic = js_feedback_site(fb, (uint32_t)(pc - 3 - fb_bc));
+                    if (cic)
+                        js_feedback_note_call(cic, call_argv[-1]);
+                }
                 ret_val = JS_CallInternal(ctx, call_argv[-1], call_argv[-2],
                                           JS_UNDEFINED, call_argc, call_argv, 0);
                 if (unlikely(JS_IsException(ret_val)))
@@ -2792,6 +2858,9 @@ static JSOP_HELPER int jsop_throw_error(JSInterpFrame *F)
                 else
                 if (type == JS_THROW_ERROR_ITERATOR_THROW)
                     JS_ThrowTypeError(ctx, "iterator does not have a throw method");
+                else
+                if (type == JS_THROW_ERROR_CALL_LHS)
+                    JS_ThrowReferenceError(ctx, "invalid assignment target: a function call");
                 else
                     JS_ThrowInternalError(ctx, "invalid throw var type %d", type);
             }
@@ -6184,6 +6253,19 @@ static JSOP_HELPER int jsop_put_field(JSInterpFrame *F)
                         sp -= 2;
                         BREAK;
                     }
+                    if (likely(g_ipc_on > 0)) {
+                        /* (no feedback yet: the interpreter's global cache, js_interp_put_field) */
+                        JS_SF_SET_PC(sf, pc);
+                        ret = js_interp_put_field(ctx, obj, atom, sp[-1]);
+                        if (unlikely(ret <= 0)) {
+                            if (ret == 0)
+                                goto put_field_slow_path;
+                            sp -= 2;
+                            goto exception;
+                        }
+                        sp -= 2;
+                        BREAK;
+                    }
                     p = JS_VALUE_GET_OBJ(obj);
                     prs = find_own_property(&pr, p, atom);
                     if (!prs)
@@ -7526,6 +7608,7 @@ static JSOP_HELPER int jsop_put_array_el(JSInterpFrame *F)
                     sp -= 3;
                 } else {
                 put_array_el_slow_path:
+                    JS_FEEDBACK_NOTE(1, sp[-3], sp[-2], JS_NOTE_ELEM);
                     JS_SF_SET_PC(sf, pc);
                     ret = JS_SetPropertyValue(ctx, sp[-3], sp[-2], sp[-1], JS_PROP_THROW_STRICT);
                     
@@ -7927,15 +8010,18 @@ static JSOP_HELPER int jsop_add(JSInterpFrame *F)
                     }
                     sp--;
                 } else if (GC_VALUE_IS_BOTH_FLOAT(op1, op2)) {
+                    JS_FEEDBACK_NOTE(1, op1, op2, JS_NOTE_DOUBLE);
                     sp[-2] = __JS_NewFloat64(ctx, JS_VALUE_GET_FLOAT64(op1) +
                                              JS_VALUE_GET_FLOAT64(op2));
                     sp--;
                 } else if (JS_IsString(op1) && JS_IsString(op2)) {
+                    JS_FEEDBACK_NOTE(1, op1, op2, JS_NOTE_ARITH);
                     sp[-2] = JS_ConcatString(ctx, op1, op2);
                     sp--;
                     if (JS_IsException(sp[-1]))
                         goto exception;
                 } else {
+                    JS_FEEDBACK_NOTE(1, op1, op2, JS_NOTE_ARITH);
                     JS_SF_SET_PC(sf, pc);
                     if (js_add_slow(ctx, sp))
                         goto exception;
@@ -8009,11 +8095,13 @@ static JSOP_HELPER int jsop_add_loc(JSInterpFrame *F)
                     }
                     sp--;
                 } else if (GC_VALUE_IS_BOTH_FLOAT(*pv, op2)) {
+                    JS_FEEDBACK_NOTE(2, *pv, op2, JS_NOTE_DOUBLE);
                     *pv = __JS_NewFloat64(ctx, JS_VALUE_GET_FLOAT64(*pv) +
                                                JS_VALUE_GET_FLOAT64(op2));
                     sp--;
                 } else if (JS_VALUE_GET_TAG(*pv) == JS_TAG_STRING &&
                            JS_VALUE_GET_TAG(op2) == JS_TAG_STRING) {
+                    JS_FEEDBACK_NOTE(2, *pv, op2, JS_NOTE_ARITH);
                     sp--;
                     JS_SF_SET_PC(sf, pc);
                     if (JS_ConcatStringInPlace(ctx, JS_VALUE_GET_STRING(*pv), op2)) {
@@ -8028,6 +8116,7 @@ static JSOP_HELPER int jsop_add_loc(JSInterpFrame *F)
                     GCValue ops[2] = { [0 ... (2) - 1] = GC_UNDEFINED_INIT };
                     /* In case of exception, js_add_slow frees ops[0]
                        and ops[1], so we must duplicate *pv */
+                    JS_FEEDBACK_NOTE(2, *pv, op2, JS_NOTE_ARITH);
                     JS_SF_SET_PC(sf, pc);
                     ops[0] = *pv;
                     ops[1] = op2;
@@ -8099,6 +8188,7 @@ static JSOP_HELPER int jsop_sub(JSInterpFrame *F)
                     }
                     sp--;
                 } else if (GC_VALUE_IS_BOTH_FLOAT(op1, op2)) {
+                    JS_FEEDBACK_NOTE(1, op1, op2, JS_NOTE_DOUBLE);
                     sp[-2] = __JS_NewFloat64(ctx, JS_VALUE_GET_FLOAT64(op1) -
                                              JS_VALUE_GET_FLOAT64(op2));
                     sp--;
@@ -8109,6 +8199,7 @@ static JSOP_HELPER int jsop_sub(JSInterpFrame *F)
             BREAK;
         CASE(OP_pow):
         binary_arith_slow:
+            JS_FEEDBACK_NOTE(1, sp[-2], sp[-1], JS_NOTE_ARITH);
             JS_SF_SET_PC(sf, pc);
             if (js_binary_arith_slow(ctx, sp, (OPCodeEnum)opcode))
                 goto exception;
@@ -8185,6 +8276,7 @@ static JSOP_HELPER int jsop_mul(JSInterpFrame *F)
                     sp[-2] = JS_NewInt32(ctx, r);
                     sp--;
                 } else if (GC_VALUE_IS_BOTH_FLOAT(op1, op2)) {
+                    JS_FEEDBACK_NOTE(1, op1, op2, JS_NOTE_DOUBLE);
                     d = JS_VALUE_GET_FLOAT64(op1) * JS_VALUE_GET_FLOAT64(op2);
                 mul_fp_res:
                     sp[-2] = __JS_NewFloat64(ctx, d);
@@ -8196,6 +8288,7 @@ static JSOP_HELPER int jsop_mul(JSInterpFrame *F)
             BREAK;
         CASE(OP_pow):
         binary_arith_slow:
+            JS_FEEDBACK_NOTE(1, sp[-2], sp[-1], JS_NOTE_ARITH);
             JS_SF_SET_PC(sf, pc);
             if (js_binary_arith_slow(ctx, sp, (OPCodeEnum)opcode))
                 goto exception;
@@ -8266,6 +8359,7 @@ static JSOP_HELPER int jsop_div(JSInterpFrame *F)
             BREAK;
         CASE(OP_pow):
         binary_arith_slow:
+            JS_FEEDBACK_NOTE(1, sp[-2], sp[-1], JS_NOTE_ARITH);
             JS_SF_SET_PC(sf, pc);
             if (js_binary_arith_slow(ctx, sp, (OPCodeEnum)opcode))
                 goto exception;
@@ -8341,6 +8435,7 @@ static JSOP_HELPER int jsop_mod(JSInterpFrame *F)
             BREAK;
         CASE(OP_pow):
         binary_arith_slow:
+            JS_FEEDBACK_NOTE(1, sp[-2], sp[-1], JS_NOTE_ARITH);
             JS_SF_SET_PC(sf, pc);
             if (js_binary_arith_slow(ctx, sp, (OPCodeEnum)opcode))
                 goto exception;
@@ -8395,6 +8490,7 @@ static JSOP_HELPER int jsop_pow(JSInterpFrame *F)
     switch (opcode) {
         CASE(OP_pow):
         binary_arith_slow:
+            JS_FEEDBACK_NOTE(1, sp[-2], sp[-1], JS_NOTE_ARITH);
             JS_SF_SET_PC(sf, pc);
             if (js_binary_arith_slow(ctx, sp, (OPCodeEnum)opcode))
                 goto exception;

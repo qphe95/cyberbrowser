@@ -40,7 +40,9 @@ unsigned char css_note_property(const char *prop);
 typedef struct CssPrintMode { bool on; double w, h, gap, ml, mt, pw; int pages, skip; float pdx[64], pdy[64]; char pname[64][24]; int rot; double pad[4]; } CssPrintMode;   /* (pad: the page box's padding, top right bottom left) */   /* (rot: the page shown turned, 1 clockwise, -1 back) */
 extern __thread CssPrintMode g_css_print;
 bool css_media_set_color_scheme(const char *scheme);
-const char *css_media_color_scheme(void);   /* (the scheme set, NULL the user's) */
+const char *css_media_color_scheme(void);
+/* What media queries read besides the viewport's size, as a number that changes with it (scheme, preferences, print). */
+uint32_t css_media_env_gen(void);   /* (the scheme set, NULL the user's) */
 /* navigator.preferences: a preference media feature's override (NULL or "": none); true if it changed. */
 bool css_media_set_pref(const char *name, const char *value);
 

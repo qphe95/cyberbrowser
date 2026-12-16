@@ -44,6 +44,31 @@ typedef struct T2Source {
 #define T2_ARITH_OTHER  2   /* a value that is not a number */
 #define T2_ARITH_GENERIC 4  /* an equality's identity test failed too */
 
+/* A call site's one callee, for inlining (t2_callee in quickjs.c): its bytecode, constants and property
+ * sites' caches. */
+typedef struct T2Callee {
+    const uint8_t *bc;
+    uint32_t len;
+    int arg_count, var_count, stack_size;
+    const GCValue *cpool;
+    const uint16_t *site_of;    /* its feedback vector's map, or NULL */
+    const JitIC *ics;
+    GCValue func;               /* the function object */
+    int strict;
+    int n_vref;                 /* its closure variables (up to T2_CALLEE_VREFS), handles; 0: not made yet */
+#define T2_CALLEE_VREFS 16
+    GCHandle vref[T2_CALLEE_VREFS];
+} T2Callee;
+/* Reads inlined code makes, which have no effect: the value, or the uninitialized value to leave for the
+ * interpreter.  t2_pure_elem: obj[key] for an object and an atom's string key, a data property on it or its
+ * prototypes (no exotic object on the way); t2_pure_vref: a closure variable's value (its handle, an int32);
+ * t2_pure_this: v when it is an object. */
+GCValue t2_pure_elem(JSInterpFrame *F, GCValue obj, GCValue key);
+GCValue t2_pure_vref(JSInterpFrame *F, GCValue h);
+GCValue t2_pure_this(JSInterpFrame *F, GCValue v);
+/* 1 when h is a live normal bytecode function of realm ctx, filling c. */
+int t2_callee(GCHandle h, JSContextHandle ctx, T2Callee *c);
+
 T2Code *t2_compile(const T2Source *src);
 /* QJS_T2_LOG=1: what T2 compiles, deopts and why (read once). */
 int t2_logging(void);

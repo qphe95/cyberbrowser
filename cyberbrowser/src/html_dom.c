@@ -2398,7 +2398,12 @@ typedef struct MirState {
     uint64_t log_base, log_reset;
     uint64_t sheet_sig;         /* style/link elements and their parents, in order */
     bool sheet_sig_valid;
+    struct MirSheetElTag *sheet_prev;   /* (mir_note_sheets: the elements then, when sheet_prev_ok) */
+    int sheet_nprev, sheet_capprev;
+    bool sheet_prev_ok;
     uint64_t cssom_seen;        /* g_dom_cssom_relayouts at the last mirror_update */
+    uint64_t cssom_keyed_seen;  /* g_dom_cssom_keyed then */
+    uint64_t cssom_inert_seen;  /* g_dom_cssom_inert then */
 } MirState;
 /* Two mirrors: the page's and the last other document's of this process (an ad frame's: CNN's frames and the page
  * took turns, each rebuilding the other's mirror and so its whole layout, ~50 ms a turn).  g_mir is the one being
@@ -2423,6 +2428,22 @@ static MirState *mir_slot_of(const HtmlDocument *doc) {
 /* CSSOM edits (insertRule, deleteRule, replaceSync, ...) through __cyberRelayout:
  * mirror_update logs them as a SHEETS change, as it does an edited <style>. */
 uint64_t g_dom_cssom_relayouts;
+/* (CSSOM edits since the last mirror update that restyle only elements with their keys, and those keys) */
+static uint64_t g_dom_cssom_keyed;
+static char g_cssom_kb[4096];
+static size_t g_cssom_kn;
+static bool g_cssom_kb_over;
+static uint64_t g_cssom_kb_from;   /* (g_dom_cssom_keyed when the keys began: a mirror that saw less has missed some) */
+void html_cssom_note_keyed(const char *keys) {
+    g_dom_cssom_keyed++;
+    size_t kl = strlen(keys);
+    if (g_cssom_kb_over || g_cssom_kn + kl + 2 > sizeof g_cssom_kb) { g_cssom_kb_over = true; return; }
+    if (g_cssom_kn) g_cssom_kb[g_cssom_kn++] = ' ';
+    memcpy(g_cssom_kb + g_cssom_kn, keys, kl);
+    g_cssom_kn += kl;
+    g_cssom_kb[g_cssom_kn] = 0;
+}
+uint64_t g_dom_cssom_inert;     /* (of them, edits no element matched: css_style_decl.c js_relayout) */
 
 #define MIR_LOG_MAX 16384
 
@@ -2456,6 +2477,8 @@ static void mir_log(uint8_t kind, NodeId id, const HtmlAttribute *old_attrs, con
     c->new_attrs = new_attrs;
     c->empty_changed = 0;
     c->state_changed = 0;
+    c->inert = 0;
+    c->keys = NULL;
     c->style_only = kind == HTML_MIRROR_ATTRS && g_mir_style_only;
 }
 
@@ -2614,6 +2637,11 @@ typedef struct MirStoreAttrs {
 /* A wrapped element's attributes set as JS properties only (what
  * ser_element_attrs reads), after the store's: the ones the store lacks,
  * found by atom. */
+static int mir_extras_fast_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = cyber_getenv("CYBER_MIR_EXTRAS_FAST"); on = !(e && e[0] == '0'); }
+    return on;
+}
 static void mir_store_extras(NodeId s, MirStoreAttrs *a) {
     static const char *const props[] = { "id", "className", "class", "src", "href", "style", "alt", "title",
                                          "width", "height", "type", "value", "name", "placeholder" };
@@ -2630,6 +2658,10 @@ static void mir_store_extras(NodeId s, MirStoreAttrs *a) {
     }
     GCValue obj = dom_js_existing(s);
     if (!JS_IsObject(obj)) return;
+    JSAtom ats[NX];
+    for (int i = 0; i < NX; i++) ats[i] = html_atom(g_mir.ctx, &jat[i], props[i]);
+    /* (none of them an own property, as its shape says: nothing to add.  CYBER_MIR_EXTRAS_FAST=0: looked up) */
+    if (mir_extras_fast_on() && JS_ObjectHasOwnAtomOf(g_mir.ctx, obj, ats, NX, 1) == 0) return;
     int na = dom_attr_count(s);
     for (int i = 0; i < NX && a->n < 64 && a->nowned < 16; i++) {
         bool has = false;
@@ -2637,7 +2669,7 @@ static void mir_store_extras(NodeId s, MirStoreAttrs *a) {
         const char *nm = css_atom_str(aat[i]);
         for (int k = 0; k < a->n && !has; k++) has = a->names[k] == nm;   /* (first one wins) */
         if (has) continue;
-        char *v = js_object_get_own_string_atom(g_mir.ctx, obj, html_atom(g_mir.ctx, &jat[i], props[i]));
+        char *v = js_object_get_own_string_atom(g_mir.ctx, obj, ats[i]);
         if (!v || !v[0]) { free(v); continue; }
         a->names[a->n] = nm;
         a->values[a->n] = v;
@@ -3425,22 +3457,291 @@ static bool mir_rebuild(NodeId root) {
 
 static int mir_verify(JSContextHandle ctx, GCValue js_doc);
 
-/* Which style and link elements there are, in order, under which parents
- * (sheets are scoped to their host): a SHEETS record when that changed. */
-static void mir_note_sheets(void) {
-    HtmlDocument *d = g_mir.doc;
-    size_t n = po_array_count(&d->array);
-    uint64_t sig = 1469598103934665603ull;
+/* CSSOM edits of <style> elements' sheets (css_style_decl.c js_relayout via
+ * html_sheet_note_edit): per element, whether one was an edit that could
+ * matter, and the subjects (".class" or "#id", space separated) of the rules
+ * the others inserted, which no element matched then.  Kept for elements gone
+ * too; full: nothing judged inert any more. */
+#define SHEET_EDIT_MAX 4096
+/* (unkeyed: an edit whose rules' subjects are not all known; keys then stop growing.  edited: one that could matter now) */
+static struct { uint32_t id; bool edited, unkeyed; char *keys; } g_sheet_edit[SHEET_EDIT_MAX];
+static int g_sheet_nedit;
+static bool g_sheet_edit_full;
+
+static int sheet_edit_find(uint32_t id) {
+    for (int i = g_sheet_nedit - 1; i >= 0; i--) if (g_sheet_edit[i].id == id) return i;
+    return -1;
+}
+
+void html_sheet_note_edit(uint32_t owner, bool inert, const char *keys) {
+    if (!owner) return;
+    int i = sheet_edit_find(owner);
+    if (i < 0) {
+        if (g_sheet_nedit == SHEET_EDIT_MAX) { g_sheet_edit_full = true; return; }
+        i = g_sheet_nedit++;
+        g_sheet_edit[i].id = owner;
+        g_sheet_edit[i].edited = false;
+        g_sheet_edit[i].unkeyed = false;
+        g_sheet_edit[i].keys = NULL;
+    }
+    /* ("=keys": subjects some element has, cssom.js ruleInert) */
+    if (keys && keys[0] == '=') { keys++; inert = false; }
+    if (!keys || !keys[0]) { g_sheet_edit[i].edited = g_sheet_edit[i].unkeyed = true; return; }
+    if (!inert) g_sheet_edit[i].edited = true;
+    if (g_sheet_edit[i].unkeyed) return;
+    size_t ol = g_sheet_edit[i].keys ? strlen(g_sheet_edit[i].keys) : 0, kl = strlen(keys);
+    if (ol + kl > 8192) { g_sheet_edit[i].edited = g_sheet_edit[i].unkeyed = true; return; }
+    char *nk = (char *)realloc(g_sheet_edit[i].keys, ol + kl + 2);
+    if (!nk) { g_sheet_edit[i].edited = g_sheet_edit[i].unkeyed = true; return; }
+    if (ol) nk[ol++] = ' ';
+    memcpy(nk + ol, keys, kl + 1);
+    g_sheet_edit[i].keys = nk;
+}
+
+/* Does an element of the document have the class or id (key: ".x" or "#x")? */
+/* (the document's class tokens and ids, gathered once per mir_note_sheets when a key is asked: YouTube's switch
+ * asked each key of each <style> of both lists, a walk of every element each, ~18 ms a switch) */
+typedef struct { uint64_t h; const char *p; uint32_t len; } MirKey;
+static MirKey *g_mk;
+static uint32_t g_mk_mask;
+static uint64_t g_mk_call, g_mk_built = ~0ull;
+static bool g_mk_ok;
+static uint64_t mir_key_hash(bool cls, const char *p, size_t len) {
+    uint64_t h = cls ? 1469598103934665603ull : 1099511628211ull * 7u;
+    for (size_t i = 0; i < len; i++) { h ^= (unsigned char)p[i]; h *= 1099511628211ull; }
+    return h | 1;
+}
+static void mir_key_add(bool cls, const char *p, size_t len, uint32_t *n) {
+    uint64_t h = mir_key_hash(cls, p, len);
+    for (uint32_t s = (uint32_t)h & g_mk_mask;; s = (s + 1) & g_mk_mask) {
+        if (!g_mk[s].h) { g_mk[s] = (MirKey){ h, p, (uint32_t)len }; (*n)++; return; }
+        if (g_mk[s].h == h && g_mk[s].len == len && !memcmp(g_mk[s].p, p, len)) return;
+    }
+}
+static void mir_keys_build(HtmlDocument *d) {
+    g_mk_built = g_mk_call;
+    g_mk_ok = false;
+    size_t n = po_array_count(&d->array), tokens = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        uint32_t used = 0;
+        if (pass) {
+            uint32_t cap = 1024;
+            while (cap < tokens * 2 + 16) cap *= 2;
+            free(g_mk);
+            g_mk = (MirKey *)calloc(cap, sizeof(MirKey));
+            if (!g_mk) return;
+            g_mk_mask = cap - 1;
+        }
+        for (size_t i = 0; i < n; i++) {
+            if (!po_array_is_active(&d->array, (int)i)) continue;
+            HtmlNode *hn = po_array_payload(&d->array, (int)i);
+            if (!hn || hn->type != HTML_NODE_ELEMENT) continue;
+            bool seen_c = false, seen_i = false;
+            for (const HtmlAttribute *a = hn->attributes; a; a = a->next) {
+                if (!a->value || !a->name) continue;
+                bool cls = !seen_c && !strcmp(a->name, "class"), idn = !cls && !seen_i && !strcmp(a->name, "id");
+                if (!cls && !idn) continue;
+                if (cls) seen_c = true; else seen_i = true;
+                if (idn) { if (pass) mir_key_add(false, a->value, strlen(a->value), &used); else tokens++; continue; }
+                for (const char *p = a->value; *p; ) {
+                    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == '\f') p++;
+                    const char *q = p;
+                    while (*q && *q != ' ' && *q != '\t' && *q != '\n' && *q != '\r' && *q != '\f') q++;
+                    if (q > p) { if (pass) mir_key_add(true, p, (size_t)(q - p), &used); else tokens++; }
+                    p = q;
+                }
+            }
+        }
+    }
+    g_mk_ok = true;
+}
+static bool mir_key_present(HtmlDocument *d, const char *key, size_t kl) {
+    if (kl < 2) return true;
+    bool cls = key[0] == '.';
+    const char *k = key + 1;
+    size_t n = po_array_count(&d->array), len = kl - 1;
+    if (g_mk_built != g_mk_call) mir_keys_build(d);
+    if (g_mk_ok) {
+        uint64_t h = mir_key_hash(cls, k, len);
+        for (uint32_t s = (uint32_t)h & g_mk_mask; g_mk[s].h; s = (s + 1) & g_mk_mask)
+            if (g_mk[s].h == h && g_mk[s].len == len && !memcmp(g_mk[s].p, k, len)) return true;
+        return false;
+    }
     for (size_t i = 0; i < n; i++) {
         if (!po_array_is_active(&d->array, (int)i)) continue;
         HtmlNode *hn = po_array_payload(&d->array, (int)i);
+        if (!hn || hn->type != HTML_NODE_ELEMENT) continue;
+        for (const HtmlAttribute *a = hn->attributes; a; a = a->next) {
+            if (!a->value || strcmp(a->name, cls ? "class" : "id")) continue;
+            if (!cls) { if (strlen(a->value) == len && !memcmp(a->value, k, len)) return true; break; }
+            for (const char *p = a->value; *p; ) {
+                while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == '\f') p++;
+                const char *q = p;
+                while (*q && *q != ' ' && *q != '\t' && *q != '\n' && *q != '\r' && *q != '\f') q++;
+                if ((size_t)(q - p) == len && !memcmp(p, k, len)) return true;
+                p = q;
+            }
+            break;
+        }
+    }
+    return false;
+}
+
+/* A <style> whose sheet has no rules that apply now: no text, and CSSOM edits
+ * only of rules matching no element (their subjects' classes and ids none
+ * here).  Its coming, going or moving changes no element's style. */
+static bool mir_sheet_inert(HtmlDocument *d, uint32_t id, bool style, size_t text_len, bool top) {
+    /* (top: a child of <head>, <body> or <html>, whose rules see the document's elements, not a shadow tree's) */
+    if (!style || !top || text_len || g_sheet_edit_full) return false;
+    int i = sheet_edit_find(id);
+    if (i < 0) return true;
+    if (g_sheet_edit[i].edited) return false;
+    const char *k = g_sheet_edit[i].keys;
+    while (k && *k) {
+        const char *e = strchr(k, ' ');
+        size_t kl = e ? (size_t)(e - k) : strlen(k);
+        if (mir_key_present(d, k, kl)) return false;
+        k = e ? e + 1 : k + kl;
+    }
+    return true;
+}
+
+/* A <style> of the document whose sheet is only CSSOM-inserted style rules whose subjects all name a class or an
+ * id (cssom.js ruleInert, matching an element or not): its coming, going or moving restyles only elements with
+ * them.  Its keys, or NULL. */
+static const char *mir_sheet_keyed(uint32_t id, bool style, size_t text_len, bool top) {
+    if (!style || !top || text_len || g_sheet_edit_full) return NULL;
+    int i = sheet_edit_find(id);
+    if (i < 0 || g_sheet_edit[i].unkeyed || !g_sheet_edit[i].keys || !g_sheet_edit[i].keys[0]) return NULL;
+    return g_sheet_edit[i].keys;
+}
+/* (key sets, interned: YouTube's player brings the same ones at every video; full: no more keyed records) */
+static const char *mir_keys_intern(const char *s) {
+    static char *pool[256];
+    static int npool;
+    for (int i = 0; i < npool; i++) if (!strcmp(pool[i], s)) return pool[i];
+    if (npool == 256) return NULL;
+    char *c = strdup(s);
+    if (c) pool[npool++] = c;
+    return c;
+}
+
+/* Which style and link elements there are, in order, under which parents
+ * (sheets are scoped to their host): a SHEETS record when that changed.  The
+ * record is inert (a forced layout keeps its boxes; layouts still collect the
+ * sheets anew) when what changed is only <style> elements whose sheets apply to
+ * nothing (mir_sheet_inert): YouTube's player removes and adds its own a few
+ * times a video, rules for annotation icons, each a forced layout of the whole
+ * page.  CYBER_SHEET_INERT=0: never inert. */
+typedef struct MirSheetElTag { uint32_t id, par; size_t len; bool style, top; } MirSheetEl;
+static void mir_note_sheets(void) {
+    HtmlDocument *d = g_mir.doc;
+    g_mk_call++;   /* (the key set gathered again if asked: attributes may have changed since) */
+    size_t n = po_array_count(&d->array);
+    uint64_t sig = 1469598103934665603ull;
+    static MirSheetEl *cur;
+    static int ncur, capcur;
+    ncur = 0;
+    bool listed = true;
+    (void)n;
+    /* (in tree order: the array's own is not, its indices kept) */
+    for (int i = d->array.first_root; i >= 0; i = po_array_preorder_next(&d->array, i)) {
+        HtmlNode *hn = po_array_payload(&d->array, i);
         if (!hn || hn->type != HTML_NODE_ELEMENT || !mir_is_sheet_tag(hn->tag_name)) continue;
         int p = po_array_parent(&d->array, (int)i);
         HtmlNode *pn = p >= 0 ? po_array_payload(&d->array, p) : NULL;
         uint64_t v[2] = { hn->store_id, pn ? pn->store_id : 0 };
         for (int k = 0; k < 2; k++) { sig ^= v[k]; sig *= 1099511628211ull; }
+        if (listed && ncur == capcur) {
+            int nc = capcur ? capcur * 2 : 64;
+            MirSheetEl *nl = (MirSheetEl *)realloc(cur, (size_t)nc * sizeof(*nl));
+            if (!nl) listed = false;
+            else { cur = nl; capcur = nc; }
+        }
+        bool top_ = pn && pn->tag_name && (!strcmp(pn->tag_name, "head") || !strcmp(pn->tag_name, "body") || !strcmp(pn->tag_name, "html"));
+        if (listed) cur[ncur++] = (MirSheetEl){ (uint32_t)hn->store_id, pn ? (uint32_t)pn->store_id : 0, hn->text_len, hn->tag_name[0] == 's', top_ };
     }
-    if (g_mir.sheet_sig_valid && sig != g_mir.sheet_sig) mir_log(HTML_MIRROR_SHEETS, 0, NULL, NULL);
+    if (g_mir.sheet_sig_valid && sig != g_mir.sheet_sig) {
+        static int inert_env = -1;
+        if (inert_env < 0) { const char *e_ = cyber_getenv("CYBER_SHEET_INERT"); inert_env = !(e_ && e_[0] == '0'); }
+        /* (the lists, the inert ones left out, the same) */
+        bool inert = inert_env && listed && g_mir.sheet_prev_ok;
+        int a = 0, b = 0;
+        while (inert) {
+            while (a < ncur && mir_sheet_inert(d, cur[a].id, cur[a].style, cur[a].len, cur[a].top)) a++;
+            while (b < g_mir.sheet_nprev && mir_sheet_inert(d, g_mir.sheet_prev[b].id, g_mir.sheet_prev[b].style, g_mir.sheet_prev[b].len, g_mir.sheet_prev[b].top)) b++;
+            if (a == ncur || b == g_mir.sheet_nprev) { inert = a == ncur && b == g_mir.sheet_nprev; break; }
+            if (cur[a].id != g_mir.sheet_prev[b].id || cur[a].par != g_mir.sheet_prev[b].par) { inert = false; break; }
+            a++; b++;
+        }
+        /* (not inert: keyed, when what differs is only keyed <style>s besides inert ones, and their keys.
+         * CYBER_SHEET_KEYED=0: never) */
+        const char *keyed = NULL;
+        static int keyed_env = -1;
+        if (keyed_env < 0) { const char *e_ = cyber_getenv("CYBER_SHEET_KEYED"); keyed_env = !(e_ && e_[0] == '0'); }
+        if (!inert && keyed_env && inert_env && listed && g_mir.sheet_prev_ok) {
+            static char kb[4096];
+            size_t kn = 0;
+            bool ok = true;
+            int a2 = 0, b2 = 0;
+            for (;;) {
+                for (int s_ = 0; s_ < 2 && ok; s_++) {
+                    const MirSheetEl *L_ = s_ ? g_mir.sheet_prev : cur;
+                    int ln_ = s_ ? g_mir.sheet_nprev : ncur, *at_ = s_ ? &b2 : &a2;
+                    while (*at_ < ln_) {
+                        const MirSheetEl *m_ = &L_[*at_];
+                        if (mir_sheet_inert(d, m_->id, m_->style, m_->len, m_->top)) { (*at_)++; continue; }
+                        const char *k_ = mir_sheet_keyed(m_->id, m_->style, m_->len, m_->top);
+                        if (!k_) break;
+                        size_t kl_ = strlen(k_);
+                        if (kn + kl_ + 2 > sizeof kb) { ok = false; break; }
+                        if (kn) kb[kn++] = ' ';
+                        memcpy(kb + kn, k_, kl_);
+                        kn += kl_;
+                        (*at_)++;
+                    }
+                }
+                if (!ok) break;
+                if (a2 == ncur || b2 == g_mir.sheet_nprev) { ok = a2 == ncur && b2 == g_mir.sheet_nprev; break; }
+                if (cur[a2].id != g_mir.sheet_prev[b2].id || cur[a2].par != g_mir.sheet_prev[b2].par) { ok = false; break; }
+                a2++; b2++;
+            }
+            if (ok && kn) { kb[kn] = 0; keyed = mir_keys_intern(kb); }
+        }
+        if (!inert && !keyed && cyber_getenv("CYBER_SHEET_INERT_LOG")) {
+            /* (what kept it from being inert: the first elements that differ) */
+            fprintf(stderr, "[sheet-inert] no (listed %d prev_ok %d) at cur %d/%d prev %d/%d\n", (int)listed, (int)g_mir.sheet_prev_ok, a, ncur, b, g_mir.sheet_nprev);
+            for (int s_ = 0; s_ < 2; s_++) {
+                const MirSheetEl *L_ = s_ ? g_mir.sheet_prev : cur; int ln_ = s_ ? g_mir.sheet_nprev : ncur, at_ = s_ ? b : a;
+                if (at_ < ln_) {
+                    int ix_ = html_mirror_index_of(d, L_[at_].id), si_ = sheet_edit_find(L_[at_].id);
+                    HtmlNode *h_ = ix_ >= 0 ? po_array_payload(&d->array, ix_) : NULL;
+                    int pi_ = ix_ >= 0 ? po_array_parent(&d->array, ix_) : -1;
+                    HtmlNode *p_ = pi_ >= 0 ? po_array_payload(&d->array, pi_) : NULL;
+                    fprintf(stderr, "[sheet-inert]   %s: <%s> in <%s> len %zu top %d edited %d keys %.200s\n", s_ ? "prev" : "cur",
+                            h_ && h_->tag_name ? h_->tag_name : "gone", p_ && p_->tag_name ? p_->tag_name : "-", L_[at_].len, (int)L_[at_].top,
+                            si_ >= 0 ? (int)g_sheet_edit[si_].edited : -1, si_ >= 0 && g_sheet_edit[si_].keys ? g_sheet_edit[si_].keys : "");
+                }
+            }
+        }
+        mir_log(HTML_MIRROR_SHEETS, 0, NULL, NULL);
+        if (g_mir.nlog) {
+            g_mir.log[g_mir.nlog - 1].inert = inert ? 1 : keyed ? 4 : 2;   /* (2: not inert, which elements there are moved; for the log) */
+            g_mir.log[g_mir.nlog - 1].keys = keyed;
+        }
+    }
+    g_mir.sheet_prev_ok = false;
+    if (listed) {
+        if (g_mir.sheet_capprev < ncur) {
+            MirSheetEl *nl = (MirSheetEl *)realloc(g_mir.sheet_prev, (size_t)ncur * sizeof(*nl));
+            if (nl) { g_mir.sheet_prev = nl; g_mir.sheet_capprev = ncur; }
+        }
+        if (g_mir.sheet_capprev >= ncur) {
+            if (ncur) memcpy(g_mir.sheet_prev, cur, (size_t)ncur * sizeof(*cur));
+            g_mir.sheet_nprev = ncur;
+            g_mir.sheet_prev_ok = true;
+        }
+    }
     g_mir.sheet_sig = sig;
     g_mir.sheet_sig_valid = true;
 }
@@ -3449,6 +3750,15 @@ static void mir_note_sheets(void) {
 static bool mir_text_slot_on(void) {
     static int on = -1;
     if (on < 0) { const char *e = cyber_getenv("CYBER_MIR_TEXT_SLOT"); on = !(e && e[0] == '0'); }
+    return on;
+}
+
+/* CYBER_MIR_STABLE=0: the array put back in pre-order after every structure change (every index after an added
+ * node moved, the whole map rebuilt, ~26 ms over a YouTube playlist switch).  Else indices stay: added nodes at
+ * the end, readers walking the links for tree order; the array compacted only when deleted nodes pile up. */
+static bool mir_stable_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = cyber_getenv("CYBER_MIR_STABLE"); on = !(e && e[0] == '0'); }
     return on;
 }
 
@@ -3590,13 +3900,39 @@ static HtmlDocument *mirror_update(JSContextHandle ctx, GCValue js_doc, bool ful
      * pre-order, dropping the deleted ones, and index the result. */
     {
         CP_ACC("mirror: reorder + sheets");
-        if (g_mir.structure) mir_reorder();
+        if (g_mir.structure) {
+            PreOrderCompactionArray *a_ = &g_mir.doc->array;
+            if (!mir_stable_on() || a_->tombstone_count > a_->active_count / 4 + 1024) mir_reorder();
+            else g_mir.doc->struct_gen++;
+        }
         if (g_mir.structure || rebuild || full || !g_mir.natives_ok) mir_natives_scan();
         if (g_mir.structure || !g_mir.sheet_sig_valid) mir_note_sheets();
         /* (style sheets edited through the CSSOM since: a SHEETS record, as for a <style>'s text) */
         if (g_mir.cssom_seen != g_dom_cssom_relayouts) {
-            if (!rebuild) { mir_log(HTML_MIRROR_SHEETS, 0, NULL, NULL); g_mir.changed = true; }
+            /* (every edit since no element matched: the record says so, HtmlMirrorChange.inert) */
+            bool inert_ = g_dom_cssom_relayouts - g_mir.cssom_seen == g_dom_cssom_inert - g_mir.cssom_inert_seen;
+            /* (the others all keyed: a keyed record.  CYBER_SHEET_KEYED=0: never) */
+            static int keyed_env_ = -1;
+            if (keyed_env_ < 0) { const char *e_ = cyber_getenv("CYBER_SHEET_KEYED"); keyed_env_ = !(e_ && e_[0] == '0'); }
+            const char *keyed_ = NULL;
+            if (!inert_ && keyed_env_ && !g_cssom_kb_over && g_cssom_kn && g_mir.cssom_keyed_seen == g_cssom_kb_from &&
+                g_dom_cssom_relayouts - g_mir.cssom_seen == (g_dom_cssom_inert - g_mir.cssom_inert_seen) + (g_dom_cssom_keyed - g_mir.cssom_keyed_seen))
+                keyed_ = mir_keys_intern(g_cssom_kb);
+            if (!rebuild) {
+                mir_log(HTML_MIRROR_SHEETS, 0, NULL, NULL);
+                if (g_mir.nlog) {
+                    g_mir.log[g_mir.nlog - 1].inert = inert_ ? 1 : keyed_ ? 4 : 3;   /* (3: CSSOM edits, not inert; for the log) */
+                    g_mir.log[g_mir.nlog - 1].keys = keyed_;
+                }
+                g_mir.changed = true;
+            }
             g_mir.cssom_seen = g_dom_cssom_relayouts;
+            g_mir.cssom_inert_seen = g_dom_cssom_inert;
+            g_mir.cssom_keyed_seen = g_dom_cssom_keyed;
+            g_cssom_kn = 0;
+            g_cssom_kb[0] = 0;
+            g_cssom_kb_over = false;
+            g_cssom_kb_from = g_dom_cssom_keyed;
         }
         html_document_find_roots(g_mir.doc);
     }
@@ -3734,6 +4070,8 @@ static int mir_verify(JSContextHandle ctx, GCValue js_doc) {
         PreOrderCompactionArray *a = &g_mir.doc->array;
         int expect = 0;
         bool ordered = a->tombstone_count == 0 && a->count == a->active_count;
+        if (mir_stable_on()) ordered = false, expect = (int)a->count;   /* (not kept in order) */
+        bool stable_ = mir_stable_on();
         for (int r = a->first_root; r >= 0 && ordered; r = po_array_next_sibling(a, r)) {
             /* Pre-order walk over the links (no stack). */
             int i = r;
@@ -3746,7 +4084,7 @@ static int mir_verify(JSContextHandle ctx, GCValue js_doc) {
                 i = po_array_next_sibling(a, i);
             }
         }
-        if (!ordered || (size_t)expect != a->count) {
+        if (!stable_ && (!ordered || (size_t)expect != a->count)) {
             fprintf(stderr, "[mirror-verify] array not in pre-order (count %zu, active %zu, tombstones %zu)\n",
                     a->count, a->active_count, a->tombstone_count);
             diffs++;

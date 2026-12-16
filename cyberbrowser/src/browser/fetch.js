@@ -1382,6 +1382,22 @@ function networkFetch(req, preflight, ctl) {
     /* (the body is read as it is sent: its stream, the page's, is used) */
     var bodyP = ctl.sync ? syncRes(true, req.body ? (req.body.bytes || null) : null) : req.body ? readAll(req.body) : P.resolve(null);
     if (ctl.sync && req.body && !req.body.bytes) return syncRes(true, networkError('a synchronous request cannot send a stream'));
+    /* (fetch()'s own requests: the body as it comes (__cyberHttp's opts.stream, a cors read's), a stream the record's
+     * body becomes; not with integrity metadata (it reads the body whole), nor a preflight's or a synchronous one's) */
+    var st_ = null, sc_ = null, sink_ = null;
+    /* (a same-origin one too: YouTube's get_watch, read as it comes, starts the next video before its page data is in) */
+    if (ctl.stream && !ctl.sync && !preflight && !req.integrity && (req.tainting === 'cors' || (req.tainting === 'basic' && req.mode !== 'navigate' && req.mode !== 'no-cors'))) {
+        st_ = SX.createReadableByteStream(function () { }, function () { return P.resolve(); }, function () { return P.resolve(); });
+        sc_ = SX.controller(st_);
+        sink_ = function (kind, data) {
+            if (SX.state(st_) !== 'readable') return;
+            try {
+                if (kind === 0) { if (data && data.byteLength) SX.readableByteStreamControllerEnqueue(sc_, new Uint8Array(data)); }
+                else if (kind === 1) SX.readableByteStreamControllerClose(sc_);
+                else errorStream(st_, TE(String(data || 'network error')));
+            } catch (e) { }
+        };
+    }
     return then(bodyP, function (bytes) {
         if (ctl.aborted) return networkError('aborted');
         if (bytes === null && (req.method === 'POST' || req.method === 'PUT')) bytes = new Uint8Array(0);
@@ -1389,7 +1405,8 @@ function networkFetch(req, preflight, ctl) {
         if (ctl.sync) {
             try { sent = syncRes(true, cyberHttp(noFrag.href, req.method, lines, bytes, { cors: req.tainting === 'cors', frame: req.mode === 'navigate' || !!(req.fedcm && req.mode === 'no-cors'), origin: so, sync: true })); }
             catch (e) { sent = syncRes(false, e); }
-        } else sent = cyberHttp(noFrag.href, req.method, lines, bytes, { cors: req.tainting === 'cors', frame: req.mode === 'navigate' || !!(req.fedcm && req.mode === 'no-cors'), origin: so });
+        } else sent = cyberHttp(noFrag.href, req.method, lines, bytes, sink_ ? { cors: req.tainting === 'cors', frame: req.mode === 'navigate' || !!(req.fedcm && req.mode === 'no-cors'), origin: so, stream: sink_ }
+                                                                         : { cors: req.tainting === 'cors', frame: req.mode === 'navigate' || !!(req.fedcm && req.mode === 'no-cors'), origin: so });
         return then(sent, function (rec) {
             var head = parseHead(rec.head);
             var resp = newResponseState();
@@ -1398,6 +1415,11 @@ function networkFetch(req, preflight, ctl) {
             if (authNew && rec.status !== 401) authCache[url.origin] = authNew;
             resp.statusText = head.statusText;
             resp.headerList = head.headerList;
+            if (rec.streamed && st_) {
+                resp.bytes = null;
+                resp.body = { stream: st_, source: null, length: null, bytes: null, used: false, error: null };
+                return resp;
+            }
             var body = new Uint8Array(rec.body);
             resp.bytes = body;
             resp.body = bodyFromBytes(body);
@@ -1952,7 +1974,7 @@ function fetch(input, init) {
     try { reqObj = new Request(input, init); } catch (e) { return P.reject(e); }
     if (typeof global.__cyberNoteInitiator === 'function') { try { global.__cyberNoteInitiator(reqObj.url); } catch (e) { } }
     var req = RQ.get(reqObj), signal = SIG.get(reqObj);
-    var ctl = { aborted: false };
+    var ctl = { aborted: false, stream: true };
     var respObj = null;
     var abortFetch = function (error) {
         p.reject(error);

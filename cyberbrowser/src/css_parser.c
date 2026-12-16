@@ -4364,9 +4364,14 @@ __thread CssPrintMode g_css_print;
 
 const char *css_media_color_scheme(void) { return g_mq_color_scheme; }
 
+/* (bumped when anything a query reads besides the viewport's size changes: css_media_env_gen) */
+static uint32_t g_mq_env_gen;
+uint32_t css_media_env_gen(void) { return g_mq_env_gen + (g_css_print.on ? 0x40000000u : 0); }
+
 bool css_media_set_color_scheme(const char *scheme) {
     if (scheme == g_mq_color_scheme) return false;
     g_mq_color_scheme = scheme;
+    g_mq_env_gen++;
     return true;
 }
 
@@ -4381,6 +4386,7 @@ bool css_media_set_pref(const char *name, const char *value) {
         const char *v = value ? value : "";
         if (!strcmp(g_mq_pref[i], v)) return false;
         snprintf(g_mq_pref[i], sizeof g_mq_pref[i], "%s", v);
+        g_mq_env_gen++;
         return true;
     }
     return false;

@@ -258,6 +258,7 @@ static void collect(void *ud, const char *prop, const char *value, bool importan
 }
 
 /* Take the snapshot again when the document changed since. */
+static double root_fs_of(JSContextHandle ctx, ComputedStyle *cs);
 static void refresh(JSContextHandle ctx, ComputedStyle *cs) {
     CST("refresh %u", (unsigned)cs->el);
     uint64_t stamp = dom_change_stamp();
@@ -310,11 +311,26 @@ taken:
     double v = 0;
     if (JS_ToFloat64(ctx, &v, JS_GetPropertyStr(ctx, win, "innerWidth")) == 0) cs->vw = v;
     if (JS_ToFloat64(ctx, &v, JS_GetPropertyStr(ctx, win, "innerHeight")) == 0) cs->vh = v;
+    /* (the root's font size: asked when a value needs it (root_fs_of), rem's alone. Asked here, every refresh
+     * of a style read laid the document out for it, YouTube's getComputedStyle reads ~15 ms a playlist switch.
+     * CYBER_CS_LAZY_ROOT=0: here, as before) */
+    cs->root_font_size = -1.0;
+    static int lazy_env = -1;
+    if (lazy_env < 0) { const char *e_ = getenv("CYBER_CS_LAZY_ROOT"); lazy_env = !(e_ && e_[0] == '0'); }
+    if (!lazy_env) root_fs_of(ctx, cs);
+}
+
+/* (the root's font size, px: asked once a refresh) */
+static double root_fs_of(JSContextHandle ctx, ComputedStyle *cs)
+{
+    if (cs->root_font_size >= 0.0) return cs->root_font_size;
     cs->root_font_size = 16;
+    GCValue win = JS_GetGlobalObject(ctx);
     NodeId root = dom_node_of(JS_GetPropertyStr(ctx, JS_GetPropertyStr(ctx, win, "document"), "documentElement"));
     double rfs = 0;
     if (root && root != cs->el && layout_query_font_size(ctx, dom_js(ctx, root), &rfs) && rfs > 0) cs->root_font_size = rfs;
     else if (root == cs->el && cs->used.font_size > 0) cs->root_font_size = cs->used.font_size;
+    return cs->root_font_size;
 }
 
 /* (the slot in host's shadow tree el is assigned to: the first slot in tree order of its slot name) */
@@ -734,7 +750,13 @@ static void env_of(JSContextHandle ctx, ComputedStyle *cs, const CssPropDef *p, 
         ComputedStyle *fc = is_fs ? par : cs;
         if (fc && fc->styled && !strcmp(computed_of(ctx, fc, "font-size"), "0px")) env->font_size = 0.0;
     }
-    env->root_font_size = cs->root_font_size;
+    {
+        /* (rem in it, any case, or an escape that may spell it) */
+        bool rem_ = !v || strchr(v, '\\') || strchr(v, '(');   /* (var(), env(), attr(), calc(): may hold one) */
+        for (const char *q = v; q && *q && !rem_; q++)
+            if ((q[0] | 0x20) == 'r' && (q[1] | 0x20) == 'e' && (q[2] | 0x20) == 'm') rem_ = true;
+        env->root_font_size = rem_ ? root_fs_of(ctx, cs) : 16.0;
+    }
     /* (ch and ex: of the font it has; in font-size, of the parent's, a pseudo-element's its originating element's) */
     if (v && (strstr(v, "ch") || strstr(v, "ex")) && (!is_fs || strchr(v, '(') || cs->pseudo)) {
         const char *fam = computed_of(ctx, is_fs && par ? par : cs, "font-family");
@@ -3101,6 +3123,31 @@ char *computed_style_value(JSContextHandle ctx, ComputedStyle *cs, const char *p
             }
         }
         return r;
+    }
+    /* (display or visibility of an element's own box, from a layout current for its own style: a change elsewhere
+     * lays nothing out.  YouTube's annotations ask goog.style.getSize, getComputedStyle(el).display first, for each
+     * card at each switch.  Not under a transition or animation, nor a pseudo element.  CYBER_CS_DISPLAY_FAST=0: off) */
+    {
+        static int fd_env = -1;
+        if (fd_env < 0) { const char *e_ = getenv("CYBER_CS_DISPLAY_FAST"); fd_env = !(e_ && e_[0] == '0'); }
+        int which = len == 7 && !memcmp(prop, "display", 7) ? 0 : len == 10 && !memcmp(prop, "visibility", 10) ? 1 :
+                    len == 17 && !memcmp(prop, "image-orientation", 17) ? 4 : -1;
+        if (fd_env && which >= 0 && !cs->pseudo && !(anim_any() && (anim_has(cs->el, 0) || layout_query_has_anim_spec(cs->el)))) {
+            extern bool layout_query_text_names(JSContextHandle ctx, NodeId id, const char *out[5]);
+            const char *nm[5];
+            if (layout_query_text_names(ctx, cs->el, nm)) {
+                static int vf_env = -1;
+                if (vf_env < 0) vf_env = getenv("CYBER_CS_DISPLAY_VERIFY") ? 1 : 0;
+                if (!vf_env) return strdup(nm[which]);
+                refresh(ctx, cs);
+                const char *pn_ = which == 4 ? "image-orientation" : which ? "visibility" : "display";
+                const char *slow = cs->styled && cs->spec ? computed_of(ctx, cs, pn_) : NULL;
+                if (!slow || strcmp(slow, nm[which]))
+                    fprintf(stderr, "[cs-display-verify] <%s.%.40s> %s: fast %s, slow %s\n", dom_tag_name(cs->el),
+                            dom_get_attr_str(cs->el, "class") ? dom_get_attr_str(cs->el, "class") : "", pn_, nm[which], slow ? slow : "(none)");
+                return strdup(slow ? slow : nm[which]);
+            }
+        }
     }
     refresh(ctx, cs);
     if (!cs->styled || !cs->spec) return strdup("");

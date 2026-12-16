@@ -2169,7 +2169,7 @@
             if (!impl) throw new TypeError('Illegal invocation');
             return impl;
         };
-        define(HP, 'pushState', function pushState(state, unused, url) { var h = histOf(this); if (arguments.length < 2) throw new TypeError("Failed to execute 'pushState' on 'History': 2 arguments required, but only " + arguments.length + ' present.'); h.update('pushState', state, url, true); });
+        define(HP, 'pushState', function pushState(state, unused, url) { var h = histOf(this); if (arguments.length < 2) throw new TypeError("Failed to execute 'pushState' on 'History': 2 arguments required, but only " + arguments.length + ' present.'); h.update('pushState', state, url, true); if (typeof global.__cyberNavNote === 'function' && global === global.top) global.__cyberNavNote(); });
         define(HP, 'replaceState', function replaceState(state, unused, url) { var h = histOf(this); if (arguments.length < 2) throw new TypeError("Failed to execute 'replaceState' on 'History': 2 arguments required, but only " + arguments.length + ' present.'); h.update('replaceState', state, url, false); });
         define(HP, 'back', function back() { histOf(this).traverse(-1); });
         define(HP, 'forward', function forward() { histOf(this).traverse(1); });
@@ -3724,7 +3724,11 @@
          * (tab_main.c, every 300 ms), each ancestor's extent laid the page out during YouTube's video switches) */
         for (var e = from; e && e.nodeType === 1 && e !== d.body && e !== d.documentElement; e = flatParent(e)) {
             var oy = '';
-            try { oy = global.getComputedStyle(e).overflowY; } catch (x) { }
+            try {
+                var fy = typeof global.__cyberOverflowY === 'function' ? global.__cyberOverflowY(e) : null;
+                if (global.__cyberOvyVerify && fy !== null && fy !== global.getComputedStyle(e).overflowY) console.error('[ovy-verify] ' + e.localName + '.' + e.className + ' fast ' + fy + ' slow ' + global.getComputedStyle(e).overflowY);
+                oy = fy !== null ? fy : global.getComputedStyle(e).overflowY;
+            } catch (x) { }
             if (oy !== 'auto' && oy !== 'scroll') continue;
             if (e.scrollHeight > e.clientHeight + 1) return false;
         }
@@ -3922,14 +3926,18 @@
                     /* (not while a wheel scrolls, nor more than every 50 ms: each a hit test of the whole page,
                      * which browsers too hold back while scrolling and update after) */
                     var now2 = global.performance.now();
-                    if (now2 < pointer.wheelUntil || now2 - (pointer.recheckAt || 0) < (pointer.recheckGap || 50)) return;
+                    if (now2 < pointer.wheelUntil || now2 - (pointer.recheckAt || 0) < 50) return;
+                    /* (the page's layout current: a hit test costs little, every 50 ms.  Not current: one that lays
+                     * the page out again, as while it animates and loads, held back in proportion to its cost, at
+                     * most a second -- YouTube's video switch changed the page in every frame, and each recheck
+                     * laid it out, ~75 ms of a switch) */
+                    var clean2 = global.__cyberLayoutClean && global.__cyberLayoutClean();
+                    if (!clean2 && now2 - (pointer.recheckAt || 0) < (pointer.recheckGap || 50)) return;
                     pointer.recheckAt = now2;
                     var t2 = null;
                     try { t2 = hitAt(pointer.x, pointer.y); } catch (e) { return; }
-                    /* (one that had to lay the page out again, as while it animates and loads: held back in
-                     * proportion, at most a second, so it costs the page no more than a few percent) */
                     var took2 = global.performance.now() - now2;
-                    pointer.recheckGap = Math.min(1000, Math.max(50, took2 * 20));
+                    if (!clean2) pointer.recheckGap = Math.min(1000, Math.max(clean2 === undefined ? 50 : 500, took2 * 40));
                     if (t2 && t2 !== pointer.over && !frameInput(t2)) overTo(t2, pointer.x, pointer.y);
                 } });
             }
@@ -4127,10 +4135,17 @@
             var one = words.length === 1 && (words[0] === 'dark' || words[0] === 'light') ? words[0] : null;
             if (global.__cyberColorScheme) global.__cyberColorScheme(one);
         };
+        /* (an answer kept under __cyberMediaKey, which changes with anything a query reads) */
+        var mediaKey = global.__cyberMediaKey;
         var mqlMatches = function (mql) {
             var p = MQL_PRIVATE.get(mql);
-            if (/prefers-color-scheme/i.test(p.query)) syncScheme();
-            return !!evalMedia.call(global, p.query).matches;
+            if (p.scheme === undefined) p.scheme = /prefers-color-scheme/i.test(p.query);
+            if (p.scheme) syncScheme();
+            if (!mediaKey) return !!evalMedia.call(global, p.query).matches;
+            var k = mediaKey();
+            if (k === p.mk) return p.mv;
+            p.mk = k;
+            return (p.mv = !!evalMedia.call(global, p.query).matches);
         };
         var MediaQueryList = function MediaQueryList() { throw new TypeError('Illegal constructor'); };
         MediaQueryList.prototype = Object.create(ETP);

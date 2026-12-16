@@ -4337,6 +4337,10 @@ JSClassDef js_performance_observer_class_def = {
 
 // Performance.now() - high resolution timestamp
 double g_performance_time_origin = 0.0;
+/* (the page clock's epoch ms less its high-resolution ms, when the origin was set: timeOrigin is the origin in
+ * ms since 1970, as timeOrigin + now() is Date.now() (High Resolution Time); resource entries' times, epoch ms,
+ * came out as ~1.8e12 past the origin) */
+double g_performance_epoch_delta = 0.0;
 
 /* The page clock at high resolution; CYBER_DET_TIME: deterministic
  * (det_clock.h). */
@@ -4368,7 +4372,8 @@ GCValue js_performance_now(JSContextHandle ctx, GCValue this_val, int argc, GCVa
 // Performance.timeOrigin getter
 GCValue js_performance_get_time_origin(JSContextHandle ctx, GCValue this_val) {
     (void)this_val;
-    return JS_NewFloat64(ctx, g_performance_time_origin);
+    /* (coarsened as now() is) */
+    return JS_NewFloat64(ctx, floor((g_performance_time_origin + g_performance_epoch_delta) * 200.0) / 200.0);
 }
 
 // Helper to get PerformanceData from JS object

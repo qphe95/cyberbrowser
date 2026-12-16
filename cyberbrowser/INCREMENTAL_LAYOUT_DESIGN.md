@@ -242,3 +242,42 @@ text-clip tests read hot bits (`HOT_CANVAS`, `HOT_CLIPTEXT`) instead of every bo
 (1.48 -> 0.73 ms a layout); Arabic joining walks only the block containers holding a box a run can start at
 (`CYBER_ARJ_RANGES=0` off, `CYBER_ARJ_LOG=1` prints ranges and a hash of the rewritten text; same hashes on
 ar.wikipedia either way). Its scan of every text box for Arabic is the rest (~1.3 ms on Wikipedia).
+
+## 8. Subtree-only forced layouts: the YouTube switch, re-measured (2026-12-15)
+
+Goal: a playlist switch in 1.0-1.3 s. The slow switches (~1.8 s) are one ~800 ms rAF task of YouTube's
+scheduler that covers the moment the video passes 0.3 s; Chrome runs the same task in ~200 ms. In it,
+forced layouts are ~20% (the rest: YouTube's JS ~45%, allocation/handles ~17%).
+
+**Whole switch** (`CYBER_LPH_FROM="@@Y click next #2"`, `UNTIL="@@Y moving"`): 56 forced layouts, 526 ms.
+Flow 125 (of it "fj: absolute" 96: YouTube's whole app is `ytd-app`, an absolutely positioned box, so
+the page's flow runs inside that stage), style 65, tree build + setup 45, restyle prepare 45, t: keep
+44, store 20, then ~30 stages of 5-19 ms each.
+
+**Profile of the forced layouts** (switch sample, current build): of 394 samples, child-list changes
+cost ~70: `mir_reorder` (the mirror's array put back in tree order, map rebuilt) 26, `layout_tree_carry`
+20, the style document rebuilt 13, `layout_build_orders` 13. The style pass is 172.
+
+**The description fitter** (YouTube's `ytd-text-inline-expander`: a new span, then `scrollHeight` of
+`#snippet`, ~10-12 times a switch at ~9 ms each). Reproduced as an in-page bench (scratch `ypl/probe7b.js`:
+60 x {new span; read scrollHeight} on the settled watch page, 8,190 elements): 6.6 ms a read, 5.9 ms of
+it layout spread over ~60 stages of 0.05-1 ms; each visits every box (~17 ns a box, 12,800 boxes) even
+though only the snippet changed.
+
+**Why every stage is O(page):** the mirror's node array, the style document and the layout tree are
+dense arrays kept in tree order; an inserted node shifts and renumbers everything after it, and every
+per-node array is rebuilt. So the order of work:
+
+1. **Stable indices (I1).** The mirror stops reordering: new nodes go to the end, indices never move;
+   tree order is kept by the links (and a preorder list built lazily where a pass needs it). Then the
+   style document and the layout tree splice the changed parents' children instead of rebuilding.
+   Needs an audit of every reader that takes array order for tree order (sub_end ranges, `a < b`
+   comparisons). Expected: ~70 ms a switch, and the base for the rest.
+2. **Changed range per layout (I2).** With stable indices, the set of boxes a layout must touch is the
+   changed subtrees plus ancestors; whole-tree stages (box start, fonts, white space, images, anon tables,
+   animate, pseudo attach, blockify, replaced, offsets, snapshots) run over that set.
+3. **Query-local layout (I6+).** A read inside one size-bounded subtree lays out that subtree alone.
+
+Already tried today: forced layouts no longer restyle everything after one style-map flip (as frames
+don't; `CYBER_LQ_MAPS_ALL=1` restores it). Exact (keep-verify 0 differ) but the layout after a flip still
+reuses nothing (~33 ms), so little gained.

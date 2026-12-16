@@ -107,7 +107,7 @@ static bool media_log_on(void) {
     }
     return on;
 }
-#define MEDIA_LOG(...) do { if (media_log_on()) { fprintf(stderr, "[media] " __VA_ARGS__); fputc('\n', stderr); } } while (0)
+#define MEDIA_LOG(...) do { if (media_log_on()) { extern double cyber_wall_ms_now(void); fprintf(stderr, "[media] %.1f ", cyber_wall_ms_now()); fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); } } while (0)
 
 static MediaBuffer *sb_media(GCValue sb_obj) {
     SourceBufferData *sb = (SourceBufferData *)gc_deref(JS_GetOpaqueHandle(sb_obj, js_source_buffer_class_id));
@@ -495,6 +495,10 @@ GCValue js_source_buffer_append_buffer(JSContextHandle ctx, GCValue this_val, in
     /* ArrayBuffer, or a view on one (TypedArray / DataView). */
     size_t size = 0;
     const uint8_t *data = JS_GetArrayBuffer(ctx, &size, argv[0]);
+    /* (not an ArrayBuffer: JS_GetArrayBuffer left a TypeError pending, which a view is not -- dropped, or it came out of
+     * a later call: YouTube's player saw "ArrayBuffer object expected" thrown by appendBuffer of a Uint8Array, and
+     * stopped) */
+    if (!data && JS_HasException(ctx)) JS_GetException(ctx);
     if (!data && JS_IsObject(argv[0])) {
         GCValue buf = JS_GetPropertyStr(ctx, argv[0], "buffer");
         size_t whole = 0;
@@ -1285,6 +1289,40 @@ void media_element_load(JSContextHandle ctx, GCValue video) {
 
 /* load() as a script calls it */
 void media_element_load_called(JSContextHandle ctx, GCValue video) {
+    /* (a MediaSource attached: the load algorithm all the same -- abort and emptied, the MediaSource detached
+     * (sourceclose), the playback position 0, paused, HAVE_NOTHING; then the resource selection with the src
+     * as it is: the same MediaSource again only while its URL is still registered.  YouTube's next video calls
+     * load() from stopVideo and builds the next video's first request from getCurrentTime(): with the old
+     * position still running (5.3 s), the server sent the video from its 3 s cluster and the first 3 s came a
+     * round trip later, playing ~0.4 s late.  CYBER_MSE_LOAD_RESET=0: as before, nothing) */
+    {
+        static int env = -1;
+        if (env < 0) { const char *e_ = cyber_getenv("CYBER_MSE_LOAD_RESET"); env = !(e_ && e_[0] == '0'); }
+        MediaPlayer *p0 = player_of(video);
+        if (env && p0 && !p0->plain) {
+            MEDIA_LOG("load() with a MediaSource: detached");
+            double t0 = player_time(p0);
+            media_queue_event(video, "abort", false);
+            media_queue_event(video, "emptied", false);
+            if (t0 != 0.0) media_queue_event(video, "timeupdate", false);
+            media_element_detach(ctx, video);
+            g_dom_needs_layout = 1;
+            const char *src = dom_get_attr_str(dom_node_of(video), "src");
+            if (src && !strncmp(src, "blob:", 5)) {
+                GCValue registry = JS_GetPropertyStr(ctx, JS_GetGlobalObject(ctx), "__blobRegistry");
+                GCValue obj = JS_IsObject(registry) ? JS_GetPropertyStr(ctx, registry, src) : JS_UNDEFINED;
+                if (JS_IsObject(obj) && !SAFE_IS_NULL(JS_GetOpaqueHandle(obj, js_media_source_class_id))) {
+                    MediaSourceDataHandle ms = JS_GetOpaqueHandle(obj, js_media_source_class_id);
+                    /* (closed again by the detach: it may open once more) */
+                    if (SAFE_GET_OR(ms, MediaSourceDataHandle, ready_state, 1) == 0) {
+                        JS_SetPropertyStr(ctx, video, "__mediaSource", obj);
+                        media_element_attach(ctx, video, obj);
+                    }
+                }
+            }
+            return;
+        }
+    }
     media_element_load(ctx, video);
     MediaPlayer *p = player_of(video);
     if (p) p->load_called = true;
@@ -1876,6 +1914,12 @@ static void *vid_thread(void *arg) {
                     fprintf(stderr, "[vid-time] %u frames %dx%d: sink mean %.2f ms, max %.2f, dropped %u\n", vt_n_, w, h, vt_sum_ / 200, vt_max_, vt_drop_);
                     vt_sum_ = vt_max_ = 0; vt_drop_ = 0;
                 }
+            }
+            {
+                /* (CYBER_VID_LOG=1: each frame sent, wall ms and media time) */
+                static int vl_ = -1;
+                if (vl_ < 0) { const char *e = getenv("CYBER_VID_LOG"); vl_ = e && e[0] == '1'; }
+                if (vl_) fprintf(stderr, "[vid-sent] wall %llu t %.3f sent %d\n", (unsigned long long)now, t, (int)sent_);
             }
             if (!sent_) continue;
             pthread_mutex_lock(&g_vid_mu);

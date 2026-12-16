@@ -241,6 +241,10 @@ typedef struct HtmlMirrorChange {
     uint8_t empty_changed;          /* CHILDREN: the element went from no children to some, or back */
     uint8_t state_changed;          /* ATTRS: a state selectors see changed too (:hover, :popover-open) */
     uint8_t style_only;             /* ATTRS: its style attributes alone changed (no selector but a [style] one sees it) */
+    uint8_t inert;                  /* SHEETS: 1 CSSOM edits whose rules no element matched when made (cssom.js ruleInert); 2 style
+                                     * or link elements moved, 3 other CSSOM edits (for logs); 4 keyed: only <style> elements
+                                     * whose rules restyle only elements with the classes and ids in `keys` came, went or moved */
+    const char *keys;               /* SHEETS keyed: ".x #y ..." (interned, lives as long as the process) */
     const HtmlAttribute *old_attrs; /* ATTRS: the list before and after */
     const HtmlAttribute *new_attrs;
 } HtmlMirrorChange;
@@ -249,6 +253,11 @@ typedef struct HtmlMirrorChange {
  * element's style attributes alone changing): what matched an element holds
  * while it stays (css_layout.c cascade_at). */
 extern uint64_t g_html_match_epoch;
+
+/* A CSSOM edit of an element's sheet (css_style_decl.c js_relayout): inert,
+ * rules whose subjects' classes or ids (keys: ".x #y", space separated) no
+ * element has; else one that could matter.  html_dom.c mir_note_sheets. */
+void html_sheet_note_edit(uint32_t owner, bool inert, const char *keys);
 
 /* The current end of the change log (pass it to html_mirror_changes later). */
 uint64_t html_mirror_change_seq(void);

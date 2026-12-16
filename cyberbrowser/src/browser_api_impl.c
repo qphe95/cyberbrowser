@@ -320,6 +320,15 @@ static int js_match_media_get_viewport_height(JSContextHandle ctx) {
     return h;
 }
 
+/* __cyberMediaKey(): a number that changes whenever a media query's answer could (the viewport's size, the
+ * scheme, preferences, print mode): dom_events.js keeps each MediaQueryList's answer under it. */
+static GCValue js_media_key(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    (void)this_val; (void)argc; (void)argv;
+    int w = js_match_media_get_viewport_width(ctx), h = js_match_media_get_viewport_height(ctx);
+    double k = ((double)css_media_env_gen() * 65536.0 + (double)(w & 0xffff)) * 65536.0 + (double)(h & 0xffff);
+    return JS_NewFloat64(ctx, k);
+}
+
 // MediaQueryList listener helpers (viewport is static, so listeners are just stored).
 static GCValue js_match_media_add_listener(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
     (void)this_val;
@@ -3829,6 +3838,8 @@ void init_browser_api_impl(JSContextHandle ctx, GCValue global) {
     // Initialize time origin on first setup
     if (g_performance_time_origin == 0.0) {
         g_performance_time_origin = performance_get_time_ms();
+        extern double g_performance_epoch_delta;
+        g_performance_epoch_delta = page_clock_epoch_ms() - g_performance_time_origin;
     }
     
     GCValue performance_proto = JS_NewObject(ctx);
@@ -4022,6 +4033,8 @@ void init_browser_api_impl(JSContextHandle ctx, GCValue global) {
     // matchMedia
     JS_SetPropertyStr(ctx, window, "matchMedia",
         JS_NewCFunction(ctx, js_match_media, "matchMedia", 1));
+    JS_DefinePropertyValueStr(ctx, window, "__cyberMediaKey", JS_NewCFunction(ctx, js_media_key, "__cyberMediaKey", 0),
+                              JS_PROP_CONFIGURABLE);
     
     // btoa / atob
     JS_SetPropertyStr(ctx, window, "btoa",

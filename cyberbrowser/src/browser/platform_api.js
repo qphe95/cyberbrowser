@@ -4948,6 +4948,11 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
         return undo;
     };
     var VT_ACTIVE = { cur: null };
+    var vtSetTimeout = global.setTimeout, vtTaskOn_ = -1;
+    var vtTaskOn = function () {
+        if (vtTaskOn_ < 0) vtTaskOn_ = typeof global.__cyberEnvFlag === 'function' && global.__cyberEnvFlag('VT_SKIP_TASK', false) ? 1 : 0;
+        return vtTaskOn_ === 1;
+    };
     var newViewTransition = function (update, types, doc, root, pre) {
         var vt = Object.create(ViewTransition.prototype), resolveReady, rejectReady, resolveFinished, rejectFinished,
             resolveDone, rejectDone, skipped = false, timedOut = false, vtWaits = 0;
@@ -4998,7 +5003,13 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
                 if (vtOld && doc) { try { vtOld.rootIn = vtRootNamed(doc); vtOld.rootName = vtName(doc.documentElement) || 'root'; } catch (e) { vtOld.rootIn = false; } }
             }
         };
-        Promise.resolve().then(function () { vtCapOld(); if (!skipped) vtFreeze(); return update(); }).then(function (v) {
+        /* (a transition skipped before its update was called: the update in a task of its own, the standard's "schedule the
+         * update callback" -- not a microtask of the task that started it.  YouTube's next video in a playlist starts one
+         * from a frame callback, its page's whole update ~0.5-0.9 s.  Off by default (CYBER_VT_SKIP_TASK=1 on): A/B on
+         * YouTube's playlist switch 1012 -> 1758 ms median, the update later behind other work) */
+        Promise.resolve().then(function () {
+            if (skipped && vtTaskOn()) return new Promise(function (r) { vtSetTimeout.call(global, r, 0); });
+        }).then(function () { vtCapOld(); if (!skipped) vtFreeze(); return update(); }).then(function (v) {
             vtThaw();
             global.clearTimeout(timer);
             if (timedOut) return;
@@ -5415,10 +5426,15 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
         var t = o.top === undefined ? undefined : by ? rawTop.get.call(el) + o.top : o.top;
         return scrollGo(el, l, t, o.behavior);
     }
+    /* (whether 0 written to an element moves nothing, without a layout: layout_api.c) */
+    function scrollZero(el) { var f = global.__cyberScrollZero; return typeof f === 'function' && f(el) === true; }
     if (rawTop && rawLeft) [['scrollTop', rawTop], ['scrollLeft', rawLeft]].forEach(function (d) {
         var top = d[0] === 'scrollTop', raw = d[1];
         Object.defineProperty(ELP, d[0], { configurable: true, enumerable: raw.enumerable, get: raw.get, set: function (v) {
             if (!(this instanceof global.Element)) throw new TypeError('Illegal invocation');
+            /* (0 written to an element already at 0 with no smooth scroll running: nothing moves -- skip the
+             * computed style and snap search; YouTube resets scrollTop of unscrolled panels on every navigation) */
+            if (+v === 0 && !scrollRuns.has(this) && (scrollZero(this) || raw.get.call(this) === 0)) return;
             scrollGo(this, top ? undefined : +v, top ? +v : undefined);
         } });
     });
@@ -6956,8 +6972,10 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
         var d = Object.getOwnPropertyDescriptor(global, k), val;
         if (!d) return;
         var mine = function () { return this === undefined || this === null || this === global; };
-        var get = d.get ? function () { if (!mine.call(this)) throw new TypeError('Illegal invocation'); return d.get.call(global); }
-                        : function () { if (!mine.call(this)) throw new TypeError('Illegal invocation'); return val; };
+        /* (the receiver check inline: these are read tens of thousands of times a page change) */
+        var dget = d.get;
+        var get = dget ? function () { if (this != null && this !== global) throw new TypeError('Illegal invocation'); return dget.call(global); }
+                       : function () { if (this != null && this !== global) throw new TypeError('Illegal invocation'); return val; };
         if (!d.get) val = d.value;
         var set = d.get ? d.set : function (v) { if (!mine.call(this)) throw new TypeError('Illegal invocation'); val = v; };
         /* (named as an attribute's accessors are) */

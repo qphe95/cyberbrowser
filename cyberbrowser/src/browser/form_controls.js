@@ -1711,7 +1711,26 @@
         }
         /* (the headings looked at again only after a tree change, a heading attribute's or a call not from the observer) */
         var headsAll = true;
+        /* (a document with no control and no heading attribute: only trees changing (a control or one of those
+         * attributes coming) and those attributes are watched, not every attribute and text change -- YouTube has
+         * none, and its playlist switch queued ~3,500 records a time for this observer alone, ~1 per 25 us of the
+         * switch.  Back to all of them once a control comes) */
+        var MO_FULL = { childList: true, subtree: true, attributes: true, characterData: true };
+        var MO_IDLE = { childList: true, subtree: true, attributes: true, attributeFilter: ['headingoffset', 'headingreset', 'data-cyber-hl'] };
+        var moFull = true, moDoc = null;
+        function moMode() {
+            var d = global.document;
+            if (!mo || !d || moDoc !== d) return;
+            var idle = ctlDoc === d && ctlList && ctlList.length === 0 && headDoc === d && !headHas;
+            if (idle === !moFull) return;
+            moFull = !idle;
+            try { mo.disconnect(); mo.observe(d, moFull ? MO_FULL : MO_IDLE); } catch (e) { }
+        }
         function onMutations(recs) {
+            onMutations0(recs);
+            moMode();
+        }
+        function onMutations0(recs) {
             if (!headsAll && recs) {
                 for (var r = 0; r < recs.length; r++) {
                     var rec = recs[r];
@@ -1821,7 +1840,9 @@
             if (!mo) {
                 try {
                     mo = new global.MutationObserver(onMutations);
-                    mo.observe(doc, { childList: true, subtree: true, attributes: true, characterData: true });
+                    mo.observe(doc, MO_FULL);
+                    moFull = true;
+                    moDoc = doc;
                 } catch (e) { }
             }
             var heads = headsAll || listsDoc !== doc;
@@ -2374,7 +2395,17 @@
         var SKIP = { template: 1, head: 1, title: 1, meta: 1, link: 1, base: 1 };
         var REPLACED = { canvas: 1, img: 1, video: 1, audio: 1, iframe: 1, embed: 1, object: 1, input: 1, textarea: 1, math: 1, meter: 1, progress: 1 };
         var EMPTY_ROOT = { canvas: 1, img: 1, video: 1, audio: 1, iframe: 1, textarea: 1, input: 1 };
-        function csOf(el) { try { return global.getComputedStyle(el); } catch (e) { return null; } }
+        /* (the four values the walk reads, from the layout's style of the element when it has a box: a change elsewhere
+         * that cannot restyle it lays nothing out, where getComputedStyle laid the page out again after each change --
+         * YouTube fits a description's snippet by changing it and reading its innerText, 19 times a playlist switch) */
+        function csOf(el) {
+            var ts = global.__cyberTextStyle;
+            if (typeof ts === 'function') {
+                var t = ts(el);
+                if (t) return { display: t[0], visibility: t[1], whiteSpace: t[2], textTransform: t[3] };
+            }
+            try { return global.getComputedStyle(el); } catch (e) { return null; }
+        }
         function transform(s, tt) {
             if (!tt || tt === 'none') return s;
             if (tt === 'uppercase') return s.toUpperCase();
@@ -2382,6 +2413,7 @@
             if (tt === 'capitalize') return s.replace(/(^|[\s])(\S)/g, function (m, a, b) { return a + b.toUpperCase(); });
             return s;
         }
+        var WS_RUN = /[ \t\n\f\r]+/g, CS = { cs: 1 };
         function collect(root) {
             var out = [];   /* strings, {cs:1} collapsible spaces, {req:n}, {ls:1} line starts */
             var lineStart = true;
@@ -2389,7 +2421,7 @@
             function req(n) { popSpaces(); out.push({ req: n }); lineStart = true; }
             function nl(s) { popSpaces(); out.push(s); lineStart = true; }
             function text(s, ws, tt) {
-                s = s.replace(/\r\n?/g, '\n');
+                if (s.indexOf('\r') >= 0) s = s.replace(/\r\n?/g, '\n');
                 var collapse = ws !== 'pre' && ws !== 'pre-wrap' && ws !== 'break-spaces';
                 var keepNl = !collapse || ws === 'pre-line';
                 if (!collapse) {
@@ -2403,16 +2435,20 @@
                 var lines = keepNl ? s.split('\n') : [s];
                 for (var li = 0; li < lines.length; li++) {
                     if (li) nl('\n');
-                    var re = /[ \t\n\f\r]+|[^ \t\n\f\r]+/g, m;
-                    while ((m = re.exec(lines[li]))) {
-                        var w = m[0];
-                        if (/^[ \t\n\f\r]/.test(w)) {
-                            if (lineStart) continue;
-                            var last = out[out.length - 1];
-                            if (last && last.cs) continue;
-                            out.push({ cs: 1 });
-                        } else { out.push(transform(w, tt)); lineStart = false; }
+                    /* (each run of white space one space: the run's words one string -- a space between two words
+                     * is never dropped -- with a collapsible space token only at its ends, as a token per word gave) */
+                    var t = lines[li].replace(WS_RUN, ' ');
+                    if (!t) continue;
+                    var lead = t.charCodeAt(0) === 32;
+                    if (lead && !lineStart) {
+                        var last = out[out.length - 1];
+                        if (!(last && last.cs)) out.push(CS);
                     }
+                    if (t.length === 1 && lead) continue;
+                    var trail = t.charCodeAt(t.length - 1) === 32;
+                    out.push(transform(t.slice(lead ? 1 : 0, trail ? t.length - 1 : t.length), tt));
+                    lineStart = false;
+                    if (trail) out.push(CS);
                 }
             }
             function walkOne(el, ws, tt, vis) {
@@ -2486,6 +2522,9 @@
             /* (a document with no browsing context (DOMParser's, createHTMLDocument's): nothing rendered) */
             var od = el.ownerDocument;
             if (!od || !od.defaultView) return el.textContent;
+            /* (a placeholder box inside a display:none subtree: not rendered, without a style read per ancestor) */
+            var unr = global.__cyberUnrendered;
+            if (typeof unr === 'function' && unr(el) === true) return el.textContent;
             if (EMPTY_ROOT[el.localName] && el.namespaceURI === 'http://www.w3.org/1999/xhtml') {
                 var rcs0 = csOf(el);
                 if (rcs0 && rcs0.display !== 'none') return '';

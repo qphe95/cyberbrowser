@@ -585,8 +585,19 @@ void anim_api_install(JSContextHandle ctx, GCValue global)
     JS_DefinePropertyValueStr(ctx, global, "__cyberMediaPref", JS_NewCFunction(ctx, js_media_pref, "__cyberMediaPref", 2), JS_PROP_CONFIGURABLE);
 }
 
+/* (the frame slot of the last Web Animations update: one an event-loop turn ran ~570 times a second on a YouTube
+ * watch page, each moving g_anim_frame, which made forced layouts see "animations moved"; Web Animations updates
+ * animations once per rendering opportunity.  CYBER_WA_EVERY_TURN=1: each turn, as before) */
+static unsigned long long g_web_tick_slot = ~0ull;
+static unsigned long long web_tick_slot_now(void)
+{
+    extern unsigned long long timer_frame_ms(void);
+    unsigned long long f = timer_frame_ms();
+    return page_time_ms() / (f ? f : 16);
+}
 static void web_animations_tick(JSContextHandle ctx)
 {
+    g_web_tick_slot = web_tick_slot_now();
     for (int i = 0; i < g_web_realm_n; ) {
         JSContextHandle realm = g_web_realms[i];
         GCValue fn = JS_GetPropertyStr(realm, JS_GetGlobalObject(realm), "__cyberWebAnimTick");
@@ -635,7 +646,9 @@ int anim_api_tick(JSContextHandle ctx)
         extern void computed_style_after_frame(JSContextHandle ctx);
         computed_style_after_frame(ctx);
     }
-    if (g_web_realm_n && !g_web_ticked) web_animations_tick(ctx);
+    static int every_ = -1;
+    if (every_ < 0) { const char *e_ = getenv("CYBER_WA_EVERY_TURN"); every_ = e_ && e_[0] == '1'; }
+    if (g_web_realm_n && !g_web_ticked && (every_ || web_tick_slot_now() != g_web_tick_slot)) web_animations_tick(ctx);
     g_web_ticked = false;
     /* (scroll-driven CSS animations: their driver started once a style gave a timeline, web_animations.js) */
     {

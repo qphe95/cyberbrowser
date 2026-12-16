@@ -41,6 +41,7 @@
 void tls_next_alpn(const char **list);
 const char *tls_client_alpn(TlsClient *client);
 #include "proc/ws_h2.inc"
+#include "proc/h2_pool.inc"
 static double net_log_clock(void);
 static int net_log_on(void);
 
@@ -1976,7 +1977,8 @@ static bool http_request_net(const char *url, const char *method,
     for (size_t i = 0; i < custom_header_count; i++) {
         if (custom_headers[i]) {
             if (!strncasecmp(custom_headers[i], "X-Cyber-Fetch:", 14)) { xfetch = custom_headers[i] + 14; continue; }
-            if (!strncasecmp(custom_headers[i], "X-Cyber-Cache:", 14) || !strncasecmp(custom_headers[i], "X-Cyber-UIR:", 12)) continue;
+            if (!strncasecmp(custom_headers[i], "X-Cyber-Cache:", 14) || !strncasecmp(custom_headers[i], "X-Cyber-UIR:", 12) ||
+                !strncasecmp(custom_headers[i], "X-Cyber-Stream:", 15)) continue;
             /* (an empty Cookie: the no-credentials mark, above; not sent) */
             if (!strncasecmp(custom_headers[i], "Cookie:", 7) && !custom_headers[i][7 + strspn(custom_headers[i] + 7, " 	")]) continue;
             /* (Fetch Metadata goes to potentially trustworthy URLs only, whoever wrote it) */
@@ -2125,9 +2127,17 @@ static bool http_request_net(const char *url, const char *method,
     bool conn_reused = false;
     TlsClient *client = NULL;
 retry_connection:
-    /* (HTTP/2 offered on a TLS connection to a port other than 443: a test server's; the web's own stays HTTP/1.1) */
+    /* (HTTP/2 offered on a TLS connection: the web's on a session of h2_pool.inc, a test server's -- a port other than
+     *  443 -- one request to a connection) */
     static const char *alpn_h2_[] = { "h2", "http/1.1", NULL };
-    if (is_tls && strcmp(port, "443")) tls_next_alpn(alpn_h2_);
+    bool h2_web_ = is_tls && !strcmp(port, "443") && h2_web_on();
+    if (h2_web_ && conn_attempt == 0) {
+        bool refused_ = false;
+        TlsClient *v_ = h2_pool_stream(host, port, request, (const uint8_t *)postData, postData ? postDataLen : 0, err, errLen, &refused_);
+        if (refused_) return false;
+        if (v_) { client = v_; conn_reused = true; goto h2_stream_sent; }
+    }
+    if (is_tls && (strcmp(port, "443") || h2_web_)) tls_next_alpn(alpn_h2_);
     double ca0_ = net_log_on() ? net_log_clock() : 0.0;
     client = conn_pool_acquire(is_tls, host, port, conn_attempt > 0, &conn_reused, err, errLen);
     if (ca0_ > 0.0 && !strcmp(path, "/")) fprintf(stderr, "[net-log] %.1f connection for %s%s: %.1f ms%s\n", ca0_, host, path, net_log_clock() - ca0_, conn_reused ? " (pooled)" : " (new)");
@@ -2135,6 +2145,19 @@ retry_connection:
     if (!client) return false;
     {
         const char *al_ = is_tls ? tls_client_alpn(client) : NULL;
+        if (al_ && !strcmp(al_, "h2") && h2_web_) {
+            H2Sess *s_ = h2_pool_adopt(client, host, port);
+            client = NULL;
+            TlsClient *v_ = s_ ? h2s_open(s_, request, (const uint8_t *)postData, postData ? postDataLen : 0) : NULL;
+            h2_pool_put(s_);
+            if (!v_) {
+                if (conn_attempt == 0) { conn_attempt++; goto retry_connection; }
+                snprintf(err, errLen, "HTTP/2 connection failed");
+                return false;
+            }
+            client = v_;
+            goto h2_stream_sent;
+        }
         if (al_ && !strcmp(al_, "h2")) {
             char *h2out = NULL;
             size_t h2n = 0;
@@ -2181,6 +2204,7 @@ retry_connection:
     }
     
     /* Set socket timeout */
+h2_stream_sent:
     tls_client_set_timeouts(client, 60000, 10000);
     LOGI("Set socket timeout (read=60s, write=10s)");
 
@@ -3680,11 +3704,23 @@ static DWORD WINAPI preconnect_one(void *arg) {
     bool reused = false;
     char err[256];
     double pc0_ = net_log_on() ? net_log_clock() : 0.0;
+    static const char *alpn_pc_[] = { "h2", "http/1.1", NULL };
+    if (!strcmp(a->port, "443") && h2_web_on()) tls_next_alpn(alpn_pc_);
     TlsClient *c = conn_pool_acquire(true, a->host, a->port, true, &reused, err, sizeof(err));
+    tls_next_alpn(NULL);
     if (pc0_ > 0.0) fprintf(stderr, "[net-log] %.1f preconnect %s: %s in %.1f ms\n", pc0_, a->host, c ? "open" : "failed", net_log_clock() - pc0_);
     /* (straight to a request waiting for it; else parked once the server's
      *  post-handshake messages are in, unless one came to wait meanwhile) */
+    const char *pal_ = c ? tls_client_alpn(c) : NULL;
     if (!c) conn_pool_preconnected(true, a->host, a->port, NULL, 0);
+    else if (pal_ && !strcmp(pal_, "h2")) {
+        /* (an HTTP/2 connection: to a request waiting for it, else a session of its own; not parked, whose settling
+         *  would read the server's SETTINGS as a stray byte and close it) */
+        if (!conn_pool_preconnected(true, a->host, a->port, c, -1)) {
+            h2_pool_put(h2_pool_adopt(c, a->host, a->port));
+            conn_pool_preconnected(true, a->host, a->port, NULL, 0);
+        }
+    }
     else if (!conn_pool_preconnected(true, a->host, a->port, c, -1)) {
         bool keep = tls_client_settle(c, 150, 40);
         conn_pool_preconnected(true, a->host, a->port, c, keep ? 1 : 0);

@@ -425,15 +425,45 @@ typedef struct PartTo {
     uint32_t id;
     int verdict;                        /* P10 on the URL the body is from: -1 not yet asked */
     bool heads_sent;                    /* (the first piece carries the response's header block, after a newline) */
+    /* (a fetch's body (X-Cyber-Stream: fetch.js's fetch()), not a document's: its pieces go once the tab may read the
+     * response, the CORS check on its header block (a cors read's verdict is the headers' alone, net_may_read)) */
+    bool fetch;
+    int mode;
+    const char *initiator;
+    bool credentialed;
 } PartTo;
 
 static int doc_verdict(const Client *c, int mode, const char *url);
+static bool may_read(Client *c, int mode, const char *initiator, const char *final_url, bool credentialed,
+                     int status, const HttpBuffer *b, char *why, size_t why_len);
+static char *url_origin(const char *url);
 
 static void part(void *user, const char *data, size_t len) {
     PartTo *t = (PartTo *)user;
     if (!len || len > CHAN_MSG_MAX * 64 || t->c->dead) return;
     /* Every hop was filtered (same_site_only); the body's own URL is asked
      * again before any of it goes. */
+    if (t->verdict < 0 && t->fetch) {
+        const char *at = http_last_url();
+        extern const char *http_last_headers(size_t *n);
+        size_t hn_ = 0;
+        const char *hh_ = http_last_headers(&hn_);
+        HttpBuffer hb_ = { 0 };
+        hb_.headers = (char *)hh_;
+        hb_.headers_size = hh_ ? hn_ : 0;
+        char why_[600];
+        int st_ = hh_ && hn_ > 9 && !strncmp(hh_, "HTTP/", 5) ? atoi(strchr(hh_, ' ') ? strchr(hh_, ' ') + 1 : "0") : 0;
+        /* (a same-origin read (fetch()'s "basic" one): its body only where it stayed of the initiator's origin) */
+        bool same_ = false;
+        if (t->mode == HTTP_MODE_NO_CORS && at[0] && t->initiator[0]) {
+            char *fo_ = url_origin(at), *io_ = url_origin(t->initiator);
+            same_ = fo_ && io_ && !strcmp(fo_, io_);
+            free(fo_); free(io_);
+        }
+        t->verdict = at[0] && hh_ && st_ >= 200 && st_ < 300 &&
+                     (t->mode == HTTP_MODE_NO_CORS ? same_ : may_read(t->c, t->mode, t->initiator, at, t->credentialed, st_, &hb_, why_, sizeof why_))
+                     ? NET_DOC_OK : NET_DOC_ELSEWHERE;
+    }
     if (t->verdict < 0) {
         const char *at = http_last_url();
         t->verdict = at[0] ? doc_verdict(t->c, HTTP_MODE_NAVIGATE, at) : NET_DOC_ELSEWHERE;
@@ -703,10 +733,12 @@ static void run_request(Client *c, const uint8_t *m, uint32_t len) {
     /* (fetch.js's request cache mode, X-Cyber-Cache (never sent): Fetch 4.6 "HTTP-network-or-cache fetch" step 8) */
     char cmode[20] = "";
     long long page_now = 0;
+    bool want_stream = false;   /* (X-Cyber-Stream (never sent): fetch()'s body, as it comes; a cors read's only) */
     uint32_t nheaders = 0;
     for (uint32_t i = 0; i < q.nheaders; i++) {
         const char *h = (const char *)m + q.header[i];
         if (!_strnicmp(h, "X-Cyber-Cache:", 14)) { sscanf(h + 14, " %19s %lld", cmode, &page_now); continue; }
+        if (!_strnicmp(h, "X-Cyber-Stream:", 15)) { want_stream = true; continue; }
         headers[nheaders++] = h;
     }
     q.nheaders = nheaders;
@@ -801,9 +833,11 @@ static void run_request(Client *c, const uint8_t *m, uint32_t len) {
         /* A document streams to the tab as it comes (NT_PART), to be parsed
          * and painted before it has all arrived. */
         PartTo to = { c, q.id, -1 };
+        bool fstream_ = !doc && want_stream && (q.mode == HTTP_MODE_CORS || q.mode == HTTP_MODE_NO_CORS);
+        if (fstream_) { to.fetch = true; to.mode = (int)q.mode; to.initiator = initiator; to.credentialed = credentialed; }
         ok = http_request_to_memory_observed(url, method, q.body_len ? (const char *)m + q.body : NULL, q.body_len,
                                              headers, nheaders, &b, &status, err, sizeof(err),
-                                             doc ? part : NULL, &to);
+                                             doc || fstream_ ? part : NULL, &to);
     }
     http_cookie_jar_use(NULL);
     tls_set_space_limit(-1);

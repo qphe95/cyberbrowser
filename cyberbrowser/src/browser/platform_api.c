@@ -658,7 +658,7 @@ static GCValue js_brotli_decode(JSContextHandle ctx, GCValue this_val, int argc,
     extern int http_brotli_decode(const uint8_t *p, size_t n, uint8_t **out, size_t *out_len, size_t *used);
     size_t n = 0;
     uint8_t *p = argc > 0 ? JS_GetArrayBuffer(ctx, &n, argv[0]) : NULL;
-    if (!p && n) { JS_GetException(ctx); }
+    if (!p && JS_HasException(ctx)) JS_GetException(ctx);
     uint8_t *o = NULL;
     size_t ol = 0, used = 0;
     int st = http_brotli_decode(p ? p : (const uint8_t *)"", p ? n : 0, &o, &ol, &used);

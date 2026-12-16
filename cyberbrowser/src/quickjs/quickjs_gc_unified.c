@@ -43,6 +43,15 @@ int g_cyber_counters_on;
 uint64_t g_cyber_counters[CC_COUNT];
 uint64_t g_cyber_alloc_count[CC_ALLOC_TYPES], g_cyber_alloc_bytes[CC_ALLOC_TYPES];
 
+static void cyber_counters_dump(void);
+/* (CYBER_COUNTERS_MARK=<prefix>: the counters printed at each console message starting with it, labeled with
+ * it -- cyber_sampler_mark; the difference of two is what ran between them) */
+void cyber_counters_dump_mark(const char *msg)
+{
+    if (!g_cyber_counters_on) return;
+    fprintf(stderr, "[counters-mark] %.60s\n", msg);
+    cyber_counters_dump();
+}
 static void cyber_counters_dump(void)
 {
     static const char *const names[CC_COUNT] = {
@@ -1023,7 +1032,10 @@ static void aprof_close(void) {
 static void __attribute__((noinline)) aprof_note(JSGCObjectTypeEnum type, size_t size) {
     if (g_aprof < 0) {
         const char *path = getenv("QJS_GC_ALLOC_PROFILE");
-        g_aprof_file = path && path[0] ? fopen(path, "w") : NULL;
+        char pp_[600];
+        extern unsigned long __stdcall GetCurrentProcessId(void);
+        if (path && path[0]) snprintf(pp_, sizeof pp_, "%s.%lu", path, (unsigned long)GetCurrentProcessId());
+        g_aprof_file = path && path[0] ? fopen(pp_, "w") : NULL;   /* (one file per process: <path>.<pid>) */
         g_aprof = g_aprof_file != NULL;
         const char *kb = getenv("QJS_GC_ALLOC_PROFILE_KB");
         g_aprof_stride = (uint64_t)((kb && atoi(kb) > 0) ? atoi(kb) : 16) * 1024;
@@ -1128,7 +1140,50 @@ void gc_data_sites_report(int type, int top) {
     }
 }
 
+static int g_alloc_fast = -1;
+
 static GCHandle gc_alloc_in(size_t size, JSGCObjectTypeEnum type, bool old, bool permanent) {
+    /* Fast path: an object (not permanent) that fits the current free span, with no debug feature on -- the
+     * bump of gc_core_alloc_object_memory, the handle, the alive bit, and the pacing count told every 4 KB rather than
+     * per object (a minor cycle starts at most 4 KB late).  QJS_GC_ALLOC_FAST=0: off */
+    if (likely(!permanent && g_alloc_fast > 0 && !g_gc_forbid_checking && !g_handle_history &&
+               g_dsites_on == 0 && g_aprof == 0 && !g_cyber_counters_on)) {
+        GCDomain *d = gc_tl_dom;
+        if (likely(!d->core.trace_handle && type != JS_GC_OBJ_TYPE_JS_CONTEXT)) {
+            bool young = !old && d->core.nursery_enabled;
+            GCAllocCtx *a = young ? &d->core.js_young : &d->core.js_old;
+            size_t total = gc_align16(size + GC_HEADER_SIZE);
+            if (total < GC_GRANULE) total = GC_GRANULE;
+            uint8_t *p = a->top;
+            if (likely(p != NULL && p + total <= a->end && total < GC_HUMONGOUS_MIN)) {
+                uint32_t info = (uint32_t)type | (uint32_t)((total / GC_GRANULE) << GC_INFO_SIZE_SHIFT);
+                GCHeader *hdr;
+                if (likely(p + total < a->line_end)) {
+                    a->top = p + total;
+                    hdr = (GCHeader *)p;
+                    hdr->info = info;
+                    if (!a->in_hole) atomic_store_explicit(&a->region->top, (uintptr_t)a->top, memory_order_release);
+                } else {
+                    /* (into the next line(s) of the same free span: what hole_alloc and bump_alloc do then) */
+                    hdr = alloc_cross(a, total, info);
+                }
+                GCHandle h = gc_handle_of_header(hdr);
+                hdr->handle = h;
+                gc_core_set_alive(h);
+                a->note_pending += (uint32_t)total;
+                if (unlikely(a->note_pending >= 4096)) {
+                    uint32_t n = a->note_pending;
+                    a->note_pending = 0;
+                    gc_core_note_allocation(n, young);
+                }
+                return h;
+            }
+        }
+    }
+    if (unlikely(g_alloc_fast < 0)) {
+        const char *e = getenv("QJS_GC_ALLOC_FAST");
+        g_alloc_fast = !(e && e[0] == '0');
+    }
     gc_forbid_check("gc allocation");
     if (!g_gc.initialized && !gc_init()) return GC_HANDLE_NULL;
     bool young = !old && !permanent && g_core.nursery_enabled;

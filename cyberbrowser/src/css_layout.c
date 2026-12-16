@@ -79,8 +79,12 @@ static int g_css_log = -1;
 static int g_sl_why = -1;   /* (CYBER_FLOW_WHY: why the last restyle left no style_left, bits) */
 static double layout_now_ms(void) { return (double)gc_os_now_ns() / 1e6; }
 /* Layout benchmark: per-layout phase times while recording. */
-#define LPH_MAX 64
+#define LPH_MAX 160
 static struct { const char *name; double *v; int n, cap; double cur; } g_lph[LPH_MAX];
+/* (CYBER_LPH_SPLIT=1: layouts whose tree was built again, after a child-list change, reported apart: g_lph_r, same
+ * indices as g_lph) */
+static struct { double *v; int n, cap; } g_lph_r[LPH_MAX];
+static int g_lph_rebuilt;
 static int g_lph_n;
 static bool g_lph_on;
 static void lph_note(const char *name, double ms)
@@ -97,6 +101,22 @@ static void lph_note(const char *name, double ms)
 static void lph_flush(double total_ms)
 {
     lph_note("(total)", total_ms);
+    static int split = -1;
+    if (split < 0) split = getenv("CYBER_LPH_SPLIT") ? 1 : 0;
+    if (split && g_lph_rebuilt) {
+        for (int i = 0; i < g_lph_n; i++) {
+            if (g_lph_r[i].n == g_lph_r[i].cap) {
+                int nc = g_lph_r[i].cap ? g_lph_r[i].cap * 2 : 256;
+                double *nv = (double *)realloc(g_lph_r[i].v, (size_t)nc * sizeof(double));
+                if (!nv) continue;
+                g_lph_r[i].v = nv;
+                g_lph_r[i].cap = nc;
+            }
+            g_lph_r[i].v[g_lph_r[i].n++] = g_lph[i].cur;
+            g_lph[i].cur = 0.0;
+        }
+        return;
+    }
     for (int i = 0; i < g_lph_n; i++) {
         if (g_lph[i].n == g_lph[i].cap) {
             int nc = g_lph[i].cap ? g_lph[i].cap * 2 : 256;
@@ -138,11 +158,27 @@ void css_layout_bench_report(const char *label)
         fprintf(stderr, "[layout-bench] %s: %-28s median %8.3f ms  mean %8.3f ms  p90 %8.3f ms  sum %8.1f ms\n", label, g_lph[i].name,
                 layouts > n ? 0.0 : g_lph[i].v[n / 2], sum / (layouts ? layouts : 1), g_lph[i].v[(n * 9) / 10], sum);
     }
+    {
+        int rl = 0;
+        for (int i = 0; i < g_lph_n; i++) if (g_lph_r[i].n > rl) rl = g_lph_r[i].n;
+        for (int i = 0; rl && i < g_lph_n; i++) {
+            int n = g_lph_r[i].n;
+            if (!n) continue;
+            double sum = 0.0;
+            for (int k = 0; k < n; k++) sum += g_lph_r[i].v[k];
+            qsort(g_lph_r[i].v, (size_t)n, sizeof(double), lph_cmp);
+            fprintf(stderr, "[layout-bench] %s, tree rebuilt (%d): %-28s median %8.3f ms  mean %8.3f ms  sum %8.1f ms\n", label, rl, g_lph[i].name,
+                    rl > n ? 0.0 : g_lph_r[i].v[n / 2], sum / rl, sum);
+        }
+    }
     for (int i = 0; i < g_lph_n; i++) {
         free(g_lph[i].v);
         g_lph[i].v = NULL;
         g_lph[i].n = g_lph[i].cap = 0;
         g_lph[i].cur = 0.0;
+        free(g_lph_r[i].v);
+        g_lph_r[i].v = NULL;
+        g_lph_r[i].n = g_lph_r[i].cap = 0;
     }
     g_lph_n = 0;
 }
@@ -290,19 +326,41 @@ static bool layout_build_index_map(LayoutContext *ctx, int **out_map, int *count
     if (!map) return false;
     for (int i = 0; i < dom_count; i++) map[i] = -1;
     *pruned = NULL;
-    /* Leaving out needs parents before children (the mirror keeps its
-     * array in pre-order). */
+    /* Boxes numbered in tree order, walking the links: the mirror's array
+     * keeps its indices, nodes added since at its end (html_dom.c
+     * mir_stable_on).  (Layout and painting take a box's subtree to be the
+     * indices after it up to the next box not under it.) */
     unsigned char *out = NULL;   /* per DOM index: 1 left out, 2 a root whose children are */
     /* (the headers read in place: these loops visit every DOM node) */
 #define DOM_HDR(i) ((const PreOrderCompactionArrayNode *)(a->buffer + (size_t)(i) * a->node_size))
-    for (int i = 0; prune && i < dom_count; i++) {
-        if (DOM_HDR(i)->state != PO_ARRAY_NODE_ACTIVE) continue;
-        if (DOM_HDR(i)->parent >= i) { prune = false; break; }
+    /* A subtree's layout (layout_api's lq_sub_try): its element's ancestors,
+     * each with that one child, then its whole subtree. */
+    if (ctx->sub_dom1 > 0 && ctx->sub_dom1 <= dom_count) {
+        int x = ctx->sub_dom1 - 1, depth = 0;
+        for (int v = x; v >= 0; v = DOM_HDR(v)->parent) depth++;
+        int *chain = (int *)malloc((size_t)depth * sizeof(int));
+        if (!chain) { free(map); return false; }
+        int k = depth;
+        for (int v = x; v >= 0; v = DOM_HDR(v)->parent) chain[--k] = v;
+        int idx = 0;
+        for (k = 0; k < depth - 1; k++) map[chain[k]] = idx++;
+        free(chain);
+        for (int i = x;;) {
+            if (DOM_HDR(i)->state == PO_ARRAY_NODE_ACTIVE) map[i] = idx++;
+            int c = DOM_HDR(i)->first_child;
+            if (c >= 0) { i = c; continue; }
+            while (i != x && DOM_HDR(i)->next_sibling < 0) i = DOM_HDR(i)->parent;
+            if (i == x) break;
+            i = DOM_HDR(i)->next_sibling;
+        }
+        *out_map = map;
+        *count = idx;
+        return true;
     }
     if (prune) out = (unsigned char *)calloc((size_t)dom_count + 1, 1);
 
     int layout_idx = 0, roots = 0;
-    for (int i = 0; i < dom_count; i++) {
+    for (int i = a->first_root; i >= 0; i = po_array_preorder_next(a, i)) {
         const PreOrderCompactionArrayNode *h = DOM_HDR(i);
         if (h->state != PO_ARRAY_NODE_ACTIVE) continue;
         if (out) {
@@ -346,6 +404,13 @@ static void *layout_realloc_keep(void *p, size_t need)
 {
 #ifdef _WIN32
     if (p && _msize(p) >= need) return p;
+    /* (growing: a quarter more, so a tree that gains a box or two per layout -- a page appending elements between
+     * queries, YouTube's switch -- does not move the whole array each time: the heap's large blocks are their own
+     * mappings, each grow a copy of every box and a free; ~9% of an append's layout) */
+    if (p && need > 4096) {
+        void *q = realloc(p, need + need / 4);
+        if (q) return q;
+    }
 #endif
     return realloc(p, need);
 }
@@ -358,7 +423,9 @@ static void *layout_spare_take(LayoutSpare *sp, size_t need)
         sp->p = NULL;
         sp->cap = 0;
     } else {
-        p = malloc(need ? need : 1);
+        /* (a quarter more: the tree that takes it next may have a few more boxes) */
+        p = need > 65536 ? malloc(need + need / 4) : NULL;
+        if (!p) p = malloc(need ? need : 1);
     }
     /* CYBER_LAYOUT_POISON=1: garbage in, so a read before the write shows. */
     static int poison = -1;
@@ -370,6 +437,10 @@ static void *layout_spare_take(LayoutSpare *sp, size_t need)
 static void layout_spare_give(LayoutSpare *sp, void *p, size_t cap)
 {
     if (!p) return;
+#ifdef _WIN32
+    /* (the block's own size: it may have room past the boxes it held) */
+    { size_t m_ = _msize(p); if (m_ > cap) cap = m_; }
+#endif
     if (sp->p && sp->cap >= cap) { free(p); return; }
     free(sp->p);
     sp->p = p;
@@ -460,6 +531,13 @@ static void layout_slots_trim(LayoutContext *ctx)
 /* Box b's style, its own to write into: a shared one (style_share.h)
  * copied into a slot of its own first (copy false: the caller writes all
  * of it). */
+/* A subtree's layout's ancestors (LayoutContext.sub_dom1): each one's mirror index and the content width the
+ * whole layout gave it, its box made a plain block that wide; set by layout_api around the run. */
+static const int *g_sub_pin_dom;
+static const double *g_sub_pin_w;
+static int g_sub_pin_n;
+void css_layout_sub_pins(const int *dom, const double *w, int n) { g_sub_pin_dom = dom; g_sub_pin_w = w; g_sub_pin_n = n; }
+
 static LayoutStyle *layout_style_own(LayoutContext *ctx, LayoutBox *b, bool copy)
 {
     LayoutStyle *s = b->s;
@@ -604,8 +682,12 @@ static bool layout_build_nodes(LayoutContext *ctx, const int *map, int active, b
         node->dom_node_idx = i;
         ctx->ids[idx] = ((const HtmlNode *)hdr)->store_id;
         node->parent_idx = (hdr->parent >= 0) ? map[hdr->parent] : -1;
-        node->first_child_idx = (hdr->first_child >= 0) ? map[hdr->first_child] : -1;
-        node->next_sibling_idx = (hdr->next_sibling >= 0) ? map[hdr->next_sibling] : -1;
+        /* (the first and next ones laid out: a subtree's layout leaves out its ancestors' other children) */
+        int fc_ = hdr->first_child, ns_ = hdr->next_sibling;
+        while (fc_ >= 0 && map[fc_] < 0) fc_ = po_array_next_sibling(&ctx->doc->array, fc_);
+        while (ns_ >= 0 && map[ns_] < 0) ns_ = po_array_next_sibling(&ctx->doc->array, ns_);
+        node->first_child_idx = fc_ >= 0 ? map[fc_] : -1;
+        node->next_sibling_idx = ns_ >= 0 ? map[ns_] : -1;
 
         /* Find the previous active sibling, skipping tombstones. */
         int prev_dom = hdr->prev_sibling;
@@ -811,8 +893,10 @@ static bool layout_tree_build_ex(LayoutContext *ctx, HtmlDocument *doc, bool pru
 {
     if (!ctx || !doc) return false;
     bool rec_built = ctx->flow_rec_built;
+    int sub_dom1 = ctx->sub_dom1;
     memset(ctx, 0, sizeof(*ctx));
     ctx->flow_rec_built = rec_built;
+    ctx->sub_dom1 = sub_dom1;
     ctx->doc = doc;
 
     int *map = NULL;
@@ -968,6 +1052,9 @@ void css_layout_tree_free(LayoutContext *ctx)
     }
     for (int i = 0; ctx->pieces && i < ctx->pieces_n; i++) free(ctx->pieces[i].p);
     free(ctx->pieces);
+    free(ctx->txm);
+    ctx->txm = NULL;
+    ctx->txm_cap = 0;
     layout_text_frags_free(ctx);
     /* (the multicol segments go with the boxes that index them, not with the
      * text fragments: a container not laid out again after those were dropped
@@ -986,9 +1073,11 @@ void css_layout_tree_free(LayoutContext *ctx)
     }
     free(ctx->parked);
     bool rec_built = ctx->flow_rec_built;   /* (what the context is, not what its tree was) */
+    int sub_dom1 = ctx->sub_dom1;
     free(ctx->splice_rec);
     memset(ctx, 0, sizeof(*ctx));
     ctx->flow_rec_built = rec_built;
+    ctx->sub_dom1 = sub_dom1;
 }
 
 /* ============================================================================
@@ -2162,6 +2251,8 @@ enum {
     HOT_ANIM = 1u << 17,    /* (animation or transition rules: an anim_spec) */
     HOT_CANVAS = 1u << 18,  /* (a canvas element) */
     HOT_CLIPTEXT = 1u << 19,   /* (a background clipped to its text) */
+    HOT_FLOAT = 1u << 20,   /* (floated) */
+    HOT_SKIP = 1u << 21,    /* (a placeholder under display:none, its style not computed: exact, its bits made every layout) */
     HOT_VALID = 1u << 30,   /* (set: kept with its style, from one layout to the next) */
 };
 /* CYBER_HOT=0: every pass looks at every box, as before (to check these against) */
@@ -2444,7 +2535,8 @@ static void layout_blockify(LayoutContext *ctx)
     ctx->pieces = NULL;
     ctx->pieces_n = 0;
     /* (the multicol segments no box indexes any more: given back) */
-    { int top = 0; for (int k = 0; k < ctx->tree.count; k++) { const LayoutBox *b = &ctx->boxes[k]; if (b->mc_nseg > 0 && b->mc_seg0 + b->mc_nseg > top) top = b->mc_seg0 + b->mc_nseg; } if (top < ctx->mc_segs_n) ctx->mc_segs_n = top; }
+    /* (none taken: no box's to read, each a cache miss) */
+    if (ctx->mc_segs_n > 0) { int top = 0; for (int k = 0; k < ctx->tree.count; k++) { const LayoutBox *b = &ctx->boxes[k]; if (b->mc_nseg > 0 && b->mc_seg0 + b->mc_nseg > top) top = b->mc_seg0 + b->mc_nseg; } if (top < ctx->mc_segs_n) ctx->mc_segs_n = top; }
     if (!post) { free(pd); return; }
     bool split = false;
     for (int k = 0; k < ctx->tree.count; k++) {
@@ -11265,7 +11357,7 @@ static char *css_fn_subst(const char *value, const CssCustomProps *props, int de
 static LayoutContext *g_layout_ctx;
 static int subst_style_query(const char *a, const char *b, const CssCustomProps *props, int depth);
 /* ---- @container: the containers as the last layout left them, by DOM node ---- */
-typedef struct CqBox { int dom; NodeId node; double w, h, fs; unsigned char type, wm, unsized; const char *name; } CqBox;   /* (unsized: inline or a table's: no size to ask of) */
+typedef struct CqBox { int dom; NodeId node; double w, h, fs; unsigned char type, wm, unsized; const char *name; uint32_t cls; } CqBox;   /* (unsized: inline or a table's: no size to ask of) */
 static const LayoutContext *g_cq_ctx;   /* (what's being styled) */
 static CqBox *g_cq_box;                 /* (by DOM node: a node's place in the document moves as others come and go) */
 static unsigned g_cq_gen;
@@ -11337,21 +11429,63 @@ static __thread bool t_cq_self;         /* (the first container looked for may b
  * asked (the element is in neither until laid out), so cq_deps_diff still finds an answer it got wrong, and
  * that pass is made again as before. CYBER_CQ_GUESS=0: none */
 static const CqBox *cq_lookup_in(const LayoutContext *ctx, int dom);
+static const CqBox *cq_find(const LayoutContext *ctx, int dom, const char *name, size_t nl, int axes);
+static bool cq_find_in_table(NodeId node)
+{
+    int lo = 0, hi = g_cq_n - 1;
+    while (lo <= hi) { int m = (lo + hi) / 2; if (g_cq_box[m].node == node) return true; if (g_cq_box[m].node < node) lo = m + 1; else hi = m - 1; }
+    return false;
+}
+/* (an element's tag and class, hashed: a new container is guessed as wide as one laid out with the same, a list's
+ * new item as its siblings; 0: none) */
+static uint32_t cq_cls_hash(const HtmlNode *hn)
+{
+    const char *c = hn ? layout_node_attribute(hn, "class") : NULL;
+    if (!c || !c[0] || !hn->tag_name) return 0;
+    uint32_t h = 2166136261u;
+    for (const char *p = hn->tag_name; *p; p++) h = (h ^ (unsigned char)(*p | 0x20)) * 16777619u;
+    h = (h ^ ' ') * 16777619u;
+    for (const char *p = c; *p; p++) h = (h ^ (unsigned char)*p) * 16777619u;
+    return h ? h : 1;
+}
+/* (the last width a container of each tag and class was laid out at, tables gone included: a playlist switch
+ * replaces every lockup, none of the old left to go by. Layout thread's alone) */
+static struct { uint32_t cls; float w; } g_cq_clsw[1024];
+static void cq_clsw_note(uint32_t cls, double w)
+{
+    if (!cls || !(w > 0.0)) return;
+    for (unsigned p = (cls * 2654435761u) >> 22, q = 0; q < 8; q++, p = (p + 1) & 1023)
+        if (!g_cq_clsw[p].cls || g_cq_clsw[p].cls == cls || q == 7) { g_cq_clsw[p].cls = cls; g_cq_clsw[p].w = (float)w; return; }
+}
+static double cq_clsw_get(uint32_t cls)
+{
+    for (unsigned p = (cls * 2654435761u) >> 22, q = 0; cls && q < 8; q++, p = (p + 1) & 1023) {
+        if (g_cq_clsw[p].cls == cls) return g_cq_clsw[p].w;
+        if (!g_cq_clsw[p].cls) break;
+    }
+    return -1.0;
+}
 static const CqBox *cq_guess_new(const LayoutContext *ctx, int dom)
 {
     static int env = -1;
     if (env < 0) { const char *e = cyber_getenv("CYBER_CQ_GUESS"); env = !(e && e[0] == '0'); }
-    if (!env || !ctx->dom_map || dom < 0 || dom >= ctx->dom_map_n || !ctx->boxes) return NULL;
+    static int gdbg = -1;
+    if (gdbg < 0) gdbg = cyber_getenv("CYBER_CQ_GUESS_LOG") ? 1 : 0;
+#define GQ_NO(r) do { if (gdbg) fprintf(stderr, "[cq-guess] none: %s\n", r); return NULL; } while (0)
+    if (!env || !ctx->dom_map || dom < 0 || dom >= ctx->dom_map_n || !ctx->boxes) GQ_NO("no map");
     int li = ctx->dom_map[dom];
-    if (li < 0 || li >= ctx->tree.count) return NULL;
+    if (li < 0 || li >= ctx->tree.count) GQ_NO("no box");
     const LayoutBox *b = &ctx->boxes[li];
-    if (b->flags & LAYOUT_STYLE_SKIPPED) return NULL;
+    if (b->flags & LAYOUT_STYLE_SKIPPED) GQ_NO("skipped box");
     const LayoutStyle *st = b->s;
-    if (!st || st->skipped || st->container_type != 1 || st->display == CSS_DISPLAY_NONE || st->display == CSS_DISPLAY_INLINE ||
+    if (!st || st->skipped) GQ_NO("skipped style");
+    if (st->container_type != 1) { if (gdbg) fprintf(stderr, "[cq-guess] none: type %d\n", st->container_type); return NULL; }
+    if (st->display == CSS_DISPLAY_NONE || st->display == CSS_DISPLAY_INLINE ||
         st->table_role > 0 || st->writing_mode != 0 || st->disp_contents)
-        return NULL;
+        GQ_NO("display");
     const HtmlNode *hn = layout_node_dom((LayoutContext *)ctx, dom);
-    if (!hn || !hn->store_id || dom_ns(hn->store_id) != DOM_NS_HTML) return NULL;
+    if (!hn || !hn->store_id || dom_ns(hn->store_id) != DOM_NS_HTML) GQ_NO("ns");
+#undef GQ_NO
     /* (the nearest one above in the table: ancestors new too are passed over) */
     double w = -1.0;
     for (int p = po_array_parent(&ctx->doc->array, dom), guard = 0; p >= 0 && guard < 256; p = po_array_parent(&ctx->doc->array, p), guard++) {
@@ -11365,6 +11499,18 @@ static const CqBox *cq_guess_new(const LayoutContext *ctx, int dom)
             if (g_cq_box[m].node < pnode) lo = m + 1; else hi = m - 1;
         }
         if (p == -2) break;
+    }
+    /* (one laid out with the same tag and class, under a container as wide where there is one: its width. YouTube's new lockups,
+     * guessed as wide as the column, came out (max-width: 359px) false then true, and each such layout was made
+     * twice, ~15 a playlist switch. CYBER_CQ_GUESS_CLASS=0: the container above's) */
+    {
+        static int cls_env = -1;
+        if (cls_env < 0) { const char *e_ = cyber_getenv("CYBER_CQ_GUESS_CLASS"); cls_env = !(e_ && e_[0] == '0'); }
+        uint32_t ch = cls_env ? cq_cls_hash(hn) : 0;
+        for (int m = 0; ch && m < g_cq_n; m++)
+            if (g_cq_box[m].cls == ch && g_cq_box[m].type == 1 && !g_cq_box[m].unsized && !g_cq_box[m].wm && g_cq_box[m].w > 0.0 &&
+                (w < 0.0 || g_cq_box[m].w <= w)) { w = g_cq_box[m].w; ch = 0; break; }
+        if (ch) { double cw = cq_clsw_get(ch); if (cw > 0.0 && (w < 0.0 || cw <= w)) w = cw; }
     }
     if (w < 0.0) return NULL;
     static __thread CqBox ring[64];
@@ -11563,6 +11709,26 @@ static int cq_deps_diff(LayoutContext *ctx, CqBox *t, int k, NodeId *out, int ca
             while (j < nout && out[j] != d->node) j++;
             if (j == nout) nout = out && nout < cap ? (out[nout] = d->node, nout + 1) : -1;
             if (cyber_getenv("CYBER_FLOW_WHY")) {
+                g_cq_box = old; g_cq_n = oldn;
+                const CqBox *ca_ = cq_find(ctx, dom, NULL, 0, 1);
+                CqBox ca = ca_ ? *ca_ : (CqBox){0};
+                bool ina = ca_ && cq_find_in_table(ca.node);
+                g_cq_box = t; g_cq_n = k;
+                const CqBox *cb_ = cq_find(ctx, dom, NULL, 0, 1);
+                const HtmlNode *cn_ = cb_ ? layout_node_dom(ctx, cb_->dom) : NULL;
+                fprintf(stderr, "[layout] cq container old %s w %.1f node %u, new <%s.%.50s> w %.1f node %u\n", ina ? "table" : ca_ ? "guess" : "none", ca.w, (unsigned)ca.node,
+                        cn_ && cn_->tag_name ? cn_->tag_name : "?", cn_ && layout_node_attribute(cn_, "class") ? layout_node_attribute(cn_, "class") : "", cb_ ? cb_->w : -1.0, cb_ ? (unsigned)cb_->node : 0u);
+                if (cb_ && (ca.w > 1000.0 || cb_->w > 1000.0) && cyber_getenv("CYBER_CQ_CHAIN")) {
+                    char chain[1024]; int cl = 0;
+                    for (int p = cb_->dom, g = 0; p >= 0 && g < 14 && cl < 900; p = po_array_parent(&ctx->doc->array, p), g++) {
+                        const HtmlNode *pn = layout_node_dom(ctx, p);
+                        int li_ = ctx->dom_map && p < ctx->dom_map_n ? ctx->dom_map[p] : -1;
+                        const char *pc = pn ? layout_node_attribute(pn, "class") : NULL;
+                        cl += snprintf(chain + cl, sizeof chain - (size_t)cl, " < %s.%.24s[d%d w%.0f]", pn && pn->tag_name ? pn->tag_name : "?", pc ? pc : "",
+                                       li_ >= 0 && li_ < ctx->tree.count ? (int)ctx->boxes[li_].s->display : -1, li_ >= 0 && li_ < ctx->tree.count ? ctx->boxes[li_].width : -1.0);
+                    }
+                    fprintf(stderr, "[layout] cq chain%s\n", chain);
+                }
                 const HtmlNode *hn_ = layout_node_dom(ctx, dom);
                 fprintf(stderr, "[layout] container dep differs: <%s.%.60s> kind %d %.80s: %g %g %g -> %g %g %g (%d deps)\n",
                         hn_ && hn_->tag_name ? hn_->tag_name : "?", hn_ ? layout_node_attribute(hn_, "class") ? layout_node_attribute(hn_, "class") : "" : "",
@@ -11636,6 +11802,17 @@ static bool cq_table_update(LayoutContext *ctx)
         t[k].type = b->s->container_type;
         t[k].wm = b->s->writing_mode;
         t[k].unsized = b->s->display == CSS_DISPLAY_INLINE || b->s->table_role > 0;
+        /* (no box: display:none, its own or above. Its width was what a box left from before held, and as that
+         * changed (YouTube's hidden lockup: 1280, 14, 0, 120) its hidden elements were restyled and the layout
+         * made again, ~13 a playlist switch. CYBER_CQ_HIDDEN=0: as laid out) */
+        {
+            static int hid_env = -1;
+            if (hid_env < 0) { const char *e_ = cyber_getenv("CYBER_CQ_HIDDEN"); hid_env = !(e_ && e_[0] == '0'); }
+            bool hid = false;
+            for (int p = i, g = 0; hid_env && p >= 0 && !hid && g < 4096; p = ctx->tree.nodes[p].parent_idx, g++)
+                if (ctx->boxes[p].s->display == CSS_DISPLAY_NONE || ctx->boxes[p].s->skipped || (ctx->boxes[p].flags & LAYOUT_STYLE_SKIPPED)) hid = true;
+            if (hid) { t[k].unsized = 1; t[k].w = t[k].h = 0.0; }
+        }
         /* (an SVG element inside an <svg>: no CSS box to be a size container) */
         {
             const HtmlNode *cn = css_layout_box_node(ctx, i);
@@ -11645,6 +11822,8 @@ static bool cq_table_update(LayoutContext *ctx)
             }
         }
         t[k].name = b->s->container_name;
+        t[k].cls = cq_cls_hash(layout_node_dom(ctx, ctx->tree.nodes[i].dom_node_idx));
+        if (t[k].type == 1 && !t[k].unsized && !t[k].wm) cq_clsw_note(t[k].cls, t[k].w);
         k++;
     }
     if (t) qsort(t, (size_t)k, sizeof(CqBox), cq_box_cmp);
@@ -14657,7 +14836,7 @@ static const char *layout_doc_meta_charset(LayoutContext *ctx)
     int nn = (int)po_array_count(&ctx->doc->array);
     for (int i = 0; i < nn && i < 4000; i++) {
         HtmlNode *n = (HtmlNode *)po_array_payload(&ctx->doc->array, i);
-        if (!n || n->type != HTML_NODE_ELEMENT || !n->tag_name) continue;
+        if (!n || !po_array_is_active(&ctx->doc->array, i) || n->type != HTML_NODE_ELEMENT || !n->tag_name) continue;
         if (!strcasecmp(n->tag_name, "body")) break;
         if (strcasecmp(n->tag_name, "meta")) continue;
         const char *cs = layout_node_attribute(n, "charset");
@@ -15633,6 +15812,13 @@ typedef struct PseudoRec {
     uint32_t arena_gen;   /* (owned: the style cache arena it is in, by g_sc_arena_gen) */
 } PseudoRec;
 
+/* (CYBER_HOT_SKIP=0: placeholders get the bits of their style, as before, and the text passes look at them) */
+static bool hot_skip_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = cyber_getenv("CYBER_HOT_SKIP"); on = !(e && e[0] == '0'); }
+    return on;
+}
 static uint32_t hot_bits(const LayoutContext *ctx, int i, bool base_box)
 {
     const LayoutStyle *s = ctx->boxes[i].s;
@@ -15658,10 +15844,12 @@ static uint32_t hot_bits(const LayoutContext *ctx, int i, bool base_box)
 #undef HOT_NE_
     }
     if (!s) return h;
+    if (s->skipped && hot_skip_on()) return h | HOT_SKIP;
     if (s->display == CSS_DISPLAY_INLINE || s->table_role) h |= HOT_INL;
     if (s->position == CSS_POSITION_ABSOLUTE || s->position == CSS_POSITION_FIXED) h |= HOT_ABS;
     if (s->scroll_marker_group) h |= HOT_SMG;
     if (s->bg_clip == 3) h |= HOT_CLIPTEXT;
+    if (s->float_side) h |= HOT_FLOAT;
     for (int k = 0; k < s->ot_n && k < 18; k++) if (s->ot_tags[k] == 0x6c696761u) { h |= HOT_LIGA; break; }
     if (CSS_IS_LI(s) || s->inl_li) h |= HOT_LI;
     if (s->counter_reset || s->counter_increment || s->counter_set || s->contain_style) h |= HOT_CTR;
@@ -15864,6 +16052,9 @@ typedef struct StyleCache {
     uint64_t global;            /* style set generation, viewport, base URL (0 = empty) */
     bool has_has;               /* the style set uses :has() */
     StyleCacheEntry *e;
+    uint64_t *ekey;             /* (each row's key and pruned_below as style_slot_note last saw them: read per element
+                                 * by style_cache_prepare without the row's cache line; CYBER_SC_DENSE=0 off) */
+    uint8_t *epb;
     LayoutStyle **st;           /* (each entry's style, shared: style_share.h; NULL none yet) */
     char (*after)[256];
     int n, cap;
@@ -15960,6 +16151,32 @@ static inline StyleCacheEntry *sc_cached(const StylePass *P, int idx)
     return r ? &g_sc.e[r - 1] : NULL;
 }
 static inline int sc_row_of(const StyleCacheEntry *e) { return e ? (int)(e - g_sc.e) : -1; }
+/* (an element's cached entry's key and pruned_below from the dense rows; CYBER_SC_DENSE=0 from the entry,
+ * CYBER_SC_DENSE=2 both, a difference told) */
+static int sc_dense_env(void)
+{
+    static int v = -1;
+    if (v < 0) { const char *s = cyber_getenv("CYBER_SC_DENSE"); v = s && s[0] == '0' ? 0 : s && s[0] == '2' ? 2 : 1; }
+    return v;
+}
+static inline uint64_t sc_ekey(const StylePass *P, int idx)
+{
+    uint32_t r = P->cached[idx];
+    int m = sc_dense_env();
+    if (m == 1) return g_sc.ekey[r - 1];
+    uint64_t k = g_sc.e[r - 1].key;
+    if (m == 2 && k != g_sc.ekey[r - 1]) { static int nb; if (nb++ < 20) fprintf(stderr, "[sc-dense] row %u key %llx, dense %llx\n", r - 1, (unsigned long long)k, (unsigned long long)g_sc.ekey[r - 1]); }
+    return k;
+}
+static inline bool sc_epb(const StylePass *P, int idx)
+{
+    uint32_t r = P->cached[idx];
+    int m = sc_dense_env();
+    if (m == 1) return g_sc.epb[r - 1] != 0;
+    bool b = g_sc.e[r - 1].pruned_below != 0;
+    if (m == 2 && b != (g_sc.epb[r - 1] != 0)) { static int nb; if (nb++ < 20) fprintf(stderr, "[sc-dense] row %u pruned_below %d, dense %d\n", r - 1, b, g_sc.epb[r - 1]); }
+    return b;
+}
 
 /* A new document in this process (a same-site navigation): its elements
  * may have the store ids the last one's had, so nothing cached for an
@@ -16009,12 +16226,20 @@ static StyleCacheEntry *style_cache_row(NodeId id)
             char (*na)[256] = (char (*)[256])realloc(g_sc.after, (size_t)nc * 256);
             if (!na) return NULL;
             g_sc.after = na;
+            uint64_t *nk = (uint64_t *)realloc(g_sc.ekey, (size_t)nc * sizeof(uint64_t));
+            if (!nk) return NULL;
+            g_sc.ekey = nk;
+            uint8_t *np = (uint8_t *)realloc(g_sc.epb, (size_t)nc);
+            if (!np) return NULL;
+            g_sc.epb = np;
             g_sc.cap = nc;
         }
         g_sc.row[s] = (uint32_t)++g_sc.n;
     }
     StyleCacheEntry *e = &g_sc.e[g_sc.row[s] - 1];
     memset(e, 0, sizeof(*e));
+    g_sc.ekey[g_sc.row[s] - 1] = 0;
+    g_sc.epb[g_sc.row[s] - 1] = 0;
     e->id = id;
     e->epoch = g_sc.epoch;
     return e;
@@ -18081,6 +18306,11 @@ typedef struct StyleMentions {
      * element's own */
     bool style_nonsubj;
     bool style_in_has;          /* a [style] test inside :has(): a style attribute change can flip it */
+    /* (the classes, ids and attributes named in a compound right before a + or ~ combinator: a change to one of them
+     * can restyle elements after the changed one that are not inside it; sib_left_all: one inside parentheses
+     * (:is(.a + .b)), any change can) */
+    StyleKeySet sib_left;
+    bool sib_left_all;
     /* The strings of [style*="..."] tests (our UA sheet's appearance: base ones): a style attribute
      * containing none of them before or after flips none.  -1: a [style] test of another kind. */
     char style_subs[8][48];
@@ -18202,6 +18432,11 @@ static void mentions_scan(StyleMentions *m, const char *s, bool layout)
     /* ([style] seen in this complex selector: a combinator after it puts it
      * left of the rightmost compound; '+' in An+B counts too, as it may) */
     bool style_pend = false;
+    /* (the current compound's keys at depth 0, parentheses inside it included: given to sib_left at a + or ~) */
+    uint64_t sl[32];
+    int nsl = 0;
+    bool sl_over = false;
+#define MENTION_SL(k) do { if (nsl < 32) sl[nsl++] = (k); else sl_over = true; } while (0)
     if (strstr(s, ":has(") && cyber_getenv("CYBER_STYLE_SEL_LOG")) fprintf(stderr, "[mentions] :has in: %.200s\n", s);
     while (*p) {
         char c = *p;
@@ -18216,6 +18451,24 @@ static void mentions_scan(StyleMentions *m, const char *s, bool layout)
                 char pc = b_ > s ? b_[-1] : ',', nc = *a_;
                 if (!strchr(",(>+~", pc) && nc && !strchr(",)>+~", nc)) m->style_nonsubj = true;
             }
+        }
+        if (depth == 0) {
+            if (c == '+' || c == '~') {
+                for (int i_ = 0; i_ < nsl; i_++) keyset_add(&m->sib_left, sl[i_], &fail);
+                if (sl_over) m->sib_left_all = true;
+                nsl = 0; sl_over = false;
+            } else if (c == '>' || c == ',') { nsl = 0; sl_over = false; }
+            else if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+                const char *a_ = p;
+                while (*a_ == ' ' || *a_ == '\t' || *a_ == '\n' || *a_ == '\r') a_++;
+                if (*a_ != '+' && *a_ != '~') { nsl = 0; sl_over = false; }
+            }
+        } else if (c == '+' || c == '~') {
+            /* (inside parentheses: An+B's plus aside, a sibling combinator in :is()/:not()/:where()/:has()) */
+            const char *b_ = p;
+            while (b_ > s && (b_[-1] == ' ' || b_[-1] == '\t')) b_--;
+            char pc = b_ > s ? b_[-1] : '(';
+            if (!(c == '+' && (isdigit((unsigned char)pc) || pc == 'n' || pc == 'N' || pc == '('))) m->sib_left_all = true;
         }
         if (depth == 0) {
             bool space = c == ' ' || c == '\t' || c == '\n' || c == '\r';
@@ -18244,6 +18497,7 @@ static void mentions_scan(StyleMentions *m, const char *s, bool layout)
             p = mention_read_ident(p + 1, buf, sizeof(buf), &n);
             mentions_add(m, c, buf, n, sizeof(buf), &fail);
             if (n && n <= sizeof(buf)) MENTION_SUBJ(has_key(c, buf, n));
+            if (n && n <= sizeof(buf)) MENTION_SL(has_key(c, buf, n)); else if (n) sl_over = true;
             if (!guard && n && n <= sizeof(buf)) guard = has_key(c, buf, n);
             continue;
         }
@@ -18290,6 +18544,7 @@ static void mentions_scan(StyleMentions *m, const char *s, bool layout)
             }
             if (n && n <= sizeof(buf)) MENTION_ATTR(has_key('[', buf, n));
             if (n && n <= sizeof(buf)) MENTION_SUBJ(has_key('[', buf, n));
+            if (n && n <= sizeof(buf)) MENTION_SL(has_key('[', buf, n)); else if (n) sl_over = true;
             /* The rest of the test: operator and (quoted) value. */
             while (*p && *p != ']') {
                 if (*p == '"' || *p == '\'') {
@@ -18317,6 +18572,7 @@ static void mentions_scan(StyleMentions *m, const char *s, bool layout)
                 keyset_add(&m->keys, has_key('[', "href", 4), &fail);
                 MENTION_ATTR(has_key('[', "href", 4));
                 MENTION_SUBJ(has_key('[', "href", 4));
+                MENTION_SL(has_key('[', "href", 4));
             }
             if (nl == 5 && strncasecmp(st, "empty", 5) == 0) m->empty = true;
             if (nl == 14 && strncasecmp(st, "nth-last-child", 14) == 0 && *p == '(') {
@@ -18330,6 +18586,7 @@ static void mentions_scan(StyleMentions *m, const char *s, bool layout)
     }
     MENTION_END_COMPOUND();
     MENTION_SUBJ_FLUSH();
+#undef MENTION_SL
 #undef MENTION_END_COMPOUND
 #undef MENTION_ATTR
 #undef MENTION_SUBJ
@@ -18341,6 +18598,7 @@ static void mentions_free(StyleMentions *m)
 {
     free(m->keys.slot);
     free(m->attr_any.slot);
+    free(m->sib_left.slot);
     free(m->attr_named.slot);
     free(m->attr_guarded.slot);
     free(m->subj.slot);
@@ -18512,6 +18770,9 @@ static bool style_prop_paint_only(const char *p)
         "outline-color", "outline-style", "outline-width", "outline-offset", "image-rendering",
         "text-decoration-color", "text-decoration-style", "text-decoration-thickness",
         "text-underline-offset", "scroll-behavior", "overscroll-behavior",
+        /* (a stacking context and a view transition's capture: paint order, no geometry -- YouTube drops several
+         * inline names at each video switch, each a whole-page region for the reads after it) */
+        "view-transition-name", "view-transition-class",
     };
     for (size_t i = 0; i < sizeof(exact) / sizeof(exact[0]); i++)
         if (strcasecmp(p, exact[i]) == 0) return true;
@@ -18652,8 +18913,13 @@ static bool style_tests_flip(const StyleMentions *m, const char *a, const char *
      * [style*="appearance:base"] might have flipped; no faster on github.com's reveal) */
     if (env < 0) { const char *e = cyber_getenv("CYBER_STYLE_SUBS"); env = !(e && e[0] == '0'); }
     if (!env || m->style_subs_n <= 0) return true;
+    static int lg = -1;
+    if (lg < 0) lg = cyber_getenv("CYBER_STYLE_SUBS_LOG") ? 1 : 0;
     for (int i = 0; i < m->style_subs_n; i++)
-        if (str_has_ci(a, m->style_subs[i]) || str_has_ci(b, m->style_subs[i])) return true;
+        if (str_has_ci(a, m->style_subs[i]) || str_has_ci(b, m->style_subs[i])) {
+            if (lg) fprintf(stderr, "[style-subs] [style*=\"%s\"] in [%.60s] -> [%.60s]\n", m->style_subs[i], a ? a : "", b ? b : "");
+            return true;
+        }
     return false;
 }
 
@@ -18700,6 +18966,24 @@ static bool class_tokens_in(const StyleKeySet *s, const char *a, const char *b)
         size_t n = (size_t)(e - c);
         if (n && !class_has_token(b, c, n) && keyset_has(s, has_key('.', c, n))) return true;
         c = e;
+    }
+    return false;
+}
+
+/* Can this attribute change restyle elements after the changed one that are not inside it, through a + or ~
+ * combinator (:has() aside, which its own checks cover)?  style: a [style] test left of the rightmost compound. */
+static bool class_tokens_in(const StyleKeySet *s, const char *a, const char *b);
+bool css_layout_attr_change_reaches_later(const LayoutContext *ctx, const char *name, const char *old_v, const char *new_v)
+{
+    const StyleMentions *m = mentions_of(ctx);
+    if (!m || m->unknown || m->sib_left_all || !name) return true;
+    if (strcasecmp(name, "style") == 0) return m->style_nonsubj;
+    if (keyset_has(&m->sib_left, has_key('[', name, strlen(name)))) return true;
+    if (strcasecmp(name, "class") == 0)
+        return class_tokens_in(&m->sib_left, old_v, new_v) || class_tokens_in(&m->sib_left, new_v, old_v);
+    if (strcasecmp(name, "id") == 0) {
+        if (old_v && old_v[0] && keyset_has(&m->sib_left, has_key('#', old_v, strlen(old_v)))) return true;
+        if (new_v && new_v[0] && keyset_has(&m->sib_left, has_key('#', new_v, strlen(new_v)))) return true;
     }
     return false;
 }
@@ -20233,8 +20517,7 @@ static void style_cache_prepare(StylePass *P, uint64_t global, const HasSubjects
         if (!key[idx]) continue;
         if (redo && !bit_get(redo, idx)) {
             P->cached[idx] = (uint32_t)ctx->sc_entry[idx];
-            const StyleCacheEntry *e = sc_cached(P, idx);
-            P->key_ok[idx] = e->key == key[idx];
+            P->key_ok[idx] = sc_ekey(P, idx) == key[idx];
             if (!P->key_ok[idx]) bit_set(changed, idx);
             if (P->key_ok[idx]) continue;
             /* (an entry left stale: its context features as below; its
@@ -20339,7 +20622,7 @@ static void style_cache_prepare(StylePass *P, uint64_t global, const HasSubjects
         at[idx] = pos;
         depth[idx] = p >= 0 ? depth[p] + 1 : 0;
         if (p >= 0 && (bit_get(whole, p) || P->force[p] == 2 ||
-                       (P->cached[p] && sc_cached(P, p)->pruned_below && !(ctx->pruned && ctx->pruned[p])))) P->force[idx] = 2;
+                       (P->cached[p] && sc_epb(P, p) && !(ctx->pruned && ctx->pruned[p])))) P->force[idx] = 2;
     }
     int npartial = 0;
     if (nparts) {
@@ -20784,6 +21067,7 @@ static uint32_t style_cache_next_ver(void)
 static void style_slot_note(StylePass *P, int idx, int k, const StyleCacheEntry *e, bool holds)
 {
     LayoutContext *ctx = P->ctx;
+    if (e && k >= 0 && k < g_sc.cap) { g_sc.ekey[k] = e->key; g_sc.epb[k] = e->pruned_below; }
     if (!ctx->sc_entry) return;
     ctx->sc_entry[idx] = k + 1;
     ctx->sc_key[idx] = P->entry_key ? P->entry_key[idx] : 0;
@@ -24768,8 +25052,31 @@ static const CssStyleSet *styleset_cached(uint64_t gen, double vw, double vh);
  * style as cached, and the result is compared with its own cache entry,
  * which is its style in `ctx` while no style pass has run since
  * (ctx->style_pass).  False when not known. */
+/* (two styles the same but for colors: no box's geometry differs) */
+static bool layout_style_same_but_colors(const LayoutStyle *a, const LayoutStyle *b)
+{
+    LayoutStyle x = *a, y = *b;
+    LayoutStyle *s[2] = { &x, &y };
+    for (int k = 0; k < 2; k++) {
+        LayoutStyle *t = s[k];
+        t->color_r = t->color_g = t->color_b = t->color_a = 0;
+        t->background_color_r = t->background_color_g = t->background_color_b = t->background_color_a = 0;
+        memset(t->border_rgba, 0, sizeof t->border_rgba);
+        memset(t->border_spec_rgba, 0, sizeof t->border_spec_rgba);
+        t->outline_rgba = 0; t->td_rgba = 0; t->te_rgba = 0; t->tfill_rgba = 0; t->tstroke_rgba = 0;
+        t->shadow_r = t->shadow_g = t->shadow_b = t->shadow_a = 0;
+        t->column_rule_rgba = 0;
+        t->color_cc_expr = NULL; t->bg_cc_expr = NULL;
+    }
+    return memcmp(&x, &y, sizeof(LayoutStyle)) == 0;
+}
+
+static bool g_style_unchanged_colors;   /* (css_layout_style_unchanged: the last "no" differed only in colors) */
+bool css_layout_style_unchanged_but_colors(void) { return g_style_unchanged_colors; }
+
 bool css_layout_style_unchanged(LayoutContext *ctx, int idx, int dom_now)
 {
+    g_style_unchanged_colors = false;
     if (!ctx || !ctx->style_pass || ctx->style_pass != g_sc.passes || !g_sc.global || idx < 0 ||
         idx >= ctx->tree.count || !ctx->doc)
         return false;
@@ -24822,6 +25129,19 @@ bool css_layout_style_unchanged(LayoutContext *ctx, int idx, int dom_now)
     bool same = layout_style_same(box, sc_style(ce)) && style_props_equal(ctx->custom_props[idx], ce->props) &&
                 after == (ce->has_after != 0) &&
                 (!after || strncmp(T->gen[0].text, sc_after(ce), 256) == 0);
+    if (!same && style_props_equal(ctx->custom_props[idx], ce->props) && after == (ce->has_after != 0) &&
+        (!after || strncmp(T->gen[0].text, sc_after(ce), 256) == 0) && layout_style_same_but_colors(box->s, sc_style(ce)))
+        g_style_unchanged_colors = true;
+    if (!same && cyber_getenv("CYBER_LQ_STYLE_DIFF")) {
+        /* (which bytes of the style differ: offsets into LayoutStyle) */
+        const unsigned char *a_ = (const unsigned char *)box->s, *b_ = (const unsigned char *)sc_style(ce);
+        char buf_[512]; int bn_ = 0;
+        for (size_t o_ = 0; o_ < sizeof(LayoutStyle) && bn_ < 480; o_++)
+            if (a_[o_] != b_[o_]) { size_t s_ = o_; while (o_ + 1 < sizeof(LayoutStyle) && a_[o_ + 1] != b_[o_ + 1]) o_++;
+                bn_ += snprintf(buf_ + bn_, sizeof buf_ - bn_, " %zu-%zu", s_, o_); }
+        fprintf(stderr, "[style-diff] <%s> props %d after %d:%s\n", hn->tag_name ? hn->tag_name : "?",
+                (int)style_props_equal(ctx->custom_props[idx], ce->props), (int)(after == (ce->has_after != 0)), buf_);
+    }
     g_unit_rem = rem;
     memcpy(g_root_units_prev, rprev_, sizeof rprev_);
     g_root_units_moved = rmoved_;
@@ -28644,29 +28964,76 @@ static void layout_fvp_synth(LayoutContext *ctx)
 
 /* (Hangul conjoining jamo, a leading consonant and a vowel and maybe a trailing consonant, as the
  * precomposed syllable they make: as shaping composes them, Unicode 3.12) */
+/* A text box's scan, for the script passes: what of its text they look for, kept while its node and text are
+ * the ones scanned (a text changed is its parent's children record, layout_txm_prepare; a new string anyway).
+ * 2: an Arabic letter's lead byte (0xD8, 0xD9); 4: one a run can start at (0xD8-0xDB, or a ZWJ); 8: a Hangul
+ * jamo (0xE1 0x84/0x85).  YouTube's ~4,000 text boxes were each measured and read twice a layout, 0.2 ms.
+ * CYBER_TXM=0: scanned every layout, as before. */
+struct LayoutTxm { const void *hn; const char *t; uint32_t len; uint8_t f; };
+static int txm_env(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = cyber_getenv("CYBER_TXM"); on = !(e && e[0] == '0'); }
+    return on;
+}
+/* (before the passes: the memo as big as the tree, the texts of elements whose children changed forgotten; a tree
+ * built anew, all) */
+static void layout_txm_prepare(LayoutContext *ctx)
+{
+    int n = ctx->tree.count;
+    if (!txm_env() || n <= 0) return;
+    if (!ctx->tree_kept && ctx->txm) memset(ctx->txm, 0, (size_t)ctx->txm_cap * sizeof(*ctx->txm));
+    if (ctx->txm_cap < n) {
+        int nc = n + n / 4 + 64;
+        struct LayoutTxm *nt = (struct LayoutTxm *)realloc(ctx->txm, (size_t)nc * sizeof(*nt));
+        if (!nt) { free(ctx->txm); ctx->txm = NULL; ctx->txm_cap = 0; return; }
+        memset(nt + ctx->txm_cap, 0, (size_t)(nc - ctx->txm_cap) * sizeof(*nt));
+        ctx->txm = nt;
+        ctx->txm_cap = nc;
+    }
+    for (int k = 0; k < ctx->child_n; k++) {
+        int d = html_mirror_index_of(ctx->doc, ctx->child_ids[k]);
+        int li = d >= 0 && d < ctx->dom_map_n ? ctx->dom_map[d] : -1;
+        if (li < 0 || li >= n) continue;
+        for (int c = ctx->tree.nodes[li].first_child_idx; c >= 0 && c < n; c = ctx->tree.nodes[c].next_sibling_idx) ctx->txm[c].hn = NULL;
+    }
+}
+static uint8_t layout_txm_scan(LayoutContext *ctx, int i, const HtmlNode *hn, const char *t, size_t *len)
+{
+    struct LayoutTxm *m = ctx->txm && i >= 0 && i < ctx->txm_cap ? &ctx->txm[i] : NULL;
+    if (m && m->hn == (const void *)hn && m->t == t && t) { *len = m->len; return m->f; }
+    size_t tl = t ? strlen(t) : 0;
+    uint8_t f = 0;
+    for (size_t o = 0; o < tl;) {
+        if (o + 8 <= tl) {
+            uint64_t w;
+            memcpy(&w, t + o, 8);
+            if (!(w & 0x8080808080808080ull)) { o += 8; continue; }
+        }
+        unsigned char c = (unsigned char)t[o++];
+        if (c < 0x80) continue;
+        if (c == 0xD8 || c == 0xD9) f |= 2;
+        if ((c >= 0xD8 && c <= 0xDB) || (c == 0xE2 && o + 1 < tl && (unsigned char)t[o] == 0x80 && (unsigned char)t[o + 1] == 0x8D)) f |= 4;
+        if (c == 0xE1 && o < tl && ((unsigned char)t[o] == 0x84 || (unsigned char)t[o] == 0x85)) f |= 8;
+    }
+    if (tl > 0 && t[tl - 1] == 'f') f |= 16;   /* (16: an f at its end, a ligature may cross into the next box) */
+    if (m && tl < 0xFFFFFFFFu) { m->hn = hn; m->t = t; m->len = (uint32_t)tl; m->f = f; }
+    *len = tl;
+    return f;
+}
+
 static void layout_hangul_compose(LayoutContext *ctx)
 {
     int n = ctx->tree.count;
     bool hot_ = hot_sync(ctx);
     for (int i = 0; i < n; i++) {
-        if (hot_ && !(ctx->hot[i] & HOT_TEXT)) continue;
+        if (hot_ && (ctx->hot[i] & (HOT_TEXT | HOT_SKIP)) != HOT_TEXT) continue;   /* (hidden text: not shaped) */
         HtmlNode *hn = layout_node_dom(ctx, ctx->tree.nodes[i].dom_node_idx);
         if (!hn || hn->type != HTML_NODE_TEXT) continue;
         const char *t = css_layout_node_text(ctx, hn);
         if (!t) continue;
-        bool any = false;
-        size_t tl = strlen(t);
-        /* (ASCII eight bytes at a time: a jamo's lead byte is 0xE1) */
-        for (size_t o_ = 0; o_ < tl && !any;) {
-            if (o_ + 8 <= tl) {
-                uint64_t w_;
-                memcpy(&w_, t + o_, 8);
-                if (!(w_ & 0x8080808080808080ull)) { o_ += 8; continue; }
-            }
-            const unsigned char *p = (const unsigned char *)t + o_++;
-            any = p[0] == 0xE1 && (p[1] == 0x84 || p[1] == 0x85);
-        }
-        if (!any) continue;
+        size_t tl = 0;
+        if (!(layout_txm_scan(ctx, i, hn, t, &tl) & 8)) continue;
         char *buf = (char *)malloc(tl + 1);
         if (!buf) continue;
         size_t o = 0;
@@ -28723,28 +29090,19 @@ static void layout_arabic_joining(LayoutContext *ctx)
     for (int k = 0; k < n && !(any && !cand_); k++) {
         int i = ctx->tree.preorder[k];
         if (hot_ && !(ctx->hot[i] & HOT_TEXT)) continue;
-        if (ctx->boxes[i].flags & LAYOUT_STYLE_SKIPPED) continue;   /* (not styled: its slot may still hold a freed style) */
+        /* (not styled: its slot may still hold a freed style -- read below for a candidate only, the box a cache miss) */
         HtmlNode *hn = layout_node_dom(ctx, ctx->tree.nodes[i].dom_node_idx);
         if (!hn || hn->type != HTML_NODE_TEXT) continue;
         const char *t = css_layout_node_text(ctx, hn);
-        size_t tl_ = t ? strlen(t) : 0;
+        size_t tl_ = 0;
+        uint8_t sf_ = layout_txm_scan(ctx, i, hn, t, &tl_);
         tb_ += tl_; ntx_++;
-        bool hit_ = false;
-        /* (ASCII eight bytes at a time: Arabic letters' lead bytes are past 0x7F) */
-        for (size_t o_ = 0; o_ < tl_ && !(any && (hit_ || !cand_));) {
-            if (o_ + 8 <= tl_) {
-                uint64_t w_;
-                memcpy(&w_, t + o_, 8);
-                if (!(w_ & 0x8080808080808080ull)) { o_ += 8; continue; }
-            }
-            unsigned char c_ = (unsigned char)t[o_++];
-            if (c_ == 0xD8 || c_ == 0xD9) any = true;
-            if ((c_ >= 0xD8 && c_ <= 0xDB) || (c_ == 0xE2 && o_ + 1 < tl_ && (unsigned char)t[o_] == 0x80 && (unsigned char)t[o_ + 1] == 0x8D)) hit_ = true;
-        }
+        if (sf_ & 2) any = true;
+        bool hit_ = (sf_ & 4) != 0;
         /* (an f at a text box's end, or a box that is one: a ligature may cross into the next) */
-        bool fe_ = tl_ > 0 && t[tl_ - 1] == 'f';
+        bool fe_ = (sf_ & 16) != 0;
         if (fe_) fend = true;
-        if (cand_ && (hit_ || fe_) && !ctx->boxes[i].s->skipped && ctx->boxes[i].s->display != CSS_DISPLAY_NONE) { cand_[i] = 1; ncand_++; }
+        if (cand_ && (hit_ || fe_) && !(ctx->boxes[i].flags & LAYOUT_STYLE_SKIPPED) && !ctx->boxes[i].s->skipped && ctx->boxes[i].s->display != CSS_DISPLAY_NONE) { cand_[i] = 1; ncand_++; }
     }
     /* (only f-ligatures across boxes, which need ligatures asked for: none, nothing to do) */
     if (!any && fend) {
@@ -30282,7 +30640,7 @@ static void layout_apply_stylesheet(LayoutContext *ctx, CssStylesheet *sheet)
     layout_pseudo_attach(ctx, P.em_defer);
  STAGE("p: pseudo_attach");    layout_counters(ctx);
  STAGE("p: counters");    layout_text_transforms(ctx);
- STAGE("p: text_transforms");    layout_arabic_joining(ctx);
+ STAGE("p: text_transforms");    layout_txm_prepare(ctx); layout_arabic_joining(ctx);
  STAGE("p: arabic_joining");    layout_hangul_compose(ctx);
  STAGE("p: hangul_compose");    (void)layout_fvp_synth;   /* (off: it took fonts that have the forms for ones that don't, font-variant-position-02) */
     layout_auto_hyphens(ctx);
@@ -31586,7 +31944,9 @@ static void layout_resolve_fonts_pass(LayoutContext *ctx)
     struct { const LayoutStyle *s; int slot; } fsm[FSM_N];
     if (sm_env) memset(fsm, 0, sizeof fsm);
     bool any_ws_pct = !sm_env;
+    bool hsk_ = hot_sync(ctx) && ctx->hot_n >= ctx->tree.count;
     for (int i = 0; i < ctx->tree.count; i++) {
+        if (hsk_ && (ctx->hot[i] & HOT_SKIP)) continue;   /* (a placeholder, the box not read) */
         LayoutBox *b = &ctx->boxes[i];
         if (b->flags & LAYOUT_STYLE_SKIPPED) continue;   /* a placeholder: no font */
         unsigned fh_ = 0;
@@ -31622,6 +31982,7 @@ static void layout_resolve_fonts_pass(LayoutContext *ctx)
     if (g_wsrc && g_fs_changes) { fprintf(stderr, "[fslot] pass: %d boxes changed slot\n", g_fs_changes); g_fs_changes = 0; }
     /* (word-spacing percentages: of each box's own font size) */
     for (int i = 0; any_ws_pct && i < ctx->tree.count; i++) {
+        if (hsk_ && (ctx->hot[i] & HOT_SKIP)) continue;
         LayoutBox *b = &ctx->boxes[i];
         if ((b->flags & LAYOUT_STYLE_SKIPPED) || !b->s->ws_pct_set) continue;
         LAYOUT_STYLE_PUT(ctx, b, word_spacing, (float)(b->s->ws_px + b->s->ws_pct * b->s->font_size));   /* (of the font size, as browsers have it) */
@@ -52961,8 +53322,9 @@ bool css_layout_paint_only(LayoutContext *ctx, HtmlDocument *doc, double vw, dou
 void css_layout_paint_only_note(LayoutContext *ctx)
 {
     if (!ctx) return;
-    ctx->po_img_gen = image_cache_size_generation();
-    ctx->po_font_gen = font_registry_face_generation();
+    /* (as of the layout's start: one that came in while it ran, a blob image decoded meanwhile, lays out again) */
+    ctx->po_img_gen = ctx->run_gens ? ctx->run_img_gen : image_cache_size_generation();
+    ctx->po_font_gen = ctx->run_gens ? ctx->run_font_gen : font_registry_face_generation();
 }
 
 static int layout_anim_keyframes(void *ud, const char *name, const float **offs, const void *const **decls,
@@ -55673,8 +56035,14 @@ static void layout_flow_begin(LayoutContext *ctx)
              * nothing again when it comes -- this read alone asked for apple.com's gallery pictures) */
             bool sna_ = t_img_noask;
             t_img_noask = true;
+            /* (through its style, as its sizing reads it: image-orientation: none's noexif: source, zoom, a view box.
+             * Read without it, a blob image's size was known while the noexif one it is sized by was not: the record
+             * kept it 0x0 under the size it got, reused as that ever after) */
+            const LayoutStyle *svb_ = t_img_vb;
+            t_img_vb = ctx->boxes[i].s;
             if (layout_is_img(dn) && layout_img_natural(ctx, dn, &nw, &nh, &dims, NULL))
                 sig = ((uint64_t)(uint32_t)nw << 32 | (uint32_t)nh) + 1;
+            t_img_vb = svb_;
             t_img_noask = sna_;
             if (dk) { F->img_dn[d] = dn; F->img_sig[d] = sig; }
         }
@@ -55745,7 +56113,8 @@ static void layout_flow_begin(LayoutContext *ctx)
         int fdirty_ = 0;
         for (int i = 0; i < n; i++) {
             const LayoutStyle *s_ = ctx->boxes[i].s;
-            const char *ff_ = s_ ? s_->font_family : NULL;
+            /* (a skipped box's style may hold a garbage list: it measures nothing) */
+            const char *ff_ = s_ && !s_->skipped && !(ctx->boxes[i].flags & LAYOUT_STYLE_SKIPPED) ? s_->font_family : NULL;
             if (!ff_) continue;
             unsigned h_ = (unsigned)(((uintptr_t)ff_ >> 3) * 2654435761u) & (FM_N - 1);
             if (fm_k[h_] != ff_) { fm_k[h_] = ff_; fm_v[h_] = font_registry_list_settled_since(ff_, F->font_seq); }
@@ -55964,6 +56333,30 @@ static void flow_reuse_lines(LayoutContext *ctx, const LayoutFlowBuf *R, const L
 /* (mx, my: how far the root moved after its call in the recorded layout;
  * a box the layout never positioned, still at the origin layout_box_start
  * gave it, moved that much and no more) */
+/* The new index of old box ot below old box o, new box i its counterpart (the trees of a reused subtree
+ * alike, walked together): -1 none. */
+static int flow_map_below(const LayoutContext *ctx, const LayoutFlowBuf *R, int i, int o, int ot, int depth)
+{
+    for (int c = ctx->tree.nodes[i].first_child_idx, oc = R->first_child[o]; c >= 0 && oc >= 0 && oc < R->n;
+         c = ctx->tree.nodes[c].next_sibling_idx, oc = R->next_sibling[oc]) {
+        if (oc == ot) return c;
+        if (depth > 0) { int m = flow_map_below(ctx, R, c, oc, ot, depth - 1); if (m >= 0) return m; }
+    }
+    return -1;
+}
+
+/* A box copied from the record, of an older tree (layout_tree_carry: box c was oc there): the box
+ * indexes it holds, of that tree, to this one's.  A fieldset's legend kept the old number, and the
+ * gap in its top border was drawn at another box (contain-layout-baseline-005-ref with shared layout). */
+static void flow_remap_box(const LayoutContext *ctx, const LayoutFlowBuf *R, LayoutBox *b, int c, int oc)
+{
+    if (c == oc || oc < 0) return;
+    if (b->fs_legend > 0) {
+        int m = flow_map_below(ctx, R, c, oc, b->fs_legend - 1, 1);
+        b->fs_legend = m >= 0 ? m + 1 : 0;
+    }
+}
+
 static void flow_reuse_children(LayoutContext *ctx, LayoutFlow *F, const LayoutBox *snap,
                                 int i, int o, double dx, double dy, double mx, double my)
 {
@@ -56004,6 +56397,7 @@ static void flow_reuse_children(LayoutContext *ctx, LayoutFlow *F, const LayoutB
             bool unplaced = snap[oc].x == mx && snap[oc].y == my && px == 0.0 && py == 0.0;
             *b = snap[oc];
             b->s = s;
+            flow_remap_box(ctx, R, b, c, oc);
             if (unplaced) { b->x = px; b->y = py; }
             else {
                 flow_shift(b, dx, dy);
@@ -56027,6 +56421,7 @@ static void flow_reuse_children(LayoutContext *ctx, LayoutFlow *F, const LayoutB
             if (g_inpl_log) g_inpl_ex_skip++;
         } else {
             C->exit[c] = R->exit[oc];
+            flow_remap_box(ctx, R, &C->exit[c], c, oc);
             flow_shift(&C->exit[c], dx, dy);
             if (st_) F->eqx[c] = oc == c && dx == 0.0 && dy == 0.0;
             if (g_inpl_log) g_inpl_ex_copy++;
@@ -56120,6 +56515,7 @@ static bool flow_try(LayoutContext *ctx, LayoutFlow *F, int idx, uint64_t entry)
     LayoutStyle *s = r->s;
     *r = R->exit[o];
     r->s = s;
+    flow_remap_box(ctx, R, r, idx, o);
     r->x = x;
     r->y = y;
     F->cur.entry[idx] = entry;
@@ -56232,12 +56628,15 @@ static void layout_flow_end(LayoutContext *ctx)
     size_t nf = 0, np = 0;
     bool doc_off_ = false;
     flow_inplace_end(ctx, F);
+    bool hsk_ = hot_sync(ctx) && ctx->hot_n >= n;
     for (int i = 0; i < n; i++) {
         C->first_child[i] = ctx->tree.nodes[i].first_child_idx;
         C->next_sibling[i] = ctx->tree.nodes[i].next_sibling_idx;
         C->gen[i] = layout_gen_hash(ctx, i);
-        C->hid[i] = ctx->boxes[i].s && ctx->boxes[i].s->display == CSS_DISPLAY_NONE;
-        if (ctx->boxes[i].s && !(ctx->boxes[i].flags & LAYOUT_STYLE_SKIPPED)) {
+        /* (a placeholder: display:none, its box not read) */
+        bool sk_ = hsk_ && (ctx->hot[i] & HOT_SKIP);
+        C->hid[i] = sk_ || (ctx->boxes[i].s && ctx->boxes[i].s->display == CSS_DISPLAY_NONE);
+        if (!sk_ && ctx->boxes[i].s && !(ctx->boxes[i].flags & LAYOUT_STYLE_SKIPPED)) {
             const LayoutStyle *s_ = ctx->boxes[i].s;
             if (s_->writing_mode || s_->ruby_role || s_->tcy || s_->run_in) doc_off_ = true;
         }
@@ -56278,7 +56677,7 @@ static void layout_flow_end(LayoutContext *ctx)
         const LayoutBox *b = &ctx->boxes[i];
         /* (left unstyled inside display:none: nothing lays it out, and its
          * style slot holds only display) */
-        if (b->flags & LAYOUT_STYLE_SKIPPED) { C->ok[i] = 7; C->cb[i] = FLOW_NO_CB; continue; }
+        if ((hsk_ && (ctx->hot[i] & HOT_SKIP)) || (b->flags & LAYOUT_STYLE_SKIPPED)) { C->ok[i] = 7; C->cb[i] = FLOW_NO_CB; continue; }
         /* (display: none: nothing inside it flows, a float or a fixed box no more than the rest) */
         if (g_flow_float_bfc && b->s->display == CSS_DISPLAY_NONE) { C->ok[i] = 7; C->cb[i] = FLOW_NO_CB; continue; }
         bool ok = !(C->noreuse[i] & 1) && b->s->float_side == 0;
@@ -56420,11 +56819,16 @@ static void layout_intr_carry(LayoutContext *ctx)
     uint8_t *ok = (uint8_t *)malloc((size_t)n + 1);
     int carried = 0;
     if (!ok) { free(prev); return; }
+    bool hsk_ = hot_sync(ctx) && ctx->hot_n >= n;
     for (int k = n - 1; k >= 0; k--) {
         int i = ctx->tree.preorder[k];
-        const LayoutStyle *s = ctx->boxes[i].s;
-        /* (not one restyled to the same style: what its percentages resolve against may have changed) */
-        bool c = F->clean[i] && !(ctx->style_same && ctx->style_same[i] && !(ctx->style_left && ctx->style_left[i])) && s && !s->aspect_ratio_prop && s->display != CSS_DISPLAY_GRID && s->writing_mode == 0;
+        /* (not one restyled to the same style: what its percentages resolve against may have changed; a placeholder's
+         * style display:none and nothing else, not read) */
+        bool c = F->clean[i] && !(ctx->style_same && ctx->style_same[i] && !(ctx->style_left && ctx->style_left[i]));
+        if (c && !(hsk_ && (ctx->hot[i] & HOT_SKIP))) {
+            const LayoutStyle *s = ctx->boxes[i].s;
+            c = s && !s->aspect_ratio_prop && s->display != CSS_DISPLAY_GRID && s->writing_mode == 0;
+        }
         for (int ch = ctx->tree.nodes[i].first_child_idx; c && ch >= 0; ch = ctx->tree.nodes[ch].next_sibling_idx) c = ok[ch];
         ok[i] = c;
         if (!c) continue;
@@ -60199,6 +60603,31 @@ bool css_layout_document(LayoutContext *ctx, CssStylesheet *sheet)
             KF_->kept_n = 0;
             KF_->hot_ok = hot_ && !verify;
         }
+        /* (a subtree's layout: its ancestors blocks as wide as the whole layout made them, css_layout_sub_pins) */
+        for (int k = 0; ctx->sub_dom1 > 0 && k < g_sub_pin_n; k++) {
+            int d = g_sub_pin_dom[k];
+            int i = ctx->dom_map && d >= 0 && d < ctx->dom_map_n ? ctx->dom_map[d] : -1;
+            if (i < 0 || i >= n_) continue;
+            LayoutBox *pb = &ctx->boxes[i];
+            LayoutStyle *s = layout_style_own(ctx, pb, true);
+            s->display = CSS_DISPLAY_BLOCK;
+            s->position = CSS_POSITION_STATIC;
+            s->float_side = 0;
+            s->width_set = 1;
+            s->css_width = g_sub_pin_w[k];
+            s->width_percent = 0.0;
+            s->width_keyword = 0;
+            s->box_sizing = CSS_BOX_SIZING_CONTENT_BOX;
+            s->padding_left = s->padding_right = 0.0;
+            s->padding_em[1] = s->padding_em[3] = 0.0;
+            s->border_left = s->border_right = 0.0;
+            s->min_width = 0.0;
+            s->max_width = -1.0;
+            s->mm_kw_w[0] = s->mm_kw_w[1] = 0;
+            s->minmax_pct_bits = 0;
+            s->pct_sides = 0;
+            s->aspect_ratio = 0.0;
+        }
         for (int i = 0; i < n_; i++) {
             LayoutBox *box = &ctx->boxes[i];
             if (KF_) {
@@ -60206,7 +60635,9 @@ bool css_layout_document(LayoutContext *ctx, CssStylesheet *sheet)
                 /* (not a pseudo element's box: made again with the tree each layout) */
                 bool pk_ = i >= ctx->base_count && KF_->pkept && KF_->pkept[i];
                 if (KF_->pkept) KF_->pkept[i] = 0;
-                if (keep_ && p_ >= 0 && (i < ctx->base_count || pk_) && ctx->style_left[p_] && ctx->style_left[i] && !box->s->skipped) { KF_->unreset[i] = 1; KF_->kept_n++; continue; }
+                /* (placeholder or not from the hot bits, exact by now: a kept box is not read) */
+                bool bsk_ = hot_ && i < ctx->hot_n && hot_skip_on() ? (ctx->hot[i] & HOT_SKIP) != 0 : box->s->skipped;
+                if (keep_ && p_ >= 0 && (i < ctx->base_count || pk_) && ctx->style_left[p_] && ctx->style_left[i] && !bsk_) { KF_->unreset[i] = 1; KF_->kept_n++; continue; }
                 if (g_inpl_log && keep_ && !box->s->skipped) {
                     static int nr_[5]; static int last_;
                     int r_ = p_ < 0 ? 0 : i >= ctx->base_count && !pk_ ? 1 : !ctx->style_left[i] ? 2 : 3;
@@ -60222,7 +60653,7 @@ bool css_layout_document(LayoutContext *ctx, CssStylesheet *sheet)
                     g_ks_[0] = nr_[0]; g_ks_[1] = nr_[1]; g_ks_[2] = nr_[2]; g_ks_[3] = nr_[3];
                 }
                 KF_->unreset[i] = 0;
-                if (!box->s->skipped || !ctx->style_left || !ctx->style_left[i]) { flow_wst_set(KF_, i); if (g_wsrc) g_wsrc[i] = 9; }
+                if (!bsk_ || !ctx->style_left || !ctx->style_left[i]) { flow_wst_set(KF_, i); if (g_wsrc) g_wsrc[i] = 9; }
             }
             double *v = hot_ ? ctx->bstart + (size_t)i * 16 : NULL;
             if (hot_ && (ctx->hot[i] & HOT_BS) && !verify) {
@@ -60283,7 +60714,7 @@ bool css_layout_document(LayoutContext *ctx, CssStylesheet *sheet)
         for (int i = 0; i < ctx->tree.count; i++) {
             free(ctx->text_norm[i]);
             ctx->text_norm[i] = NULL;
-            if (hot_ && !(ctx->hot[i] & HOT_TEXT)) continue;
+            if (hot_ && (ctx->hot[i] & (HOT_TEXT | HOT_SKIP)) != HOT_TEXT) continue;   /* (a placeholder's: LAYOUT_STYLE_SKIPPED below) */
             HtmlNode *tn = layout_node_dom(ctx, ctx->tree.nodes[i].dom_node_idx);
             if (!tn || tn->type != HTML_NODE_TEXT || !css_layout_node_text(ctx, tn)) continue;
             if (ctx->boxes[i].flags & LAYOUT_STYLE_SKIPPED) continue;
@@ -60390,9 +60821,11 @@ bool css_layout_document(LayoutContext *ctx, CssStylesheet *sheet)
         g_lpar.has_float = (uint8_t *)calloc((size_t)n + 1, 1);
         g_lpar.subtree = (int *)malloc(((size_t)n + 1) * sizeof(int));
         for (int i = 0; i < n; i++) g_lpar.subtree[i] = 1;
+        /* (from the hot bits when they hold: each box's flags and style were a cache miss, 12,000 of them on YouTube) */
+        bool hfl_ = hot_sync(ctx) && ctx->hot_n >= n;
         for (int pos = n - 1; pos >= 0; pos--) {
             int i = ctx->tree.preorder[pos];
-            if (!(ctx->boxes[i].flags & LAYOUT_STYLE_SKIPPED) && ctx->boxes[i].s->float_side != 0) g_lpar.has_float[i] = 1;
+            if ((!hfl_ || (ctx->hot[i] & HOT_FLOAT)) && !(ctx->boxes[i].flags & LAYOUT_STYLE_SKIPPED) && ctx->boxes[i].s->float_side != 0) g_lpar.has_float[i] = 1;
             int par = ctx->tree.nodes[i].parent_idx;
             if (par >= 0) {
                 g_lpar.subtree[par] += g_lpar.subtree[i];
@@ -61085,6 +61518,7 @@ static void layout_restyle_all(LayoutContext *ctx)
  * with no note.  False (and ctx freed) when it cannot. */
 static bool layout_tree_carry(LayoutContext *ctx, HtmlDocument *doc, bool prune)
 {
+    g_lph_rebuilt = 1;
     LayoutContext old = *ctx;
     int on = old.tree.count;
     STAGE_BEGIN();
@@ -61158,6 +61592,8 @@ static bool layout_tree_carry(LayoutContext *ctx, HtmlDocument *doc, bool prune)
     ctx->sc_global = old.sc_global;
     ctx->has_bits_gen = old.has_bits_gen;
     ctx->flow = old.flow;                    old.flow = NULL;
+    ctx->txm = old.txm;                      old.txm = NULL;   /* (by node: a box now another node's scans again) */
+    ctx->txm_cap = old.txm_cap;              old.txm_cap = 0;
     ctx->parked = old.parked;                old.parked = NULL;   /* (their slots are the pool's) */
     ctx->parked_n = old.parked_n;            old.parked_n = 0;
     ctx->parked_gen = old.parked_gen;
@@ -61573,7 +62009,11 @@ bool css_layout_run(LayoutContext *ctx, HtmlDocument *doc, CssStylesheet *sheet,
 {
     LayoutContext *was = g_layout_ctx;
     g_layout_ctx = ctx;
+    uint64_t ig = image_cache_size_generation(), fg = font_registry_face_generation();
     bool ok = css_layout_run_in(ctx, doc, sheet, viewport_width, viewport_height);
+    ctx->run_img_gen = ig;
+    ctx->run_font_gen = fg;
+    ctx->run_gens = true;
     g_layout_ctx = was;
     return ok;
 }
@@ -61792,7 +62232,8 @@ again:
         if (sticks_env < 0) { const char *e = cyber_getenv("CYBER_STYLE_ALL_STICKS"); sticks_env = e && e[0] == '1'; }
         if (!sticks_env) ctx->style_all = entry_style_all;
     }
-    if (g_lph_on) lph_flush(layout_now_ms() - _run_t0);
+    if (g_lph_on) { if (!kept_tree) g_lph_rebuilt = 1; lph_flush(layout_now_ms() - _run_t0); }
+    g_lph_rebuilt = 0;
     g_layout_runs++;
     if (ok) laid_doc = doc;
     if (ok && g_css_render_features) render_list_update(ctx);

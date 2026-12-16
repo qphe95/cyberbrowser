@@ -615,8 +615,14 @@ void image_api_notify(JSContextHandle ctx, const char *url)
     /* (sizes change: a query after its load event must see them; a size a
      * layout asked for and lacked moves image_cache_size_generation, which a
      * forced layout checks; an error shows the broken image: all again) */
-    if (st < 0) dom_request_relayout();
-    else dom_request_layout();
+    /* (an error relayouts only where a connected <img> shows it, below: YouTube pings googlevideo
+     * generate_204 with detached images to warm connections, a 204 is an error, and each relayout request made the
+     * next forced layout start from nothing.  CYBER_IMG_ERR_ALL=1: every error, as before) */
+    static int err_all = -1;
+    if (err_all < 0) { const char *e_ = getenv("CYBER_IMG_ERR_ALL"); err_all = e_ && e_[0] == '1'; }
+    bool err_shown = false;
+    if (st < 0 && err_all) dom_request_relayout();
+    else if (st > 0) dom_request_layout();
     static int dbg = -1;
     if (dbg < 0) dbg = getenv("CYBER_DEBUG_IMG") ? 1 : 0;
     int nimg = 0, nmatch = 0, nfired = 0;
@@ -653,6 +659,7 @@ void image_api_notify(JSContextHandle ctx, const char *url)
         bool match = u && strcmp(u, url) == 0;
         free(u);
         if (!match) continue;
+        if (st < 0 && !err_shown && dom_is_connected(id)) err_shown = true;
         if (!img_csp(ctx, id, url, 0)) continue;
         int st_ = img_cors_status(id, url, st);
         const char *type_ = st_ > 0 ? "load" : "error";
@@ -673,6 +680,10 @@ void image_api_notify(JSContextHandle ctx, const char *url)
                                   JS_PROP_CONFIGURABLE | JS_PROP_WRITABLE);
         fire(ctx, el, type_);
         nfired++;
+    }
+    if (st < 0 && !err_all) {
+        if (err_shown) dom_request_relayout();
+        else dom_request_layout();
     }
     if (dbg) fprintf(stderr, "[IMG] %s %.100s: imgs=%d match=%d fired=%d\n", type, url, nimg, nmatch, nfired);
     if (dbg == 1) dbg = 2;

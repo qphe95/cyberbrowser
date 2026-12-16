@@ -135,33 +135,56 @@ static int t2_shape(const T2Source *src, T2Shape *S)
 {
     const uint8_t *bc = src->bc;
     uint32_t len = src->len, *work, nwork = 0;
+    /* by position: the innermost catch offset's instruction (catch, for_of_start), -1 none, as
+     * compute_stack_size tracks it: nip_catch drops down to it, whatever lies between (a finally's
+     * return position, a for-of's values) */
+    int32_t *cpos = malloc(sizeof(int32_t) * (len + 1));
     S->depth = malloc(sizeof(int16_t) * (len + 1));
     S->block_start = calloc(len + 1, 1);
     work = malloc(sizeof(uint32_t) * (len + 1));
-    if (!S->depth || !S->block_start || !work) goto fail;
+    if (!S->depth || !S->block_start || !work || !cpos) goto fail;
     for (uint32_t i = 0; i <= len; i++) S->depth[i] = -1;
-#define T2_REACH(p, d) do {                                                  \
-        uint32_t p_ = (p); int d_ = (d);                                     \
+#define T2_REACH(p, d, c) do {                                               \
+        uint32_t p_ = (p); int d_ = (d); int32_t c_ = (c);                   \
         if (p_ >= len || d_ < 0 || d_ > src->stack_size) goto fail;          \
-        if (S->depth[p_] < 0) { S->depth[p_] = (int16_t)d_; work[nwork++] = p_; } \
-        else if (S->depth[p_] != d_) goto fail;                              \
+        if (S->depth[p_] < 0) { S->depth[p_] = (int16_t)d_; cpos[p_] = c_; work[nwork++] = p_; } \
+        else if (S->depth[p_] != d_ || cpos[p_] != c_) goto fail;            \
     } while (0)
     S->block_start[0] = 1;
-    T2_REACH(0, 0);
+    T2_REACH(0, 0, -1);
     while (nwork) {
         uint32_t pos = work[--nwork];
         int op = bc[pos], d = S->depth[pos];
+        int32_t cp = cpos[pos], cp2 = cp;
         const T2OpInfo *oi = &t2_op_info[op];
         if (!oi->size || pos + oi->size > len) goto fail;
         int npop = t2_npop(bc, pos);
         if (d < npop) goto fail;
         int d2 = d - npop + oi->n_push;
         int target = t2_jump_target(bc, pos);
+        int catch_level = -1;
+        switch (op) {
+        case OP_catch: case OP_for_of_start: case OP_for_await_of_start:
+            cp2 = (int32_t)pos;
+            break;
+        case OP_drop: catch_level = d2; break;
+        case OP_nip: case OP_nip1: catch_level = d2 - 1; break;
+        case OP_iterator_close: catch_level = d2 + 2; break;
+        case OP_nip_catch:
+            if (cp < 0) goto fail;
+            d2 = S->depth[cp] + (bc[cp] != OP_catch) + 1;
+            cp2 = cpos[cp];
+            break;
+        default:
+            break;
+        }
+        if (catch_level >= 0 && cp >= 0 && catch_level == S->depth[cp] + (bc[cp] != OP_catch))
+            cp2 = cpos[cp];
         if (target >= 0) {
             /* catch: the handler, entered with the catch's offset still
                pushed (compute_stack_size) */
             int dt = op == OP_gosub ? d + 1 : d2;
-            T2_REACH((uint32_t)target, dt);
+            T2_REACH((uint32_t)target, dt, cp);
             S->block_start[target] = 1;
         }
         if (t2_ends_block(op) || op == OP_catch || op == OP_gosub) {
@@ -171,13 +194,15 @@ static int t2_shape(const T2Source *src, T2Shape *S)
         if (op == OP_goto || op == OP_return || op == OP_return_undef || op == OP_throw ||
             op == OP_throw_error || op == OP_tail_call || op == OP_tail_call_method || op == OP_ret)
             continue;
-        T2_REACH(pos + oi->size, d2);
+        T2_REACH(pos + oi->size, d2, cp2);
     }
 #undef T2_REACH
     free(work);
+    free(cpos);
     return 1;
  fail:
     free(work);
+    free(cpos);
     free(S->depth);
     free(S->block_start);
     S->depth = NULL;
@@ -228,6 +253,12 @@ enum {
     /* Variables (closure and global: t2_var_get, t2_var_put) */
     T2N_VAR_GET,    /* imm: the index; kind: T2_VAR_* */
     T2N_VAR_PUT,    /* a: the value */
+    /* Inlining (t2_inline_call) */
+    T2N_GUARD_IS,   /* exit unless a (boxed) has the bits imm */
+    T2N_SELECT,     /* a (a bool) ? b : c; boxed unless both are bools */
+    T2N_PCALL,      /* imm(F, a, b): a read with no effect; exit when it gives the uninitialized value */
+    /* finally blocks (gosub / ret) */
+    T2N_RET,        /* to the block after the gosub whose return position a (an int32, boxed) is */
 };
 
 /* A value's representation. */
@@ -1121,6 +1152,8 @@ static int t2_generic(T2Builder *B, uint32_t pos)
     B->nodes[n].imm = op;
     B->nodes[n].homed_n = B->n_homed;
     B->depth = B->depth - t2_npop(bc, pos) + t2_op_info[op].n_push;
+    if (op == OP_nip_catch)     /* down to its catch offset (t2_shape) */
+        B->depth = B->shape.depth[pos + t2_op_info[op].size];
     if (touched >= 0 && B->is_homed[touched]) {
         /* the helper changed its frame cell: the slot takes it from there */
         int v = t2_node(B, T2N_LOAD, T2R_TAGGED);
@@ -1134,6 +1167,344 @@ static int t2_generic(T2Builder *B, uint32_t pos)
 
 /* Build the block starting at pos; 0 when the function cannot be
  * compiled. */
+/* --- Inlining ------------------------------------------------------------
+ * A call site that has seen one callee, a small function that only reads
+ * (arguments, locals, own data properties its caches name, constants,
+ * comparisons, forward branches, return), runs inline: a guard that the
+ * callee is that function, then its body as nodes.  Nothing in such a body
+ * has an effect, so every guard in it leaves through the exit of the call
+ * instruction itself, the frame as before the call: the interpreter just
+ * makes the call.  Branches are not blocks: both sides are built, and where
+ * they meet each value is a select on the condition of the side it came
+ * from (YouTube's signal and flag helpers are one or two branches each).
+ * QJS_T2_INLINE=0 off. */
+#define T2I_MAX_LEN 96
+#define T2I_MAX_STK 12
+#define T2I_MAX_VARS 8
+#define T2I_MAX_RET 8
+typedef struct T2IState {
+    int live, pred;     /* pred: a bool node, -1 when always */
+    int sp;
+    int stk[T2I_MAX_STK];
+    int var[T2I_MAX_VARS];  /* arguments, then locals */
+} T2IState;
+
+static int g_t2_inline = -1;
+uint64_t g_t2_inlined;      /* call sites inlined */
+
+static int t2i_bool(T2Builder *B, int v)
+{
+    return t2_const_raw(B, T2R_BOOL, (uint64_t)(v != 0));
+}
+
+/* c ? x : y; 0x7fffffff when the representations do not mix. */
+static int t2i_select(T2Builder *B, int c, int x, int y)
+{
+    int rx, ry, n;
+    if (x == y) return x;
+    rx = B->nodes[x].rep; ry = B->nodes[y].rep;
+    if (rx == T2R_F64 || ry == T2R_F64 || rx == T2R_NONE || ry == T2R_NONE) return 0x7fffffff;
+    n = t2_node(B, T2N_SELECT, rx == T2R_BOOL && ry == T2R_BOOL ? T2R_BOOL : T2R_TAGGED);
+    if (B->oom) return 0x7fffffff;
+    B->nodes[n].a = c; B->nodes[n].b = x; B->nodes[n].c = y;
+    return n;
+}
+
+/* p && c, as a predicate (-1: always). */
+static int t2i_and(T2Builder *B, int p, int c)
+{
+    if (p < 0) return c;
+    return t2i_select(B, p, c, t2i_bool(B, 0));
+}
+
+static int t2i_truth(T2Builder *B, int v)
+{
+    if (B->nodes[v].rep == T2R_BOOL) return v;
+    return t2_node2(B, T2N_TRUTH, T2R_BOOL, v, -1);
+}
+
+/* Merge state s into the state at a join, d. */
+static int t2i_merge(T2Builder *B, T2IState *d, const T2IState *s, int n_vars)
+{
+    if (!s->live) return 1;
+    if (!d->live) { *d = *s; return 1; }
+    if (d->sp != s->sp) return 0;
+    for (int k = 0; k < s->sp; k++) {
+        int v = s->pred < 0 ? s->stk[k] : t2i_select(B, s->pred, s->stk[k], d->stk[k]);
+        if (v == 0x7fffffff) return 0;
+        d->stk[k] = v;
+    }
+    for (int k = 0; k < n_vars; k++) {
+        int v = s->pred < 0 ? s->var[k] : t2i_select(B, s->pred, s->var[k], d->var[k]);
+        if (v == 0x7fffffff) return 0;
+        d->var[k] = v;
+    }
+    if (d->pred >= 0 && s->pred >= 0) {
+        d->pred = t2i_select(B, s->pred, t2i_bool(B, 1), d->pred);
+        if (d->pred == 0x7fffffff) return 0;
+    } else {
+        d->pred = -1;
+    }
+    return 1;
+}
+
+/* An own data property way of a callee's get_field site, copied into B->ics; -1 when there is none. */
+static int t2i_field_ic(T2Builder *B, const T2Callee *c, uint32_t pos)
+{
+    const JitIC *ic;
+    JitIC *n;
+    if (!c->ics || !c->site_of || c->site_of[pos] == 0xffff) return -1;
+    ic = &c->ics[c->site_of[pos]];
+    if (ic->mega || ic->n != 1 || ic->holder[0] != GC_HANDLE_NULL ||
+        ic->slot[0] == JIT_IC_ABSENT || ic->slot[0] == JIT_IC_ABSENT - 1 || (ic->slot[0] & 0x80000000u))
+        return -1;
+    if (!t2_retain(ic->shape[0])) return -1;
+    if (!t2_grow(B, (void **)&B->ics, &B->cap_ics, B->n_ics, sizeof(JitIC))) return -1;
+    n = &B->ics[B->n_ics];
+    memset(n, 0, sizeof(*n));
+    n->shape[0] = ic->shape[0];
+    n->holder[0] = GC_HANDLE_NULL;
+    n->slot[0] = ic->slot[0];
+    n->epoch = ic->epoch;
+    n->n = 1;
+    return B->n_ics++;
+}
+
+static int t2i_pcall(T2Builder *B, int x, GCValue (*fn)(JSInterpFrame *, GCValue, GCValue), int a, int b)
+{
+    int r = t2_node2(B, T2N_PCALL, T2R_TAGGED, a, b);
+    if (B->oom) return -1;
+    B->nodes[r].exit = x;
+    B->nodes[r].imm = (uint64_t)(uintptr_t)fn;
+    return r;
+}
+
+static GCValue t2i_this1(JSInterpFrame *F, GCValue v, GCValue u) { (void)u; return t2_pure_this(F, v); }
+static GCValue t2i_vref1(JSInterpFrame *F, GCValue h, GCValue u) { (void)u; return t2_pure_vref(F, h); }
+
+static int t2i_body(T2Builder *B, const T2Callee *c, int x, const int *args, int argc, int this_n, int *result)
+{
+    const uint8_t *bc = c->bc;
+    int n_vars = c->arg_count + c->var_count, n_ret = 0;
+    int ret_pred[T2I_MAX_RET], ret_val[T2I_MAX_RET];
+    T2IState *pend = calloc(c->len + 1, sizeof(T2IState));
+    T2IState cur;
+    int ok = 0;
+    uint32_t last_pos = 0;
+    if (!pend) return 0;
+    memset(&cur, 0, sizeof(cur));
+    cur.live = 1;
+    cur.pred = -1;
+    for (int k = 0; k < n_vars; k++)
+        cur.var[k] = k < c->arg_count && k < argc ? args[k] : t2_const(B, JS_UNDEFINED);
+    for (uint32_t pos = 0; pos < c->len; ) {
+        int op = bc[pos], v, w;
+        const T2OpInfo *oi = &t2_op_info[op];
+        uint32_t next = pos + oi->size;
+        last_pos = pos;
+        if (oi->size == 0 || B->oom) goto done;
+        if (pend[pos].live) {
+            if (!t2i_merge(B, &pend[pos], &cur, n_vars)) goto done;
+            cur = pend[pos];
+        }
+        if (!cur.live) { pos = next; continue; }
+        if (cur.sp - oi->n_pop < 0 || cur.sp - oi->n_pop + oi->n_push > T2I_MAX_STK) goto done;
+        switch (op) {
+        case OP_get_arg: case OP_get_loc:
+            v = t2_u16(bc + pos + 1) + (op == OP_get_loc ? c->arg_count : 0);
+            if (v >= n_vars) goto done;
+            cur.stk[cur.sp++] = cur.var[v];
+            break;
+        case OP_put_arg: case OP_put_loc: case OP_set_arg: case OP_set_loc:
+            v = t2_u16(bc + pos + 1) + (op == OP_put_loc || op == OP_set_loc ? c->arg_count : 0);
+            if (v >= n_vars) goto done;
+            cur.var[v] = cur.stk[cur.sp - 1];
+            if (op == OP_put_arg || op == OP_put_loc) cur.sp--;
+            break;
+        case OP_push_i32:
+            cur.stk[cur.sp++] = t2_const(B, JS_MKVAL(JS_TAG_INT, (int32_t)t2_u32(bc + pos + 1)));
+            break;
+        case OP_push_const:
+            cur.stk[cur.sp++] = t2_const(B, c->cpool[t2_u32(bc + pos + 1)]);
+            break;
+        case OP_push_atom_value: {
+            GCValue av;
+            if (!B->src->ctx || !jit_atom_value(B->src->ctx, t2_u32(bc + pos + 1), &av)) goto done;
+            cur.stk[cur.sp++] = t2_const(B, av);
+            break;
+        }
+        case OP_undefined: cur.stk[cur.sp++] = t2_const(B, JS_UNDEFINED); break;
+        case OP_null: cur.stk[cur.sp++] = t2_const(B, JS_NULL); break;
+        case OP_push_true: cur.stk[cur.sp++] = t2_const(B, JS_TRUE); break;
+        case OP_push_false: cur.stk[cur.sp++] = t2_const(B, JS_FALSE); break;
+        case OP_dup: cur.stk[cur.sp] = cur.stk[cur.sp - 1]; cur.sp++; break;
+        case OP_drop: cur.sp--; break;
+        case OP_nip: cur.stk[cur.sp - 2] = cur.stk[cur.sp - 1]; cur.sp--; break;
+        case OP_swap: v = cur.stk[cur.sp - 1]; cur.stk[cur.sp - 1] = cur.stk[cur.sp - 2]; cur.stk[cur.sp - 2] = v; break;
+        case OP_get_field:
+        case OP_get_field2: {
+            int ic = t2i_field_ic(B, c, pos), o = cur.stk[cur.sp - 1], r;
+            if (ic < 0 || B->nodes[o].rep != T2R_TAGGED) goto done;
+            r = t2_node2(B, T2N_GET_FIELD, T2R_TAGGED, o, -1);
+            if (B->oom) goto done;
+            B->nodes[r].exit = x;
+            B->nodes[r].ic = ic;
+            B->nodes[r].atom = t2_u32(bc + pos + 1);
+            B->nodes[r].access = T2A_CHECKED;
+            B->nodes[r].way = 0;
+            B->nodes[r].pc = B->cur_pc;
+            B->nodes[r].depth = B->depth;
+            if (op == OP_get_field) cur.stk[cur.sp - 1] = r;
+            else cur.stk[cur.sp++] = r;
+            break;
+        }
+        case OP_push_this:
+            /* a method call's receiver (an object, for a sloppy callee); a strict callee's plain call: undefined */
+            if (this_n < 0) {
+                if (!c->strict) goto done;
+                cur.stk[cur.sp++] = t2_const(B, JS_UNDEFINED);
+            } else if (c->strict) {
+                cur.stk[cur.sp++] = this_n;
+            } else {
+                v = t2i_pcall(B, x, t2i_this1, this_n, -1);
+                if (v < 0) goto done;
+                cur.stk[cur.sp++] = v;
+            }
+            break;
+        case OP_get_var_ref: case OP_get_var_ref_check:
+            v = t2_u16(bc + pos + 1);
+            if (v >= c->n_vref || c->vref[v] == GC_HANDLE_NULL) goto done;
+            w = t2i_pcall(B, x, t2i_vref1, t2_const(B, JS_MKVAL(JS_TAG_INT, (int32_t)c->vref[v])), -1);
+            if (w < 0) goto done;
+            cur.stk[cur.sp++] = w;
+            break;
+        case OP_get_array_el:
+            v = t2i_pcall(B, x, t2_pure_elem, cur.stk[cur.sp - 2], cur.stk[cur.sp - 1]);
+            if (v < 0) goto done;
+            cur.sp -= 2;
+            cur.stk[cur.sp++] = v;
+            break;
+
+        case OP_strict_eq: case OP_strict_neq: {
+            int a2 = cur.stk[cur.sp - 2], b2 = cur.stk[cur.sp - 1], r;
+            cur.sp -= 2;
+            r = t2_node2(B, T2N_STRICT_EQ, T2R_BOOL, a2, b2);
+            if (B->oom) goto done;
+            B->nodes[r].cc = op == OP_strict_neq ? T2C_NE : T2C_EQ;
+            B->nodes[r].imm = t2_const_identity(B, a2) || t2_const_identity(B, b2);
+            cur.stk[cur.sp++] = r;
+            break;
+        }
+        case OP_lnot:
+            v = t2i_truth(B, cur.stk[cur.sp - 1]);
+            w = t2_node2(B, T2N_BOOL_NOT, T2R_BOOL, v, -1);
+            cur.stk[cur.sp - 1] = w;
+            break;
+        case OP_if_true: case OP_if_false: case OP_goto: {
+            int tgt = t2_jump_target(bc, pos);
+            T2IState taken;
+            if (tgt <= (int)pos || tgt >= (int)c->len) goto done;
+            taken = cur;
+            if (op != OP_goto) {
+                int cond = t2i_truth(B, cur.stk[--cur.sp]), ncond;
+                if (B->oom) goto done;
+                ncond = t2_node2(B, T2N_BOOL_NOT, T2R_BOOL, cond, -1);
+                taken.sp = cur.sp;
+                taken.pred = t2i_and(B, cur.pred, op == OP_if_true ? cond : ncond);
+                cur.pred = t2i_and(B, cur.pred, op == OP_if_true ? ncond : cond);
+                if (taken.pred == 0x7fffffff || cur.pred == 0x7fffffff) goto done;
+            } else {
+                cur.live = 0;
+            }
+            if (!t2i_merge(B, &pend[tgt], &taken, n_vars)) goto done;
+            break;
+        }
+        case OP_return: case OP_return_undef:
+            if (n_ret == T2I_MAX_RET) goto done;
+            ret_pred[n_ret] = cur.pred;
+            ret_val[n_ret] = op == OP_return ? cur.stk[--cur.sp] : t2_const(B, JS_UNDEFINED);
+            n_ret++;
+            cur.live = 0;
+            break;
+        default:
+            goto done;
+        }
+        pos = next;
+    }
+    if (n_ret == 0 || cur.live) goto done;
+    {
+        /* the paths are exclusive: the last return is the one left when no other's condition holds */
+        int r = ret_val[n_ret - 1];
+        for (int k = n_ret - 2; k >= 0; k--) {
+            r = ret_pred[k] < 0 ? ret_val[k] : t2i_select(B, ret_pred[k], ret_val[k], r);
+            if (r == 0x7fffffff) goto done;
+        }
+        *result = r;
+    }
+    ok = !B->oom;
+ done:
+    if (!ok && t2_logging())
+        fprintf(stderr, "[t2] not inlined: %u bytes, stopped near op %s\n", c->len, t2_op_name[bc[last_pos]] ? t2_op_name[bc[last_pos]] : "?");
+    free(pend);
+    return ok;
+}
+
+/* call / call_method at pos, inline: 1 when built (the stack then holds the result), 0 when it stays a call
+ * (nothing changed). */
+static int t2_inline_call(T2Builder *B, uint32_t pos, int op)
+{
+    const T2Source *src = B->src;
+    const JitIC *site;
+    T2Callee c;
+    int argc = t2_u16(src->bc + pos + 1), below = op == OP_call_method || op == OP_tail_call_method ? 2 : 1;
+    int args[T2I_MAX_VARS], fv, x, g, res = -1, this_n = -1;
+    int s_nodes = B->n_nodes, s_exits = B->n_exits, s_entries = B->n_entries, s_ics = B->n_ics;
+    T2Slot *saved;
+    if (g_t2_inline < 0) {
+        const char *e = getenv("QJS_T2_INLINE");
+        g_t2_inline = !(e && e[0] == '0');
+    }
+    if (!g_t2_inline || src->deopts || !src->ics || !src->site_of || src->site_of[pos] == 0xffff)
+        return 0;
+    site = &src->ics[src->site_of[pos]];
+    if (site->mega || site->n != 1 || !src->ctx || !t2_callee(site->shape[0], src->ctx, &c)) {
+        if (t2_logging()) fprintf(stderr, "[t2] not inlined at %u: site n=%d mega=%d\n", pos, site->n, site->mega);
+        return 0;
+    }
+    if (c.len > T2I_MAX_LEN || c.arg_count + c.var_count > T2I_MAX_VARS || argc > T2I_MAX_VARS ||
+        B->depth < argc + below)
+        return 0;
+    saved = malloc(sizeof(T2Slot) * B->n_slots);
+    if (!saved) return 0;
+    memcpy(saved, B->slots, sizeof(T2Slot) * B->n_slots);
+    fv = t2_value(B, T2_STK(B, B->depth - argc - 1));
+    for (int k = 0; k < argc; k++)
+        args[k] = t2_value(B, T2_STK(B, B->depth - argc + k));
+    if (below == 2)
+        this_n = t2_value(B, T2_STK(B, B->depth - argc - 2));
+    x = t2_exit(B, -1, -1);
+    if (B->oom || x < 0 || !t2_retain(site->shape[0])) goto fail;
+    g = t2_node2(B, T2N_GUARD_IS, T2R_NONE, fv, -1);
+    if (B->oom) goto fail;
+    B->nodes[g].exit = x;
+    B->nodes[g].imm = t2_bits(c.func);
+    if (!t2i_body(B, &c, x, args, argc, this_n, &res) || res < 0) goto fail;
+    free(saved);
+    g_t2_inlined++;
+    if (t2_logging())
+        fprintf(stderr, "[t2] inline %s at %u: %u bytes\n", src->name ? src->name : "?", pos, c.len);
+    B->depth -= argc + below;
+    t2_push_val(B, res);
+    return !B->oom;
+ fail:
+    B->n_nodes = s_nodes; B->n_exits = s_exits; B->n_entries = s_entries; B->n_ics = s_ics;
+    memcpy(B->slots, saved, sizeof(T2Slot) * B->n_slots);
+    free(saved);
+    B->cur_exit = -1;
+    B->shape_epoch++;
+    return 0;
+}
+
 static int t2_build_block(T2Builder *B, uint32_t pos)
 {
     const T2Source *src = B->src;
@@ -1271,6 +1642,22 @@ static int t2_build_block(T2Builder *B, uint32_t pos)
         case OP_call_constructor:
         case OP_tail_call:
         case OP_tail_call_method: {
+            if (op != OP_call_constructor && t2_inline_call(B, pos, op)) {
+                if (op == OP_tail_call || op == OP_tail_call_method) {
+                    /* the result returned, as OP_return */
+                    int v = t2_value(B, T2_STK(B, B->depth - 1));
+                    B->depth--;
+                    t2_sync(B);
+                    n = t2_node(B, T2N_RETURN, T2R_NONE);
+                    if (B->oom) return 0;
+                    B->nodes[n].a = v;
+                    B->nodes[n].pc = pos;
+                    B->nodes[n].depth = B->depth;
+                    return 1;
+                }
+                break;
+            }
+            if (B->oom) return 0;
             t2_sync(B);
             n = t2_node(B, T2N_CALL, T2R_NONE);
             if (B->oom) return 0;
@@ -1465,6 +1852,41 @@ static int t2_build_block(T2Builder *B, uint32_t pos)
                 B->nodes[n].t = op == OP_if_true ? target : (int)next;
                 B->nodes[n].e = op == OP_if_true ? (int)next : target;
             }
+            return 1;
+        }
+        case OP_gosub: {
+            /* a finally block, entered with where it returns to pushed (the instruction after this one,
+             * a block of its own: t2_shape), as the interpreter's gosub.  QJS_T2_FINALLY=0: not compiled */
+            static int fin = -1;
+            if (fin < 0) { const char *e = getenv("QJS_T2_FINALLY"); fin = !(e && e[0] == '0'); }
+            int target = t2_jump_target(bc, pos);
+            if (!fin || target <= (int)pos) {
+                B->why = "an instruction T2 does not compile";
+                B->why_op = op;
+                return 0;
+            }
+            t2_push_val(B, t2_const(B, JS_MKVAL(JS_TAG_INT, (int32_t)next)));
+            t2_sync_at(B, 1);
+            n = t2_node(B, T2N_JUMP, T2R_NONE);
+            if (B->oom) return 0;
+            B->nodes[n].t = target;
+            return 1;
+        }
+        case OP_ret: {
+            /* back to the gosub's next instruction: one of the function's gosubs' (T2N_RET) */
+            static int fin = -1;
+            if (fin < 0) { const char *e = getenv("QJS_T2_FINALLY"); fin = !(e && e[0] == '0'); }
+            if (!fin) {
+                B->why = "an instruction T2 does not compile";
+                B->why_op = op;
+                return 0;
+            }
+            int v = t2_value(B, T2_STK(B, B->depth - 1));
+            B->depth--;
+            t2_sync_at(B, 1);
+            n = t2_node(B, T2N_RET, T2R_NONE);
+            if (B->oom) return 0;
+            B->nodes[n].a = v;
             return 1;
         }
         case OP_return:
@@ -1715,8 +2137,9 @@ static inline void t2_set_frame_pc(T2Gen *G, uint32_t pc, int d)
 static int t2_has_result(int op)
 {
     return op != T2N_CONST && op != T2N_STORE && op != T2N_GENERIC && op != T2N_BRANCH &&
-           op != T2N_JUMP && op != T2N_POLL && op != T2N_RETURN && op != T2N_PUT_FIELD &&
-           op != T2N_PUT_ELEM && op != T2N_CALL && op != T2N_CHECK_INIT && op != T2N_VAR_PUT;
+           op != T2N_JUMP && op != T2N_POLL && op != T2N_RETURN && op != T2N_PUT_FIELD && op != T2N_RET &&
+           op != T2N_PUT_ELEM && op != T2N_CALL && op != T2N_CHECK_INIT && op != T2N_VAR_PUT &&
+           op != T2N_GUARD_IS;
 }
 
 /* Fuse a comparison into the branch that is its only use: the branch
@@ -2301,6 +2724,25 @@ static void t2_emit_node(T2Gen *G, int i)
     case T2N_JUMP:
         x_jmp(a, G->block_label[N->t]);
         break;
+    case T2N_RET: {
+        /* the return position's low half against each gosub's next instruction; the last one when none
+         * matches (the bytecode's own: a ret only ever gets a gosub's) */
+        const T2Source *src_ = B->src;
+        int last = -1;
+        t2_get_boxed(G, N->a);
+        for (uint32_t off = 0; off < src_->len; off += t2_op_info[src_->bc[off]].size) {
+            if (src_->bc[off] != OP_gosub) continue;
+            uint32_t r = off + t2_op_info[OP_gosub].size;
+            if (r >= src_->len || G->block_label[r] < 0) continue;
+            if (last >= 0) {
+                x_cmp32_i(a, X_RAX, (uint32_t)last);
+                x_jcc(a, X_CC_E, G->block_label[last]);
+            }
+            last = (int)r;
+        }
+        if (last >= 0) x_jmp(a, G->block_label[last]);
+        break;
+    }
     case T2N_POLL: {
         int ok = x_new_label(a);
         t2_set_frame_pc(G, N->pc, N->depth);
@@ -2486,16 +2928,38 @@ static void t2_emit_node(T2Gen *G, int i)
         }
         break;
     }
-    case T2N_VAR_GET:
+    case T2N_VAR_GET: {
+        /* a detached variable (its function returned: a closure's usual case) read here, from the var ref's
+         * own value; the rest by t2_var_get.  QJS_T2_VAR_INLINE=0: always t2_var_get */
+        static int vin = -1;
+        int slow = x_new_label(a), done = x_new_label(a);
+        if (vin < 0) { const char *e = getenv("QJS_T2_VAR_INLINE"); vin = !(e && e[0] == '0'); }
+        if (vin) {
+            x_load(a, X_RAX, T2_F, offsetof(JSInterpFrame, var_refs));
+            x_load32(a, X_RAX, X_RAX, (int32_t)(N->imm * sizeof(GCHandle)));
+            x_test32(a, X_RAX, X_RAX);
+            x_jcc(a, X_CC_E, slow);
+            x_shl64_i(a, X_RAX, 4);
+            x_alu_rr64(a, X_ADD, X_RAX, T2_HEAP);
+            x_test_mem8_i(a, X_RAX, (int32_t)(2 * GC_HEADER_SIZE + offsetof(JSVarRef, is_detached)), 0xff);
+            x_jcc(a, X_CC_E, slow);
+            x_load(a, X_RAX, X_RAX, (int32_t)(2 * GC_HEADER_SIZE + offsetof(JSVarRef, frame_ref.value)));
+            x_mov_ri(a, X_RCX, t2_bits(JS_UNINITIALIZED));
+            x_cmp_rr(a, X_RAX, X_RCX);
+            x_jcc(a, X_CC_NE, done);
+        }
+        x_bind(a, slow);
         x_mov_rr(a, X_RCX, T2_F);
         x_mov_ri(a, X_RDX, N->imm);
         x_mov_ri(a, X_R8, (uint32_t)N->kind);
         x_call_abs(a, (const void *)t2_var_get);
+        x_bind(a, done);
         x_mov_ri(a, X_RCX, t2_bits(JS_UNINITIALIZED));
         x_cmp_rr(a, X_RAX, X_RCX);
         x_jcc(a, X_CC_E, t2_exit_label(G, N->exit));
         t2_put(G, i, X_RAX);
         break;
+    }
     case T2N_VAR_PUT:
         t2_get_boxed(G, N->a);
         x_mov_rr(a, X_R9, X_RAX);
@@ -2581,6 +3045,33 @@ static void t2_emit_node(T2Gen *G, int i)
         x_byte(a, 0x89); x_byte(a, 0xc0);       /* mov eax, eax */
         t2_put(G, i, X_RAX);
         break;
+    case T2N_GUARD_IS:
+        t2_get_boxed(G, N->a);
+        x_mov_ri(a, X_RCX, N->imm);
+        x_cmp_rr(a, X_RAX, X_RCX);
+        x_jcc(a, X_CC_NE, t2_exit_label(G, N->exit));
+        break;
+    case T2N_PCALL:
+        if (N->b >= 0) { t2_get_boxed(G, N->b); x_mov_rr(a, X_R11, X_RAX); }
+        t2_get_boxed(G, N->a);
+        x_mov_rr(a, X_RDX, X_RAX);
+        if (N->b >= 0) x_mov_rr(a, X_R8, X_R11);
+        x_mov_rr(a, X_RCX, T2_F);
+        x_call_abs(a, (const void *)(uintptr_t)N->imm);
+        x_mov_ri(a, X_RCX, t2_bits(JS_UNINITIALIZED));
+        x_cmp_rr(a, X_RAX, X_RCX);
+        x_jcc(a, X_CC_E, t2_exit_label(G, N->exit));
+        t2_put(G, i, X_RAX);
+        break;
+    case T2N_SELECT:
+        if (N->rep == T2R_BOOL) t2_get(G, X_RAX, N->c); else t2_get_boxed(G, N->c);
+        x_mov_rr(a, X_R11, X_RAX);
+        if (N->rep == T2R_BOOL) t2_get(G, X_RAX, N->b); else t2_get_boxed(G, N->b);
+        t2_get(G, X_RCX, N->a);
+        x_test32(a, X_RCX, X_RCX);
+        x_byte(a, 0x49); x_byte(a, 0x0f); x_byte(a, 0x44); x_byte(a, 0xc3);    /* cmove rax, r11 */
+        t2_put(G, i, X_RAX);
+        break;
     }
 }
 
@@ -2616,6 +3107,7 @@ static unsigned t2_regs_used(T2Gen *G)
         case T2N_GET_ELEM:
         case T2N_PUT_ELEM:
         case T2N_TRUTH:
+        case T2N_VAR_GET:
             m |= 1u << T2_HEAP;
             break;
         default:
@@ -2940,6 +3432,13 @@ T2Code *t2_compile(const T2Source *src)
     }
 
     if (!t2_choose_carried(&B) || !t2_choose_observable(&B)) goto fail;
+    {   /* QJS_T2_DUMP=<name>: the function's instructions (position, opcode, stack depth, block start) */
+        const char *dn = getenv("QJS_T2_DUMP");
+        if (dn && src->name && !strncmp(dn, src->name, strlen(dn)))
+            for (uint32_t p = 0; p < src->len; p += t2_op_info[src->bc[p]].size ? t2_op_info[src->bc[p]].size : 1)
+                fprintf(stderr, "[t2dump] %4u op %3d depth %2d%s\n", p, src->bc[p], B.shape.depth[p],
+                        B.shape.block_start[p] ? " block" : "");
+    }
 
     /* Build: blocks in bytecode order, each a run of nodes.  Again while a
      * carried slot's representation widens (int32, float64, tagged): the
@@ -3160,7 +3659,7 @@ void t2_print_stats(void)
             "i32_or", "i32_xor", "i32_shl", "i32_sar", "i32_shr", "i32_neg", "i32_cmp", "f64_add",
             "f64_sub", "f64_mul", "f64_div", "f64_neg", "f64_cmp", "bool_not", "get_field",
             "put_field", "get_elem", "put_elem", "call", "this", "check_init", "tagged_eq",
-            "strict_eq", "typeof", "ccall", "var_get", "var_put" };
+            "strict_eq", "typeof", "ccall", "var_get", "var_put", "guard_is", "select", "pcall", "ret" };
         fprintf(stderr, "[t2] ran: %llu entries; calls: %llu to T2 code, %llu to C functions, "
                 "%llu through the helper, %llu threw\n", (unsigned long long)g_t2_dyn_entries,
                 (unsigned long long)g_t2_dyn_calls[0], (unsigned long long)g_t2_dyn_calls[1],

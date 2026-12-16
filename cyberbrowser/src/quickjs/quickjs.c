@@ -1435,10 +1435,12 @@ static void js_runtime_finalizer(JSRuntimeHandle rt, GCHandle handle, void *user
 static void js_context_finalizer(JSRuntimeHandle rt, GCHandle handle, void *user_ptr);
 
 static void js_thread_caches_reset(void);
+static int g_frame_clear_all;   /* (QJS_FRAME_CLEAR=1: frame headers cleared whole, js_stack_frame_enter_core) */
 JSRuntimeHandle JS_NewRuntime(void)
 {
     JSRuntimeHandle rt = GC_HANDLE_NULL;
     JSMallocState ms;
+    { const char *e_ = getenv("QJS_FRAME_CLEAR"); g_frame_clear_all = e_ && e_[0] == '1'; }
 
     /* GC must be initialized BEFORE calling this function */
     gc_assert_initialized();
@@ -2039,6 +2041,42 @@ static inline JSStringHandle js_atom_array_get(JSRuntimeHandle rt, uint32_t atom
 }
 
 /* Helper to get atom as JSStringHandle - GC safe */
+/* Per atom index: set when the atom cannot be a canonical numeric string (a symbol, or a string whose first
+ * character is none of 0-9, '-', 'I', 'N'), written when the atom is made -- a typed array's own exotic
+ * properties are those strings, so the inline caches can answer it any other name (js_ic_exotic_ok). */
+#define ATOM_NONNUM_N (1u << 21)
+static _Atomic uint8_t g_atom_nonnum[ATOM_NONNUM_N / 8];
+static inline BOOL js_atom_not_numeric(JSAtom atom)
+{
+    return atom < ATOM_NONNUM_N && (atomic_load_explicit(&g_atom_nonnum[atom >> 3], memory_order_relaxed) >> (atom & 7) & 1);
+}
+/* (and set when the atom is a string's, not a symbol's: JS_AtomGetKind without the atom array -- for-in and
+ * Object.keys ask it of every key) */
+static _Atomic uint8_t g_atom_isstr[ATOM_NONNUM_N / 8];
+static inline BOOL js_atom_known_string(JSAtom atom)
+{
+    return atom < ATOM_NONNUM_N && (atomic_load_explicit(&g_atom_isstr[atom >> 3], memory_order_relaxed) >> (atom & 7) & 1);
+}
+static void js_atom_nonnum_note(uint32_t i, JSStringHandle p)
+{
+    if (i >= ATOM_NONNUM_N)
+        return;
+    JSString *ps = p ? GC_DEREF_H(p, JSStringHandle) : NULL;
+    if (ps && ps->atom_type == JS_ATOM_TYPE_STRING)
+        atomic_fetch_or_explicit(&g_atom_isstr[i >> 3], (uint8_t)(1u << (i & 7)), memory_order_relaxed);
+    else
+        atomic_fetch_and_explicit(&g_atom_isstr[i >> 3], (uint8_t)~(1u << (i & 7)), memory_order_relaxed);
+    BOOL nn = FALSE;
+    if (ps) {
+        nn = TRUE;
+        if (ps->atom_type != JS_ATOM_TYPE_SYMBOL && ps->atom_type != JS_ATOM_TYPE_GLOBAL_SYMBOL && ps->len) {
+            int c0 = ps->is_wide_char ? ps->u.str16[0] : ps->u.str8[0];
+            nn = !((c0 >= '0' && c0 <= '9') || c0 == '-' || c0 == 'I' || c0 == 'N');
+        }
+    }
+    if (nn) atomic_fetch_or_explicit(&g_atom_nonnum[i >> 3], (uint8_t)(1u << (i & 7)), memory_order_relaxed);
+    else atomic_fetch_and_explicit(&g_atom_nonnum[i >> 3], (uint8_t)~(1u << (i & 7)), memory_order_relaxed);
+}
 static inline JSStringHandle js_atom_array_get_handle(JSRuntimeHandle rt, uint32_t atom_index)
 {
     if (atom_index >= js_rt_atom_size(rt)) {
@@ -2704,6 +2742,20 @@ static void JS_MarkContext(JSRuntimeHandle rt, JSContextHandle ctx,
 
     if (SAFE_VALID(GC_SHAPE_DEREF(SAFE_GET_OR(ctx, JSContextHandle, regexp_result_shape_handle, GC_HANDLE_NULL))))
         mark_func(rt, SAFE_GET_OR(ctx, JSContextHandle, regexp_result_shape_handle, GC_HANDLE_NULL));
+    if (SAFE_GET_OR(ctx, JSContextHandle, empty_obj_shape_handle, GC_HANDLE_NULL) != GC_HANDLE_NULL)
+        mark_func(rt, SAFE_GET_OR(ctx, JSContextHandle, empty_obj_shape_handle, GC_HANDLE_NULL));
+    {
+        JSContext *cx_ = GC_DEREF_H(ctx, JSContextHandle);
+        if (cx_)
+            for (int k = 0; k < 64; k++)
+                if (cx_->ctor_cache[k].shape != GC_HANDLE_NULL)
+                    mark_func(rt, cx_->ctor_cache[k].shape);
+    }
+    if (SAFE_GET_OR(ctx, JSContextHandle, cfunc_shape_handle, GC_HANDLE_NULL) != GC_HANDLE_NULL)
+        mark_func(rt, SAFE_GET_OR(ctx, JSContextHandle, cfunc_shape_handle, GC_HANDLE_NULL));
+    for (int k = 0; k < 2; k++)
+        if (SAFE_VALID(GC_SHAPE_DEREF(SAFE_GET_OR(ctx, JSContextHandle, closure_shape_handle[k], GC_HANDLE_NULL))))
+            mark_func(rt, SAFE_GET_OR(ctx, JSContextHandle, closure_shape_handle[k], GC_HANDLE_NULL));
 }
 
 /* Roots of a context that live outside the GC heap (JS thread only). */
@@ -3289,9 +3341,9 @@ static JSAtomKindEnum JS_AtomGetKind(JSContextHandle ctx, JSAtom v)
     JSRuntimeHandle rt = GC_HANDLE_NULL;
     JSStringHandle p = GC_HANDLE_NULL;
 
-    rt = ctx_rt;
-    if (__JS_AtomIsTaggedInt(v))
+    if (__JS_AtomIsTaggedInt(v) || js_atom_known_string(v))
         return JS_ATOM_KIND_STRING;
+    rt = ctx_rt;
     if (unlikely(v >= js_rt_atom_size(rt)))
         return JS_ATOM_KIND_STRING; /* Defensive: invalid atom */
     p = js_atom_array_get(rt, v);
@@ -3525,6 +3577,7 @@ static JSAtom __JS_NewAtom(JSRuntimeHandle rt, JSStringHandle str, int atom_type
     SAFE_SET(p, JSStringHandle, hash, h);
     SAFE_SET(p, JSStringHandle, hash_next, i);   /* atom_index */
     SAFE_SET(p, JSStringHandle, atom_type, atom_type);
+    js_atom_nonnum_note(i, p);   /* (whether the name can be a canonical numeric string) */
 
     js_rt_atom_count_inc(rt);
 
@@ -5063,6 +5116,9 @@ static GCValue JS_ConcatString1(JSContextHandle ctx,
     if (len > JS_STRING_LEN_MAX)
         return JS_ThrowInternalError(ctx, "string too long");
     is_wide_char = SAFE_GET_OR(p1, JSStringHandle, is_wide_char, 0) | SAFE_GET_OR(p2, JSStringHandle, is_wide_char, 0);
+    CC_INC(concat_flat);
+    CC_ADD(concat_flat_bytes, len);
+    if (len >= 256) CC_INC(concat_flat_big);
     p = js_alloc_string(ctx, len, is_wide_char);
     if (!SAFE_VALID(p))
         return JS_EXCEPTION;
@@ -5285,6 +5341,7 @@ static GCValue js_new_string_rope(JSContextHandle ctx, GCValue op1, GCValue op2)
         JS_ThrowInternalError(ctx, "string too long");
         goto fail;
     }
+    CC_INC(concat_rope);
     rope_handle = gc_alloc(sizeof(JSStringRope), JS_GC_OBJ_TYPE_JS_STRING_ROPE);
     if (rope_handle == GC_HANDLE_NULL)
         goto fail;
@@ -5737,16 +5794,20 @@ static inline void js_object_mark_prototype(GCHandle proto)
 static inline void js_object_shape_changing(JSObjectHandle p)
 {
     JSObject *o = GC_DEREF_H(p, JSObjectHandle);
-    if (o && o->is_prototype)
+    if (o && o->is_prototype) {
         g_jit_proto_epoch++;
+        CC_INC(proto_epoch_moves);
+    }
 }
 
 /* Object p's property atom is about to be added, removed or changed. */
 static inline void js_object_prop_changing(JSObjectHandle p, JSAtom atom)
 {
     JSObject *o = GC_DEREF_H(p, JSObjectHandle);
-    if (o && o->is_prototype)
+    if (o && o->is_prototype) {
         g_jit_atom_epoch[atom & (JIT_ATOM_EPOCHS - 1)]++;
+        CC_INC(proto_atom_epoch_moves);
+    }
 }
 
 /* A private shape is about to change in place: its cached transition
@@ -5831,6 +5892,7 @@ static no_inline JSShapeHandle js_new_shape2(JSContextHandle ctx, JSObjectHandle
     
     /* insert in the hash table */
     SAFE_SET(sh, JSShapeHandle, hash, shape_initial_hash(proto));
+    SAFE_SET(sh, JSShapeHandle, own_query, 0);
     SAFE_SET(sh, JSShapeHandle, is_hashed, TRUE);
     js_shape_hash_insert(ctx_rt, sh);
     return sh;
@@ -6268,6 +6330,9 @@ static int add_shape_property(JSContextHandle ctx, GCHandle *psh_handle,
     prop = get_shape_prop(sh);
     pr = &prop[prop_idx];
     SAFE_SET(sh, JSShapeHandle, prop_count, prop_idx + 1);
+    /* (ways for this private shape found the atom elsewhere, or nowhere: no longer) */
+    if (SAFE_GET_OR(sh, JSShapeHandle, ic_cached, 0) & 2)
+        g_jit_atom_epoch[atom & (JIT_ATOM_EPOCHS - 1)]++;
     if (CYBER_ENV(CYBER_T_DF)) {
         const char *pn = JS_AtomToCString(ctx, atom);
         if (pn && strcmp(pn, "pageData") == 0) {
@@ -6301,6 +6366,7 @@ static int add_shape_property(JSContextHandle ctx, GCHandle *psh_handle,
     if (prop_idx + 1 >= JS_SHAPE_DICT_THRESHOLD && SAFE_VALID(p))
         return 0;
     /* The new shape is now suitable for sharing. */
+    SAFE_SET(sh, JSShapeHandle, own_query, 0);
     SAFE_SET(sh, JSShapeHandle, is_hashed, TRUE);
     js_shape_hash_insert(rt, sh);
     return 0;
@@ -6779,10 +6845,105 @@ GCValue JS_NewArray(JSContextHandle ctx)
                                  JS_CLASS_ARRAY, NULL);
 }
 
+static int js_new_object_fast_on(void)
+{
+    static int on = -1;
+    if (unlikely(on < 0)) { const char *e = getenv("QJS_NEWOBJ_FAST"); on = !(e && e[0] == '0'); }
+    return on;
+}
+
 GCValue JS_NewObject(JSContextHandle ctx)
 {
-    /* inline JS_NewObjectClass(ctx, JS_CLASS_OBJECT); */
-    return JS_NewObjectProtoClass(ctx, ctx_class_proto[JS_CLASS_OBJECT], JS_CLASS_OBJECT);
+    /* (the context keeps Object.prototype's hashed empty shape -- a hashed shape never changes -- and a plain
+     * object with its few inline slots is made here: no shape hash look-up, none of JS_NewObjectFromShape's
+     * class switch.  QJS_NEWOBJ_FAST=0: off) */
+    if (likely(js_new_object_fast_on())) {
+        JSContext *cx = GC_DEREF_H(ctx, JSContextHandle);
+        GCHandle shh = cx ? cx->empty_obj_shape_handle : GC_HANDLE_NULL;
+        JSShape *s = shh != GC_HANDLE_NULL ? (JSShape *)gc_deref(shh) : NULL;
+        if (likely(s != NULL)) {
+            int ip = s->prop_size;
+            if (likely(ip >= 0 && ip <= JS_OBJ_INLINE_PROPS_MAX)) {
+                GCHandle oh = gc_alloc(JS_OBJ_INLINE_PROPS_OFFSET + sizeof(JSProperty) * ip, JS_GC_OBJ_TYPE_JS_OBJECT);
+                if (unlikely(oh == GC_HANDLE_NULL))
+                    return JS_ThrowOutOfMemory(ctx);
+                JSObject *po = GC_DEREF_H((JSObjectHandle)oh, JSObjectHandle);
+                po->class_id = JS_CLASS_OBJECT;
+                po->extensible = TRUE;
+                po->inline_props = ip;
+                atomic_store_u32((volatile uint32_t *)&po->prop_version, 2);
+                atomic_store_u32((volatile uint32_t *)&po->shape_handle, shh);
+                gc_dirty_range(po, sizeof(*po));
+                gc_write_barrier_for_heap_slot(&po->shape_handle, shh);
+                return GC_MKHANDLE(JS_TAG_OBJECT, oh);
+            }
+        }
+    }
+    GCValue ret = JS_NewObjectProtoClass(ctx, ctx_class_proto[JS_CLASS_OBJECT], JS_CLASS_OBJECT);
+    if (js_new_object_fast_on() && JS_VALUE_GET_TAG(ret) == JS_TAG_OBJECT) {
+        GCHandle shh = js_obj_shape_handle(JS_VALUE_GET_OBJ(ret));
+        JSShape *s = (JSShape *)gc_deref(shh);
+        if (s && s->is_hashed && s->prop_count == 0 && SAFE_GET_OR(ctx, JSContextHandle, empty_obj_shape_handle, GC_HANDLE_NULL) == GC_HANDLE_NULL &&
+            s->proto_handle == get_proto_obj(ctx_class_proto[JS_CLASS_OBJECT]))
+            SAFE_SET_HANDLE(ctx, JSContextHandle, empty_obj_shape_handle, shh);
+    }
+    return ret;
+}
+
+/* Object literals (OP_object/OP_define_field, QJS_LIT=0: off).  A literal site remembers how many slots its
+ * objects came to need (t_lit_hint, keyed by the pc after its OP_object: a stale or colliding entry only sizes a
+ * slot array), so the next object is made with that room, and each define_field then takes its shape's cached
+ * transition in the interpreter, without growing the array or calling out. */
+static int g_lit_on = -1;
+#define LIT_HINT_N 1024
+typedef struct { const uint8_t *pc; uint32_t n; } JSLitHint;
+static __thread JSLitHint t_lit_hint[LIT_HINT_N];
+static __thread GCHandle t_lit_obj;          /* the last literal's object, while its fields are defined */
+static __thread const uint8_t *t_lit_pc;
+static inline JSLitHint *js_lit_hint(const uint8_t *pc)
+{
+    return &t_lit_hint[((uint32_t)((uintptr_t)pc >> 1) * 0x9e3779b1u) >> 22];
+}
+static int js_lit_on(void)
+{
+    if (unlikely(g_lit_on < 0)) { const char *e = getenv("QJS_LIT"); g_lit_on = !(e && e[0] == '0'); }
+    return g_lit_on;
+}
+
+/* A plain object (as JS_NewObject's) with room for cap properties: inline slots up to 7, else an array. */
+static GCValue js_new_object_cap(JSContextHandle ctx, uint32_t cap)
+{
+    JSContext *cx = GC_DEREF_H(ctx, JSContextHandle);
+    GCHandle shh = cx ? cx->empty_obj_shape_handle : GC_HANDLE_NULL;
+    JSShape *s = shh != GC_HANDLE_NULL ? (JSShape *)gc_deref(shh) : NULL;
+    if (!s || !js_new_object_fast_on() || s->prop_size < 0 || s->prop_size > JS_OBJ_INLINE_PROPS_MAX ||
+        cap <= (uint32_t)s->prop_size)
+        return JS_NewObject(ctx);
+    if (cap > 256)
+        cap = 256;
+    uint32_t ip = cap <= 7 ? cap : 0;
+    GCHandle ph = GC_HANDLE_NULL;
+    if (!ip) {
+        ph = gc_alloc(sizeof(JSProperty) * cap, JS_GC_OBJ_TYPE_DATA);
+        if (unlikely(ph == GC_HANDLE_NULL))
+            return JS_ThrowOutOfMemory(ctx);
+    }
+    GCHandle oh = gc_alloc(JS_OBJ_INLINE_PROPS_OFFSET + sizeof(JSProperty) * ip, JS_GC_OBJ_TYPE_JS_OBJECT);
+    if (unlikely(oh == GC_HANDLE_NULL))
+        return JS_ThrowOutOfMemory(ctx);
+    JSObject *po = GC_DEREF_H((JSObjectHandle)oh, JSObjectHandle);
+    po->class_id = JS_CLASS_OBJECT;
+    po->extensible = TRUE;
+    po->inline_props = ip;
+    atomic_store_u32((volatile uint32_t *)&po->prop_version, 2);
+    atomic_store_u32((volatile uint32_t *)&po->shape_handle, shh);
+    if (ph != GC_HANDLE_NULL)
+        atomic_store_u32((volatile uint32_t *)&po->prop_handle, ph);
+    gc_dirty_range(po, sizeof(*po));
+    gc_write_barrier_for_heap_slot(&po->shape_handle, shh);
+    if (ph != GC_HANDLE_NULL)
+        gc_write_barrier_for_heap_slot(&po->prop_handle, ph);
+    return GC_MKHANDLE(JS_TAG_OBJECT, oh);
 }
 
 static void js_function_set_properties(JSContextHandle ctx, GCValue func_obj,
@@ -6815,6 +6976,48 @@ static int js_function_add_properties(JSContextHandle ctx, GCValue func_obj,
     gc_set_heap_value(&pr->u.value, str);
     gc_write_barrier(SAFE_HANDLE(p), GC_VALUE_GET_HANDLE(str));
     return 0;
+}
+
+/* A function object of class class_id on Function.prototype with its length and name: made with the final
+ * shape the first one recorded (cfunc_shape_handle) and its two slots written, instead of the empty shape from
+ * the shape hash and two add_property.  Promise resolving functions and C data functions -- two of each per
+ * await.  QJS_CFUNC_SHAPE=0: always the long way */
+static GCValue js_new_fn_obj(JSContextHandle ctx, JSClassID class_id, JSAtom name, int len)
+{
+    static int on = -1;
+    if (unlikely(on < 0)) { const char *e = getenv("QJS_CFUNC_SHAPE"); on = !(e && e[0] == 0x30); }
+    JSContext *cx = GC_DEREF_H(ctx, JSContextHandle);
+    GCValue fproto = SAFE_GET_OR(ctx, JSContextHandle, function_proto, GC_UNDEFINED);
+    GCHandle shh = on && cx ? cx->cfunc_shape_handle : GC_HANDLE_NULL;
+    JSShape *cs = shh != GC_HANDLE_NULL ? (JSShape *)gc_deref(shh) : NULL;
+    if (cs && cs->is_hashed && cs->prop_count == 2 && cs->deleted_prop_count == 0 &&
+        JS_VALUE_GET_TAG(fproto) == JS_TAG_OBJECT && cs->proto_handle == GC_VALUE_GET_HANDLE(fproto)) {
+        GCValue str = JS_AtomToString(ctx, name);
+        if (unlikely(JS_IsException(str)))
+            return JS_EXCEPTION;
+        GCValue obj = JS_NewObjectFromShape(ctx, (JSShapeHandle)shh, class_id, NULL);
+        if (JS_IsException(obj))
+            return obj;
+        JSObjectHandle fp = JS_VALUE_GET_OBJ(obj);
+        JSProperty *pr = js_obj_props_of(GC_DEREF_H(fp, JSObjectHandle));
+        gc_set_heap_value(&pr[0].u.value, JS_NewInt32(ctx, len));
+        gc_set_heap_value(&pr[1].u.value, str);
+        gc_write_barrier(SAFE_HANDLE(fp), GC_VALUE_GET_HANDLE(str));
+        return obj;
+    }
+    GCValue obj = JS_NewObjectProtoClass(ctx, fproto, class_id);
+    if (JS_IsException(obj))
+        return obj;
+    if (js_function_add_properties(ctx, obj, name, len) < 0)
+        return JS_EXCEPTION;
+    if (on) {
+        GCHandle nsh = js_obj_shape_handle(JS_VALUE_GET_OBJ(obj));
+        JSShape *ns = nsh != GC_HANDLE_NULL ? (JSShape *)gc_deref(nsh) : NULL;
+        if (ns && ns->is_hashed && ns->prop_count == 2 && ns->deleted_prop_count == 0 &&
+            JS_VALUE_GET_TAG(fproto) == JS_TAG_OBJECT && ns->proto_handle == GC_VALUE_GET_HANDLE(fproto))
+            SAFE_SET_HANDLE(ctx, JSContextHandle, cfunc_shape_handle, nsh);
+    }
+    return obj;
 }
 
 static BOOL js_class_has_bytecode(JSClassID class_id)
@@ -7034,8 +7237,7 @@ GCValue JS_NewCFunctionData(JSContextHandle ctx, JSCFunctionData *func,
     GCValue func_obj = GC_UNDEFINED;
     int i;
 
-    func_obj = JS_NewObjectProtoClass(ctx, SAFE_GET_OR(ctx, JSContextHandle, function_proto, GC_UNDEFINED),
-                                      JS_CLASS_C_FUNCTION_DATA);
+    func_obj = js_new_fn_obj(ctx, JS_CLASS_C_FUNCTION_DATA, JS_ATOM_empty_string, length);
     if (JS_IsException(func_obj))
         return func_obj;
     s_handle = gc_alloc(sizeof(JSCFunctionDataRecord) + data_len * sizeof(GCValue), JS_GC_OBJ_TYPE_DATA);
@@ -7050,8 +7252,6 @@ GCValue JS_NewCFunctionData(JSContextHandle ctx, JSCFunctionData *func,
     for(i = 0; i < data_len; i++)
         gc_set_heap_value(&s->data[i], data[i]);
     JS_SetOpaqueHandle(func_obj, s_handle);
-    js_function_set_properties(ctx, func_obj,
-                               JS_ATOM_empty_string, length);
     return func_obj;
 }
 
@@ -7252,6 +7452,17 @@ static void js_bytecode_function_mark(JSRuntimeHandle rt, GCValue val,
            part of a cycle */
         JS_MarkValue(rt, GC_MKHANDLE(JS_TAG_FUNCTION_BYTECODE, SAFE_HANDLE(b)), mark_func);
     }
+}
+
+/* (a bound function's target, for diagnostics (CYBER_LOAD_TRACE's long timers); else undefined) */
+GCValue JS_GetBoundTarget(JSContextHandle ctx, GCValue val)
+{
+    (void)ctx;
+    if (JS_VALUE_GET_TAG(val) != JS_TAG_OBJECT) return JS_UNDEFINED;
+    JSObjectHandle p = JS_VALUE_GET_OBJ(val);
+    if (SAFE_GET_OR(p, JSObjectHandle, class_id, 0) != JS_CLASS_BOUND_FUNCTION) return JS_UNDEFINED;
+    JSBoundFunctionHandle bf = SAFE_GET_OR(p, JSObjectHandle, u.bound_function_handle, GC_HANDLE_NULL);
+    return SAFE_GET_OR(bf, JSBoundFunctionHandle, func_obj, GC_UNDEFINED);
 }
 
 static void js_bound_function_finalizer(JSRuntimeHandle rt, GCValue val)
@@ -9710,6 +9921,15 @@ int JS_IsInstanceOf(JSContextHandle ctx, GCValue val, GCValue obj)
  * This is the core property lookup function that walks the prototype chain.
  * It now uses GCHandles instead of raw pointers to ensure safety across GC.
  */
+const GCValue *js_interp_get_field(const GCValue *objv, JSAtom atom, GCHandle *getter);
+static __thread int g_ipc_on;
+static int js_generic_ipc_on(void)
+{
+    static int on = -1;
+    if (unlikely(on < 0)) { const char *e = getenv("QJS_GENERIC_IPC"); on = !(e && e[0] == '0'); }
+    return on;
+}
+
 GCValue JS_GetPropertyInternal(JSContextHandle ctx, GCValue obj,
                                JSAtom prop, GCValue this_obj,
                                BOOL throw_ref_error)
@@ -9788,6 +10008,21 @@ GCValue JS_GetPropertyInternal(JSContextHandle ctx, GCValue obj,
     /* Defensive check for null handle */
     if (unlikely(obj_handle == GC_HANDLE_NULL)) {
         return JS_UNDEFINED;
+    }
+
+    /* (a named property: the interpreter's global cache first (js_interp_get_field), as get_field reads one -- the
+     * reads of Symbol.iterator by for-of, of Symbol.hasInstance by instanceof, obj[name] and the natives' own reads
+     * walked the chain every time.  It answers only plain own and prototype data properties and getters, else NULL
+     * and the walk below.  Not for a global name's read, which throws when it is absent.  QJS_GENERIC_IPC=0: the walk
+     * each time) */
+    if (likely(g_ipc_on > 0) && !throw_ref_error && !__JS_AtomIsTaggedInt(prop) && js_generic_ipc_on()) {
+        GCValue ov_ = GC_MKHANDLE(JS_TAG_OBJECT, obj_handle);
+        GCHandle getter_;
+        const GCValue *v_ = js_interp_get_field(&ov_, prop, &getter_);
+        if (v_)
+            return *v_;
+        if (getter_ != GC_HANDLE_NULL)
+            return JS_CallFree(ctx, GC_MKHANDLE(JS_TAG_OBJECT, getter_), this_obj, 0, NULL);
     }
 
     /*
@@ -10772,6 +11007,15 @@ static int JS_TryGetPropertyInt64(JSContextHandle ctx, GCValue obj, int64_t idx,
     JSAtom prop;
     int present;
 
+    /* (a dense array: the element itself, no lookup -- the array builtins ask this per element) */
+    {
+        GCValue *arrp;
+        uint32_t count;
+        if (js_get_fast_array(ctx, obj, &arrp, &count) && (uint64_t)idx < count) {
+            GC_SET(*pval, arrp[idx]);
+            return 1;
+        }
+    }
     if (likely((uint64_t)idx <= JS_ATOM_MAX_INT)) {
         /* fast path */
         present = JS_HasProperty(ctx, obj, __JS_AtomFromUInt32(idx));
@@ -10883,6 +11127,13 @@ static void js_shape_note_transition(JSShapeHandle sh, JSAtom prop, int prop_fla
     GC_SET(s->trans_child, SAFE_HANDLE(new_sh));
 }
 
+static int js_props_ahead_on(void)
+{
+    static int on = -1;
+    if (unlikely(on < 0)) { const char *e = getenv("QJS_PROPS_AHEAD"); on = !(e && e[0] == '0'); }
+    return on;
+}
+
 static JSProperty *add_property(JSContextHandle ctx,
                                 JSObjectHandle p, JSAtom prop, int prop_flags)
 {
@@ -10951,8 +11202,27 @@ static JSProperty *add_property(JSContextHandle ctx,
     if (SAFE_VALID(new_sh)) {
         /* matching shape found: use it */
         /*  the property array may need to be resized */
-        if (SAFE_GET_OR(new_sh, JSShapeHandle, prop_size, 0) != SAFE_GET_OR(sh, JSShapeHandle, prop_size, 0)) {
-            if (js_obj_props_resize(p, SAFE_GET_OR(new_sh, JSShapeHandle, prop_size, 0)))
+        uint32_t nsz_ = (uint32_t)SAFE_GET_OR(new_sh, JSShapeHandle, prop_size, 0), osz_ = (uint32_t)SAFE_GET_OR(sh, JSShapeHandle, prop_size, 0);
+        if (nsz_ > osz_ && js_props_ahead_on()) {
+            /* (growing: not when the array already has the room -- its allocation's size class, or an earlier
+             * growth made ahead -- else to the size objects on this path of transitions reached before, read
+             * down the shapes' cached transitions, at once: an object literal of a dozen properties was copied
+             * four times, growing by half each time.  QJS_PROPS_AHEAD=0: to the shape's size each time) */
+            GCHandle ph_ = js_obj_prop_handle(p);
+            uint32_t cap_ = ph_ != GC_HANDLE_NULL ? gc_slots(ph_, 0, sizeof(JSProperty)) : (uint32_t)SAFE_GET_OR(p, JSObjectHandle, inline_props, 0);
+            if (nsz_ > cap_) {
+                uint32_t want_ = nsz_;
+                JSShape *t_ = GC_DEREF_H(new_sh, JSShapeHandle);
+                for (int k_ = 0; k_ < 24 && t_ && t_->trans_child != GC_HANDLE_NULL; k_++) {
+                    t_ = GC_DEREF_H((JSShapeHandle)t_->trans_child, JSShapeHandle);
+                    if (t_ && (uint32_t)t_->prop_count > want_) want_ = (uint32_t)t_->prop_count;
+                }
+                if (want_ > 4 * nsz_ + 8) want_ = 4 * nsz_ + 8;
+                if (js_obj_props_resize(p, want_))
+                    return NULL;
+            }
+        } else if (nsz_ != osz_) {
+            if (js_obj_props_resize(p, nsz_))
                 return NULL;
         }
         js_obj_set_shape_handle(p, SAFE_GET_OR(new_sh, JSShapeHandle, handle, GC_HANDLE_NULL));
@@ -12575,6 +12845,39 @@ int JS_DefineProperty(JSContextHandle ctx, GCValue this_obj,
  * object, which JS_DefineProperty would add with nothing else to do.  1
  * when done, 0 (nothing changed) for the general path, -1 when out of
  * memory. */
+/* 1 when ordinary object obj has one of atoms[0..n) as an own property, 0 when it has none, -1 when its shape
+ * can't say (not an object, an exotic one).  A hashed shape keeps the answer for the set named tag (1..127; one
+ * caller's fixed atom list), so asking again of objects of that shape reads one byte. */
+int JS_ObjectHasOwnAtomOf(JSContextHandle ctx, GCValue obj, const JSAtom *atoms, int n, int tag)
+{
+    (void)ctx;
+    if (JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT || tag <= 0 || tag > 127)
+        return -1;
+    JSObjectHandle p = JS_VALUE_GET_OBJ(obj);
+    JSObject *o = GC_DEREF_H(p, JSObjectHandle);
+    if (!o || o->is_exotic)
+        return -1;
+    JSShape *s = (JSShape *)gc_deref((JSShapeHandle)atomic_load_u32((volatile uint32_t *)&o->shape_handle));
+    if (!s)
+        return -1;
+    if (s->is_hashed && (s->own_query >> 1) == tag)
+        return s->own_query & 1;
+    int any = 0;
+    JSProperty *pr;
+    for (int i = 0; i < n && !any; i++)
+        if (find_own_property(&pr, p, atoms[i])) any = 1;
+    if (s->is_hashed)
+        s->own_query = (uint8_t)(tag << 1 | any);
+    return any;
+}
+
+static int js_define_trans_on(void)
+{
+    static int on = -1;
+    if (unlikely(on < 0)) { const char *e = getenv("QJS_DEFINE_TRANS"); on = !(e && e[0] == '0'); }
+    return on;
+}
+
 static int js_define_value_fast(JSContextHandle ctx, GCValue obj, JSAtom prop, GCValue val, int prop_flags)
 {
     JSObjectHandle p = JS_VALUE_GET_OBJ(obj);
@@ -12584,6 +12887,27 @@ static int js_define_value_fast(JSContextHandle ctx, GCValue obj, JSAtom prop, G
     if (unlikely(!o || o->is_exotic || !o->extensible || o->class_id == JS_CLASS_GLOBAL_OBJECT ||
                  __JS_AtomIsTaggedInt(prop)))
         return 0;
+    /* (the shape's cached transition adds this very property: a hashed shape never changes, so it lacks it, and
+     * no lookup is needed; same-size shapes only, add_property's cached path otherwise.  Object literals and
+     * constructors' this.x = ... define their properties this way.  QJS_DEFINE_TRANS=0: off) */
+    if (likely(!o->is_prototype && !o->is_watched) && js_define_trans_on()) {
+        JSShape *s = (JSShape *)gc_deref((JSShapeHandle)atomic_load_u32((volatile uint32_t *)&o->shape_handle));
+        if (s && s->is_hashed && s->trans_child != GC_HANDLE_NULL && s->trans_atom == prop &&
+            s->trans_flags == (uint32_t)prop_flags) {
+            GCHandle nh = s->trans_child;
+            JSShape *ns = (JSShape *)gc_deref(nh);
+            if (ns && ns->prop_size == s->prop_size) {
+                uint32_t idx = (uint32_t)ns->prop_count - 1;
+                atomic_store_u32((volatile uint32_t *)&o->shape_handle, nh);
+                gc_write_barrier_for_heap_slot(&o->shape_handle, nh);
+                pr = &js_obj_props_of(o)[idx];
+                gc_set_heap_value(&pr->u.value, val);
+                gc_write_barrier(GC_VALUE_GET_HANDLE(obj), GC_VALUE_GET_HANDLE(val));
+                CC_INC(define_fast);
+                return 1;
+            }
+        }
+    }
     if (find_own_property(&pr, p, prop))
         return 0;
     pr = add_property(ctx, p, prop, prop_flags);
@@ -12703,6 +13027,31 @@ static BOOL js_object_has_name(JSContextHandle ctx, GCValue obj)
 static int JS_DefineObjectName(JSContextHandle ctx, GCValue obj,
                                JSAtom name, int flags)
 {
+    /* A function just made by fclosure (set_name follows it): its own name is the empty string, a plain data
+     * property with exactly these attributes, so defining it only changes the value -- written in place instead
+     * of JS_DefinePropertyValue's whole path.  QJS_SET_NAME_FAST=0: the long way */
+    static int fast_on = -1;
+    if (unlikely(fast_on < 0)) { const char *e = getenv("QJS_SET_NAME_FAST"); fast_on = !(e && e[0] == '0'); }
+    if (fast_on && name != JS_ATOM_NULL && JS_IsObject(obj)) {
+        JSProperty *pr;
+        JSShapeProperty *prs = find_own_property(&pr, JS_VALUE_GET_OBJ(obj), JS_ATOM_name);
+        if (prs && (prs->flags & JS_PROP_TMASK) == JS_PROP_NORMAL &&
+            (prs->flags & (JS_PROP_CONFIGURABLE | JS_PROP_WRITABLE | JS_PROP_ENUMERABLE)) == (flags & (JS_PROP_CONFIGURABLE | JS_PROP_WRITABLE | JS_PROP_ENUMERABLE)) &&
+            JS_VALUE_GET_TAG(pr->u.value) == JS_TAG_STRING &&
+            !SAFE_GET_OR(JS_VALUE_GET_OBJ(obj), JSObjectHandle, is_exotic, 0)) {
+            if (SAFE_GET_OR(JS_VALUE_GET_STRING(pr->u.value), JSStringHandle, len, 0) != 0)
+                return 0;          /* has a name */
+            GCValue str = JS_AtomToString(ctx, name);
+            if (JS_IsException(str))
+                return -1;
+            prs = find_own_property(&pr, JS_VALUE_GET_OBJ(obj), JS_ATOM_name);   /* (again: str was allocated) */
+            if (prs) {
+                gc_set_heap_value(&pr->u.value, str);
+                gc_write_barrier(SAFE_HANDLE(JS_VALUE_GET_OBJ(obj)), GC_VALUE_GET_HANDLE(str));
+                return 0;
+            }
+        }
+    }
     if (name != JS_ATOM_NULL
     &&  JS_IsObject(obj)
     &&  !js_object_has_name(ctx, obj)
@@ -18508,6 +18857,24 @@ static __exception int js_for_in_prepare_prototype_chain_enum(JSContextHandle ct
             break;
         if (JS_IsException(obj1))
             goto fail;
+        {
+            /* (an ordinary object none of whose properties is enumerable -- Object.prototype, most prototypes:
+             * nothing to list, without making the list.  QJS_FORIN_PROTO_FAST=0: listed) */
+            static int fip = -1;
+            if (unlikely(fip < 0)) { const char *e = getenv("QJS_FORIN_PROTO_FAST"); fip = !(e && e[0] == 0x30); }
+            JSObject *po = fip ? GC_DEREF_H(JS_VALUE_GET_OBJ(obj1), JSObjectHandle) : NULL;
+            if (po && !po->is_exotic && !po->fast_array) {
+                JSShape *ps = (JSShape *)gc_deref((GCHandle)atomic_load_u32((volatile uint32_t *)&po->shape_handle));
+                if (ps) {
+                    BOOL any = FALSE;
+                    for (int k = 0; k < ps->prop_count; k++)
+                        if (ps->prop[k].atom != JS_ATOM_NULL && (ps->prop[k].flags & JS_PROP_ENUMERABLE) &&
+                            JS_AtomGetKind(ctx, ps->prop[k].atom) == JS_ATOM_KIND_STRING) { any = TRUE; break; }
+                    if (!any)
+                        continue;
+                }
+            }
+        }
         if (JS_GetOwnPropertyNamesInternal(ctx, &tab_atom, &tab_atom_count,
                                            JS_VALUE_GET_OBJ(obj1),
                                            JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY)) {
@@ -19003,7 +19370,42 @@ static __exception int js_append_enumerate(JSContextHandle ctx, GCValue *sp)
     ft.generic_magic = js_create_array_iterator;
     is_array_iterator = JS_IsCFunction(ctx, iterator, ft.generic,
                                        JS_ITERATOR_KIND_VALUE);
-    
+
+    /* (a dense array spread with the built-in iterator and its built-in next: its elements appended at once, no
+     * iterator made -- which nothing could see -- and the target grown once.  f(...a) of 3 elements was ~330 ns,
+     * node --jitless 30.  QJS_SPREAD_FAST=0: off) */
+    static int spread_fast = -1;
+    if (unlikely(spread_fast < 0)) { const char *e = getenv("QJS_SPREAD_FAST"); spread_fast = !(e && e[0] == 0x30); }
+    if (spread_fast && is_array_iterator && js_get_fast_array(ctx, sp[-1], &arrp, &count32) &&
+        JS_VALUE_GET_TAG(sp[-3]) == JS_TAG_OBJECT) {
+        JSObjectHandle tp = JS_VALUE_GET_OBJ(sp[-3]);
+        GCValue iproto = ctx_class_proto[JS_CLASS_ARRAY_ITERATOR];
+        JSProperty *npr;
+        JSShapeProperty *nprs = JS_VALUE_GET_TAG(iproto) == JS_TAG_OBJECT ?
+                                find_own_property(&npr, JS_VALUE_GET_OBJ(iproto), JS_ATOM_next) : NULL;
+        uint32_t len;
+        ft.iterator_next = js_array_iterator_next;
+        if (nprs && npr && (nprs->flags & JS_PROP_TMASK) == 0 &&
+            JS_IsCFunction(ctx, npr->u.value, ft.generic, 0) &&
+            SAFE_GET_OR(tp, JSObjectHandle, class_id, 0) == JS_CLASS_ARRAY &&
+            SAFE_GET_OR(tp, JSObjectHandle, fast_array, false) &&
+            SAFE_GET_OR(tp, JSObjectHandle, extensible, false) &&
+            SAFE_GET_OR(tp, JSObjectHandle, u.array.count, 0) == pos &&
+            !js_get_length32(ctx, &len, sp[-1]) && len == count32 && pos + count32 >= pos) {
+            if (count32 && SAFE_GET_OR(tp, JSObjectHandle, u.array.u1.size, 0) < pos + count32 &&
+                expand_fast_array(ctx, tp, pos + count32) < 0)
+                return -1;
+            /* (the source's elements, read again after the growth: it may have been the collector's turn) */
+            js_get_fast_array(ctx, sp[-1], &arrp, &count32);
+            for (i = 0; i < count32; i++) {
+                if (add_fast_array_element(ctx, tp, arrp[i], JS_PROP_THROW) < 0)
+                    return -1;
+                pos++;
+            }
+            sp[-2] = JS_NewInt32(ctx, pos);
+            return 0;
+        }
+    }
 
     enumobj = JS_GetIterator(ctx, sp[-1], FALSE);
     if (JS_IsException(enumobj))
@@ -20053,6 +20455,57 @@ static GCValue js_closure(JSContextHandle ctx, GCValue bfunc,
     b = (JSFunctionBytecodeHandle)(GC_VALUE_GET_HANDLE(bfunc));
     CC_INC(closure);
     int target_class_id = func_kind_to_class_id[SAFE_GET_OR(b, JSFunctionBytecodeHandle, func_kind, 0)];
+    /* A plain function's object: made with its final shape (length, name, and the lazy prototype when it has
+     * one), which the first such closure of the context recorded, and its slots written -- instead of the empty
+     * function shape looked up in the shape hash, then two or three add_property, each growing the slots.
+     * QJS_CLOSURE_SHAPE=0: always the long way */
+    static int closure_shape_on = -1;
+    if (unlikely(closure_shape_on < 0)) { const char *e = getenv("QJS_CLOSURE_SHAPE"); closure_shape_on = !(e && e[0] == '0'); }
+    int fast_hp = -1;      /* (the closure_shape_handle used, or -1) */
+    int rec_hp = -1;       /* (the one to record after the long way, or -1) */
+    if (target_class_id == JS_CLASS_BYTECODE_FUNCTION && closure_shape_on &&
+        SAFE_GET_OR(b, JSFunctionBytecodeHandle, func_kind, 0) == JS_FUNC_NORMAL) {
+        int hp = SAFE_GET_OR(b, JSFunctionBytecodeHandle, has_prototype, 0) ? 1 : 0;
+        JSContext *cx = GC_DEREF_H(ctx, JSContextHandle);
+        JSShape *cs = cx && cx->closure_shape_handle[hp] != GC_HANDLE_NULL ?
+                      (JSShape *)gc_deref(cx->closure_shape_handle[hp]) : NULL;
+        if (cs && cs->is_hashed && cs->prop_count == 2 + hp && cs->deleted_prop_count == 0 &&
+            cs->proto_handle == GC_VALUE_GET_HANDLE(ctx_class_proto[JS_CLASS_BYTECODE_FUNCTION]))
+            fast_hp = hp;
+        else
+            rec_hp = hp;
+    }
+    if (fast_hp >= 0) {
+        func_obj = JS_NewObjectFromShape(ctx, GC_SHAPE_DEREF(SAFE_GET_OR(ctx, JSContextHandle, closure_shape_handle[fast_hp], GC_HANDLE_NULL)),
+                                         JS_CLASS_BYTECODE_FUNCTION, NULL);
+        if (JS_IsException(func_obj))
+            return JS_EXCEPTION;
+        func_obj = js_closure2(ctx, func_obj, b, cur_var_refs_handle, sf, is_eval, GC_HANDLE_NULL);
+        if (JS_IsException(func_obj)) {
+            if (!JS_HasException(ctx))
+                JS_ThrowInternalError(ctx, "closure creation failed");
+            return JS_EXCEPTION;
+        }
+        name_atom = SAFE_GET_OR(b, JSFunctionBytecodeHandle, func_name, 0);
+        if (name_atom == JS_ATOM_NULL)
+            name_atom = JS_ATOM_empty_string;
+        GCValue str = JS_AtomToString(ctx, name_atom);
+        if (unlikely(JS_IsException(str)))
+            return JS_EXCEPTION;
+        {
+            JSObjectHandle fp = JS_VALUE_GET_OBJ(func_obj);
+            JSProperty *pr = js_obj_props_of(GC_DEREF_H(fp, JSObjectHandle));
+            gc_set_heap_value(&pr[0].u.value, JS_NewInt32(ctx, SAFE_GET_OR(b, JSFunctionBytecodeHandle, defined_arg_count, 0)));
+            gc_set_heap_value(&pr[1].u.value, str);
+            gc_write_barrier(SAFE_HANDLE(fp), GC_VALUE_GET_HANDLE(str));
+            if (fast_hp) {
+                gc_set_heap_value(&pr[2].u.value, JS_UNDEFINED);
+                JS_SetConstructorBit(ctx, func_obj, TRUE);
+                CC_INC(closure_prototype);
+            }
+        }
+        return func_obj;
+    }
     func_obj = JS_NewObjectClass(ctx, target_class_id);
     if (JS_IsException(func_obj)) {
         if (!JS_HasException(ctx)) {
@@ -20102,6 +20555,13 @@ static GCValue js_closure(JSContextHandle ctx, GCValue bfunc,
             goto fail;
         gc_set_heap_value(&pr->u.value, JS_UNDEFINED);
         CC_INC(closure_prototype);
+    }
+    if (rec_hp >= 0) {
+        /* the shape the long way gave, for the next closures (a hashed one: never changed in place) */
+        GCHandle shh = js_obj_shape_handle(JS_VALUE_GET_OBJ(func_obj));
+        JSShape *cs = shh != GC_HANDLE_NULL ? (JSShape *)gc_deref(shh) : NULL;
+        if (cs && cs->is_hashed && cs->prop_count == 2 + rec_hp && cs->deleted_prop_count == 0)
+            SAFE_SET_HANDLE(ctx, JSContextHandle, closure_shape_handle[rec_hp], shh);
     }
     return func_obj;
  fail:
@@ -20503,7 +20963,15 @@ JSStackFrame *js_stack_frame_enter_core(JSRuntimeHandle rt, GCHandle var_refs_ha
     stack_buf = var_buf + var_count;
     F->pool_depth = JS_POOL_STACK;
 
-    js_frame_header_clear(sf);
+    /* (the fields not set below; the others are: no clearing of the whole header first.  QJS_FRAME_CLEAR=1: cleared) */
+    if (unlikely(g_frame_clear_all))
+        js_frame_header_clear(sf);
+    sf->pc_offset = 0;
+    sf->sp_offset = 0;
+    sf->var_ref_count = 0;
+    sf->self_handle = GC_HANDLE_NULL;
+    sf->var_refs_handle = GC_HANDLE_NULL;
+    sf->escaped = 0;
     /* The collector marks the whole operand stack of a frame on the chain:
      * the last frame's values there are stale (as in a pooled frame). */
     for (i = 0; i < stack_size; i++) {
@@ -21153,6 +21621,7 @@ typedef struct JSFeedback {
 const GCValue *js_interp_get_field(const GCValue *objv, JSAtom atom, GCHandle *getter);
 int js_interp_put_field(JSContextHandle ctx, GCValue obj, JSAtom atom, GCValue val);
 static __thread int g_ipc_on = -1;
+static uint32_t g_ipc_set_mask = ~1u;      /* (js_interp_get_field's sets: ~1 two ways, ~0 direct-mapped; QJS_IPC_WAYS=1) */
 #define JS_FEEDBACK_THRESHOLD_DEFAULT 800   /* about 8 calls */
 static int32_t g_feedback_threshold = -1;   /* <= 0: off (QJS_FEEDBACK=0) */
 #define JS_HOTNESS_MAX (1 << 30)
@@ -21191,6 +21660,23 @@ static int32_t js_feedback_threshold(void)
 }
 
 static JSFeedback *js_feedback_make(JSFunctionBytecodeHandle b);
+
+/* A call site's feedback (a JitIC of the vector): shape[0] the one function object it called, n 1; mega once it
+ * saw another.  Weak, as the property ways (js_feedback_clear_dead).  T2 reads it to inline the callee. */
+static inline void js_feedback_note_call(JitIC *ic, GCValue f)
+{
+    GCHandle h;
+    if (ic->mega || JS_VALUE_GET_TAG(f) != JS_TAG_OBJECT)
+        return;
+    h = (GCHandle)JS_VALUE_GET_OBJ(f);
+    if (ic->n == 0) {
+        ic->shape[0] = h;
+        ic->holder[0] = GC_HANDLE_NULL;
+        ic->n = 1;
+    } else if (ic->shape[0] != h) {
+        ic->mega = 1;
+    }
+}
 static int js_feedback_register(GCHandle h);
 const GCValue *js_feedback_get_field(JitIC *ic, const GCValue *objv, JSAtom atom, GCHandle *getter);
 int js_feedback_put_field(JSContextHandle ctx, JitIC *ic, GCValue obj, JSAtom atom, GCValue val);
@@ -21232,6 +21718,7 @@ static int js_jit_mode_init(void)
     if (getenv("QJS_JIT_LOG") && mode != JS_JIT_OFF)
         atexit(js_jit_exit_stats);
     { const char *ie_ = getenv("QJS_IPC"); g_ipc_on = !(ie_ && ie_[0] == '0'); }
+    { const char *iw_ = getenv("QJS_IPC_WAYS"); g_ipc_set_mask = iw_ && iw_[0] == '1' ? ~0u : ~1u; }
     g_jit_mode = mode;
     return g_jit_mode;
 }
@@ -21319,6 +21806,80 @@ static int js_t2_mode_init(void)
 static inline int js_t2_mode(void)
 {
     return likely(g_t2_mode >= 0) ? g_t2_mode : js_t2_mode_init();
+}
+
+/* A call site's callee, for T2's inlining (quickjs_t2.h). */
+int t2_callee(GCHandle h, JSContextHandle ctx, T2Callee *c)
+{
+    JSObject *o;
+    JSFunctionBytecode *bp;
+    JSFunctionBytecodeHandle b;
+    JSFeedback *fb;
+    if (h == GC_HANDLE_NULL || !gc_handle_live(h))
+        return 0;
+    o = GC_DEREF_H((JSObjectHandle)h, JSObjectHandle);
+    if (!o || o->class_id != JS_CLASS_BYTECODE_FUNCTION)
+        return 0;
+    b = o->u.func.function_bytecode_handle;
+    bp = (JSFunctionBytecode *)gc_deref(b);
+    if (!bp || bp->func_parse_state != JS_FUNC_PARSED || bp->func_kind != JS_FUNC_NORMAL ||
+        bp->byte_code_len <= 0 || (GCHandle)bp->realm_handle != (GCHandle)ctx)
+        return 0;
+    c->bc = js_bc_byte_code_buf(b);
+    bp = (JSFunctionBytecode *)gc_deref(b);
+    c->len = (uint32_t)bp->byte_code_len;
+    c->arg_count = bp->arg_count;
+    c->var_count = bp->var_count;
+    c->stack_size = bp->stack_size;
+    c->cpool = b_cpool(b);
+    bp = (JSFunctionBytecode *)gc_deref(b);
+    fb = js_feedback_of(bp);
+    c->site_of = fb ? js_feedback_site_of(fb) : NULL;
+    c->ics = fb ? js_feedback_sites(fb) : NULL;
+    c->func = JS_MKOBJ((JSObjectHandle)h);
+    c->strict = (bp->js_mode & JS_MODE_STRICT) != 0;
+    c->n_vref = 0;
+    {
+        int nv = bp->closure_var_count;
+        GCHandle vrh = o->u.func.var_refs_handle;
+        const JSVarRefHandle *vr = vrh != GC_HANDLE_NULL ? (const JSVarRefHandle *)gc_deref(vrh) : NULL;
+        if (vr && nv > 0) {
+            if (nv > T2_CALLEE_VREFS) nv = T2_CALLEE_VREFS;
+            for (int k = 0; k < nv; k++)
+                c->vref[k] = (GCHandle)vr[k];
+            c->n_vref = nv;
+        }
+    }
+    return 1;
+}
+
+GCValue t2_pure_elem(JSInterpFrame *F, GCValue obj, GCValue key)
+{
+    JSString *ps;
+    const GCValue *r;
+    JSAtom a;
+    if (JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT || JS_VALUE_GET_TAG(key) != JS_TAG_STRING)
+        return JS_UNINITIALIZED;
+    ps = GC_DEREF_H(JS_VALUE_GET_STRING(key), JSStringHandle);
+    if (!ps || ps->atom_type != JS_ATOM_TYPE_STRING)
+        return JS_UNINITIALIZED;
+    a = ps->hash_next;
+    if (a == JS_ATOM_NULL || a >= (JSAtom)js_rt_atom_size(SAFE_GET_OR(F->ctx, JSContextHandle, rt_handle, GC_HANDLE_NULL)))
+        return JS_UNINITIALIZED;
+    r = jit_field_ref((GCHandle)JS_VALUE_GET_OBJ(obj), a);
+    return r ? *r : JS_UNINITIALIZED;
+}
+
+GCValue t2_pure_vref(JSInterpFrame *F, GCValue h)
+{
+    (void)F;
+    return js_varref_get_value((JSVarRefHandle)(GCHandle)(uint32_t)JS_VALUE_GET_INT(h));
+}
+
+GCValue t2_pure_this(JSInterpFrame *F, GCValue v)
+{
+    (void)F;
+    return JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT ? v : JS_UNINITIALIZED;
 }
 
 /* The function's T2 code, compiling it if it is hot enough; NULL to run it
@@ -21676,6 +22237,148 @@ static no_inline BOOL js_poll_interrupt(JSRuntimeHandle rt, JSContextHandle ctx)
     return FALSE;
 }
 
+/* CYBER_CALLPROF=<ms>: bytecode calls counted by function on this thread; every <ms> ms the top 40 are printed
+ * ([callprof] lines: count, name, file:line) and the counts start again.  A diagnostic: off costs one load. */
+#define CALLPROF_N (1 << 16)
+static int g_callprof_ms = -1;
+static __thread GCHandle *t_callprof_h;
+static __thread uint32_t *t_callprof_n;
+static __thread uint32_t t_callprof_tick;
+static __thread int64_t t_callprof_t0;
+static int64_t callprof_now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+static __thread JSContextHandle t_callprof_ctx;
+/* (with CYBER_CALLPROF on: interpreter cache misses per atom, [0] private receiver shape, [1] other) */
+#define IPCMISS_N (1u << 20)
+static __thread uint32_t (*t_ipcmiss)[5];
+
+static __attribute__((noinline)) void callprof_dump(JSContextHandle ctx);
+/* CYBER_CALLPROF_FROM / _UNTIL=<console prefix> (cyber_sampler.c): counts start at the first and every function
+ * counted so far is written at the second, to CYBER_CALLPROF_OUT (count name file:line:col per line) */
+void JS_CallProfMark(int until)
+{
+    if (!t_callprof_h)
+        return;
+    if (!until) {
+        if (!t_ipcmiss) t_ipcmiss = js_plain_calloc(IPCMISS_N, sizeof(*t_ipcmiss));
+        else memset(t_ipcmiss, 0, sizeof(*t_ipcmiss) * IPCMISS_N);
+        memset(t_callprof_h, 0, sizeof(GCHandle) * CALLPROF_N);
+        memset(t_callprof_n, 0, sizeof(uint32_t) * CALLPROF_N);
+        return;
+    }
+    const char *out = getenv("CYBER_CALLPROF_OUT");
+    char path_[600];
+    static int seq_;
+    if (out && *out)
+        snprintf(path_, sizeof(path_), "%s.%d.%d", out, (int)getpid(), ++seq_);
+    FILE *f = out && *out ? fopen(path_, "w") : NULL;
+    if (!f || !t_callprof_ctx)
+        { if (f) fclose(f); return; }
+    JSContextHandle ctx = t_callprof_ctx;
+    uint64_t total = 0;
+    for (int i = 0; i < CALLPROF_N; i++) {
+        if (!t_callprof_h[i] || !t_callprof_n[i]) continue;
+        total += t_callprof_n[i];
+        JSFunctionBytecodeHandle b = (JSFunctionBytecodeHandle)t_callprof_h[i];
+        char nm[80] = "?", fnm[200] = "?";
+        int line = -1, col = -1;
+        if (gc_handle_live(b) && gc_handle_get_type_inline(b) == JS_GC_OBJ_TYPE_FUNCTION_BYTECODE) {
+            JSAtom a = SAFE_GET_OR(b, JSFunctionBytecodeHandle, func_name, JS_ATOM_NULL);
+            if (a != JS_ATOM_NULL) { const char *s = JS_AtomToCString(ctx, a); if (s) snprintf(nm, sizeof(nm), "%s", s); }
+            if (SAFE_GET_OR(b, JSFunctionBytecodeHandle, has_debug, 0)) {
+                const char *s = JS_AtomToCString(ctx, SAFE_GET_OR(b, JSFunctionBytecodeHandle, debug.filename, 0));
+                if (s) { size_t l = strlen(s); snprintf(fnm, sizeof(fnm), "%s", l > 120 ? s + l - 120 : s); }
+                line = find_line_num(ctx, b, 0, &col);
+            }
+        }
+        fprintf(f, "%u %s %s:%d:%d\n", t_callprof_n[i], nm, fnm, line, col);
+    }
+    fprintf(f, "# total %llu\n", (unsigned long long)total);
+    if (t_ipcmiss) {
+        for (uint32_t a = 0; a < IPCMISS_N; a++)
+            if (t_ipcmiss[a][0] + t_ipcmiss[a][1] >= 200) {
+                const char *s = JS_AtomToCString(ctx, (JSAtom)a);
+                const char *cn_ = JS_AtomToCString(ctx, ((JSClass *)ctx_rt_class_array)[t_ipcmiss[a][2]].class_name);
+                fprintf(f, "#ipcmiss %u %u %s class %u %s exotic %u stale %u\n", t_ipcmiss[a][0], t_ipcmiss[a][1], s ? s : "?", t_ipcmiss[a][2], cn_ ? cn_ : "?", t_ipcmiss[a][3], t_ipcmiss[a][4]);
+            }
+        memset(t_ipcmiss, 0, sizeof(*t_ipcmiss) * IPCMISS_N);
+    }
+    fclose(f);
+    fprintf(stderr, "[callprof] window written: %llu calls\n", (unsigned long long)total);
+}
+
+static __attribute__((noinline)) void callprof_dump(JSContextHandle ctx)
+{
+    uint64_t total = 0;
+    int used = 0;
+    for (int i = 0; i < CALLPROF_N; i++)
+        if (t_callprof_h[i]) { total += t_callprof_n[i]; used++; }
+    fprintf(stderr, "[callprof] t=%lld calls=%llu functions=%d\n", (long long)callprof_now_ms(),
+            (unsigned long long)total, used);
+    for (int k = 0; k < 40; k++) {
+        int best = -1;
+        for (int i = 0; i < CALLPROF_N; i++)
+            if (t_callprof_h[i] && t_callprof_n[i] && (best < 0 || t_callprof_n[i] > t_callprof_n[best]))
+                best = i;
+        if (best < 0)
+            break;
+        JSFunctionBytecodeHandle b = (JSFunctionBytecodeHandle)t_callprof_h[best];
+        char nm[80] = "?", fnm[160] = "?";
+        int line = -1, col = -1;
+        if (SAFE_VALID(b)) {
+            JSAtom a = SAFE_GET_OR(b, JSFunctionBytecodeHandle, func_name, JS_ATOM_NULL);
+            if (a != JS_ATOM_NULL) {
+                const char *s = JS_AtomToCString(ctx, a);
+                if (s) { snprintf(nm, sizeof(nm), "%s", s); }
+            }
+            if (SAFE_GET_OR(b, JSFunctionBytecodeHandle, has_debug, 0)) {
+                const char *s = JS_AtomToCString(ctx, SAFE_GET_OR(b, JSFunctionBytecodeHandle, debug.filename, 0));
+                if (s) { size_t l = strlen(s); snprintf(fnm, sizeof(fnm), "%s", l > 60 ? s + l - 60 : s); }
+                line = find_line_num(ctx, b, 0, &col);
+            }
+        }
+        fprintf(stderr, "[callprof] %8u %-30s %s:%d:%d len=%d\n", t_callprof_n[best], nm, fnm, line, col,
+                SAFE_GET_OR(b, JSFunctionBytecodeHandle, byte_code_len, 0));
+        t_callprof_n[best] = 0;
+    }
+    memset(t_callprof_h, 0, sizeof(GCHandle) * CALLPROF_N);
+    memset(t_callprof_n, 0, sizeof(uint32_t) * CALLPROF_N);
+    fflush(stderr);
+}
+static __attribute__((noinline)) void callprof_hit(JSContextHandle ctx, JSFunctionBytecodeHandle b)
+{
+    if (g_callprof_ms < 0) {
+        const char *e = getenv("CYBER_CALLPROF");
+        g_callprof_ms = e && *e ? atoi(e) : 0;
+    }
+    if (g_callprof_ms <= 0)
+        return;
+    if (!t_callprof_h) {
+        t_callprof_h = js_plain_calloc(CALLPROF_N, sizeof(GCHandle));
+        t_callprof_n = js_plain_calloc(CALLPROF_N, sizeof(uint32_t));
+        t_callprof_t0 = callprof_now_ms();
+        if (!t_callprof_h || !t_callprof_n)
+            { g_callprof_ms = 0; return; }
+    }
+    t_callprof_ctx = ctx;
+    uint32_t i = ((uint32_t)(uintptr_t)b * 2654435761u) >> 16;
+    for (int k = 0; k < 64; k++, i = (i + 1) & (CALLPROF_N - 1)) {
+        if (t_callprof_h[i] == (GCHandle)b) { t_callprof_n[i]++; break; }
+        if (!t_callprof_h[i]) { t_callprof_h[i] = (GCHandle)b; t_callprof_n[i] = 1; break; }
+    }
+    if ((++t_callprof_tick & 1023) == 0) {
+        int64_t now = callprof_now_ms();
+        if (now - t_callprof_t0 >= g_callprof_ms) {
+            t_callprof_t0 = now;
+            callprof_dump(ctx);
+        }
+    }
+}
+
 static GCValue JS_CallInternal(JSContextHandle caller_ctx, GCValue func_obj,
                                GCValue this_obj, GCValue new_target,
                                int argc, GCValue *argv, int flags)
@@ -21934,6 +22637,8 @@ static GCValue JS_CallInternal(JSContextHandle caller_ctx, GCValue func_obj,
     JS_POLL_POINT();
     OPSTATS_ENTER();
     DET_CLOCK_CALL();
+    if (unlikely(g_callprof_ms != 0))
+        callprof_hit(ctx, b);
     {
         /* Hotness, for the feedback vector, T1 and T2. */
         JSFunctionBytecode *jbp = (JSFunctionBytecode *)gc_deref(b);
@@ -22122,6 +22827,15 @@ static GCValue JS_CallInternal(JSContextHandle caller_ctx, GCValue func_obj,
             *sp++ = JS_TRUE;
             BREAK;
         CASE(OP_object):
+            if (likely(js_lit_on())) {
+                JSLitHint *lh_ = js_lit_hint(pc);
+                *sp++ = lh_->pc == pc && lh_->n > 2 ? js_new_object_cap(ctx, lh_->n) : JS_NewObject(ctx);
+                if (unlikely(JS_IsException(sp[-1])))
+                    goto exception;
+                t_lit_obj = (GCHandle)JS_VALUE_GET_OBJ(sp[-1]);
+                t_lit_pc = pc;
+                BREAK;
+            }
             *sp++ = JS_NewObject(ctx);
             if (unlikely(JS_IsException(sp[-1])))
                 goto exception;
@@ -22392,6 +23106,11 @@ static GCValue JS_CallInternal(JSContextHandle caller_ctx, GCValue func_obj,
             has_call_argc:
                 call_argv = sp - call_argc;
                 JS_SF_SET_PC(sf, pc);
+                if (fb && unlikely(g_t2_mode > JS_T2_OFF) && (opcode == OP_call || opcode == OP_tail_call)) {   /* (only T2's inliner reads it) */
+                    JitIC *cic = js_feedback_site(fb, (uint32_t)(pc - 3 - fb_bc));
+                    if (cic)
+                        js_feedback_note_call(cic, call_argv[-1]);
+                }
                 ret_val = JS_CallInternal(ctx, call_argv[-1], JS_UNDEFINED,
                                           JS_UNDEFINED, call_argc, call_argv, 0);
                 if (unlikely(JS_IsException(ret_val)))
@@ -22429,6 +23148,11 @@ static GCValue JS_CallInternal(JSContextHandle caller_ctx, GCValue func_obj,
                 pc += 2;
                 call_argv = sp - call_argc;
                 JS_SF_SET_PC(sf, pc);
+                if (fb && unlikely(g_t2_mode > JS_T2_OFF) && (opcode == OP_call_method || opcode == OP_tail_call_method)) {
+                    JitIC *cic = js_feedback_site(fb, (uint32_t)(pc - 3 - fb_bc));
+                    if (cic)
+                        js_feedback_note_call(cic, call_argv[-1]);
+                }
                 ret_val = JS_CallInternal(ctx, call_argv[-1], call_argv[-2],
                                           JS_UNDEFINED, call_argc, call_argv, 0);
                 if (unlikely(JS_IsException(ret_val)))
@@ -23685,11 +24409,47 @@ static GCValue JS_CallInternal(JSContextHandle caller_ctx, GCValue func_obj,
                 atom = get_u32(pc);
                 pc += 4;
 
+                /* (a new property through the shape's cached transition, when the slots have room: as
+                 * js_define_value_fast, in place) */
+                if (likely(JS_VALUE_GET_TAG(sp[-2]) == JS_TAG_OBJECT) && likely(g_lit_on > 0)) {
+                    JSObject *lo_ = GC_DEREF_H(JS_VALUE_GET_OBJ(sp[-2]), JSObjectHandle);
+                    if (likely(lo_ && !lo_->is_exotic && lo_->extensible && !lo_->is_prototype && !lo_->is_watched &&
+                               lo_->class_id != JS_CLASS_GLOBAL_OBJECT && !__JS_AtomIsTaggedInt(atom))) {
+                        JSShape *ls_ = (JSShape *)gc_deref((JSShapeHandle)atomic_load_u32((volatile uint32_t *)&lo_->shape_handle));
+                        if (ls_ && ls_->is_hashed && ls_->trans_child != GC_HANDLE_NULL && ls_->trans_atom == atom &&
+                            ls_->trans_flags == (uint32_t)JS_PROP_C_W_E) {
+                            GCHandle lnh_ = ls_->trans_child;
+                            JSShape *lns_ = (JSShape *)gc_deref(lnh_);
+                            GCHandle lph_ = lo_->prop_handle;
+                            uint32_t lcap_ = lph_ != GC_HANDLE_NULL ? gc_slots(lph_, 0, sizeof(JSProperty)) : lo_->inline_props;
+                            if (likely(lns_ && (uint32_t)lns_->prop_size <= lcap_ && lns_->prop_count > 0)) {
+                                atomic_store_u32((volatile uint32_t *)&lo_->shape_handle, lnh_);
+                                gc_write_barrier_for_heap_slot(&lo_->shape_handle, lnh_);
+                                JSProperty *lpr_ = &js_obj_props_of(lo_)[lns_->prop_count - 1];
+                                gc_set_heap_value(&lpr_->u.value, sp[-1]);
+                                gc_write_barrier(GC_VALUE_GET_HANDLE(sp[-2]), GC_VALUE_GET_HANDLE(sp[-1]));
+                                CC_INC(define_fast);
+                                sp--;
+                                BREAK;
+                            }
+                        }
+                    }
+                }
                 ret = JS_DefinePropertyValue(ctx, sp[-2], atom, sp[-1],
                                              JS_PROP_C_W_E | JS_PROP_THROW);
                 sp--;
                 if (unlikely(ret < 0))
                     goto exception;
+                /* (the literal being made needed more room: its site's next object gets what it has now) */
+                if (t_lit_obj != GC_HANDLE_NULL && (GCHandle)JS_VALUE_GET_OBJ(sp[-1]) == t_lit_obj &&
+                    JS_VALUE_GET_TAG(sp[-1]) == JS_TAG_OBJECT) {
+                    JSObject *lo_ = GC_DEREF_H(JS_VALUE_GET_OBJ(sp[-1]), JSObjectHandle);
+                    GCHandle lph_ = lo_ ? lo_->prop_handle : GC_HANDLE_NULL;
+                    uint32_t lcap_ = !lo_ ? 0 : lph_ != GC_HANDLE_NULL ? gc_slots(lph_, 0, sizeof(JSProperty)) : lo_->inline_props;
+                    JSLitHint *lh_ = js_lit_hint(t_lit_pc);
+                    if (lh_->pc != t_lit_pc) { lh_->pc = t_lit_pc; lh_->n = lcap_; }
+                    else if (lcap_ > lh_->n) lh_->n = lcap_;
+                }
                 if (CYBER_ENV(CYBER_T_DF)) {
                     const char *an = JS_AtomToCString(ctx, atom);
                     if (an && strcmp(an, "pageData") == 0) {
@@ -25161,13 +25921,51 @@ static void jit_ic_mark_roots(JSRuntimeHandle rt, JS_MarkFunc *mark_func)
 
 /* What a way (or megamorphic entry) for receiver o finds, or NULL when it
  * does not hold. */
+/* (an Array's or a String object's own properties past its shape are its indices alone (length is in the
+ * shape): for any other name its shape says what it holds, as an ordinary object's does.  A typed array's are
+ * the canonical numeric strings (js_atom_not_numeric) (its length, buffer,
+ * byteOffset, methods).  Every arr.push / indexOf / [Symbol.iterator], String.prototype method and typed array
+ * length read went the generic way before -- ~250k a YouTube playlist switch.  QJS_IC_ARRAY=0: uncached) */
+static int g_ic_array = -1;
+static inline BOOL js_ic_exotic_ok(const JSObject *o, JSAtom atom)
+{
+    if (unlikely(g_ic_array < 0)) { const char *e = getenv("QJS_IC_ARRAY"); g_ic_array = !(e && e[0] == '0'); }
+    if (__JS_AtomIsTaggedInt(atom) || !g_ic_array)
+        return FALSE;
+    if (o->class_id == JS_CLASS_ARRAY || o->class_id == JS_CLASS_STRING)
+        return TRUE;
+    return o->class_id >= JS_CLASS_UINT8C_ARRAY && o->class_id <= JS_CLASS_FLOAT64_ARRAY && js_atom_not_numeric(atom);
+}
+/* (a global object's var / function binding (JS_PROP_VARREF): its slot names the variable, whose value
+ * js_interp_get_field reads through it -- window, document, performance and the shims' own globals, read by name
+ * from natives and shims ~60k times a YouTube switch, walked each time.  QJS_IC_VARREF=0: uncached) */
+#define JIT_IC_VARREF 0x40000000u
+static int g_ic_varref = -1;
+static inline BOOL js_ic_varref_on(void)
+{
+    if (unlikely(g_ic_varref < 0)) { const char *e = getenv("QJS_IC_VARREF"); g_ic_varref = !(e && e[0] == '0'); }
+    return g_ic_varref;
+}
+/* (a private receiver shape's ways for properties not its own: held as a hashed shape's are, under the atom's
+ * epoch, which add_shape_property moves when such a shape (ic_cached bit 2) gains that atom in place.  YouTube's
+ * config and flag objects, classes with statics and the global objects are private shapes: their absent and
+ * inherited reads (~200k a playlist switch) walked the chain each time.  QJS_IC_PRIVATE_PROTO=0: not cached) */
+static int g_ic_private_proto = -1;
+static inline BOOL js_ic_private_proto_ok(JSShapeHandle sh)
+{
+    if (unlikely(g_ic_private_proto < 0)) { const char *e = getenv("QJS_IC_PRIVATE_PROTO"); g_ic_private_proto = !(e && e[0] == '0'); }
+    if (!g_ic_private_proto)
+        return FALSE;
+    SAFE_SET(sh, JSShapeHandle, ic_cached, SAFE_GET_OR(sh, JSShapeHandle, ic_cached, 0) | 3);
+    return TRUE;
+}
 static inline const GCValue *jit_ic_way_value(JSObject *o, JSAtom atom, GCHandle holder, uint32_t slot,
                                               uint32_t epoch)
 {
     if (holder == GC_HANDLE_NULL)
         return &js_obj_props_of(o)[slot].u.value;
     /* An exotic object may share the shape: its own lookup comes first. */
-    if (epoch != jit_proto_epoch(atom) || o->is_exotic)
+    if (epoch != jit_proto_epoch(atom) || (o->is_exotic && !js_ic_exotic_ok(o, atom)))
         return NULL;
     if (slot == JIT_IC_ABSENT)
         return &jit_undefined_value;
@@ -25219,7 +26017,7 @@ const GCValue *jit_get_field_ic(JitIC *ic, const GCValue *objv, JSAtom atom)
             v = &pr->u.value;
             break;
         }
-        if (unlikely(SAFE_GET_OR(p, JSObjectHandle, is_exotic, false))) {
+        if (unlikely(SAFE_GET_OR(p, JSObjectHandle, is_exotic, false)) && !js_ic_exotic_ok(GC_DEREF_H(p, JSObjectHandle), atom)) {
             CC_INC(ic_uncacheable);
             return NULL;
         }
@@ -25236,9 +26034,11 @@ const GCValue *jit_get_field_ic(JitIC *ic, const GCValue *objv, JSAtom atom)
     /* Fill a way.  A private receiver shape only for its own properties
      * (see JSShape.ic_cached). */
     if (!SAFE_GET_OR((JSShapeHandle)sh, JSShapeHandle, is_hashed, 0)) {
-        if (holder != GC_HANDLE_NULL)
+        if (holder != GC_HANDLE_NULL && !js_ic_private_proto_ok((JSShapeHandle)sh)) {
+            CC_INC(ipc_miss_private);
             return v;
-        SAFE_SET((JSShapeHandle)sh, JSShapeHandle, ic_cached, 1);
+        }
+        SAFE_SET((JSShapeHandle)sh, JSShapeHandle, ic_cached, SAFE_GET_OR((JSShapeHandle)sh, JSShapeHandle, ic_cached, 0) | 1);
     }
     if (!jit_ic_retain(sh) || (holder != GC_HANDLE_NULL && slot != JIT_IC_ABSENT && !jit_ic_retain(holder)))
         return v;
@@ -25317,7 +26117,7 @@ const GCValue *js_feedback_get_field(JitIC *ic, const GCValue *objv, JSAtom atom
                     return v;
                 }
             } else if (ic->holder[i] == GC_HANDLE_NULL ||
-                       (ic->epoch == jit_proto_epoch(atom) && !o->is_exotic)) {
+                       (ic->epoch == jit_proto_epoch(atom) && (!o->is_exotic || js_ic_exotic_ok(o, atom)))) {
                 JSObject *h = ic->holder[i] == GC_HANDLE_NULL ? o :
                     GC_DEREF_H((JSObjectHandle)ic->holder[i], JSObjectHandle);
                 *getter = js_obj_props_of(h)[ic->slot[i] & ~JIT_IC_GETTER].u.getset.getter_handle;
@@ -25350,7 +26150,7 @@ const GCValue *js_feedback_get_field(JitIC *ic, const GCValue *objv, JSAtom atom
                 slot |= JIT_IC_GETTER;
             break;
         }
-        if (unlikely(SAFE_GET_OR(p, JSObjectHandle, is_exotic, false))) {
+        if (unlikely(SAFE_GET_OR(p, JSObjectHandle, is_exotic, false)) && !js_ic_exotic_ok(GC_DEREF_H(p, JSObjectHandle), atom)) {
             CC_INC(ic_uncacheable);
             return NULL;
         }
@@ -25369,9 +26169,9 @@ const GCValue *js_feedback_get_field(JitIC *ic, const GCValue *objv, JSAtom atom
     /* Fill a way.  A private receiver shape only for its own properties
      * (see JSShape.ic_cached). */
     if (!SAFE_GET_OR((JSShapeHandle)sh, JSShapeHandle, is_hashed, 0)) {
-        if (holder != GC_HANDLE_NULL)
+        if (holder != GC_HANDLE_NULL && !js_ic_private_proto_ok((JSShapeHandle)sh))
             return v;
-        SAFE_SET((JSShapeHandle)sh, JSShapeHandle, ic_cached, 1);
+        SAFE_SET((JSShapeHandle)sh, JSShapeHandle, ic_cached, SAFE_GET_OR((JSShapeHandle)sh, JSShapeHandle, ic_cached, 0) | 1);
     }
     if (holder != GC_HANDLE_NULL && ic->epoch != jit_proto_epoch(atom)) {
         /* The prototype ways are stale: drop them, keep the own ones. */
@@ -25430,6 +26230,46 @@ static inline void js_feedback_fill(JitIC *ic, int i, GCHandle sh, GCHandle hold
  * (jit_put_field_fast's conditions; an add way holds while
  * jit_proto_epoch(atom) does).  1 when done, 0 (nothing changed) for the
  * slow path, -1 when it threw. */
+/* Add data property atom (flags) with val to object o (obj) through its hashed shape's cached transition,
+ * when that transition adds exactly it and the object's slots already have room (the new shape's size, or an
+ * array grown ahead): 1 done, 0 not taken (add_property's way).  Not for prototypes or watched objects, whose
+ * changes are noted. */
+static inline int js_add_by_transition(JSObject *o, GCValue obj, JSAtom atom, int flags, GCValue val)
+{
+    if (unlikely(o->is_prototype || o->is_watched))
+        return 0;
+    JSShape *s = (JSShape *)gc_deref((JSShapeHandle)atomic_load_u32((volatile uint32_t *)&o->shape_handle));
+    if (!s || !s->is_hashed || s->trans_child == GC_HANDLE_NULL || s->trans_atom != atom ||
+        s->trans_flags != (uint32_t)flags)
+        return 0;
+    GCHandle nh = s->trans_child;
+    JSShape *ns = (JSShape *)gc_deref(nh);
+    if (!ns)
+        return 0;
+    {
+        GCHandle ph = o->prop_handle;
+        /* (the array holds the whole shape's size, as everything else keeps it: an add in place writes at
+         * prop_count while below prop_size) */
+        uint32_t cap = ph != GC_HANDLE_NULL ? gc_slots(ph, 0, sizeof(JSProperty)) : o->inline_props;
+        if ((uint32_t)ns->prop_size > cap)
+            return 0;
+    }
+    uint32_t idx = (uint32_t)ns->prop_count - 1;
+    atomic_store_u32((volatile uint32_t *)&o->shape_handle, nh);
+    gc_write_barrier_for_heap_slot(&o->shape_handle, nh);
+    JSProperty *pr = &js_obj_props_of(o)[idx];
+    gc_set_heap_value(&pr->u.value, val);
+    gc_write_barrier(GC_VALUE_GET_HANDLE(obj), GC_VALUE_GET_HANDLE(val));
+    return 1;
+}
+
+static int js_add_trans_ic_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("QJS_ADD_TRANS_IC"); on = !(e && e[0] == '0'); }
+    return on;
+}
+
 int js_feedback_put_field(JSContextHandle ctx, JitIC *ic, GCValue obj, JSAtom atom, GCValue val)
 {
     JSObjectHandle p = JS_VALUE_GET_OBJ(obj), p1;
@@ -25455,6 +26295,9 @@ int js_feedback_put_field(JSContextHandle ctx, JitIC *ic, GCValue obj, JSAtom at
             }
             if (ic->epoch == jit_proto_epoch(atom) && o->extensible) {
                 CC_INC(ic_hit);
+                /* (QJS_ADD_TRANS_IC=0: add_property each time) */
+                if (likely(js_add_trans_ic_on()) && js_add_by_transition(o, obj, atom, JS_PROP_C_W_E, val))
+                    return 1;
                 goto add;
             }
         }
@@ -25554,7 +26397,8 @@ static JSProperty *js_feedback_private_field(JitIC *ic, JSObjectHandle p, JSAtom
  * epoch, or a getter).  Held weakly as the feedback ways are: js_feedback_clear_dead drops entries naming
  * objects a collection condemned.  V8 has the same for its cold code (the megamorphic stub cache).
  * QJS_IPC=0: such reads walk the chain each time */
-#define IPC_SIZE 8192
+#define IPC_BITS 15     /* (8192 entries missed ~12% of YouTube's switch reads, nearly all conflicts) */
+#define IPC_SIZE (1u << IPC_BITS)
 static JitMegaEntry g_ipc_main[IPC_SIZE], g_ipp_main[IPC_SIZE];
 static __thread JitMegaEntry *t_ipc = g_ipc_main, *t_ipp = g_ipp_main;
 #define g_ipc t_ipc
@@ -25579,14 +26423,29 @@ const GCValue *js_interp_get_field(const GCValue *objv, JSAtom atom, GCHandle *g
         g_ipc_epoch = gc_tl_epoch;
     }
     sh = o->shape_handle;
-    JitMegaEntry *e = &g_ipc[((sh * 0x9e3779b1u) ^ (atom * 0x85ebca6bu)) >> 19 & (IPC_SIZE - 1)];
+    /* (two ways a set: the most recent first.  Direct-mapped, two keys read in turn in one loop that met in a
+     * slot missed every time -- String.prototype methods against a YouTube key, ~35k misses a playlist switch.
+     * QJS_IPC_WAYS=1: one way) */
+    JitMegaEntry *e0 = &g_ipc[(((sh * 0x9e3779b1u) ^ (atom * 0x85ebca6bu)) >> (32 - IPC_BITS)) & g_ipc_set_mask], *e = e0;
+    if (!(e->shape == sh && e->atom == atom) && g_ipc_set_mask != ~0u && e0[1].shape == sh && e0[1].atom == atom)
+        e = e0 + 1;
     if (e->shape == sh && e->atom == atom && sh != GC_HANDLE_NULL) {
-        if (likely(!(e->slot & JIT_IC_GETTER)) || e->slot == JIT_IC_ABSENT) {
+        if (unlikely((e->slot & (JIT_IC_VARREF | JIT_IC_GETTER)) == JIT_IC_VARREF)) {
+            if (e->holder == GC_HANDLE_NULL || (e->epoch == jit_proto_epoch(atom) && (!o->is_exotic || js_ic_exotic_ok(o, atom)))) {
+                JSObject *h = e->holder == GC_HANDLE_NULL ? o : GC_DEREF_H((JSObjectHandle)e->holder, JSObjectHandle);
+                GCValue *pv = js_varref_pvalue(js_obj_props_of(h)[e->slot & ~JIT_IC_VARREF].u.var_ref_handle);
+                if (pv && !JS_IsUninitialized(*pv)) {
+                    CC_INC(ic_hit_mega);
+                    return pv;
+                }
+            }
+        } else if (likely(!(e->slot & JIT_IC_GETTER)) || e->slot == JIT_IC_ABSENT) {
             if ((v = jit_ic_way_value(o, atom, e->holder, e->slot, e->epoch))) {
                 CC_INC(ic_hit_mega);
+                if (__builtin_expect(g_cyber_counters_on, 0) && !SAFE_GET_OR((JSShapeHandle)sh, JSShapeHandle, is_hashed, 0)) CC_INC(ipc_hit_unhashed);
                 return v;
             }
-        } else if (e->holder == GC_HANDLE_NULL || (e->epoch == jit_proto_epoch(atom) && !o->is_exotic)) {
+        } else if (e->holder == GC_HANDLE_NULL || (e->epoch == jit_proto_epoch(atom) && (!o->is_exotic || js_ic_exotic_ok(o, atom)))) {
             JSObject *h = e->holder == GC_HANDLE_NULL ? o : GC_DEREF_H((JSObjectHandle)e->holder, JSObjectHandle);
             *getter = js_obj_props_of(h)[e->slot & ~JIT_IC_GETTER].u.getset.getter_handle;
             if (*getter != GC_HANDLE_NULL) {
@@ -25596,24 +26455,45 @@ const GCValue *js_interp_get_field(const GCValue *objv, JSAtom atom, GCHandle *g
         }
     }
     /* A miss: the interpreter's walk, noting where the property is. */
+    CC_INC(ipc_miss);
+    if (unlikely(t_ipcmiss != NULL) && atom < IPCMISS_N)
+        t_ipcmiss[atom][SAFE_GET_OR((JSShapeHandle)sh, JSShapeHandle, is_hashed, 0) ? 1 : 0]++, t_ipcmiss[atom][2] = o->class_id, t_ipcmiss[atom][3] = o->is_exotic,
+        t_ipcmiss[atom][4] += (e->shape == sh && e->atom == atom);
+    if (__builtin_expect(g_cyber_counters_on, 0)) {
+        if (e->shape == GC_HANDLE_NULL) CC_INC(ipc_miss_empty);
+        else if (e->shape != sh || e->atom != atom) CC_INC(ipc_miss_other);
+        else CC_INC(ipc_miss_stale);
+        if (!SAFE_GET_OR((JSShapeHandle)sh, JSShapeHandle, is_hashed, 0)) CC_INC(ipc_miss_unhashed);
+    }
     for (p = p0;;) {
+        CC_INC(ipc_miss_steps);
         prs = find_own_property(&pr, p, atom);
         if (prs) {
+            uint32_t vr_ = 0;
             if (unlikely(prs->flags & JS_PROP_TMASK)) {
-                if ((prs->flags & JS_PROP_TMASK) != JS_PROP_GETSET || pr->u.getset.getter_handle == GC_HANDLE_NULL)
-                    return NULL;
-                *getter = pr->u.getset.getter_handle;
-                v = NULL;
+                if ((prs->flags & JS_PROP_TMASK) == JS_PROP_VARREF &&
+                    SAFE_GET_OR(p, JSObjectHandle, class_id, 0) == JS_CLASS_GLOBAL_OBJECT && js_ic_varref_on()) {
+                    GCValue *pv = js_varref_pvalue(pr->u.var_ref_handle);
+                    if (!pv || JS_IsUninitialized(*pv))
+                        return NULL;
+                    v = pv;
+                    vr_ = JIT_IC_VARREF;
+                } else {
+                    if ((prs->flags & JS_PROP_TMASK) != JS_PROP_GETSET || pr->u.getset.getter_handle == GC_HANDLE_NULL)
+                        return NULL;
+                    *getter = pr->u.getset.getter_handle;
+                    v = NULL;
+                }
             } else {
                 v = &pr->u.value;
             }
             holder = p == p0 ? GC_HANDLE_NULL : SAFE_HANDLE(p);
-            slot = (uint32_t)(pr - js_obj_props_of(GC_DEREF_H(p, JSObjectHandle)));
+            slot = (uint32_t)(pr - js_obj_props_of(GC_DEREF_H(p, JSObjectHandle))) | vr_;
             if (!v)
                 slot |= JIT_IC_GETTER;
             break;
         }
-        if (unlikely(SAFE_GET_OR(p, JSObjectHandle, is_exotic, false)))
+        if (unlikely(SAFE_GET_OR(p, JSObjectHandle, is_exotic, false)) && !js_ic_exotic_ok(GC_DEREF_H(p, JSObjectHandle), atom))
             return NULL;
         GCHandle proto_handle = js_object_get_proto_handle_atomic(p);
         if (proto_handle == GC_HANDLE_NULL || !SAFE_VALID((JSObjectHandle)proto_handle)) {
@@ -25626,9 +26506,15 @@ const GCValue *js_interp_get_field(const GCValue *objv, JSAtom atom, GCHandle *g
     }
     /* Filled as a feedback way is: a private receiver shape only for its own properties (JSShape.ic_cached). */
     if (!SAFE_GET_OR((JSShapeHandle)sh, JSShapeHandle, is_hashed, 0)) {
-        if (holder != GC_HANDLE_NULL)
+        if (holder != GC_HANDLE_NULL && !js_ic_private_proto_ok((JSShapeHandle)sh))
             return v;
-        SAFE_SET((JSShapeHandle)sh, JSShapeHandle, ic_cached, 1);
+        SAFE_SET((JSShapeHandle)sh, JSShapeHandle, ic_cached, SAFE_GET_OR((JSShapeHandle)sh, JSShapeHandle, ic_cached, 0) | 1);
+    }
+    /* (a new key goes first, the first way's moving to the second; a stale one is refilled where it is) */
+    if (!(e->shape == sh && e->atom == atom)) {
+        if (g_ipc_set_mask != ~0u)
+            e0[1] = e0[0];
+        e = e0;
     }
     e->shape = sh;
     e->atom = atom;
@@ -25656,7 +26542,7 @@ int js_interp_put_field(JSContextHandle ctx, GCValue obj, JSAtom atom, GCValue v
         g_ipc_epoch = gc_tl_epoch;
     }
     sh = o->shape_handle;
-    JitMegaEntry *e = &g_ipp[((sh * 0x9e3779b1u) ^ (atom * 0x85ebca6bu)) >> 19 & (IPC_SIZE - 1)];
+    JitMegaEntry *e = &g_ipp[((sh * 0x9e3779b1u) ^ (atom * 0x85ebca6bu)) >> (32 - IPC_BITS)];
     if (e->shape == sh && e->atom == atom && sh != GC_HANDLE_NULL) {
         if (e->slot != JIT_IC_ADD) {
             JS_NOTE_WATCHED_WRITE(p);
@@ -26236,6 +27122,7 @@ int jit_call_finish(JSInterpFrame *F, JSInterpFrame *F2, int r, int argc, int ki
  * code is entered directly (no JS_CallInternal), a C function called
  * directly.  JSOP_NEXT with the result pushed, JSOP_EXCEPTION, or -1 when
  * nothing was done and the instruction's helper should run. */
+static int g_t2_direct = -1;
 int t2_call(JSInterpFrame *F, int argc, int kind)
 {
     JSInterpFrame F2;
@@ -26283,6 +27170,28 @@ int t2_call(JSInterpFrame *F, int argc, int kind)
                 }
             }
         }
+    }
+    /* A callee the cache does not hold (not compiled by T2, or a C function): one JS_CallInternal, as the
+     * interpreter's call does.  jit_call_prepare_kind would only find no T2 code and send the call to the
+     * helper, which then made the same JS_CallInternal: three calls' work for one (QJS_T2_DIRECT=0 old). */
+    if (unlikely(g_t2_direct < 0)) {
+        const char *e_ = getenv("QJS_T2_DIRECT");
+        g_t2_direct = !(e_ && e_[0] == '0');
+    }
+    if (likely(kind != JIT_CALL_CONSTRUCTOR) && g_t2_direct) {
+        GCValue *call_argv = F->sp - argc;
+        GCValue func_obj = jit_value_load(&call_argv[-1]);
+        GCValue ret;
+        F->sf->pc_offset = (uint32_t)(F->pc - F->byte_code);
+        ret = JS_CallInternal(F->ctx, func_obj, kind == JIT_CALL_METHOD ? jit_value_load(&call_argv[-2]) : JS_UNDEFINED,
+                              JS_UNDEFINED, argc, call_argv, 0);
+        if (unlikely(JS_IsException(ret))) {
+            g_t2_dyn_calls[3]++;
+            return JSOP_EXCEPTION;
+        }
+        jit_call_push_result(F, argc, kind, ret);
+        g_t2_dyn_calls[1]++;
+        return JSOP_NEXT;
     }
     entry = (int (*)(JSInterpFrame *))jit_call_prepare_kind(F, &F2, argc, kind, 1);
     if (!entry) {
@@ -26365,7 +27274,9 @@ GCValue t2_get_field_miss(JSInterpFrame *F, GCValue obj, JitIC *ic, JSAtom atom)
         return JS_UNINITIALIZED;
     if (tag != JS_TAG_OBJECT || !ic)
         return JS_GetPropertyInternal(F->ctx, obj, atom, obj, 0);
-    v = js_feedback_get_field(ic, &obj, atom, &getter);
+    /* (a megamorphic site: the interpreter's global cache, as the interpreter reads one -- js_feedback_get_field
+     * walks the chain at every read of one) */
+    v = ic->mega && g_ipc_on > 0 ? js_interp_get_field(&obj, atom, &getter) : js_feedback_get_field(ic, &obj, atom, &getter);
     if (likely(v))
         return *v;
     if (getter != GC_HANDLE_NULL)
@@ -26408,7 +27319,7 @@ int t2_put_field_miss(JSInterpFrame *F, GCValue obj, JitIC *ic, GCValue val)
     if (unlikely(tag == JS_TAG_NULL || tag == JS_TAG_UNDEFINED))
         return 0;
     if (tag == JS_TAG_OBJECT && ic) {
-        r = js_feedback_put_field(F->ctx, ic, obj, atom, val);
+        r = ic->mega && g_ipc_on > 0 ? js_interp_put_field(F->ctx, obj, atom, val) : js_feedback_put_field(F->ctx, ic, obj, atom, val);
         if (r != 0)
             return r;
     }
@@ -26648,11 +27559,73 @@ static JSContextHandle JS_GetFunctionRealm(JSContextHandle ctx, GCValue func_obj
     return realm;
 }
 
+static int js_ctor_cache_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("QJS_CTOR_CACHE"); on = !(e && e[0] == '0'); }
+    return on;
+}
+
+/* A plain object of hashed shape shh (prototype's empty one), its few slots inline; GC_UNDEFINED when the
+ * shape doesn't fit inline (the caller goes the long way). */
+static GCValue js_new_plain_object_of_shape(JSContextHandle ctx, GCHandle shh, JSShape *s)
+{
+    int ip = s->prop_size;
+    if (unlikely(ip < 0 || ip > JS_OBJ_INLINE_PROPS_MAX))
+        return GC_UNDEFINED;
+    GCHandle oh = gc_alloc(JS_OBJ_INLINE_PROPS_OFFSET + sizeof(JSProperty) * ip, JS_GC_OBJ_TYPE_JS_OBJECT);
+    if (unlikely(oh == GC_HANDLE_NULL))
+        return JS_ThrowOutOfMemory(ctx);
+    JSObject *po = GC_DEREF_H((JSObjectHandle)oh, JSObjectHandle);
+    po->class_id = JS_CLASS_OBJECT;
+    po->extensible = TRUE;
+    po->inline_props = ip;
+    atomic_store_u32((volatile uint32_t *)&po->prop_version, 2);
+    atomic_store_u32((volatile uint32_t *)&po->shape_handle, shh);
+    gc_dirty_range(po, sizeof(*po));
+    gc_write_barrier_for_heap_slot(&po->shape_handle, shh);
+    return GC_MKHANDLE(JS_TAG_OBJECT, oh);
+}
+
 static GCValue js_create_from_ctor(JSContextHandle ctx, GCValue ctor,
                                    int class_id)
 {
     GCValue proto = GC_UNDEFINED, obj = GC_UNDEFINED;
     JSContextHandle realm = GC_HANDLE_NULL;
+
+    /* (a plain object from a bytecode constructor seen before: its own "prototype" slot read directly, and the
+     * empty shape kept for that object.  QJS_CTOR_CACHE=0: looked up each time) */
+    int cslot = -1;
+    if (class_id == JS_CLASS_OBJECT && JS_VALUE_GET_TAG(ctor) == JS_TAG_OBJECT && js_ctor_cache_on()) {
+        JSObjectHandle fh = JS_VALUE_GET_OBJ(ctor);
+        JSObject *fo = GC_DEREF_H(fh, JSObjectHandle);
+        JSContext *cx = GC_DEREF_H(ctx, JSContextHandle);
+        if (fo && cx && fo->class_id == JS_CLASS_BYTECODE_FUNCTION && !fo->is_exotic) {
+            uint32_t hk = (uint32_t)fh;
+            cslot = (int)((hk * 2654435761u) >> 26);
+            if (cx->ctor_cache[cslot].ctor == (GCHandle)fh && cx->ctor_cache[cslot].shape != GC_HANDLE_NULL) {
+                int ix = cx->ctor_cache[cslot].idx;
+                JSShape *fs = (JSShape *)gc_deref((GCHandle)atomic_load_u32((volatile uint32_t *)&fo->shape_handle));
+                if (fs && ix < fs->prop_count && fs->prop[ix].atom == JS_ATOM_prototype &&
+                    (fs->prop[ix].flags & JS_PROP_TMASK) == JS_PROP_NORMAL) {
+                    GCValue pv = js_obj_props_of(fo)[ix].u.value;
+                    if (JS_VALUE_GET_TAG(pv) == JS_TAG_OBJECT && (GCHandle)JS_VALUE_GET_OBJ(pv) == cx->ctor_cache[cslot].proto) {
+                        GCHandle shh = cx->ctor_cache[cslot].shape;
+                        JSShape *s = (JSShape *)gc_deref(shh);
+                        if (s) {
+                            obj = js_new_plain_object_of_shape(ctx, shh, s);
+                            if (!JS_IsUndefined(obj)) {
+                                CC_INC(define_fast);
+                                return obj;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            cslot = -1;
+        }
+    }
 
     if (JS_IsUndefined(ctor)) {
         proto = ctx_class_proto[class_id];
@@ -26669,7 +27642,30 @@ static GCValue js_create_from_ctor(JSContextHandle ctx, GCValue ctor,
         }
     }
     obj = JS_NewObjectProtoClass(ctx, proto, class_id);
-    
+    if (cslot >= 0 && JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT && JS_VALUE_GET_TAG(proto) == JS_TAG_OBJECT) {
+        /* (kept for next time: the slot "prototype" is in, when a plain data one, and the shape when hashed and empty) */
+        JSObject *fo = GC_DEREF_H(JS_VALUE_GET_OBJ(ctor), JSObjectHandle);
+        JSContext *cx = GC_DEREF_H(ctx, JSContextHandle);
+        GCHandle shh = js_obj_shape_handle(JS_VALUE_GET_OBJ(obj));
+        JSShape *s = (JSShape *)gc_deref(shh);
+        JSShape *fs = fo ? (JSShape *)gc_deref((GCHandle)atomic_load_u32((volatile uint32_t *)&fo->shape_handle)) : NULL;
+        if (cx && fs && s && s->is_hashed && s->prop_count == 0 && s->proto_handle == (GCHandle)JS_VALUE_GET_OBJ(proto)) {
+            for (int i = 0; i < fs->prop_count; i++) {
+                if (fs->prop[i].atom != JS_ATOM_prototype) continue;
+                if ((fs->prop[i].flags & JS_PROP_TMASK) == JS_PROP_NORMAL &&
+                    JS_VALUE_GET_TAG(js_obj_props_of(fo)[i].u.value) == JS_TAG_OBJECT &&
+                    (GCHandle)JS_VALUE_GET_OBJ(js_obj_props_of(fo)[i].u.value) == (GCHandle)JS_VALUE_GET_OBJ(proto)) {
+                    cx->ctor_cache[cslot].shape = GC_HANDLE_NULL;
+                    cx->ctor_cache[cslot].ctor = (GCHandle)JS_VALUE_GET_OBJ(ctor);
+                    cx->ctor_cache[cslot].proto = (GCHandle)JS_VALUE_GET_OBJ(proto);
+                    cx->ctor_cache[cslot].idx = i;
+                    cx->ctor_cache[cslot].shape = shh;
+                    gc_write_barrier_for_heap_slot(&cx->ctor_cache[cslot].shape, shh);
+                }
+                break;
+            }
+        }
+    }
     return obj;
 }
 
@@ -29102,6 +30098,10 @@ static inline int js_feedback_op_site_kind(int op)
     case OP_put_field:
     case OP_get_private_field:
     case OP_put_private_field:
+    case OP_call:                   /* call sites: the callee seen (js_feedback_note_call) */
+    case OP_call_method:
+    case OP_tail_call:
+    case OP_tail_call_method:
         return 1;
     case OP_add: case OP_sub: case OP_mul: case OP_div:
     case OP_lt: case OP_lte: case OP_gt: case OP_gte:
@@ -29469,6 +30469,11 @@ static int js_parse_error_v(JSParseState *s, const uint8_t *ptr, const char *fmt
     JSContextHandle ctx = s->ctx;
     int line_num, col_num;
     line_num = get_line_col(&col_num, s->buf_start, ptr - s->buf_start);
+    { static int lg = -1; if (lg < 0) lg = getenv("QJS_PARSE_ERR_LOG") != NULL;
+      if (lg) { char b_[160]; va_list a2; va_copy(a2, ap); vsnprintf(b_, sizeof b_, fmt, a2); va_end(a2);
+        fprintf(stderr, "[parse-err] %s at %d:%d (+%ld of %ld) stencil %d lim %llx sp %llx: %.60s\n", b_, line_num + 1, col_num + 1,
+                (long)(ptr - s->buf_start), (long)(s->buf_end - s->buf_start), s->env->stencil ? 1 : 0,
+                (unsigned long long)s->env->stack_limit, (unsigned long long)js_get_stack_pointer(), (const char *)ptr); } }
     if (s->env->stencil) {
         if (!s->env->has_error) {
             s->env->error_line = line_num + 1;
@@ -40469,6 +41474,17 @@ int JS_SampleFrames(JSRuntimeHandle rt, char *buf, int n, int max)
                     if (b->func_name) { const char *s = JS_AtomGetStrRT(rt, nm, sizeof nm, b->func_name); if (s && s != nm) snprintf(nm, sizeof nm, "%s", s); }
                     if (b->has_debug && b->debug.filename) { const char *s = JS_AtomGetStrRT(rt, fl, sizeof fl, b->debug.filename); if (s && s != fl) snprintf(fl, sizeof fl, "%s", s); }
                     off = b->debug.source_offset;
+                    /* (CYBER_SAMPLE_JS_LINES=1: the function's line:col, as Error stacks give them, in place of the offset) */
+                    static int lines_ = -1;
+                    if (lines_ < 0) { const char *e_ = getenv("CYBER_SAMPLE_JS_LINES"); lines_ = e_ && e_[0] == '1'; }
+                    if (lines_ && b->has_debug && b->debug.pc2line_handle != GC_HANDLE_NULL && b->debug.pc2line_len > 0) {
+                        const uint8_t *q = (const uint8_t *)gc_deref(b->debug.pc2line_handle), *qe = q ? q + b->debug.pc2line_len : NULL;
+                        uint32_t ln = 0, cn = 0;
+                        int r1 = q ? get_leb128(&ln, q, qe) : -1;
+                        int r2 = r1 > 0 ? get_leb128(&cn, q + r1, qe) : -1;
+                        if (r2 > 0) off = ((ln + 1) << 16) | ((cn + 1) & 0xFFFF);   /* (decoded below) */
+                        else off = 0;
+                    }
                 }
             } else if (po && po->class_id == JS_CLASS_C_FUNCTION) {
                 snprintf(nm, sizeof nm, "<c %llx>", (unsigned long long)(uintptr_t)(void *)po->u.cfunc.c_function.generic);
@@ -40478,7 +41494,10 @@ int JS_SampleFrames(JSRuntimeHandle rt, char *buf, int n, int max)
         }
         const char *base = strrchr(fl, '/');
         base = base ? base + 1 : fl;
-        int w = snprintf(buf + len, (size_t)(n - len), "%s%s %.40s@%u", d ? ";" : "", nm[0] ? nm : "(anon)", base, off);
+        static int lines2_ = -1;
+        if (lines2_ < 0) { const char *e_ = getenv("CYBER_SAMPLE_JS_LINES"); lines2_ = e_ && e_[0] == '1'; }
+        int w = lines2_ ? snprintf(buf + len, (size_t)(n - len), "%s%s %.40s@%u:%u", d ? ";" : "", nm[0] ? nm : "(anon)", base, off >> 16, off & 0xFFFF)
+                        : snprintf(buf + len, (size_t)(n - len), "%s%s %.40s@%u", d ? ";" : "", nm[0] ? nm : "(anon)", base, off);
         if (w < 0) break;
         len += w;
         if (len >= n) { len = n - 1; break; }
@@ -49865,6 +50884,10 @@ static GCHandle lazy_unit_take(JSContextHandle ctx, LazyUnit *u, JSFunctionBytec
         if (atomic_compare_exchange_strong_explicit(&u->state, &st, LU_TAKEN,
                                                     memory_order_acq_rel, memory_order_acquire)) {
             g_lq_stats.taken++;
+            /* (the JS thread's own stack limit: a unit's env can hold a compile worker's, from the script stencil
+             * it was made from, and against that every compile here failed as a stack overflow -- 3,500 times a
+             * YouTube session, each compiled again serially after counting lines from the script's start) */
+            u->env.stack_limit = SAFE_GET_OR(ctx_rt, JSRuntimeHandle, stack_limit, 0);
             st = lazy_unit_compile(u) ? LU_FAILED : LU_DONE;
             atomic_store_explicit(&u->state, st, memory_order_release);
         }
@@ -54164,6 +55187,48 @@ exception:
     return JS_EXCEPTION;
 }
 
+/* Object.keys / Object.values of an ordinary object whose enumerable own keys are all strings (no index
+ * keys, whose order is numeric) and, for values, plain data: the shape read in order, the array made at
+ * once -- the general path looked each key up again for its enumerability and grew the array one define at
+ * a time (Object.keys of 4 keys ~290 ns, node --jitless ~23).  *done false: not such an object.
+ * QJS_KEYS_FAST=0: off */
+static int g_keys_fast = -1;
+static GCValue js_own_keys_fast(JSContextHandle ctx, GCValue obj, int kind, BOOL *done)
+{
+    *done = FALSE;
+    if (unlikely(g_keys_fast < 0)) { const char *e = getenv("QJS_KEYS_FAST"); g_keys_fast = !(e && e[0] == 0x30); }
+    if (!g_keys_fast || JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT ||
+        (kind != JS_ITERATOR_KIND_KEY && kind != JS_ITERATOR_KIND_VALUE))
+        return JS_UNDEFINED;
+    JSObjectHandle p = JS_VALUE_GET_OBJ(obj);
+    if (!SAFE_VALID(p) || SAFE_GET_OR(p, JSObjectHandle, is_exotic, true))
+        return JS_UNDEFINED;
+    JSShapeHandle sh = GC_SHAPE_DEREF(js_obj_shape_handle(p));
+    int n = SAFE_GET_OR(sh, JSShapeHandle, prop_count, 0);
+    if (n > 64)
+        return JS_UNDEFINED;
+    GCValue tab[64];
+    int len = 0;
+    JSShapeProperty *prs = get_shape_prop(sh);
+    for (int i = 0; i < n; i++, prs++) {
+        JSAtom atom = prs->atom;
+        if (atom == JS_ATOM_NULL || !(prs->flags & JS_PROP_ENUMERABLE))
+            continue;
+        if (__JS_AtomIsTaggedInt(atom) || JS_AtomGetKind(ctx, atom) != JS_ATOM_KIND_STRING)
+            return JS_UNDEFINED;   /* (an index key, or a symbol: the general path) */
+        if (kind == JS_ITERATOR_KIND_KEY) {
+            /* (a numeric string kept as a string atom, as "4294967295": an index key would be tagged) */
+            tab[len++] = JS_AtomToValue(ctx, atom);
+        } else {
+            if ((prs->flags & JS_PROP_TMASK) != 0)
+                return JS_UNDEFINED;   /* (a getter, or an autoinit or varref property) */
+            tab[len++] = p_prop[i].u.value;
+        }
+    }
+    *done = TRUE;
+    return js_create_array(ctx, len, tab);
+}
+
 static GCValue JS_GetOwnPropertyNames2(JSContextHandle ctx, GCValue obj1,
                                        int flags, int kind)
 {
@@ -54177,6 +55242,12 @@ static GCValue JS_GetOwnPropertyNames2(JSContextHandle ctx, GCValue obj1,
     obj = JS_ToObject(ctx, obj1);
     if (JS_IsException(obj))
         return JS_EXCEPTION;
+    if (flags == (JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY)) {
+        BOOL done;
+        GCValue fr = js_own_keys_fast(ctx, obj, kind, &done);
+        if (done)
+            return fr;
+    }
     p = JS_VALUE_GET_OBJ(obj);
     if (JS_GetOwnPropertyNamesInternal(ctx, &atoms, &len, p, flags & ~JS_GPN_ENUM_ONLY))
         goto exception;
@@ -55753,6 +56824,19 @@ static GCValue JS_ArraySpeciesCreate(JSContextHandle ctx, GCValue obj,
             ctor = JS_UNDEFINED;
         }
     }
+    /* (this realm's Array, its @@species the original getter, which answers `this`: an array of this realm, made
+     * directly -- the getter's call and the constructor call were most of a slice()/map()/filter() of a short
+     * array.  QJS_SPECIES_FAST=0: off) */
+    static int species_fast = -1;
+    if (unlikely(species_fast < 0)) { const char *e = getenv("QJS_SPECIES_FAST"); species_fast = !(e && e[0] == 0x30); }
+    if (species_fast && JS_VALUE_GET_TAG(ctor) == JS_TAG_OBJECT &&
+        JS_VALUE_GET_OBJ(ctor) == JS_VALUE_GET_OBJ(SAFE_GET_OR(ctx, JSContextHandle, array_ctor, GC_UNDEFINED))) {
+        JSProperty *spr;
+        JSShapeProperty *sprs = find_own_property(&spr, JS_VALUE_GET_OBJ(ctor), JS_ATOM_Symbol_species);
+        if (sprs && spr && (sprs->flags & JS_PROP_TMASK) == JS_PROP_GETSET && spr->u.getset.getter_handle != GC_HANDLE_NULL &&
+            JS_IsCFunction(ctx, GC_MKHANDLE(JS_TAG_OBJECT, spr->u.getset.getter_handle), (JSCFunction *)js_get_this, 0))
+            return js_array_constructor(ctx, JS_UNDEFINED, 1, &len_val);
+    }
     if (JS_IsObject(ctor)) {
         species = JS_GetProperty(ctx, ctor, JS_ATOM_Symbol_species);
         
@@ -55967,6 +57051,19 @@ static GCValue js_typed_array___speciesCreate(JSContextHandle ctx,
                                               GCValue this_val,
                                               int argc, GCValue *argv);
 
+/* (ret[idx] = v where ret is an ordinary extensible dense array whose elements end at idx: appended in place.
+ * FALSE: not so, nothing done -- map/filter defined each element through the general path) */
+static int js_array_append_fast(JSContextHandle ctx, GCValue ret, int64_t idx, GCValue v)
+{
+    if (!js_is_fast_array(ctx, ret))
+        return 0;
+    JSObjectHandle rp = JS_VALUE_GET_OBJ(ret);
+    if (!SAFE_GET_OR(rp, JSObjectHandle, extensible, false) || SAFE_GET_OR(rp, JSObjectHandle, u.array.count, 0) != idx ||
+        idx >= INT32_MAX)
+        return 0;
+    return add_fast_array_element(ctx, rp, v, JS_PROP_THROW) < 0 ? -1 : 1;
+}
+
 static GCValue js_array_every(JSContextHandle ctx, GCValue this_val,
                               int argc, GCValue *argv, int special)
 {
@@ -56069,6 +57166,7 @@ static GCValue js_array_every(JSContextHandle ctx, GCValue this_val,
                 }
                 break;
             case special_map:
+                { int af = js_array_append_fast(ctx, ret, k, res); if (af < 0) goto exception; if (af) break; }
                 if (JS_DefinePropertyValueInt64(ctx, ret, k, res,
                                                 JS_PROP_C_W_E | JS_PROP_THROW) < 0)
                     goto exception;
@@ -56080,6 +57178,7 @@ static GCValue js_array_every(JSContextHandle ctx, GCValue this_val,
             case special_filter:
             case special_filter | special_TA:
                 if (JS_ToBoolFree(ctx, res)) {
+                    { int af = js_array_append_fast(ctx, ret, n, val); if (af < 0) goto exception; if (af) { n++; break; } }
                     if (JS_DefinePropertyValueInt64(ctx, ret, n++, val,
                                                     JS_PROP_C_W_E | JS_PROP_THROW) < 0)
                         goto exception;
@@ -56844,6 +57943,23 @@ static GCValue js_array_slice(JSContextHandle ctx, GCValue this_val,
     /* Special case fast arrays */
     if (js_get_fast_array(ctx, obj, &arrp, &count32) &&
         js_is_fast_array(ctx, arr)) {
+        /* (a fresh, empty, extensible array of this realm: the elements appended in place, grown once.
+         * QJS_SLICE_FAST=0: one define each) */
+        static int slice_fast = -1;
+        if (unlikely(slice_fast < 0)) { const char *e = getenv("QJS_SLICE_FAST"); slice_fast = !(e && e[0] == 0x30); }
+        JSObjectHandle ap = JS_VALUE_GET_OBJ(arr);
+        if (slice_fast && SAFE_GET_OR(ap, JSObjectHandle, u.array.count, 0) == 0 &&
+            SAFE_GET_OR(ap, JSObjectHandle, class_id, 0) == JS_CLASS_ARRAY &&
+            SAFE_GET_OR(ap, JSObjectHandle, extensible, false) && final <= count32) {
+            if (count > 0 && SAFE_GET_OR(ap, JSObjectHandle, u.array.u1.size, 0) < (uint32_t)count &&
+                expand_fast_array(ctx, ap, (uint32_t)count) < 0)
+                goto exception;
+            js_get_fast_array(ctx, obj, &arrp, &count32);
+            for (; k < final && k < count32; k++, n++) {
+                if (add_fast_array_element(ctx, ap, arrp[k], JS_PROP_THROW) < 0)
+                    goto exception;
+            }
+        }
         /* XXX: should share code with fast array constructor */
         for (; k < final && k < count32; k++, n++) {
             if (JS_CreateDataPropertyUint32(ctx, arr, n, arrp[k], JS_PROP_THROW) < 0)
@@ -56860,8 +57976,17 @@ static GCValue js_array_slice(JSContextHandle ctx, GCValue this_val,
                 goto exception;
         }
     }
-    if (JS_SetProperty(ctx, arr, JS_ATOM_length, JS_NewInt64(ctx, n)) < 0)
-        goto exception;
+    {
+        /* (an array of this realm whose length is n already: the set changes nothing) */
+        BOOL same_len = FALSE;
+        if (js_is_fast_array(ctx, arr) && n <= INT32_MAX) {
+            JSObjectHandle p = JS_VALUE_GET_OBJ(arr);
+            GCValue lv = p_prop[0].u.value;
+            same_len = JS_VALUE_GET_TAG(lv) == JS_TAG_INT && JS_VALUE_GET_INT(lv) == (int32_t)n;
+        }
+        if (!same_len && JS_SetProperty(ctx, arr, JS_ATOM_length, JS_NewInt64(ctx, n)) < 0)
+            goto exception;
+    }
 
     if (splice) {
         new_len = len + item_count - del_count;
@@ -61851,9 +62976,54 @@ static GCValue js_regexp_get_flags(JSContextHandle ctx, GCValue this_val)
         JS_ATOM_sticky,
     };
     static const char flag_char[RE_FLAG_COUNT] = { 'd', 'g', 'i', 'm', 's', 'u', 'v', 'y' };
+    static const int flag_mask[RE_FLAG_COUNT] = { LRE_FLAG_INDICES, LRE_FLAG_GLOBAL, LRE_FLAG_IGNORECASE,
+        LRE_FLAG_MULTILINE, LRE_FLAG_DOTALL, LRE_FLAG_UNICODE, LRE_FLAG_UNICODE_SETS, LRE_FLAG_STICKY };
     
     if (JS_VALUE_GET_TAG(this_val) != JS_TAG_OBJECT)
         return JS_ThrowTypeErrorNotAnObject(ctx);
+
+    /* (a regexp whose only own property is lastIndex, on its realm's RegExp.prototype with the eight flag getters
+     * the built-in ones: the flags from its bytecode, no getter called -- each match() and replace() reads
+     * "flags".  The getters were checked when this thread's prototype epochs for their names were last seen;
+     * a change of any of them, or of a prototype's shape, moves those.  QJS_RE_FLAGS_FAST=0: the gets) */
+    {
+        static int on = -1;
+        static __thread GCHandle ok_proto;
+        static __thread uint32_t ok_epoch;
+        if (unlikely(on < 0)) { const char *e = getenv("QJS_RE_FLAGS_FAST"); on = !(e && e[0] == 0x30); }
+        JSObjectHandle rp = JS_VALUE_GET_OBJ(this_val);
+        JSObject *ro = on ? GC_DEREF_H(rp, JSObjectHandle) : NULL;
+        GCValue rproto = ctx_class_proto[JS_CLASS_REGEXP];
+        if (ro && ro->class_id == JS_CLASS_REGEXP && JS_VALUE_GET_TAG(rproto) == JS_TAG_OBJECT) {
+            JSShape *rs = (JSShape *)gc_deref((GCHandle)atomic_load_u32((volatile uint32_t *)&ro->shape_handle));
+            GCHandle ph = GC_VALUE_GET_HANDLE(rproto);
+            if (rs && rs->prop_count == 1 && rs->proto_handle == ph) {
+                uint32_t ep = g_jit_proto_epoch;
+                for (i = 0; i < RE_FLAG_COUNT; i++)
+                    ep += g_jit_atom_epoch[flag_atom[i] & (JIT_ATOM_EPOCHS - 1)];
+                BOOL good = ok_proto == ph && ok_epoch == ep;
+                if (!good) {
+                    good = TRUE;
+                    for (i = 0; i < RE_FLAG_COUNT && good; i++) {
+                        JSProperty *gpr;
+                        JSShapeProperty *gprs = find_own_property(&gpr, (JSObjectHandle)ph, flag_atom[i]);
+                        good = gprs && gpr && (gprs->flags & JS_PROP_TMASK) == JS_PROP_GETSET &&
+                               gpr->u.getset.getter_handle != GC_HANDLE_NULL &&
+                               JS_IsCFunction(ctx, GC_MKHANDLE(JS_TAG_OBJECT, gpr->u.getset.getter_handle),
+                                              (JSCFunction *)js_regexp_get_flag, flag_mask[i]);
+                    }
+                    if (good) { ok_proto = ph; ok_epoch = ep; }
+                }
+                if (good) {
+                    int fl = lre_get_flags(SAFE_GET_OR(ro->u.regexp.bytecode_handle, JSStringHandle, u.str8, NULL));
+                    for (i = 0; i < RE_FLAG_COUNT; i++)
+                        if (fl & flag_mask[i])
+                            *p++ = flag_char[i];
+                    return JS_NewStringLen(ctx, str, p - str);
+                }
+            }
+        }
+    }
 
     for(i = 0; i < RE_FLAG_COUNT; i++) {
         res = JS_ToBoolFree(ctx, JS_GetProperty(ctx, this_val, flag_atom[i]));
@@ -62028,6 +63198,50 @@ static force_inline int js_regexp_set_lastIndex(JSContextHandle ctx, GCValue thi
     return 0;
 }
 
+/* A memo of non-global, non-sticky matches (lastIndex not read): the same bytecode on the same text matches
+ * at the same places, so the capture offsets are kept and the result built from them as from a match. Keyed by
+ * the whole bytecode and text, compared byte for byte. YouTube's URL helpers split the same ~80 URLs with
+ * Closure's URI regexp ~10,000 times a playlist switch, a lazy group and a lookahead backtracking over each,
+ * ~26 ms. Per thread (workers match on theirs). CYBER_RE_MEMO=0: off */
+#define RE_MEMO_N 16
+#define RE_MEMO_BC 1024
+#define RE_MEMO_TXT 4096
+#define RE_MEMO_MAXCAP 20
+typedef struct ReMemo {
+    uint64_t h;
+    uint32_t bc_len, txt_bytes;
+    int rc, ncap;
+    int32_t off[2 * RE_MEMO_MAXCAP];
+    uint8_t bc[RE_MEMO_BC], txt[RE_MEMO_TXT];
+} ReMemo;
+static __thread ReMemo *t_re_memo;
+static __thread unsigned t_re_memo_next;
+static int re_memo_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e_ = getenv("CYBER_RE_MEMO"); on = !(e_ && e_[0] == '0'); }
+    return on;
+}
+/* (the bytecode by its address and length -- a hit still compares it byte for byte -- and the text eight bytes
+ * a step: a byte-at-a-time hash of both was a third of a URL split) */
+static uint64_t re_memo_hash(const uint8_t *a, size_t an, const uint8_t *b, size_t bn)
+{
+    uint64_t h = ((uint64_t)(uintptr_t)a * 0x9e3779b97f4a7c15ull) ^ ((uint64_t)an << 32) ^ bn;
+    size_t i = 0;
+    for (; i + 8 <= bn; i += 8) {
+        uint64_t w;
+        memcpy(&w, b + i, 8);
+        h = (h ^ w) * 0xff51afd7ed558ccdull;
+        h ^= h >> 29;
+    }
+    if (i < bn) {
+        uint64_t w = 0;
+        memcpy(&w, b + i, bn - i);
+        h = (h ^ w) * 0xc4ceb9fe1a85ec53ull;
+    }
+    return h ^ (h >> 31);
+}
+
 static GCValue js_regexp_exec(JSContextHandle ctx, GCValue this_val,
                               int argc, GCValue *argv)
 {
@@ -62079,9 +63293,50 @@ static GCValue js_regexp_exec(JSContextHandle ctx, GCValue this_val,
     if (last_index > SAFE_GET_OR(str, JSStringHandle, len, 0)) {
         rc = 2;
     } else {
-        rc = lre_exec(capture, re_bytecode,
-                      str_buf, last_index, SAFE_GET_OR(str, JSStringHandle, len, 0),
-                      shift, (void*)(uintptr_t)(uint32_t)SAFE_HANDLE(ctx));  /* Just for regexp context, never dereferenced */
+        int slen_ = SAFE_GET_OR(str, JSStringHandle, len, 0);
+        size_t tb_ = (size_t)slen_ << shift;
+        uint32_t bcl_ = (uint32_t)SAFE_GET_OR(SAFE_GET_OR(p_obj, JSObjectHandle, u.regexp.bytecode_handle, GC_HANDLE_NULL), JSStringHandle, len, 0);
+        bool memo_ = !(re_flags & (LRE_FLAG_GLOBAL | LRE_FLAG_STICKY)) && last_index == 0 && capture_count <= RE_MEMO_MAXCAP &&
+                     slen_ >= 16 && tb_ <= RE_MEMO_TXT && bcl_ > 0 && bcl_ <= RE_MEMO_BC && re_bytecode && str_buf && re_memo_on();
+        ReMemo *hit_ = NULL;
+        uint64_t h_ = 0;
+        if (memo_) {
+            if (!t_re_memo) t_re_memo = (ReMemo *)calloc(RE_MEMO_N, sizeof(ReMemo));
+            if (!t_re_memo) memo_ = false;
+        }
+        if (memo_) {
+            h_ = re_memo_hash(re_bytecode, bcl_, str_buf, tb_) ^ (uint64_t)shift;
+            for (int k_ = 0; k_ < RE_MEMO_N && !hit_; k_++) {
+                ReMemo *m_ = &t_re_memo[k_];
+                if (m_->h == h_ && m_->bc_len == bcl_ && m_->txt_bytes == (uint32_t)tb_ && m_->ncap == capture_count &&
+                    !memcmp(m_->bc, re_bytecode, bcl_) && !memcmp(m_->txt, str_buf, tb_))
+                    hit_ = m_;
+            }
+        }
+        if (hit_) {
+            rc = hit_->rc;
+            if (rc == 1)
+                for (int k_ = 0; k_ < 2 * capture_count; k_++)
+                    capture[k_] = hit_->off[k_] < 0 ? NULL : str_buf + ((size_t)hit_->off[k_] << shift);
+        } else {
+            rc = lre_exec(capture, re_bytecode,
+                          str_buf, last_index, slen_,
+                          shift, (void*)(uintptr_t)(uint32_t)SAFE_HANDLE(ctx));  /* Just for regexp context, never dereferenced */
+            if (memo_ && (rc == 0 || rc == 1)) {
+                ReMemo *m_ = &t_re_memo[t_re_memo_next++ % RE_MEMO_N];
+                {
+                    memcpy(m_->bc, re_bytecode, bcl_);
+                    memcpy(m_->txt, str_buf, tb_);
+                    m_->bc_len = bcl_;
+                    m_->txt_bytes = (uint32_t)tb_;
+                    m_->rc = rc;
+                    m_->ncap = capture_count;
+                    for (int k_ = 0; k_ < 2 * capture_count; k_++)
+                        m_->off[k_] = rc == 1 && capture[k_] ? (int32_t)((capture[k_] - str_buf) >> shift) : -1;
+                    m_->h = h_;
+                }
+            }
+        }
     }
     if (rc != 1) {
         if (rc >= 0) {
@@ -63610,8 +64865,17 @@ static int JS_ToQuotedStringFree(JSContextHandle ctx, StringBuffer *b, GCValue v
     return ret;
 }
 
+/* (key_idx >= 0: the key is that array index, its string made only when toJSON or the replacer is called;
+ * key_atom != JS_ATOM_NULL: the key is that property name, likewise) */
+static GCValue js_json_check2(JSContextHandle ctx, JSONStringifyContext *jsc,
+                              GCValue holder, GCValue val, GCValue key, int64_t key_idx, JSAtom key_atom);
 static GCValue js_json_check(JSContextHandle ctx, JSONStringifyContext *jsc,
                              GCValue holder, GCValue val, GCValue key)
+{
+    return js_json_check2(ctx, jsc, holder, val, key, -1, JS_ATOM_NULL);
+}
+static GCValue js_json_check2(JSContextHandle ctx, JSONStringifyContext *jsc,
+                              GCValue holder, GCValue val, GCValue key, int64_t key_idx, JSAtom key_atom)
 {
     GCValue v = GC_UNDEFINED;
     GCValue args[2] = { [0 ... (2) - 1] = GC_UNDEFINED_INIT };
@@ -63623,6 +64887,12 @@ static GCValue js_json_check(JSContextHandle ctx, JSONStringifyContext *jsc,
         if (JS_IsException(f))
             goto exception;
         if (JS_IsFunction(ctx, f)) {
+            if (key_idx >= 0 || key_atom != JS_ATOM_NULL) {
+                key = key_idx >= 0 ? JS_ToStringFree(ctx, JS_NewInt64(ctx, key_idx)) : JS_AtomToString(ctx, key_atom);
+                key_idx = -1; key_atom = JS_ATOM_NULL;
+                if (JS_IsException(key))
+                    goto exception;
+            }
             v = JS_CallFree(ctx, f, val, 1, &key);
             
             val = v;
@@ -63634,6 +64904,11 @@ static GCValue js_json_check(JSContextHandle ctx, JSONStringifyContext *jsc,
     }
 
     if (!JS_IsUndefined(jsc->replacer_func)) {
+        if (key_idx >= 0 || key_atom != JS_ATOM_NULL) {
+            key = key_idx >= 0 ? JS_ToStringFree(ctx, JS_NewInt64(ctx, key_idx)) : JS_AtomToString(ctx, key_atom);
+            if (JS_IsException(key))
+                goto exception;
+        }
         args[0] = key;
         args[1] = val;
         v = JS_Call(ctx, jsc->replacer_func, holder, 2, args);
@@ -63666,6 +64941,13 @@ static GCValue js_json_check(JSContextHandle ctx, JSONStringifyContext *jsc,
 exception:
     
     return JS_EXCEPTION;
+}
+
+static int json_atoms_on(void)
+{
+    static int on = -1;
+    if (unlikely(on < 0)) { const char *e = getenv("QJS_JSON_ATOMS"); on = !(e && e[0] == 0x30); }
+    return on;
 }
 
 static int js_json_to_str(JSContextHandle ctx, JSONStringifyContext *jsc,
@@ -63722,7 +65004,7 @@ static int js_json_to_str(JSContextHandle ctx, JSONStringifyContext *jsc,
             JS_ThrowTypeError(ctx, "circular reference");
             goto exception;
         }
-        indent1 = JS_ConcatString(ctx, indent, jsc->gap);
+        indent1 = JS_IsEmptyString(jsc->gap) ? indent : JS_ConcatString(ctx, indent, jsc->gap);
         if (JS_IsException(indent1))
             goto exception;
         if (!JS_IsEmptyString(jsc->gap)) {
@@ -63753,11 +65035,7 @@ static int js_json_to_str(JSContextHandle ctx, JSONStringifyContext *jsc,
                 v = JS_GetPropertyInt64(ctx, val, i);
                 if (JS_IsException(v))
                     goto exception;
-                /* XXX: could do this string conversion only when needed */
-                prop = JS_ToStringFree(ctx, JS_NewInt64(ctx, i));
-                if (JS_IsException(prop))
-                    goto exception;
-                v = js_json_check(ctx, jsc, val, v, prop);
+                v = js_json_check2(ctx, jsc, val, v, JS_UNDEFINED, i, JS_ATOM_NULL);
                 
                 prop = JS_UNDEFINED;
                 if (JS_IsException(v))
@@ -63772,6 +65050,46 @@ static int js_json_to_str(JSContextHandle ctx, JSONStringifyContext *jsc,
                 string_buffer_concat_value(jsc->b, indent);
             }
             string_buffer_putc8(jsc->b, ']');
+        } else if (JS_IsUndefined(jsc->property_list) && !SAFE_GET_OR(p, JSObjectHandle, is_exotic, false) && json_atoms_on()) {
+            /* (an ordinary object, no property list: its enumerable string keys as atoms, each read by atom and
+             * quoted from the atom's string -- the keys array, the string per key and its atom lookup gone.
+             * QJS_JSON_ATOMS=0: the keys array) */
+            JSPropertyEnum *ktab;
+            uint32_t kcount, k;
+            if (JS_GetOwnPropertyNamesInternal(ctx, &ktab, &kcount, p, JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY))
+                goto exception;
+            string_buffer_putc8(jsc->b, 0x7b);
+            has_content = FALSE;
+            for (k = 0; k < kcount; k++) {
+                JSAtom ka = ktab[k].atom;
+                v = JS_GetProperty(ctx, val, ka);
+                if (JS_IsException(v)) { JS_FreePropertyEnum(ctx, ktab, kcount); goto exception; }
+                v = js_json_check2(ctx, jsc, val, v, JS_UNDEFINED, -1, ka);
+                if (JS_IsException(v)) { JS_FreePropertyEnum(ctx, ktab, kcount); goto exception; }
+                if (!JS_IsUndefined(v)) {
+                    if (has_content)
+                        string_buffer_putc8(jsc->b, 0x2c);
+                    string_buffer_concat_value(jsc->b, sep);
+                    GCValue ks = JS_AtomToString(ctx, ka);
+                    if (JS_IsException(ks) || JS_ToQuotedString(ctx, jsc->b, ks)) {
+                        JS_FreePropertyEnum(ctx, ktab, kcount);
+                        goto exception;
+                    }
+                    string_buffer_putc8(jsc->b, 0x3a);
+                    string_buffer_concat_value(jsc->b, sep1);
+                    if (js_json_to_str(ctx, jsc, val, v, indent1)) {
+                        JS_FreePropertyEnum(ctx, ktab, kcount);
+                        goto exception;
+                    }
+                    has_content = TRUE;
+                }
+            }
+            JS_FreePropertyEnum(ctx, ktab, kcount);
+            if (has_content && !JS_IsEmptyString(jsc->gap)) {
+                string_buffer_putc8(jsc->b, 0x0a);
+                string_buffer_concat_value(jsc->b, indent);
+            }
+            string_buffer_putc8(jsc->b, 0x7d);
         } else {
             if (!JS_IsUndefined(jsc->property_list))
                 tab = jsc->property_list;
@@ -67409,8 +68727,7 @@ static int js_create_resolving_functions(JSContextHandle ctx,
     for(i = 0; i < 2; i++) {
         GCHandle s_handle;
         JSPromiseFunctionDataHandle s = GC_HANDLE_NULL;
-        obj = JS_NewObjectProtoClass(ctx, SAFE_GET_OR(ctx, JSContextHandle, function_proto, GC_UNDEFINED),
-                                     JS_CLASS_PROMISE_RESOLVE_FUNCTION + i);
+        obj = js_new_fn_obj(ctx, JS_CLASS_PROMISE_RESOLVE_FUNCTION + i, JS_ATOM_empty_string, 1);
         if (JS_IsException(obj)) {
             if (i != 0)
                 (void)resolving_funcs[0]; /* Already created, GC will clean up */
@@ -67429,7 +68746,6 @@ static int js_create_resolving_functions(JSContextHandle ctx,
         SAFE_SET_HANDLE(s, JSPromiseFunctionDataHandle, presolved_handle, SAFE_GET_OR(sr, JSPromiseFunctionDataResolvedHandle, self_handle, GC_HANDLE_NULL));
         SAFE_SET_VALUE(s, JSPromiseFunctionDataHandle, promise, promise);
         JS_SetOpaqueHandle(obj, s_handle);
-        js_function_set_properties(ctx, obj, JS_ATOM_empty_string, 1);
         GC_SET(resolving_funcs[i], obj);
     }
     js_promise_resolve_function_free_resolved(ctx_rt, sr);
@@ -67643,6 +68959,29 @@ static GCValue js_new_promise_capability(JSContextHandle ctx,
     GCValue executor = GC_UNDEFINED, result_promise = GC_UNDEFINED;
     JSCFunctionDataRecord *s;
     int i;
+
+    /* (the intrinsic %Promise%: the promise and its resolving functions made directly -- the executor the spec makes
+     * here is a function nothing else can reach, so neither it nor its call can be seen.  Every await and then()
+     * made one.  QJS_PROMISE_CAP_FAST=0: the executor kept) */
+    static int cap_fast = -1;
+    if (unlikely(cap_fast < 0)) { const char *e = getenv("QJS_PROMISE_CAP_FAST"); cap_fast = !(e && e[0] == 0x30); }
+    if (cap_fast && JS_IsUndefined(ctor)) {
+        GCValue obj = js_create_from_ctor(ctx, JS_UNDEFINED, JS_CLASS_PROMISE);
+        if (JS_IsException(obj))
+            return JS_EXCEPTION;
+        GCHandle ps_handle = gc_allocz(sizeof(JSPromiseData), JS_GC_OBJ_TYPE_DATA);
+        if (ps_handle == GC_HANDLE_NULL)
+            return JS_EXCEPTION;
+        JSPromiseDataHandle ph = ps_handle;
+        SAFE_SET(ph, JSPromiseDataHandle, promise_state, JS_PROMISE_PENDING);
+        SAFE_SET(ph, JSPromiseDataHandle, is_handled, FALSE);
+        js_promise_data_init_promise_reactions(ph);
+        SAFE_SET_VALUE(ph, JSPromiseDataHandle, promise_result, JS_UNDEFINED);
+        JS_SetOpaqueHandle(obj, ps_handle);
+        if (js_create_resolving_functions(ctx, resolving_funcs, obj))
+            return JS_EXCEPTION;
+        return obj;
+    }
 
     executor = js_promise_executor_new(ctx);
     if (JS_IsException(executor))
@@ -75340,6 +76679,9 @@ int JS_SnapshotRestore(JSRuntimeHandle *prt, JSContextHandle *pctx)
     js_rt_set_shape_hash(rt, ns);
     js_rt_set_shape_hash_retired(rt, NULL);
     lf_hash_destroy_chain(la, lar);
+    /* (the atom table is the snapshot's again: each index's numeric-name mark from the string there now) */
+    for (uint32_t i_ = 1; i_ < (uint32_t)js_rt_atom_size(rt) && i_ < ATOM_NONNUM_N; i_++)
+        js_atom_nonnum_note(i_, js_atom_array_get_handle(rt, i_));
     lf_hash_destroy_chain(ls, lsr);
     /* (a context of its own: caches keyed by the serial start over) */
     SAFE_SET(ctx, JSContextHandle, serial, ++g_ctx_serial);

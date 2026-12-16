@@ -338,8 +338,41 @@ void cyber_sampler_start(void) {
 void cyber_sampler_mark(const char *msg) {
     static const char *until, *from;
     static int init;
+    {
+        static const char *cm;
+        static int ci;
+        if (!ci) { ci = 1; cm = getenv("CYBER_COUNTERS_MARK"); }
+        if (cm && cm[0] && msg && !strncmp(msg, cm, strlen(cm))) {
+            extern void cyber_counters_dump_mark(const char *msg);
+            cyber_counters_dump_mark(msg);
+        }
+    }
+#if CYBER_PGO_GEN
+    /* (a profiling build: CYBER_PGO_DUMP_AT=<prefix>, its profile written at that console message -- a tab
+     * process is ended, not exited, so its atexit write never comes) */
+    {
+        static const char *pd;
+        static int pi;
+        if (!pi) { pi = 1; pd = getenv("CYBER_PGO_DUMP_AT"); }
+        if (pd && pd[0] && msg && !strncmp(msg, pd, strlen(pd))) {
+            extern void __gcov_dump(void);
+            extern void __gcov_reset(void);
+            __gcov_dump();
+            __gcov_reset();
+            fprintf(stderr, "[pgo] profile written\n");
+        }
+    }
+#endif
     if (!init) { init = 1; until = getenv("CYBER_SAMPLE_UNTIL"); from = getenv("CYBER_SAMPLE_FROM"); }
     if (from && from[0] && msg && !strncmp(msg, from, strlen(from))) InterlockedExchange(&g_from_wait, 0);
+    {
+        static const char *cf, *cu;
+        static int ci, seen;
+        if (!ci) { ci = 1; cf = getenv("CYBER_CALLPROF_FROM"); cu = getenv("CYBER_CALLPROF_UNTIL"); }
+        extern void JS_CallProfMark(int until);
+        if (cf && cf[0] && msg && !strncmp(msg, cf, strlen(cf))) { JS_CallProfMark(0); seen = 1; }
+        else if (seen && cu && cu[0] && msg && !strncmp(msg, cu, strlen(cu))) { JS_CallProfMark(1); cu = NULL; }
+    }
     /* (CYBER_LPH_FROM / CYBER_LPH_UNTIL=<prefix>: each layout pass timed between two console messages, the
      * layout bench's per-pass report at the second -- what layouts cost in a page's own window, without CSS_LOG) */
     {
@@ -351,7 +384,8 @@ void cyber_sampler_mark(const char *msg) {
         if (lf && lf[0] && msg && !strncmp(msg, lf, strlen(lf))) css_layout_bench_record(true);
         if (lu && lu[0] && msg && !strncmp(msg, lu, strlen(lu))) { css_layout_bench_record(false); css_layout_bench_report("window"); }
     }
-    if (!until || !until[0] || !g_thread || !msg || strncmp(msg, until, strlen(until))) return;
+    /* (an UNTIL mark before the FROM mark is ignored: the window is the first FROM..UNTIL) */
+    if (!until || !until[0] || !g_thread || !msg || g_from_wait || strncmp(msg, until, strlen(until))) return;
     InterlockedExchange(&g_stop, 1);
     write_samples();
 }

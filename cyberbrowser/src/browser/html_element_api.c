@@ -131,6 +131,17 @@ static const char k_html_element_js[] =
 "      try { for (var up = el; up && up !== cv; up = up.parentElement) { if (up.hasAttribute('hidden') || (up.style && up.style.display === 'none')) return false; } } catch (e) {}\n"
 "      return true;\n"
 "    }\n"
+/* (an HTML element with a box of its own: its display and visibility from the layout current for its style, no layout of
+ * geometry -- focus() during YouTube's video switch laid the page out for getClientRects; Chrome's focusability asks
+ * for a layout object, style alone) */
+"    try {\n"
+"      var ts = ns === HTMLNS && typeof __cyberTextStyle === 'function' ? __cyberTextStyle(el) : null;\n"
+"      if (ts) {\n"
+"        if (ts[1] !== 'visible') return false;\n"
+"        if (ts[0] === 'none' && !(el.matches && el.matches(':popover-open, dialog[open]'))) return false;\n"
+"        return true;\n"
+"      }\n"
+"    } catch (e) {}\n"
 "    try {\n"
 "      var cs = getComputedStyle(el);\n"
 "      if (cs.visibility === 'hidden' || cs.visibility === 'collapse') return false;\n"

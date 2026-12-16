@@ -100,6 +100,7 @@ typedef struct GCAllocCtx {
     /* Recycling contexts: a fresh region for objects bigger than a line
      * that do not fit what is left of the current hole. */
     struct GCAllocCtx *overflow;
+    uint32_t note_pending;     /* bytes gc_alloc_in's fast path took, not yet told gc_core_note_allocation */
 } GCAllocCtx;
 
 typedef struct GCRegistryEntry {

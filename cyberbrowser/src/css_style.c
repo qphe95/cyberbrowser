@@ -189,7 +189,10 @@ struct CssStyleDoc {
     int32_t *pos_first, *pos_last, *type_first, *type_last;
     int32_t *prev_elem;   /* previous element sibling, -1 = none */
     int32_t *next_elem;   /* next element sibling, -1 = none */
-    int32_t *sub_end;     /* one past the last descendant (preorder) */
+    int32_t *sub_end;     /* one past the last descendant's rank (its tree-order position, rank[]) */
+    int32_t *rank;        /* the node's position in tree order (-1: not in the tree) */
+    int32_t *ord;         /* the node at each position (n_ord of them) */
+    int n_ord;
     uint64_t pass;        /* the style pass that has it (has_match's memo) */
     uint32_t *store_id;   /* the node's NodeId (a later build reuses its features by it) */
 };
@@ -327,6 +330,25 @@ static int sd_old_index(const uint32_t *keys, const int32_t *vals, uint32_t mask
  * the tree arrays need computing afresh.  The new build takes over old's
  * feature pool when not too much of it is garbage (the elements it copies
  * keep their entries where they are). */
+/* Tree order over the links (the mirror's indices stay put as nodes come and go: html_dom.c mir_stable_on), and
+ * each node's subtree as the positions up to sub_end. */
+static void sd_order(CssStyleDoc *d, HtmlDocument *doc, int n)
+{
+    PreOrderCompactionArray *a = &doc->array;
+    int r = 0;
+    for (int i = 0; i < n; i++) d->rank[i] = -1;
+    for (int i = a->first_root; i >= 0 && i < n && r < n; i = po_array_preorder_next(a, i)) {
+        d->rank[i] = r;
+        d->ord[r++] = i;
+    }
+    d->n_ord = r;
+    for (int i = 0; i < n; i++) d->sub_end[i] = d->rank[i] + 1;
+    for (int k = r - 1; k >= 0; k--) {
+        int i = d->ord[k], p = d->parent[i];
+        if (p >= 0 && d->rank[p] >= 0 && d->rank[p] < k && d->sub_end[i] > d->sub_end[p]) d->sub_end[p] = d->sub_end[i];
+    }
+}
+
 static CssStyleDoc *styledoc_build(HtmlDocument *doc, CssStyleDoc *old, uint32_t old_gen, uint32_t *copied)
 {
     CssStyleDoc *d = calloc(1, sizeof(*d));
@@ -346,7 +368,9 @@ static CssStyleDoc *styledoc_build(HtmlDocument *doc, CssStyleDoc *old, uint32_t
     d->prev_elem = malloc(((size_t)n + 1) * sizeof(int32_t));
     d->next_elem = malloc(((size_t)n + 1) * sizeof(int32_t));
     d->sub_end = malloc(((size_t)n + 1) * sizeof(int32_t));
-    for (int i = 0; i <= n; i++) { d->prev_elem[i] = -1; d->next_elem[i] = -1; d->sub_end[i] = i + 1; }
+    d->rank = malloc(((size_t)n + 1) * sizeof(int32_t));
+    d->ord = malloc(((size_t)n + 1) * sizeof(int32_t));
+    for (int i = 0; i <= n; i++) { d->prev_elem[i] = -1; d->next_elem[i] = -1; d->sub_end[i] = 0; }
     d->pos_last = calloc((size_t)n + 1, sizeof(int32_t));
     d->type_first = calloc((size_t)n + 1, sizeof(int32_t));
     d->type_last = calloc((size_t)n + 1, sizeof(int32_t));
@@ -389,7 +413,7 @@ static CssStyleDoc *styledoc_build(HtmlDocument *doc, CssStyleDoc *old, uint32_t
     for (int i = 0; i < n; i++) {
         HtmlNode *node = SD_NODE(i);
         if (oj) oj[i] = -1;
-        if (node->type != HTML_NODE_ELEMENT) continue;
+        if (node->array_node.state != PO_ARRAY_NODE_ACTIVE || node->type != HTML_NODE_ELEMENT) continue;
         if (oj && node->attr_gen <= old_gen) oj[i] = sd_old_index(okeys, ovals, omask, node->store_id);
         if (oj && oj[i] >= 0) continue;
         est += sd_atom_estimate(node);
@@ -410,6 +434,8 @@ static CssStyleDoc *styledoc_build(HtmlDocument *doc, CssStyleDoc *old, uint32_t
     uint32_t reused = 0;
     for (int i = 0; i < n; i++) {
         HtmlNode *node = SD_NODE(i);
+        /* (deleted, its index kept until the array is compacted: no node) */
+        if (node->array_node.state != PO_ARRAY_NODE_ACTIVE) { d->parent[i] = -1; continue; }
         d->parent[i] = node->array_node.parent;
         /* (a node assigned to a slot is that slot's child only for rendering: for selectors, its host's) */
         while (d->parent[i] >= 0 && node->store_id) {
@@ -485,6 +511,7 @@ static CssStyleDoc *styledoc_build(HtmlDocument *doc, CssStyleDoc *old, uint32_t
             d->pos_first[i] = d->pos_last[i] = d->type_first[i] = d->type_last[i] = 1;
         }
         kids.n = 0;
+        if (SD_NODE(i)->array_node.state != PO_ARRAY_NODE_ACTIVE) continue;
         for (int c = SD_NODE(i)->array_node.first_child; c >= 0 && c < n; c = SD_NODE(c)->array_node.next_sibling) {
             if (d->is_elem[c]) VEC_PUSH(kids, c);
         }
@@ -522,10 +549,7 @@ static CssStyleDoc *styledoc_build(HtmlDocument *doc, CssStyleDoc *old, uint32_t
     free(tkey);
     free(kids.v);
 #undef SD_NODE
-    for (int i = n - 1; i >= 0; i--) {
-        int p = d->parent[i];
-        if (p >= 0 && p < i && d->sub_end[i] > d->sub_end[p]) d->sub_end[p] = d->sub_end[i];
-    }
+    sd_order(d, doc, n);
     free(tcount);
     return d;
 }
@@ -542,7 +566,7 @@ void css_styledoc_free(CssStyleDoc *d)
     free(d->is_elem); free(d->flags); free(d->state); free(d->tag); free(d->id);
     free(d->cls_off); free(d->cls_n); free(d->attr_off); free(d->attr_n);
     free(d->pool); free((void *)d->pool_val); free(d->parent);
-    free(d->prev_elem); free(d->next_elem); free(d->sub_end); free(d->pos_first); free(d->pos_last); free(d->type_first); free(d->type_last);
+    free(d->prev_elem); free(d->next_elem); free(d->sub_end); free(d->rank); free(d->ord); free(d->pos_first); free(d->pos_last); free(d->type_first); free(d->type_last);
     free(d);
 }
 
@@ -573,6 +597,10 @@ static bool sd_text_only(CssStyleDoc *d, HtmlDocument *doc, int n)
 #define SD_N(i) ((HtmlNode *)(doc->array.buffer + (size_t)(i) * doc->array.node_size))
     for (int i = 0; i < n; i++) {
         HtmlNode *node = SD_N(i);
+        if (node->array_node.state != PO_ARRAY_NODE_ACTIVE) {
+            if (d->is_elem[i]) return false;
+            continue;
+        }
         bool el = node->type == HTML_NODE_ELEMENT;
         if (el != (d->is_elem[i] != 0)) return false;
         int p = node->array_node.parent;
@@ -591,6 +619,7 @@ static bool sd_text_only(CssStyleDoc *d, HtmlDocument *doc, int n)
     }
     for (int i = 0; i < n; i++) {
         HtmlNode *node = SD_N(i);
+        if (node->array_node.state != PO_ARRAY_NODE_ACTIVE) { d->parent[i] = -1; d->store_id[i] = 0; continue; }
         if (node->type == HTML_NODE_ELEMENT) {
             if (node->array_node.first_child >= 0) d->flags[i] |= DF_HAS_CHILD;
             else d->flags[i] &= (uint8_t)~DF_HAS_CHILD;
@@ -598,12 +627,8 @@ static bool sd_text_only(CssStyleDoc *d, HtmlDocument *doc, int n)
             d->parent[i] = node->array_node.parent;
             d->store_id[i] = node->store_id;
         }
-        d->sub_end[i] = i + 1;
     }
-    for (int i = n - 1; i >= 0; i--) {
-        int p = d->parent[i];
-        if (p >= 0 && p < i && d->sub_end[i] > d->sub_end[p]) d->sub_end[p] = d->sub_end[i];
-    }
+    sd_order(d, doc, n);
 #undef SD_N
     return true;
 }
@@ -680,7 +705,7 @@ int css_styledoc_compare(const CssStyleDoc *a, const CssStyleDoc *b)
             a->id[i] != b->id[i] || a->parent[i] != b->parent[i] || a->pos_first[i] != b->pos_first[i] ||
             a->pos_last[i] != b->pos_last[i] || a->type_first[i] != b->type_first[i] ||
             a->type_last[i] != b->type_last[i] || a->prev_elem[i] != b->prev_elem[i] ||
-            a->next_elem[i] != b->next_elem[i] || a->sub_end[i] != b->sub_end[i] ||
+            a->next_elem[i] != b->next_elem[i] || a->sub_end[i] != b->sub_end[i] || a->rank[i] != b->rank[i] ||
             a->cls_n[i] != b->cls_n[i] || a->attr_n[i] != b->attr_n[i])
             return i;
         for (int k = 0; k < a->cls_n[i]; k++)
@@ -1629,7 +1654,7 @@ static bool has_list_deep(const CssStyleSet *S, int32_t li)
 /* More than one compound: the last anywhere it can reach, the first in its place. */
 static bool has_deep(const CssStyleSet *S, const CssStyleDoc *D, const CComp *c, int n)
 {
-    int lo = n + 1, hi = D->sub_end[n];
+    int lo = D->rank[n] + 1, hi = D->sub_end[n];
     if (c->has_comb == '+' || c->has_comb == '~') {
         if (D->parent[n] < 0) return false;
         lo = D->sub_end[n];
@@ -1641,7 +1666,8 @@ static bool has_deep(const CssStyleSet *S, const CssStyleDoc *D, const CComp *c,
     const CList *l = &S->lists[c->has];
     for (uint32_t i = 0; i < l->n && !hit; i++) {
         const CChain *ch = &S->chains[S->atoms[l->first + i]];
-        for (int j = lo; j < hi && !hit; j++) {
+        for (int r = lo; r < hi && !hit; r++) {
+            int j = D->ord[r];
             if (!D->is_elem[j]) continue;
             t_ha_parts = S->comps + ch->first;
             t_ha_node = n;
@@ -1695,13 +1721,17 @@ static bool has_scan(const CssStyleSet *S, const CssStyleDoc *D, const CComp *c,
             if (list_match(S, D, c->has, k)) return true;
         return false;
     case '>':
-        for (int k = n + 1; k < D->sub_end[n]; k = D->sub_end[k])
+        for (int r = D->rank[n] + 1, k; r < D->sub_end[n]; r = D->sub_end[k]) {
+            k = D->ord[r];
             if (D->is_elem[k] && D->parent[k] == n && list_match(S, D, c->has, k)) return true;
+        }
         return false;
     default: {
         int end = D->sub_end[n];
-        for (int k = n + 1; k < end; k++)
+        for (int r = D->rank[n] + 1; r < end; r++) {
+            int k = D->ord[r];
             if (D->is_elem[k] && list_match(S, D, c->has, k)) return true;
+        }
         return false;
     }
     }
@@ -1821,9 +1851,9 @@ static bool ha_anchored(const CssStyleDoc *D, int cur)
     int n = t_ha_node;
     switch (t_ha_comb) {
     case '+': return D->next_elem[n] == cur;
-    case '~': return cur > n && D->parent[cur] == D->parent[n];
+    case '~': return D->rank[cur] > D->rank[n] && D->parent[cur] == D->parent[n];
     case '>': return D->parent[cur] == n;
-    default: return cur > n && cur < D->sub_end[n];
+    default: return D->rank[cur] > D->rank[n] && D->rank[cur] < D->sub_end[n];
     }
 }
 

@@ -3095,19 +3095,33 @@
         rest.forEach(function (k) { out[k] = f.props[k]; });
         return f.long = out;
     }
-    function sampleEffect(effect, progress, out, el) {
-        var frames = effect._frames, props = {};
+    /* (an effect's properties and each one's keyframe points: made once for its keyframes and composite, not at
+     * each sample -- a running animation is sampled every frame, and again at each style read of its element after
+     * a change.  A CSS transition's kept keyframes get a new easing in place: theirs made each time) */
+    function samplePoints(effect) {
+        var frames = effect._frames, css = !!(effect._anim && effect._anim._cssEffect);
+        var c = effect._sPts;
+        if (!css && c && waFast() && c.frames === frames && c.n === frames.length && c.comp === effect._composite) return c.list;
+        var props = {}, list = [];
         frames.forEach(function (f) { Object.keys(frameLonghands(f)).forEach(function (p) { props[p] = true; }); });
         Object.keys(props).forEach(function (prop) {
             if (NOT_ANIMATABLE.test(prop)) return;
-            var list = frames.filter(function (f) { return prop in f.long; });
-            var first = list[0], last = list[list.length - 1];
+            var fl = frames.filter(function (f) { return prop in f.long; });
+            var first = fl[0], last = fl[fl.length - 1];
             /* (the missing ends: the underlying value) */
-            var pts = list.map(function (f) {
+            var pts = fl.map(function (f) {
                 return { at: f.computed, value: f.long[prop], easing: f.easing, composite: f.composite === 'auto' ? effect._composite : f.composite };
             });
             if (first.computed !== 0) pts.unshift({ at: 0, value: null, easing: LINEAR, composite: 'add' });
             if (last.computed !== 1) pts.push({ at: 1, value: null, easing: LINEAR, composite: 'add' });
+            list.push({ prop: prop, pts: pts });
+        });
+        if (!css) hide(effect, '_sPts', { frames: frames, n: frames.length, comp: effect._composite, list: list });
+        return list;
+    }
+    function sampleEffect(effect, progress, out, el) {
+        samplePoints(effect).forEach(function (pp) {
+            var prop = pp.prop, pts = pp.pts;
             var i = 1;
             if (progress >= 1 && pts[pts.length - 1].at === 1) i = pts.length - 1;
             else while (i < pts.length - 1 && progress >= pts[i].at) i++;
@@ -3196,6 +3210,31 @@
     /* (animations on a progress-based timeline: sampled again whenever the timeline moves, scrolled, whatever their
      * play state was last frame; finished at one end, they run again scrolled back) */
     var progressLinked = new Set();
+    /* (animations that give no value and can't start to without a call on them: idle, or finished with nothing
+     * filling -- out of animations, which every update and every target's style walks, until a call changes them
+     * (schedule).  YouTube animates one canvas again and again: each finished animation stayed in the set, and each
+     * frame walked them all for that canvas, ~300 ms of a playlist switch.  CYBER_WA_FAST=0: kept, and sampled, as before) */
+    var dormant = new Set(), waFast_ = -1;
+    function waFast() {
+        if (waFast_ < 0) waFast_ = typeof global.__cyberEnvFlag !== 'function' || global.__cyberEnvFlag('WA_FAST', true) ? 1 : 0;
+        return waFast_ === 1;
+    }
+    function wakeDormant(anim) { if (dormant.size && dormant.delete(anim)) animations.add(anim); }
+    function parkDormant() {
+        if (animations.size < 4 || !waFast()) return;
+        animations.forEach(function (a) {
+            if (running.has(a) || progressLinked.has(a) || awaitingEnd.has(a) || a._pendingPlay || a._pendingPause) return;
+            if (a._timeline && a._timeline._progress) return;
+            var st = a.playState;
+            if (st !== 'idle' && st !== 'finished') return;
+            if (st === 'finished' && a._effect) {
+                var c = computedTiming(a._effect);
+                if (c.progress !== null) return;
+            }
+            animations.delete(a);
+            dormant.add(a);
+        });
+    }
     function relevantOf(anim) {
         var e = anim._effect;
         return !!(e && e._target && !e._pseudo);
@@ -3329,6 +3368,7 @@
         slotNote(el, list);
         /* (sampled: its style read again later samples it again if the document changed since, getComputedStyle below) */
         if (list.length && !el.__cyberWAT) hide(el, '__cyberWAT', true);
+        else if (!list.length && el.__cyberWAT) hide(el, '__cyberWAT', false);
         if (typeof global.__cyberDomStamp === 'function') hide(el, '__cyberWAStamp', global.__cyberDomStamp());
         applyPseudoBox(el, ['::before'], 1, '__cyberBfAnim');
         applyPseudoBox(el, ['::checkmark'], 3, '__cyberCmAnim');
@@ -3394,11 +3434,13 @@
         targets.forEach(applyTarget);
     }
     function changed(anim) {
+        wakeDormant(anim);
         if (anim._effect && anim._effect._target) dirtyTargets.add(anim._effect._target);
         applyDirty();
         schedule(anim);
     }
     function schedule(anim) {
+        wakeDormant(anim);
         var state = anim.playState;
         if (anim._timeline && anim._timeline._progress && state !== 'idle') { if (!progressLinked.has(anim)) { progressLinked.add(anim); wake(); } }
         if (anim._pendingPlay || anim._pendingPause || state === 'running') {
@@ -3627,6 +3669,7 @@
         }
     });
     function attachEffect(anim, effect) {
+        wakeDormant(anim);
         if (effect._anim && effect._anim !== anim) effect._anim._effect = null;
         if (anim._effect) anim._effect._anim = null;
         anim._effect = effect;
@@ -4469,6 +4512,7 @@
         /* (removing replaced animations changed YouTube's replay: nodes 3228, calls +14%; off until it is checked against a browser) */
         /* (what finished in this update: its finished promise resolved in this update's microtask checkpoint) */
         settleEnds();
+        parkDormant();
         removeReplaced();
         inTick++;
         try { applyDirty(); } finally { inTick--; }

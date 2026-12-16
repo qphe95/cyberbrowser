@@ -3510,11 +3510,71 @@
     }, function (v) { this.media.mediaText = v; });
     getter(StyleSheet.prototype, 'disabled', function () { return this[SHEET].disabled; },
         function (v) { this[SHEET].disabled = !!v; this.__changed(); });
-    define(CSSStyleSheet.prototype, '__changed', function () {
+    define(CSSStyleSheet.prototype, '__changed', function (inert) {
         this[SHEET].textCache = undefined;
         this[SHEET].gen = (this[SHEET].gen | 0) + 1;
-        if (typeof global.__cyberRelayout === 'function') global.__cyberRelayout();
+        if (typeof global.__cyberRelayout === 'function') global.__cyberRelayout(typeof inert === 'string' ? inert : false, this[SHEET].owner || null);
     });
+    /* (a style rule no element of its document matches now: each of its selectors' subjects (the last compound) names a
+     * class or an id no element there has.  What is laid out holds: the edit asks no relayout, and a forced layout keeps
+     * its cached boxes (__cyberRelayout(true), layout_api.c).  YouTube's player inserts the same dozen rules of
+     * annotation and card icons three times a video, each a forced layout of the whole page when it reads its size) */
+    var gebc_ = global.Document && Document.prototype.getElementsByClassName, gebi_ = global.Document && Document.prototype.getElementById;
+    function subjectKey(sel) {
+        if (sel.indexOf('\\') >= 0 || sel.indexOf('&') >= 0) return null;
+        var depth = 0, q = '', start = 0;
+        for (var i = 0; i < sel.length; i++) {
+            var ch = sel[i];
+            if (q) { if (ch === q) q = ''; continue; }
+            if (ch === '"' || ch === "'") q = ch;
+            else if (ch === '(' || ch === '[') depth++;
+            else if (ch === ')' || ch === ']') depth--;
+            else if (!depth && (ch === ' ' || ch === '>' || ch === '+' || ch === '~' || ch === '\t' || ch === '\n')) start = i + 1;
+        }
+        var comp = sel.slice(start), id = null;
+        depth = 0;
+        for (var j = 0; j < comp.length; j++) {
+            var c = comp[j];
+            if (c === '(' || c === '[') { depth++; continue; }
+            if (c === ')' || c === ']') { depth--; continue; }
+            if (depth || (c !== '.' && c !== '#')) continue;
+            var m = /^-?[_a-zA-Z][-_a-zA-Z0-9]*/.exec(comp.slice(j + 1));
+            if (!m) return null;
+            if (c === '.') return { cls: m[0] };
+            if (id === null) id = m[0];
+        }
+        return id !== null ? { id: id } : null;
+    }
+    /* (the subjects, ".x #y", when inert; "=" and the subjects when an element has one of them (the rule restyles only
+     * elements with them: html_dom.c keyed sheets); null when a selector has no such subject) */
+    function ruleInert(r, sheet) {
+        if (!r || r.__kind !== 'style' || (r.__rules && r.__rules.length) || !gebc_ || !gebi_) return null;
+        var owner = sheet[SHEET].owner;
+        if (!owner || sheet[SHEET].parent || !owner.ownerDocument) return null;
+        /* (a <style> in no document yet: its rules apply to nothing now; the keys are matched when it comes in,
+         *  html_dom.c mir_sheet_inert -- YouTube's player fills its <style> before putting it in) */
+        var doc = owner.isConnected ? owner.ownerDocument : null;
+        if (doc && owner.getRootNode() !== doc) return null;
+        if (!doc && owner.getRootNode() !== owner && owner.getRootNode().nodeType !== 1) return null;
+        var sel = String(r.__selector || ''), parts = [], depth = 0, q = '', from = 0;
+        for (var i = 0; i < sel.length; i++) {
+            var ch = sel[i];
+            if (q) { if (ch === q) q = ''; continue; }
+            if (ch === '"' || ch === "'") q = ch;
+            else if (ch === '(' || ch === '[') depth++;
+            else if (ch === ')' || ch === ']') depth--;
+            else if (ch === ',' && !depth) { parts.push(sel.slice(from, i)); from = i + 1; }
+        }
+        parts.push(sel.slice(from));
+        var keys = [], present = false;
+        for (var k = 0; k < parts.length; k++) {
+            var key = subjectKey(parts[k].trim());
+            if (!key) return null;
+            if (!present && doc && (key.cls ? gebc_.call(doc, key.cls).length : gebi_.call(doc, key.id))) present = true;
+            keys.push(key.cls ? '.' + key.cls : '#' + key.id);
+        }
+        return (present ? '=' : '') + keys.join(' ');
+    }
     /* (the media layout applies it for, once a script changed its MediaList; null: its owner's attribute) */
     Object.defineProperty(CSSStyleSheet.prototype, '__cyberMedia', { get: function () {
         var st = this[SHEET];
@@ -3558,10 +3618,13 @@
     define(CSSStyleSheet.prototype, 'insertRule', function (rule, index) {
         checkOrigin(this);
         if (arguments.length < 1) throw new TypeError("Failed to execute 'insertRule': 1 argument required");
-        var k = insertInto(sheetRules(this), String(rule), index === undefined ? 0 : index >>> 0, false, this);
+        var rules_ = sheetRules(this);
+        var k = insertInto(rules_, String(rule), index === undefined ? 0 : index >>> 0, false, this);
         changedList(this);
         this[SHEET].modified = true;
-        this.__changed();
+        var inert_ = null;
+        try { inert_ = ruleInert(rules_[k], this); } catch (x) { inert_ = null; }
+        this.__changed(inert_);
         return k;
     });
     define(CSSStyleSheet.prototype, 'deleteRule', function (index) {

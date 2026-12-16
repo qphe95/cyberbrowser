@@ -8886,6 +8886,19 @@ static bool mask_covers(const LayoutContext *ctx, int i, int start, int end)
     while (i >= base) i = ctx->tree.nodes[i].parent_idx;
     return start <= i && i < end;
 }
+/* (mask_covers with box i's document-built box, id, found once: for a loop over many masks) */
+static int mask_doc_box(const LayoutContext *ctx, int i)
+{
+    int base = ctx->base_count;
+    if (base <= 0 || i < base) return i;
+    while (i >= base) i = ctx->tree.nodes[i].parent_idx;
+    return i;
+}
+static inline bool mask_covers_at(const LayoutContext *ctx, int i, int id, int start, int end)
+{
+    if (start <= i && i < end) return true;
+    return i != id && start < ctx->base_count && start <= id && id < end;
+}
 
 /* Where scrolling pushes sticky box a (CSS Position 3 3.4): its insets kept
  * inside the nearest scrollport (the viewport's, scrolled by vx, vy, when
@@ -12551,8 +12564,9 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
                 dl_mc_chain(ctx, dl, hold_from, hold_box, -1, hold_xf);
             }
         }
+        int i_doc_ = nreg ? mask_doc_box(ctx, i) : i;
         for (int r = 0; r < nreg && nmask < 64; r++) {
-            if (i == reg_start[r] || !mask_covers(ctx, i, reg_start[r], reg_end[r])) continue;
+            if (i == reg_start[r] || !mask_covers_at(ctx, i, i_doc_, reg_start[r], reg_end[r])) continue;
             if (tl_root && tl_root[i] >= 0 && reg_start[r] != tl_root[i] && mask_covers(ctx, tl_root[i], reg_start[r], reg_end[r])) continue;   /* (an ancestor's, outside its top layer root) */
             bool open = false;
             for (int m = 0; m < nmask && !open; m++) open = mask_idx[m] == reg_idx[r];

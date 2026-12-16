@@ -511,7 +511,12 @@ void execute_timer(JSContextHandle ctx, int id) {
         if (page_load_trace_clock() > 0.0) {
             int ty_ = (int)timer->type;
             pthread_mutex_unlock(&g_timer_state.mutex);
-            GCValue s_ = JS_IsFunction(ctx, callback) ? JS_ToString(ctx, callback) : JS_UNDEFINED;
+            GCValue cb_ = callback;
+            {   /* (a bound function: what it calls) */
+                extern GCValue JS_GetBoundTarget(JSContextHandle ctx, GCValue val);
+                for (int d_ = 0; d_ < 4; d_++) { GCValue t_ = JS_GetBoundTarget(ctx, cb_); if (!JS_IsFunction(ctx, t_)) break; cb_ = t_; }
+            }
+            GCValue s_ = JS_IsFunction(ctx, cb_) ? JS_ToString(ctx, cb_) : JS_UNDEFINED;
             const char *c_ = JS_IsString(s_) ? JS_ToCString(ctx, s_) : NULL;
             snprintf(g_timer_desc, sizeof g_timer_desc, "type %d: %.150s", ty_, c_ ? c_ : "?");
             for (char *p_ = g_timer_desc; *p_; p_++) if (*p_ == '\n' || *p_ == '\r') *p_ = ' ';

@@ -316,7 +316,7 @@ static int loop_bio_recv(void *ctx, unsigned char *buf, size_t len) {
 void tls_client_set_timeouts(TlsClient *client, unsigned recv_ms, unsigned send_ms) {
     client->recv_timeout_ms = recv_ms;
     client->send_timeout_ms = send_ms;
-    if (client->loop_id) return;
+    if (client->loop_id || client->vops) return;
 #ifndef _WIN32
     struct timeval tv;
     tv.tv_sec = recv_ms / 1000;
@@ -412,6 +412,14 @@ void tls_reset_last_space(void) { t_last_space = -1; }
  * client's space, space (-1: unknown) the target's.  No limit: anything. */
 static bool space_allowed(int space) {
     return t_space_limit < 0 || net_space_allows(t_space_limit, space);
+}
+
+static void space_refused(const char *host, const char *port, char *err, size_t errLen);
+bool conn_space_check(TlsClient *c, const char *host, const char *port, char *err, size_t errLen) {
+    if (!c) return false;
+    if (g_space_of && !space_allowed(c->space)) { space_refused(host, port, err, errLen); return false; }
+    t_last_space = c->space;
+    return true;
 }
 
 static void space_refused(const char *host, const char *port, char *err, size_t errLen) {
@@ -1035,7 +1043,7 @@ static double net_now_ms(void) {
 static __thread const char **t_next_alpn;
 void tls_next_alpn(const char **list) { t_next_alpn = list; }
 const char *tls_client_alpn(TlsClient *client) {
-    return client && !client->plain ? mbedtls_ssl_get_alpn_protocol(&client->ssl) : NULL;
+    return client && !client->plain && !client->vops ? mbedtls_ssl_get_alpn_protocol(&client->ssl) : NULL;
 }
 bool tls_client_connect(TlsClient *client, const char *host, const char *port,
                         char *err, size_t errLen) {
@@ -1248,6 +1256,7 @@ void tls_client_free(TlsClient *c) { free(c); }
 /* Bytes (or the end) waiting within ms: decrypted ones TLS holds, the relay's, or the socket's (select). */
 bool tls_client_readable(TlsClient *client, unsigned ms) {
     if (!client || !client->connected) return true;
+    if (client->vops) return client->vops->readable(client->vud, ms);
     if (!client->plain && mbedtls_ssl_get_bytes_avail(&client->ssl) > 0) return true;
     if (client->loop_id) {
         if (g_loopback->wait) return g_loopback->wait(client->loop_id, ms);
@@ -1287,6 +1296,7 @@ ssize_t tls_client_read(TlsClient *client, unsigned char *buf, size_t len) {
     if (!client || !client->connected) {
         return -1;
     }
+    if (client->vops) return client->vops->read(client->vud, buf, len, client->recv_timeout_ms);
     if (client->plain) {
         int r = client->loop_id ? loop_bio_recv(client, buf, len) : mbedtls_net_recv(&client->net, buf, len);
         if (r == MBEDTLS_ERR_SSL_WANT_READ) return 0;
@@ -1329,7 +1339,7 @@ ssize_t tls_client_read(TlsClient *client, unsigned char *buf, size_t len) {
  * then waited for the rest).  Returns len, or what was written before an
  * error (-1 when nothing was), 0 when the transport would block at once. */
 ssize_t tls_client_write(TlsClient *client, const unsigned char *buf, size_t len) {
-    if (!client || !client->connected) {
+    if (!client || !client->connected || client->vops) {
         return -1;
     }
     size_t done = 0;
@@ -1351,7 +1361,7 @@ ssize_t tls_client_write(TlsClient *client, const unsigned char *buf, size_t len
 }
 
 void tls_client_close(TlsClient *client) {
-    if (!client) {
+    if (!client || client->vops) {
         return;
     }
     if (client->connected && !client->plain) {
@@ -1607,6 +1617,7 @@ static TlsClient *pool_acquire(bool tls, const char *host, const char *port, boo
 
 void conn_pool_release(TlsClient *c, bool keep_alive) {
     if (!c) return;
+    if (c->vops) { c->vops->release(c->vud); free(c); return; }
     TlsClient *evict = NULL;
     pthread_mutex_lock(&g_pool.mu);
     PoolKeyCount *slot = pool_key_slot(c->pool_key, false);

@@ -63,6 +63,30 @@ static struct {
 /* (bumped as a row comes or goes: a transition ended, an animation started) */
 static uint64_t g_anim_rows_gen;
 uint64_t anim_rows_gen(void) { return g_anim_rows_gen; }
+/* (the element of each row that came or went, by generation: a style that can see it is that element's or
+ * one inside it, inheriting) */
+#define ROWS_RING 64
+static uint32_t g_rows_el[ROWS_RING];
+static void rows_bump(uint32_t el)
+{
+    g_anim_rows_gen++;
+    g_rows_el[g_anim_rows_gen % ROWS_RING] = el;
+}
+/* Can the rows that came or went since generation `since` change element `who`'s style (its own or an ancestor's
+ * row)?  CYBER_ANIM_ROWS_RING=0: any. */
+bool anim_rows_style_moved_since(uint64_t since, uint32_t who)
+{
+    if (g_anim_rows_gen == since) return false;
+    static int env = -1;
+    if (env < 0) { extern const char *cyber_getenv(const char *); const char *e = cyber_getenv("CYBER_ANIM_ROWS_RING"); env = !(e && e[0] == 0x30); }
+    if (!env || g_anim_rows_gen - since > ROWS_RING || !who || !dom_valid(who)) return true;
+    for (uint64_t g = since + 1; g <= g_anim_rows_gen; g++) {
+        uint32_t e = g_rows_el[g % ROWS_RING];
+        if (!e || !dom_valid(e)) return true;
+        for (uint32_t p = who; p; p = dom_parent(p)) if (p == e) return true;
+    }
+    return false;
+}
 /* (of those, the rows whose coming or going can move a box: not a track or
  * transition of a property that only paints (transform, opacity, filters,
  * colors), nor an animation's own row, whose tracks carry its values) */
@@ -957,7 +981,7 @@ static int row_new(NodeId el, int ps, int kind, int prop)
     A.next[r] = A.head[s];
     A.head[s] = r + 1;
     A.live_n++;
-    g_anim_rows_gen++;
+    rows_bump(A.el[r]);
     if (!row_paint_only(r)) g_anim_rows_layout_gen++;
     if (!row_color_only(r)) place_bump(A.el[r]);
     return r;
@@ -976,7 +1000,7 @@ static void row_free(int r)
     A.next[r] = A.free_head;
     A.free_head = r + 1;
     A.live_n--;
-    g_anim_rows_gen++;
+    rows_bump(A.el[r]);
     if (!row_paint_only(r)) g_anim_rows_layout_gen++;
     if (!row_color_only(r)) place_bump(A.el[r]);
 }
@@ -1556,11 +1580,46 @@ static int emit(AnimEvent *out, int n, int r, int type, double elapsed_ms)
     return n + 1;
 }
 
+/* The alive transition and animation rows, found again when rows came or went (a row's kind is set when it is
+ * made): a page keeps thousands of idle transition bases, and the tick and the moving-documents scan walked
+ * them all at every timer turn (~3% of YouTube's watch replay).  CYBER_ANIM_ACTIVE_LIST=0: walked */
+static int *g_act, g_act_n, g_act_cap;
+static uint64_t g_act_gen = ~0ull;
+static int anim_active_list_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("CYBER_ANIM_ACTIVE_LIST"); on = !(e && e[0] == '0'); }
+    return on;
+}
+static bool anim_active_refresh(void)
+{
+    if (g_act_gen == g_anim_rows_gen) return true;
+    if (g_act_cap < A.n) {
+        int nc = A.cap > A.n ? A.cap : A.n;
+        int *na = (int *)realloc(g_act, sizeof(int) * (size_t)nc);
+        if (!na) return false;
+        g_act = na;
+        g_act_cap = nc;
+    }
+    g_act_n = 0;
+    for (int r = 0; r < A.n; r++)
+        if ((A.kind[r] == K_TRANS || A.kind[r] == K_ANIM) && bit(A.alive, r)) g_act[g_act_n++] = r;
+    g_act_gen = g_anim_rows_gen;
+    return true;
+}
+
 int anim_tick(double now, AnimEvent *out, int cap, bool *live)
 {
     int n = 0;
     *live = false;
     (void)now;
+    /* (idle rows -- bases, tracks -- only matter here when their element left the document: while neither the
+     * tree nor the rows changed since a whole walk, the transition and animation rows alone) */
+    static uint64_t full_sv = ~0ull, full_rg = ~0ull;
+    bool act_ = anim_active_list_on() && full_sv == g_dom.structure_version && full_rg == g_anim_rows_gen &&
+                anim_active_refresh();
+    int ln_ = act_ ? g_act_n : A.n;
+    bool broke_ = false;
     while (g_ncancels > 0 && n + 4 < cap) out[n++] = g_cancels[--g_ncancels];
     /* (an element's rows are mostly together: "transition: all" keeps one per property, and walking up
      * to the document for each was most of a tick) */
@@ -1584,7 +1643,8 @@ int anim_tick(double now, AnimEvent *out, int cap, bool *live)
         memset(cc_el, 0, sizeof(NodeId) * (size_t)cc_cap);
         cc_ver = g_dom.structure_version;
     }
-    for (int r = 0; r < A.n; r++) {
+    for (int k_ = 0; k_ < ln_; k_++) {
+        int r = act_ ? g_act[k_] : k_;
         if (!bit(A.alive, r)) continue;
         NodeId el = A.el[r];
         bool in_;
@@ -1604,7 +1664,7 @@ int anim_tick(double now, AnimEvent *out, int cap, bool *live)
             else if (A.kind[r] != K_TRACK) row_free(r);
             continue;
         }
-        if (n + 3 > cap) { *live = true; break; }
+        if (n + 3 > cap) { *live = true; broke_ = true; break; }
         if (A.kind[r] == K_TRANS) {
             double t = row_time(r, now) - A.start[r];
             double el0 = A.delay[r] < 0 ? -A.delay[r] : 0;
@@ -1643,6 +1703,7 @@ int anim_tick(double now, AnimEvent *out, int cap, bool *live)
             }
         }
     }
+    if (!act_ && !broke_) { full_sv = g_dom.structure_version; full_rg = g_anim_rows_gen; }
     while (g_ncancels > 0 && n + 4 < cap) out[n++] = g_cancels[--g_ncancels];
     return n;
 }
@@ -1682,7 +1743,10 @@ int anim_moving_docs(NodeId *out, int cap)
 {
     int n = 0;
     double now_ = anim_now();
-    for (int r = 0; r < A.n; r++) {
+    bool act_ = anim_active_list_on() && anim_active_refresh();
+    int ln_ = act_ ? g_act_n : A.n;
+    for (int k_ = 0; k_ < ln_; k_++) {
+        int r = act_ ? g_act[k_] : k_;
         if (A.kind[r] == K_BASE || A.kind[r] == K_TRACK || !bit(A.alive, r) || !dom_valid(A.el[r])) continue;
         if (A.kind[r] != K_TRANS && row_still(r, now_)) continue;
         NodeId d = dom_owner(A.el[r]);
@@ -1936,7 +2000,11 @@ bool anim_live_affects_ex(NodeId who, int ask, bool (*skip)(NodeId el))
         int p = A.prop[r];
         NodeId e = A.el[r];
         bool moves = p == ANIM_TRANSFORM || p == ANIM_ROTATE || p == ANIM_SCALE;   /* (the box and those inside it) */
-        { extern bool layout_anchor_moved_by(uint32_t e); if (moves && layout_anchor_moved_by(e)) return true; }   /* (and what is anchored to them, its size too: position-area) */
+        { extern bool layout_anchor_moved_by(uint32_t e);
+          if (moves && layout_anchor_moved_by(e)) {
+              if (dbg) { const char *cl_ = dom_get_attr_str(e, "class"); fprintf(stderr, "[anim-why] anchor moved by %s on <%s.%.40s>\n", k_props[p], dom_tag_name(e), cl_ ? cl_ : ""); }
+              return true;
+          } }   /* (and what is anchored to them, its size too: position-area) */
         if (!moves && p != ANIM_COLOR) { if (dbg) fprintf(stderr, "[anim-why] prop %s on <%s>\n", k_props[p], dom_tag_name(e)); return true; }
         /* (a size: neither a transform nor a color changes one) */
         if (ask == ANIM_ASK_SIZE) continue;

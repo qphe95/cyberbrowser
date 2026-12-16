@@ -26,6 +26,10 @@
 #include "browser_api_impl.h"
 #include "browser_api_impl_internal.h"
 #include "css_parser.h"
+#include "cyber_env.h"
+#include "dom_store.h"
+#include "dom_wrap.h"
+#include "html_dom.h"
 #include "css_props.h"
 #include "dom_js.h"
 #include "layout_api.h"
@@ -848,10 +852,28 @@ static GCValue js_new_style_decl(JSContextHandle ctx, GCValue this_val, int argc
  * edit: the mirror logs it as a SHEETS change (html_dom.c), which a forced layout bounds as a <style>'s
  * (layout_api.c's lq_relayout_asked) where a request left nothing of the last layout. */
 static GCValue js_relayout(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
-    (void)ctx; (void)this_val; (void)argc; (void)argv;
-    extern uint64_t g_dom_cssom_relayouts;
+    (void)this_val;
+    extern uint64_t g_dom_cssom_relayouts, g_dom_cssom_inert;
+    /* (true: an edit no element matches now, cssom.js ruleInert: counted, no relayout asked.  CYBER_SHEET_INERT=0 off) */
+    static int inert_env = -1;
+    if (inert_env < 0) { const char *e_ = cyber_getenv("CYBER_SHEET_INERT"); inert_env = !(e_ && e_[0] == '0'); }
+    /* (argv[0]: the subjects of the rules inserted, a string, when inert; "=" and them when they match an element,
+     * a relayout asked as before but the edit known to restyle only those elements, html_dom.c keyed sheets) */
+    const char *keys = inert_env && argc > 0 && JS_IsString(argv[0]) ? JS_ToCString(ctx, argv[0]) : NULL;
+    bool inert = keys && keys[0] != '=';
     g_dom_cssom_relayouts++;
-    dom_request_relayout();
+    /* (the owner element: a <style>'s sheet then has rules its text does not show, html_dom.c mir_note_sheets) */
+    if (argc > 1 && JS_IsObject(argv[1])) {
+        NodeId own = dom_node_of(argv[1]);
+        if (own && dom_valid(own) && dom_kind(own) == DOM_K_ELEMENT) {
+            html_sheet_note_edit((uint32_t)own, inert, keys);
+            /* (an edit restyling only elements with its keys: the mirror's SHEETS record for it can say so) */
+            if (keys && keys[0] == '=') { extern void html_cssom_note_keyed(const char *keys); html_cssom_note_keyed(keys + 1); }
+        }
+    }
+    if (keys) JS_FreeCString(ctx, keys);
+    if (inert) g_dom_cssom_inert++;
+    else dom_request_relayout();
     return JS_UNDEFINED;
 }
 

@@ -1456,6 +1456,7 @@ int JS_GetOwnPropertyNames(JSContextHandle ctx, JSPropertyEnum **ptab,
                            uint32_t *plen, GCValue obj, int flags);
 void JS_FreePropertyEnum(JSContextHandle ctx, JSPropertyEnum *tab,
                          uint32_t len);
+int JS_ObjectHasOwnAtomOf(JSContextHandle ctx, GCValue obj, const JSAtom *atoms, int n, int tag);
 int JS_GetOwnProperty(JSContextHandle ctx, JSPropertyDescriptor *desc,
                       GCValue obj, JSAtom prop);
 
@@ -1884,6 +1885,9 @@ struct JSShape {
      * is cloned, as a hashed one, before anything but an append changes it
      * (js_shape_prepare_update), so the ways' slots stay right. */
     uint8_t ic_cached;
+    /* JS_ObjectHasOwnAtomOf's answer for this hashed shape (which never changes): the asking set's tag << 1 |
+     * the answer; 0 unknown.  Cleared whenever a shape becomes hashed. */
+    uint8_t own_query;
     uint32_t hash; /* current hash value */
     uint32_t prop_hash_mask;
     int prop_size; /* allocated properties */

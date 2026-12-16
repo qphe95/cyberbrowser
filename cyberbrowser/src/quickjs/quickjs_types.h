@@ -960,6 +960,13 @@ struct JSContext {
     GCHandle mapped_arguments_shape_handle;  /* handle to shape for mapped arguments objects */
     GCHandle regexp_shape_handle;  /* handle to shape for regexp objects */
     GCHandle regexp_result_shape_handle;  /* handle to shape for regexp result objects */
+    GCHandle empty_obj_shape_handle;   /* the hashed empty shape of Object.prototype: JS_NewObject */
+    GCHandle closure_shape_handle[2];
+    GCHandle cfunc_shape_handle;   /* Function.prototype + length, name (both configurable): js_new_fn_obj */
+    /* new F(): per constructor (direct-mapped by its handle; a hint only), the index of its own "prototype" data
+     * slot, that slot's object, and the hashed empty shape of objects made with it (marked; it holds the
+     * prototype).  js_create_from_ctor checks the slot's atom and flags and the object before using it. */
+    struct { GCHandle ctor, proto, shape; int idx; } ctor_cache[64];  /* a plain function's final shape (length, name[, lazy prototype]): js_closure */
 
     GCHandle class_proto_handle;  /* Handle to GCValue array */
     uint32_t class_proto_version; /* even = stable, odd = updating */

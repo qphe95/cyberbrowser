@@ -106,6 +106,23 @@ int po_array_last_child(PreOrderCompactionArray *array, int index);
 int po_array_next_sibling(PreOrderCompactionArray *array, int index);
 int po_array_prev_sibling(PreOrderCompactionArray *array, int index);
 
+/* The node after index in pre-order over the links (the next root after a
+ * root's subtree), -1 after the last: start at first_root.  The array's own
+ * order is pre-order only after po_array_reorder. */
+static inline int po_array_preorder_next(const PreOrderCompactionArray *array, int index)
+{
+#define PO_HDR_(i) ((const PreOrderCompactionArrayNode *)(array->buffer + (size_t)(i) * array->node_size))
+    int c = PO_HDR_(index)->first_child;
+    if (c >= 0) return c;
+    while (index >= 0) {
+        int s = PO_HDR_(index)->next_sibling;
+        if (s >= 0) return s;
+        index = PO_HDR_(index)->parent;
+    }
+    return -1;
+#undef PO_HDR_
+}
+
 /* Iteration over active roots and their subtrees in pre-order. */
 typedef void (*PoArrayForeachCallback)(int index, void *payload, void *user_data);
 void po_array_preorder_foreach(PreOrderCompactionArray *array, PoArrayForeachCallback callback, void *user_data);

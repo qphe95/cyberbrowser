@@ -44,7 +44,21 @@ typedef struct TlsClient {
     unsigned recv_timeout_ms, send_timeout_ms;
     int space;          /* the peer's address space (tls_set_space_policy), -1 unknown */
     bool handoff;       /* just opened by a preconnect for a request waiting: taken without the liveness check */
+    /* (a stream on an HTTP/2 connection standing in for a connection of its own, http_download.c's h2_pool.inc:
+     *  read, readable and release go to these; it was never counted in the pool) */
+    const struct TlsVirtOps *vops;
+    void *vud;
 } TlsClient;
+
+typedef struct TlsVirtOps {
+    ssize_t (*read)(void *ud, unsigned char *buf, size_t len, unsigned ms);
+    bool (*readable)(void *ud, unsigned ms);
+    void (*release)(void *ud);
+} TlsVirtOps;
+
+/* The page's address-space limit (Private Network Access) against a connection opened before, for another page:
+ * false (err set) when this page may not reach it. */
+bool conn_space_check(TlsClient *c, const char *host, const char *port, char *err, size_t errLen);
 
 /* The address a host was last found at (tls_client.c's cache): seed one kept from before, read back one found
  * as "host ip" lines for domain and its subdomains (returning a sum that changes when a lookup finds one), so

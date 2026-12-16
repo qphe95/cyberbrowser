@@ -48,7 +48,22 @@
     X(ic_hit)                       /* ... answered by a way */ \
     X(ic_hit_mega)                  /* ... answered by the megamorphic cache */ \
     X(ic_fill)                      /* ... a way or megamorphic entry filled */ \
-    X(ic_uncacheable)               /* ... accessor or exotic: through the helper */
+    X(ic_uncacheable)               /* ... accessor or exotic: through the helper */ \
+    X(ipc_miss)                     /* js_interp_get_field: global cache misses */ \
+    X(ipc_miss_private)             /* ... found on a prototype of a private (unhashed) receiver shape: not cached */ \
+    X(ipc_miss_steps)               /* ... objects looked at by the misses' walks */ \
+    X(ipc_miss_empty)               /* ... the entry empty */ \
+    X(ipc_miss_other)               /* ... the entry another (shape, atom) */ \
+    X(ipc_miss_stale)               /* ... the same key, not answered (epoch moved, or a getter) */ \
+    X(ipc_miss_unhashed)            /* ... the receiver's shape private (unhashed) */ \
+    X(ipc_hit_unhashed)             /* hits on a private receiver shape */ \
+    X(shape_clone_delete)           /* js_shape_prepare_update cloned a hashed shape (delete, attribute change) */ \
+    X(concat_flat)                  /* JS_ConcatString1: flat copies made */ \
+    X(concat_flat_bytes)            /* ... their lengths */ \
+    X(concat_flat_big)              /* ... of 256 chars or more */ \
+    X(concat_rope)                  /* ropes made */ \
+    X(proto_epoch_moves)            /* g_jit_proto_epoch moved (a prototype's shape changed) */ \
+    X(proto_atom_epoch_moves)       /* an atom's prototype epoch moved */
 
 enum {
 #define CYBER_COUNTER_ENUM(name) CC_##name,
@@ -63,6 +78,9 @@ extern int g_cyber_counters_on;
 extern uint64_t g_cyber_counters[CC_COUNT];
 extern uint64_t g_cyber_alloc_count[CC_ALLOC_TYPES], g_cyber_alloc_bytes[CC_ALLOC_TYPES];
 
+#define CC_ADD(name, n) do { \
+    if (__builtin_expect(g_cyber_counters_on, 0)) g_cyber_counters[CC_##name] += (n); \
+} while (0)
 #define CC_INC(name) do { \
     if (__builtin_expect(g_cyber_counters_on, 0)) g_cyber_counters[CC_##name]++; \
 } while (0)
