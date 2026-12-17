@@ -529,6 +529,18 @@ typedef struct {
 
 #define JS_PROP_INITIAL_SIZE 2
 #define JS_PROP_INITIAL_HASH_SIZE 4 /* must be a power of two */
+/* (QJS_PROP_INIT=<n>: the slot count of a new empty shape, tried for objects that
+   gain their fields after creation; default JS_PROP_INITIAL_SIZE) */
+static int g_prop_init = -1;
+static inline int js_prop_init_size(void)
+{
+    if (unlikely(g_prop_init < 0)) {
+        const char *e = getenv("QJS_PROP_INIT");
+        int n = e ? atoi(e) : 0;
+        g_prop_init = (n >= JS_PROP_INITIAL_SIZE && n <= 64) ? n : JS_PROP_INITIAL_SIZE;
+    }
+    return g_prop_init;
+}
 
 /* ============================================================================
  * GC Accessor Function Definitions
@@ -5927,8 +5939,9 @@ static no_inline JSShapeHandle js_new_shape2(JSContextHandle ctx, JSObjectHandle
 static JSShapeHandle js_new_shape(JSContextHandle ctx, JSObjectHandle proto)
 {
     QJS_LOGD("js_new_shape: START proto=%u", SAFE_HANDLE(proto));
-    JSShapeHandle sh = js_new_shape2(ctx, proto, JS_PROP_INITIAL_HASH_SIZE,
-                         JS_PROP_INITIAL_SIZE);
+    int n0 = js_prop_init_size(), hs = JS_PROP_INITIAL_HASH_SIZE;
+    while (hs < n0) hs *= 2;
+    JSShapeHandle sh = js_new_shape2(ctx, proto, hs, n0);
     QJS_LOGD("js_new_shape: DONE sh=%u", SAFE_HANDLE(sh));
     return sh;
 }
@@ -6782,10 +6795,11 @@ static GCValue JS_NewObjectProtoClassAlloc(JSContextHandle ctx, GCValue proto_va
     QJS_LOGI("JS_NewObjectProtoClassAlloc: START class_id=%d n_alloc_props=%d", class_id, n_alloc_props);
     QJS_LOGI("JS_NewObjectProtoClassAlloc: ctx=%u rt=%u", SAFE_HANDLE(ctx), SAFE_HANDLE(ctx_rt));
 
-    if (n_alloc_props <= JS_PROP_INITIAL_SIZE) {
+    if (n_alloc_props <= JS_PROP_INITIAL_SIZE && js_prop_init_size() == JS_PROP_INITIAL_SIZE) {
         n_alloc_props = JS_PROP_INITIAL_SIZE;
         hash_size = JS_PROP_INITIAL_HASH_SIZE;
     } else {
+        if (n_alloc_props < js_prop_init_size()) n_alloc_props = js_prop_init_size();
         hash_bits = 32 - clz32(n_alloc_props - 1); /* ceil(log2(radix)) */
         hash_size = 1 << hash_bits;
     }
