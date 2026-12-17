@@ -3491,6 +3491,7 @@ static bool svg_font_len_attr(LayoutContext *ctx, int idx, const char *name, con
     sb_puts(b, t);
     return true;
 }
+static void svg_outside_refs(PreOrderCompactionArray *arr, int root, SvgBuf *b);
 static void svg_serialize(PreOrderCompactionArray *arr, int idx, SvgBuf *b, bool root,
                           int w, int h, const char *root_style)
 {
@@ -3788,9 +3789,61 @@ static void svg_serialize(PreOrderCompactionArray *arr, int idx, SvgBuf *b, bool
     sb_puts(b, ">");
     for (int c = po_array_first_child(arr, idx); c >= 0; c = po_array_next_sibling(arr, c))
         svg_serialize(arr, c, b, false, 0, 0, NULL);
+    if (root && t_svg_ctx && t_svg_ctx->doc && arr == &t_svg_ctx->doc->array) svg_outside_refs(arr, idx, b);
     sb_puts(b, "</");
     sb_puts(b, tag);
     sb_puts(b, ">");
+}
+
+/* (what a <use> or a url(#id) in an inline <svg> points at outside it, in another <svg> of the page (a sprite
+ * sheet's <symbol>s: wccftech.com's header icons were blank): copied into a <defs> at its end, as the renderer
+ * finds ids in its own text only; what those copies point at too) */
+static bool svg_po_within(PreOrderCompactionArray *arr, int i, int top) {
+    for (int k = 0; i >= 0 && k < 4096; k++, i = po_array_parent(arr, i)) if (i == top) return true;
+    return false;
+}
+static void svg_outside_refs(PreOrderCompactionArray *arr, int root, SvgBuf *b)
+{
+    enum { MAXR = 32 };
+    int scan[MAXR + 1], ns = 0;
+    bool open = false;
+    scan[ns++] = root;
+    for (int si = 0; si < ns; si++) {
+        int top = scan[si], stack[256], sp = 0;
+        stack[sp++] = top;
+        while (sp > 0) {
+            int e = stack[--sp];
+            HtmlNode *n = (HtmlNode *)po_array_payload(arr, e);
+            if (!n || n->type != HTML_NODE_ELEMENT) continue;
+            for (int c = po_array_last_child(arr, e); c >= 0 && sp < 256; c = po_array_prev_sibling(arr, c)) stack[sp++] = c;
+            for (HtmlAttribute *a = n->attributes; a; a = a->next) {
+                if (!a->name || !a->value) continue;
+                char id[128];
+                const char *v = a->value, *p = NULL;
+                if ((!strcasecmp(a->name, "href") || !strcasecmp(a->name, "xlink:href")) && v[0] == '#') p = v + 1;
+                else if ((p = strstr(v, "url(")) != NULL) {
+                    p += 4;
+                    while (*p == ' ' || *p == '"' || *p == '\'') p++;
+                    p = *p == '#' ? p + 1 : NULL;
+                }
+                if (!p) continue;
+                size_t l = 0;
+                while (p[l] && p[l] != ')' && p[l] != '"' && p[l] != '\'' && p[l] != ' ' && l + 1 < sizeof id) { id[l] = p[l]; l++; }
+                id[l] = 0;
+                if (!l) continue;
+                HtmlNode *t = html_document_get_element_by_id(t_svg_ctx->doc, id);
+                int di = t ? po_array_index_from_payload(arr, t) : -1;
+                if (di < 0 || !t->store_id || dom_ns(t->store_id) != DOM_NS_SVG) continue;
+                bool have = false;
+                for (int k = 0; k < ns && !have; k++) have = svg_po_within(arr, di, scan[k]);
+                if (have || ns > MAXR) continue;
+                if (!open) { sb_puts(b, "<defs>"); open = true; }
+                svg_serialize(arr, di, b, false, 0, 0, NULL);
+                scan[ns++] = di;
+            }
+        }
+    }
+    if (open) sb_puts(b, "</defs>");
 }
 
 /* (an SVG <text>: its characters, white space collapsed, as one run of glyph outlines from x, y
@@ -5172,6 +5225,11 @@ void display_list_frame_set(uint32_t node, const DisplayList *src, float sx, flo
     if (src->count > 0 && !display_list_reserve(&e->dl, src->count)) return;
     if (src->count > 0) memcpy(e->dl.cmds, src->cmds, (size_t)src->count * sizeof(DisplayListCmd));
     e->dl.count = src->count;
+    /* (its layers' marks are the frame's own: fixed to the frame's viewport, which scrolls with the
+     * page, and its animations' and slots' numbers in the frame's tables, not the page's; left on,
+     * the tab moved a YouTube embed's fixed player into the page's fixed layer, pinned to the
+     * window while theverge.com scrolled) */
+    for (int k = 0; k < e->dl.count; k++) e->dl.cmds[k].fix = e->dl.cmds[k].comp = e->dl.cmds[k].slot = 0;
     for (int k = 0; k < src->mask_count; k++) dl_add_mask(&e->dl, &src->masks[k]);
     g_dl_nframes++;
 }

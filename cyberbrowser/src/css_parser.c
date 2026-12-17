@@ -317,6 +317,17 @@ static void css_sel_name_copy(char *dst, const char *src, size_t n, size_t dst_s
     dst[o] = '\0';
 }
 
+/* (a class or id name: as written, they are case-sensitive; escapes taken) */
+static void css_sel_name_copy_exact(char *dst, const char *src, size_t n, size_t dst_size)
+{
+    size_t o = 0;
+    for (size_t i = 0; i < n && o + 1 < dst_size && src[i]; i++) {
+        if (src[i] == '\\' && i + 1 < n) i++;
+        dst[o++] = src[i];
+    }
+    dst[o] = '\0';
+}
+
 /* Convert a CSS property like "background-color" to "backgroundColor". */
 char* css_to_camel_case(const char *prop) {
     size_t len = strlen(prop);
@@ -3360,7 +3371,7 @@ static void css_parse_simple_selector(const char *s, size_t n, CssSimpleSelector
             }
             if (i < n && s[i] == '*') out->never_match = true;     /* (.foo*: no such selector) */
             if (out->class_count < CSS_MAX_CLASSES) {
-                css_sel_name_copy(out->classes[out->class_count], s + start, i - start,
+                css_sel_name_copy_exact(out->classes[out->class_count], s + start, i - start,
                                   sizeof(out->classes[0]));
                 out->class_count++;
                 out->has_substantive = true;
@@ -3376,7 +3387,7 @@ static void css_parse_simple_selector(const char *s, size_t n, CssSimpleSelector
                 if (strcmp(id2, out->id)) out->never_match = true;
                 continue;
             }
-            css_sel_name_copy(out->id, s + start, i - start, sizeof(out->id));
+            css_sel_name_copy_exact(out->id, s + start, i - start, sizeof(out->id));
             out->has_id = out->id[0] != '\0';
             out->has_substantive = out->has_substantive || out->has_id;
         } else if (s[i] == ':') {
@@ -3638,6 +3649,8 @@ static const char* html_node_attr_value(HtmlNode *node, const char *name) {
     return NULL;
 }
 
+/* (class names case-sensitive but in quirks mode: .gb_E, Google's red badge, matched docs.google.com's bar of class gb_e) */
+extern bool css_node_quirks(uint32_t id);
 static bool html_node_class_contains(HtmlNode *node, const char *cls) {
     const char *class_attr = html_node_attr_value(node, "class");
     if (!class_attr || !cls || !cls[0]) return false;
@@ -3649,7 +3662,7 @@ static bool html_node_class_contains(HtmlNode *node, const char *cls) {
         const char *start = p;
         while (*p && !css_is_space(*p)) p++;
         size_t len = (size_t)(p - start);
-        if (len == cls_len && strncasecmp(start, cls, len) == 0) return true;
+        if (len == cls_len && strncasecmp(start, cls, len) == 0 && (memcmp(start, cls, len) == 0 || css_node_quirks(node->store_id))) return true;
     }
     return false;
 }
@@ -3725,7 +3738,7 @@ static bool css_simple_matches_ex(const CssSimpleSelector *simple, HtmlDocument 
     }
     if (simple->has_id) {
         const char *id = html_node_attr_value(node, "id");
-        if (!id || strcasecmp(id, simple->id) != 0) return false;
+        if (!id || strcasecmp(id, simple->id) != 0 || (strcmp(id, simple->id) && !css_node_quirks(node->store_id))) return false;
     }
     for (int i = 0; i < simple->class_count; i++) {
         if (!html_node_class_contains(node, simple->classes[i])) return false;

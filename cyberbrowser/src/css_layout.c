@@ -24061,6 +24061,12 @@ static void style_node(StylePass *P, StyleThread *T, int pos, int idx)
             (!strcasecmp(node->tag_name, "template") || !strcasecmp(node->tag_name, "noscript"))) {
             box->s->display = CSS_DISPLAY_NONE;
         }
+        /* (SVG's descriptive elements, desc, title and metadata, are never rendered (SVG 2 struct.html#DescriptionAndTitleElements),
+         * whatever display the author's rules give them; as an inline box, theverge.com's comment icons' <desc> text was laid out
+         * under each card and made them ~800 px taller) */
+        if (node->store_id && dom_ns(node->store_id) == DOM_NS_SVG && node->tag_name &&
+            (!strcmp(node->tag_name, "desc") || !strcmp(node->tag_name, "title") || !strcmp(node->tag_name, "metadata")))
+            box->s->display = CSS_DISPLAY_NONE;
 
         if (after_set && after_content[0] != '\0') {
             share_has_after = true;

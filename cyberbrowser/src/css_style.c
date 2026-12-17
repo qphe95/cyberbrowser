@@ -953,6 +953,9 @@ typedef struct CComp {
     uint32_t node_id;          /* (a shadow host by NodeId; 0 none) */
     uint32_t slotted_id;       /* (assigned to a slot of this host's tree; 0 none) */
     uint8_t tag_upper;         /* (a type selector with capitals: none in an XML document) */
+    uint8_t cls_upper;         /* (a class with capitals: atoms fold case, the names compared as written) */
+    const char *cls_raw;       /* (its classes as written, space-separated; NULL none) */
+    const char *id_raw;        /* (its id as written; NULL none) */
     const char *lang_ranges;   /* (:lang() by extended filtering; NULL none) */
     uint8_t not_active, not_has_tag, not_has_id;
     uint8_t comb;
@@ -1216,6 +1219,69 @@ static uint32_t push_atoms(Builder *b, char (*names)[64], int count)
     return off;
 }
 /* (class names: up to 127 bytes) */
+/* (strings kept as written, for the whole run as the atoms are; one copy of each) */
+static const char *exact_str_intern(const char *str)
+{
+    static atomic_flag lk = ATOMIC_FLAG_INIT;
+    static char **tab;
+    static size_t cap, used;
+    size_t l = strlen(str);
+    uint64_t h = 1469598103934665603ull;
+    for (size_t i = 0; i < l; i++) h = (h ^ (unsigned char)str[i]) * 1099511628211ull;
+    while (atomic_flag_test_and_set_explicit(&lk, memory_order_acquire)) ;
+    if (used * 2 >= cap) {
+        size_t nc = cap ? cap * 2 : 1024;
+        char **nt = (char **)calloc(nc, sizeof(char *));
+        if (!nt) { atomic_flag_clear_explicit(&lk, memory_order_release); return NULL; }
+        for (size_t i = 0; i < cap; i++) {
+            if (!tab[i]) continue;
+            uint64_t h2 = 1469598103934665603ull;
+            for (const char *p = tab[i]; *p; p++) h2 = (h2 ^ (unsigned char)*p) * 1099511628211ull;
+            size_t j = (size_t)h2 & (nc - 1);
+            while (nt[j]) j = (j + 1) & (nc - 1);
+            nt[j] = tab[i];
+        }
+        free(tab);
+        tab = nt;
+        cap = nc;
+    }
+    size_t j = (size_t)h & (cap - 1);
+    while (tab[j] && strcmp(tab[j], str)) j = (j + 1) & (cap - 1);
+    if (!tab[j]) {
+        char *c = (char *)malloc(l + 1);
+        if (c) { memcpy(c, str, l + 1); tab[j] = c; used++; }
+    }
+    const char *r = tab[j];
+    atomic_flag_clear_explicit(&lk, memory_order_release);
+    return r;
+}
+
+/* (an element of a document in quirks mode (no doctype): its class names matched ASCII case-insensitively) */
+bool css_node_quirks(uint32_t id);
+static bool sd_quirks_of(NodeId id) { return css_node_quirks(id); }
+bool css_node_quirks(uint32_t id)
+{
+    if (!id) return false;
+    NodeId cd = dom_owner(id);
+    if (!dom_is_html_document(cd)) return false;
+    for (NodeId cc = dom_first_child(cd); cc; cc = dom_next_sibling(cc)) if (dom_kind(cc) == DOM_K_DOCTYPE) return false;
+    return true;
+}
+
+/* (the classes of c as written, all in element id's class attribute exactly) */
+static bool sd_classes_exact(NodeId id, const char *raw)
+{
+    if (!raw || sd_quirks_of(id)) return true;
+    for (const char *p = raw; *p;) {
+        const char *e = strchr(p, ' ');
+        size_t l = e ? (size_t)(e - p) : strlen(p);
+        if (!dom_has_class(id, p, l)) return false;
+        p += l;
+        if (*p) p++;
+    }
+    return true;
+}
+
 static uint32_t push_atoms128(Builder *b, char (*names)[128], int count)
 {
     uint32_t off = (uint32_t)b->atoms.n;
@@ -1252,6 +1318,24 @@ static void compile_comp(Builder *b, const CssSimpleSelector *s, int comb, CComp
     c->id = s->has_id ? atom_cstr(s->id) : CSS_ATOM_NONE;
     c->cls_n = (uint8_t)s->class_count;
     c->cls_off = push_atoms128(b, s->classes, s->class_count);
+    /* (class and id names are case-sensitive (but in quirks mode), the atoms not: what they were written as,
+     * for an exact look when either side has a capital -- .gb_E (Google's red badge) matched the bar of class
+     * gb_e on docs.google.com and took it off to the right) */
+    if (s->class_count) {
+        char raw[CSS_MAX_CLASSES * 129];
+        size_t rn = 0;
+        for (int k = 0; k < s->class_count; k++) {
+            size_t l = strlen(s->classes[k]);
+            if (rn + l + 2 > sizeof raw) break;
+            if (rn) raw[rn++] = ' ';
+            memcpy(raw + rn, s->classes[k], l);
+            rn += l;
+            for (size_t q = 0; q < l; q++) if (s->classes[k][q] >= 'A' && s->classes[k][q] <= 'Z') c->cls_upper = 1;
+        }
+        raw[rn] = 0;
+        c->cls_raw = exact_str_intern(raw);
+    }
+    c->id_raw = s->has_id ? exact_str_intern(s->id) : NULL;
     c->attr_n = (uint8_t)s->attr_count;
     c->attr_off = push_atoms(b, (char (*)[64])s->attrs, s->attr_count);
     c->atest_off = push_atests(b, s->attr_ops, s->attr_ci, (char (*)[96])s->attr_vals,
@@ -1947,9 +2031,15 @@ static bool comp_match(const CssStyleSet *S, const CssStyleDoc *D, const CComp *
     if (c->link == 3 && !(D->flags[n] & DF_VISITED)) return false;
     if (c->link == 3 && t_vis_link != -2 && n != t_vis_link) return false;
     if (c->id && D->id[n] != c->id) return false;
+    if (c->id && c->id_raw && D->store_id && D->store_id[n]) {
+        const char *ev = dom_get_attr_str(D->store_id[n], "id");
+        if (ev && strcmp(ev, c->id_raw) && !sd_quirks_of(D->store_id[n])) return false;
+    }
     const CssAtom *cls = D->pool + D->cls_off[n];
     for (uint32_t i = 0; i < c->cls_n; i++)
         if (!has_atom(cls, D->cls_n[n], S->atoms[c->cls_off + i])) return false;
+    if (c->cls_n && D->store_id && D->store_id[n] && (c->cls_upper || dom_cls_upper(dom_slot(D->store_id[n]))) &&
+        !sd_classes_exact(D->store_id[n], c->cls_raw)) return false;
     const CssAtom *attrs = D->pool + D->attr_off[n];
     if (c->attr_vals) {
         for (uint32_t i = 0; i < c->attr_n; i++)

@@ -1512,6 +1512,92 @@ static void page_frames_build(void) {
     }
 }
 
+/* ---- Scroll anchoring of the page's own layouts (CSS Scroll Anchoring 1) ----
+ * The forced layouts keep what the viewport shows in place (layout_api.c
+ * lq_anchors_*); the page's frame layouts did not, so content growing above
+ * the viewport (ads, images, embeds arriving) pushed what the user was reading
+ * down under the scroll, as Chrome's anchoring doesn't.  Before a frame
+ * layout: the first element the viewport shows, on the last layout's boxes,
+ * and how far below the viewport's top it is; after: the viewport scrolled as
+ * far as it moved (the tab hands the new scroll to the GPU process with the
+ * frame).  CYBER_FRAME_ANCHOR=0 turns it off. */
+static struct { NodeId node; double off; float scroll; bool on; } g_fanchor;
+
+static int fanchor_select(const LayoutContext *lc, int p, double sy, double vw, double vh, int depth) {
+    if (depth > 200) return -1;
+    for (int c = lc->tree.nodes[p].first_child_idx; c >= 0; c = lc->tree.nodes[c].next_sibling_idx) {
+        const LayoutBox *b = &lc->boxes[c];
+        if (!b->s || b->s->display == CSS_DISPLAY_NONE || b->s->overflow_anchor_none || b->s->skipped) continue;
+        if (b->s->position == CSS_POSITION_FIXED || b->s->position == CSS_POSITION_STICKY || b->s->position == CSS_POSITION_ABSOLUTE) continue;
+        const HtmlNode *hn = css_layout_box_node((LayoutContext *)lc, c);
+        if (!hn || hn->type != HTML_NODE_ELEMENT || !hn->store_id) continue;
+        double l = b->x, t = b->y, r = l + b->width, bm = t + b->height;
+        bool has_kids = lc->tree.nodes[c].first_child_idx >= 0;
+        bool empty = b->width <= 0.0 || b->height <= 0.0;
+        if (empty || b->s->display == CSS_DISPLAY_INLINE) {
+            if (!has_kids) continue;
+            int in = fanchor_select(lc, c, sy, vw, vh, depth + 1);
+            if (in >= 0) return in;
+            continue;
+        }
+        if (r <= 0.0 || l >= vw || bm <= sy || t >= sy + vh) continue;
+        if (t >= sy && bm <= sy + vh) return c;
+        if (b->s->overflow != 0 && b->s->overflow_clip == 0) return c;
+        int in = fanchor_select(lc, c, sy, vw, vh, depth + 1);
+        return in >= 0 ? in : c;
+    }
+    return -1;
+}
+
+static bool fanchor_enabled(void) {
+    static int env = -1;
+    if (env < 0) { const char *e = cyber_getenv("CYBER_FRAME_ANCHOR"); env = !(e && e[0] == '0'); }
+    return env != 0;
+}
+
+/* (before the layout: on its boxes as they are) */
+static void fanchor_note(const LayoutContext *lc, int width, int height) {
+    g_fanchor.on = false;
+    if (!fanchor_enabled() || !g_ctx || lc->tree.count <= 0 || lc->tree.root_idx < 0) return;
+    float y = (float)page_viewport_scroll();
+    if (y <= 0.0f) return;              /* (at the very top nothing is being kept in view) */
+    int root = lc->tree.root_idx;
+    for (int c = lc->tree.nodes[root].first_child_idx; c >= 0; c = lc->tree.nodes[c].next_sibling_idx) {
+        const HtmlNode *cn = css_layout_box_node((LayoutContext *)lc, c);
+        if (cn && cn->type == HTML_NODE_ELEMENT && cn->tag_name && !strcasecmp(cn->tag_name, "body") && lc->boxes[c].s && lc->boxes[c].s->overflow_anchor_none) return;
+    }
+    if (lc->boxes[root].s && lc->boxes[root].s->overflow_anchor_none) return;
+    int a = fanchor_select(lc, root, (double)y, (double)width, (double)height, 0);
+    if (a < 0) return;
+    g_fanchor.node = (NodeId)css_layout_box_node((LayoutContext *)lc, a)->store_id;
+    g_fanchor.off = lc->boxes[a].y - (double)y;
+    g_fanchor.scroll = y;
+    g_fanchor.on = true;
+}
+
+/* (after it: the viewport moved with its anchor) */
+static void fanchor_apply(const LayoutContext *lc) {
+    if (!g_fanchor.on) return;
+    g_fanchor.on = false;
+    if (!g_ctx || !dom_valid(g_fanchor.node) || (float)page_viewport_scroll() != g_fanchor.scroll) return;
+    for (int i = 0; i < lc->tree.count; i++) {
+        const HtmlNode *hn = css_layout_box_node((LayoutContext *)lc, i);
+        if (!hn || (NodeId)hn->store_id != g_fanchor.node) continue;
+        const LayoutBox *b = &lc->boxes[i];
+        if (!b->s || b->s->display == CSS_DISPLAY_NONE || b->s->overflow_anchor_none) return;
+        double ny = b->y - g_fanchor.off;
+        if (ny < 0.0) ny = 0.0;
+        uint32_t to = (uint32_t)llround(ny);
+        if (to != (uint32_t)g_fanchor.scroll) {
+            static int log_ = -1;
+            if (log_ < 0) log_ = cyber_getenv("CYBER_FRAME_ANCHOR_LOG") ? 1 : 0;
+            if (log_) fprintf(stderr, "[anchor] frame layout moved node %u by %.1f: scroll %.0f -> %u\n", (unsigned)g_fanchor.node, ny - g_fanchor.scroll, g_fanchor.scroll, to);
+            page_viewport_scroll_to(to);
+        }
+        return;
+    }
+}
+
 void page_frame_build(PageFrame *f, HtmlDocument *doc, ImageCache *images, int width, int height) {
     /* (CYBER_LAYOUT_PHASES=n: every layout's phase times kept, their medians printed each n layouts) */
     {
@@ -1584,9 +1670,11 @@ void page_frame_build(PageFrame *f, HtmlDocument *doc, ImageCache *images, int w
      * layout keeps its tree, restyles what changed and reuses the subtrees
      * that did not (css_layout_run); only the display list starts over. */
     if (f->valid && f->layout.doc == doc) {
+        if (f == page_frame()) fanchor_note(&f->layout, width, height);
         display_list_free(&f->dl);
         f->valid = false;
     } else {
+        g_fanchor.on = false;
         page_frame_free(f);
         memset(&f->layout, 0, sizeof(f->layout));
     }
@@ -1673,6 +1761,7 @@ void page_frame_build(PageFrame *f, HtmlDocument *doc, ImageCache *images, int w
             if (!ok) { css_layout_tree_free(&f->layout); return; }
         }
     }
+    if (f == page_frame()) fanchor_apply(&f->layout);
     /* (the canvases' presented frames, sent off while the page ran on and laid out: here before it is drawn) */
     { extern void webgpu_present_flush(void); webgpu_present_flush(); }
     display_list_init(&f->dl);

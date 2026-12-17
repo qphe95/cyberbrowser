@@ -138,6 +138,7 @@ typedef struct Client {
     bool slots_live, slot_have;
     uint32_t slot_for, slot_seq, slot_box_gen;
     double slot_drawn_at;
+    double box_wheel_at;    /* (a wheel's step over one of its scrollers came: its slots drawn at every vblank a while) */
     float slot_m[TG_SLOT_MAX][7];
     float slot_box[TG_SLOT_MAX][4];
     /* (the shown frame's scrollers (proto.h TgPropBank ss_*): by slot, its scroller + 1, 0 none; each one's clip
@@ -1255,6 +1256,17 @@ static void present_dirty(void) {
         bool presented = g_be->present(w->hwnd, w->w, w->h, c->target, row, ov, nov);
         PH_("be->present", pv_);
         stat_add(ST_PRESENT, t0);
+        /* (CYBER_GPU_FPS=1: a page window's presents each second, without the trace's own cost) */
+        {
+            static int fps_on_ = -1; static double fps_t0_; static int fps_n_;
+            if (fps_on_ < 0) fps_on_ = getenv("CYBER_GPU_FPS") ? 1 : 0;
+            if (fps_on_ && !w->ui) {
+                double nw_ = stat_now();
+                if (!fps_t0_) fps_t0_ = nw_;
+                fps_n_++;
+                if (nw_ - fps_t0_ >= 500.0) { fprintf(stderr, "[gpu] %.1f fps %.0f\n", nw_, fps_n_ * 1000.0 / (nw_ - fps_t0_)); fps_t0_ = nw_; fps_n_ = 0; }
+            }
+        }
         if (gpu_trace()) fprintf(stderr, "[gpu] %.1f present row %d (page y %d; %u scrolls ahead, curve %lld ahead [frame y %u seq %u, seen %lld, to %.0f, %u steps]%s): %.1f ms\n", t0, row, (int)(row + (int64_t)c->ras_y + (int64_t)c->at.origin_y), c->nscrolls, (long long)curve_ahead(c, t0), c->at.scroll_y, c->at.scroll_seq, (long long)c->seen_cum, c->curve.to, c->nsteps, over ? ", overlays" : "", stat_now() - t0);
         if (presented && !w->shown) {
             w->shown = true;
@@ -1767,8 +1779,12 @@ static bool slots_step(Client *c) {
     for (int k = 0; k < MAX_WINDOWS; k++)
         if (g_windows[k].hwnd && g_windows[k].tab == c->tab) { if (!g_windows[k].ui) { ui_only = false; break; } ui_only = true; }
     if (ui_only && gap < 1000.0 / 60.0) gap = 1000.0 / 60.0;
-    if (now - c->slot_drawn_at < gap - 2.5) {
-        double due = c->slot_drawn_at + gap - 2.5;
+    /* (a scroller being wheeled: each vblank, as the page's own scroll is; at the cap Gemini's chat
+     * scrolled at ~160 fps on a 500 Hz display) */
+    bool wheeled_ = !ui_only && c->box_wheel_at > 0.0 && now - c->box_wheel_at < 400.0;
+    if (wheeled_) gap = g_period;
+    if (now - c->slot_drawn_at < gap - (wheeled_ ? 0.5 * g_period : 2.5)) {
+        double due = c->slot_drawn_at + gap - (wheeled_ ? 0.5 * g_period : 2.5);
         if (!g_slot_next || due < g_slot_next) g_slot_next = due;
         return true;
     }
@@ -2337,6 +2353,7 @@ static void ui_message(void) {
         if (q.anim == 2) {
             /* (over a box: its scroller's, if the tab moved one by the wheel last; the next draw shows it) */
             if (c->nbs == GPU_MAX_BOX_STEPS) { memmove(&c->bs[0], &c->bs[1], (GPU_MAX_BOX_STEPS - 1) * sizeof(c->bs[0])); c->nbs--; }
+            c->box_wheel_at = stat_now();
             c->bs[c->nbs].seq = q.seq;
             c->bs[c->nbs].dy = q.dy;
             c->bs[c->nbs].x = (int32_t)(q.cum >> 32);
