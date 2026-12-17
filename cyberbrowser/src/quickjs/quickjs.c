@@ -9940,6 +9940,20 @@ int JS_IsInstanceOf(JSContextHandle ctx, GCValue val, GCValue obj)
 
     if (!JS_IsObject(obj))
         goto fail;
+    {
+        /* (a plain function whose [[Prototype]] is this realm's Function.prototype and that has no @@hasInstance of
+         * its own: the method found would be Function.prototype[@@hasInstance], which can't be changed (not writable,
+         * not configurable), and is OrdinaryHasInstance -- done here, without the lookup and the call.  instanceof was
+         * 6% of Google Docs' load) */
+        JSObjectHandle fp = JS_VALUE_GET_OBJ(obj);
+        int cid = SAFE_GET_OR(fp, JSObjectHandle, class_id, 0);
+        if ((cid == JS_CLASS_BYTECODE_FUNCTION || cid == JS_CLASS_C_FUNCTION) &&
+            js_object_get_proto_handle_atomic(fp) == GC_VALUE_GET_HANDLE(SAFE_GET_OR(ctx, JSContextHandle, function_proto, GC_UNDEFINED))) {
+            JSProperty *pr_;
+            if (!find_own_property(&pr_, fp, JS_ATOM_Symbol_hasInstance))
+                return JS_OrdinaryIsInstanceOf(ctx, val, obj);
+        }
+    }
     method = JS_GetProperty(ctx, obj, JS_ATOM_Symbol_hasInstance);
     if (JS_IsException(method))
         return -1;
@@ -13455,12 +13469,38 @@ static GCValue JS_ToPrimitive(JSContextHandle ctx, GCValue val, int hint)
     return JS_ToPrimitiveFree(ctx, val, hint);
 }
 
+/* The objects ever made [[IsHTMLDDA]] (document.all, one a document): an object whose handle isn't here is truthy
+ * without its header read -- "if (o)" on Google Docs' load read ~240 ms of object headers for this one bit.  One
+ * here has its flag read (the handle may be another object's now); past the table's size, every one is read. */
+#define HTMLDDA_MAX 64
+static GCHandle g_htmldda[HTMLDDA_MAX];
+static _Atomic int g_htmldda_n;
+static inline BOOL js_obj_maybe_htmldda(GCHandle h)
+{
+    int n = atomic_load_explicit(&g_htmldda_n, memory_order_acquire);
+    if (unlikely(n > HTMLDDA_MAX)) return TRUE;
+    for (int i = 0; i < n; i++)
+        if (g_htmldda[i] == h) return TRUE;
+    return FALSE;
+}
+static inline BOOL js_obj_is_htmldda(JSObjectHandle p)
+{
+    return js_obj_maybe_htmldda((GCHandle)p) && SAFE_GET_OR(p, JSObjectHandle, is_HTMLDDA, false);
+}
 void JS_SetIsHTMLDDA(JSContextHandle ctx, GCValue obj)
 {
     JSObjectHandle p = GC_HANDLE_NULL;
     if (JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT)
         return;
     p = JS_VALUE_GET_OBJ(obj);
+    if (!js_obj_maybe_htmldda((GCHandle)p)) {
+        static pthread_mutex_t lk = PTHREAD_MUTEX_INITIALIZER;
+        pthread_mutex_lock(&lk);
+        int n = atomic_load_explicit(&g_htmldda_n, memory_order_relaxed);
+        if (n < HTMLDDA_MAX) g_htmldda[n] = (GCHandle)p;
+        atomic_store_explicit(&g_htmldda_n, n + 1, memory_order_release);
+        pthread_mutex_unlock(&lk);
+    }
     SAFE_SET(p, JSObjectHandle, is_HTMLDDA, TRUE);
 }
 
@@ -13523,7 +13563,7 @@ static int JS_ToBoolFree(JSContextHandle ctx, GCValue val)
         {
             JSObjectHandle p = JS_VALUE_GET_OBJ(val);
             BOOL ret;
-            ret = !SAFE_GET_OR(p, JSObjectHandle, is_HTMLDDA, false);
+            ret = !js_obj_is_htmldda(p);
             
             return ret;
         }
@@ -26909,7 +26949,7 @@ int jit_truth(const GCValue *v)
     if ((uint32_t)tag <= JS_TAG_UNDEFINED)
         return JS_VALUE_GET_INT(*v) != 0;
     if (tag == JS_TAG_OBJECT)
-        return !SAFE_GET_OR(JS_VALUE_GET_OBJ(*v), JSObjectHandle, is_HTMLDDA, false);
+        return !js_obj_is_htmldda(JS_VALUE_GET_OBJ(*v));
     if (tag == JS_TAG_STRING)
         return SAFE_GET_OR(JS_VALUE_GET_STRING(*v), JSStringHandle, len, 0) != 0;
     return -1;

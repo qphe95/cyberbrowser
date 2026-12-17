@@ -69,6 +69,11 @@ button{font:inherit;color:inherit;background:none;border:0;cursor:default}
 /* ---- the address bar ---- */
 #bar{position:absolute;left:0;top:var(--strip);right:0;height:var(--bar);display:flex;align-items:center;padding:0 10px;
   background:var(--bg);border-bottom:1px solid rgba(255,43,214,.35)}
+#nav{flex:none;display:flex;margin-right:8px}
+#nav button{position:relative;width:28px;height:24px;color:var(--cyan);transition:background .15s,color .15s}
+#nav button:hover{background:rgba(0,240,255,.14);color:#fff}
+#nav button:disabled{color:#34445e;background:transparent}
+#nav svg{position:absolute;left:8px;top:6px;width:12px;height:12px;overflow:visible}
 #sec{flex:none;height:20px;line-height:19px;padding:0 8px;margin-right:10px;font-size:11px;letter-spacing:2px;font-weight:700;
   border:1px solid currentColor;color:var(--cyan)}
 #sec.open{color:var(--mag)}
@@ -135,6 +140,10 @@ body.full #screen{display:flex}
   </div>
 </div>
 <div id="bar">
+  <div id="nav">
+    <button id="bback" title="Back (Alt+Left)" disabled><svg viewBox="0 0 12 12"><path d="M11 6H1.5M5.5 1.5L1 6L5.5 10.5" fill="none" stroke="currentColor" stroke-width="1.5"/></svg></button>
+    <button id="bfwd" title="Forward (Alt+Right)" disabled><svg viewBox="0 0 12 12"><path d="M1 6H10.5M6.5 1.5L11 6L6.5 10.5" fill="none" stroke="currentColor" stroke-width="1.5"/></svg></button>
+  </div>
   <div id="sec" class="sys">SYS</div>
   <div id="uw"><span class="pr">&gt;</span><input id="url" spellcheck="false" autocomplete="off"></div>
   <div id="hud"><div class="bars"><i></i><i></i><i></i><i></i></div><span class="st">ONLINE</span></div>
@@ -239,6 +248,8 @@ body.full #screen{display:flex}
         prog.style.opacity = '0';
       }
     }
+    $('bback').disabled = !S.bk;
+    $('bfwd').disabled = !S.fw;
     $('maxp').setAttribute('d', S.m ? 'M2.5 0.5H9.5V7.5M0.5 2.5H7.5V9.5H0.5Z' : 'M0.5 0.5H9.5V9.5H0.5Z');
   }
 
@@ -351,6 +362,8 @@ body.full #screen{display:flex}
   $('bmax').addEventListener('click', function () { send('max'); });
   $('bcl').addEventListener('click', function () { send('quit'); });
   $('retry').addEventListener('click', function () { send('reload'); });
+  $('bback').addEventListener('click', function () { send('back'); });
+  $('bfwd').addEventListener('click', function () { send('fwd'); });
   /* (a click into the bar selects its text once the click has put the caret; a focus from a new
    * tab or Ctrl+L has selected it already, and a select later would take the first keys typed) */
   var clickFocus = false;

@@ -63,6 +63,7 @@
 
 enum { ST_STARTING, ST_LOADING, ST_LOADED, ST_FAILED, ST_CRASHED };
 
+#define TAB_HIST_MAX 50
 typedef struct Tab {
     bool used;
     int win;                    /* the window it is in */
@@ -117,6 +118,11 @@ typedef struct Tab {
     struct { uint32_t seq; int64_t cum; } sc_ring[64];
     uint32_t sc_rn;
     bool ui;      /* a window's UI tab (started at PROTO_UI_PAGE_URL): the built-in page that draws its tabs, address bar and buttons */
+    /* Its session history, for the back and forward buttons: the addresses it showed (each malloc'd), oldest
+     * first, hist_at the one it shows.  A page's own in-place changes (TU_URL: pushState) are entries too;
+     * going back to one loads it again. */
+    char *hist[TAB_HIST_MAX];
+    int hist_n, hist_at;
 } Tab;
 
 #define MAX_NODRAG 72
@@ -387,6 +393,8 @@ static uint64_t chrome_key(const Win *w) {
         h = chrome_mix(h, &t->start_ms, sizeof t->start_ms);
         h = chrome_mix(h, t->title, strlen(t->title) + 1);
         h = chrome_mix(h, t->url, strlen(t->url) + 1);
+        int hs[2] = { t->hist_n, t->hist_at };
+        h = chrome_mix(h, hs, sizeof hs);
     }
     return h ? h : 1;
 }
@@ -450,8 +458,11 @@ static void send_ui_state(Win *w) {
     Tab *t = active_tab(w);
     const char *c = !t ? "none" : IsWindowVisible(w->content) ? "page" : blank_tab(t) ? "new" :
                     t->state == ST_FAILED ? "failed" : t->state == ST_CRASHED ? "crashed" : "loading";
-    o += (size_t)snprintf(js + o, cap - o, "],\"a\":%d,\"c\":\"%s\",\"m\":%d,\"kf\":%d,\"fu\":%d,\"dc\":%d}", w->active, c,
-                          w->maxed ? 1 : 0, w->kb_ui ? 1 : 0, w->fu, w->dc ? 1 : 0);
+    /* (bk, fw: whether the active tab can go back, forward) */
+    int bk = t && t->hist_n && (t->hist_at > 0 || strcmp(t->url, t->hist[t->hist_at]));
+    int fw = t && t->hist_n && t->hist_at + 1 < t->hist_n && !strcmp(t->url, t->hist[t->hist_at]);
+    o += (size_t)snprintf(js + o, cap - o, "],\"a\":%d,\"c\":\"%s\",\"m\":%d,\"kf\":%d,\"fu\":%d,\"dc\":%d,\"bk\":%d,\"fw\":%d}", w->active, c,
+                          w->maxed ? 1 : 0, w->kb_ui ? 1 : 0, w->fu, w->dc ? 1 : 0, bk, fw);
     if (o < cap) chan_send(&ut->chan, UT_UI_STATE, js, (uint32_t)o, 200);
     w->dc = false;
 }
@@ -485,7 +496,9 @@ static void update_chrome(Win *w) {
     }
 }
 
-static void update_tab(Tab *t) { update_chrome(&g_wins[t->win]); }
+static void hist_note(Tab *t, const char *url, bool replace);
+/* (a tab's address noted in its history here too: a new tab's first page, a popup's, a spare's) */
+static void update_tab(Tab *t) { hist_note(t, t->url, false); update_chrome(&g_wins[t->win]); }
 
 /* CYBER_TAB_REUSE=1: a page of the site a tab's process is for loads in
  * that process (UT_NAVIGATE), as a browser's same-site navigations keep
@@ -594,8 +607,35 @@ static bool spare_take(Tab *t, const char *url) {
     return true;
 }
 
+static void hist_free(Tab *t) {
+    for (int i = 0; i < t->hist_n; i++) free(t->hist[i]);
+    t->hist_n = t->hist_at = 0;
+}
+
+/* url as the address t now shows: a new entry after the one it was at (those forward of it dropped), or
+ * (replace: a redirect, or the page changing its address while it loads) in place of that one. */
+static void hist_note(Tab *t, const char *url, bool replace) {
+    if (t->ui || !url || !url[0] || !strcmp(url, "about:blank") || !strcmp(url, PROTO_UI_PAGE_URL)) return;
+    if (t->hist_n && !strcmp(t->hist[t->hist_at], url)) return;
+    char *c = _strdup(url);
+    if (!c) return;
+    if (replace && t->hist_n) { free(t->hist[t->hist_at]); t->hist[t->hist_at] = c; return; }
+    for (int i = t->hist_n ? t->hist_at + 1 : 0; i < t->hist_n; i++) free(t->hist[i]);
+    t->hist_n = t->hist_n ? t->hist_at + 1 : 0;
+    if (t->hist_n == TAB_HIST_MAX) {
+        free(t->hist[0]);
+        memmove(t->hist, t->hist + 1, (TAB_HIST_MAX - 1) * sizeof t->hist[0]);
+        t->hist_n--;
+    }
+    t->hist[t->hist_n] = c;
+    t->hist_at = t->hist_n++;
+}
+
+static bool g_hist_moving;   /* (navigate() going to a history entry: noted already) */
+
 static void navigate(Tab *t, const char *url) {
     char site[SITE_MAX];
+    if (!g_hist_moving) hist_note(t, url, false);
     size_t n = strlen(url);
     if (getenv("CYBER_REUSE_DEBUG"))
         ui_log("[ui] navigate: reuse %d id %u started %d state %d site %s", g_reuse, t->id, t->started, t->state, t->site);
@@ -626,6 +666,7 @@ static void navigate(Tab *t, const char *url) {
 static int new_tab(void) {
     for (int i = 0; i < MAX_TABS; i++)
         if (!g_tabs[i].used) {
+            hist_free(&g_tabs[i]);   /* (a closed tab's, kept until its slot is used again) */
             memset(&g_tabs[i], 0, sizeof(Tab));
             g_tabs[i].used = true;
             return i;
@@ -1180,6 +1221,7 @@ static void from_tab(Tab *t, const ChanMsg *m) {
             return;
         if (!strcmp(url, t->url)) return;
         snprintf(t->url, sizeof(t->url), "%s", url);
+        hist_note(t, url, t->state != ST_LOADED);
         update_tab(t);
         return;
     }
@@ -1965,6 +2007,21 @@ static void mouse_up(int wi, int x, int y, uint32_t button) {
     }
 }
 
+/* The active tab back (d -1) or forward (+1) one entry in its history.  A tab showing a page not in it yet
+ * (a new tab's first address, about:blank) goes back to the entry it is at. */
+static void hist_go(Win *w, int d) {
+    Tab *t = active_tab(w);
+    if (!t || !t->hist_n) return;
+    int to = t->hist_at + d;
+    if (d < 0 && strcmp(t->url, t->hist[t->hist_at])) to = t->hist_at;
+    if (to < 0 || to >= t->hist_n) return;
+    t->hist_at = to;
+    g_hist_moving = true;
+    navigate(t, t->hist[to]);
+    g_hist_moving = false;
+    update_chrome(w);
+}
+
 static bool shortcut(int wi, WPARAM key) {
     Win *w = &g_wins[wi];
     bool ctrl = GetKeyState(VK_CONTROL) < 0;
@@ -1978,6 +2035,8 @@ static bool shortcut(int wi, WPARAM key) {
     if (ctrl && key == 'L') { focus_url(w); return true; }
     if (ctrl && key == VK_TAB && w->n) { select_tab(w, (w->active + 1) % w->n); return true; }
     if ((ctrl && key == 'R') || key == VK_F5) { Tab *t = active_tab(w); if (t && !blank_tab(t)) navigate(t, t->url); return true; }
+    if (key == VK_BROWSER_BACK) { hist_go(w, -1); return true; }
+    if (key == VK_BROWSER_FORWARD) { hist_go(w, 1); return true; }
     return false;
 }
 
@@ -2005,6 +2064,8 @@ static void ui_command(int wi, const char *cmd) {
         return;
     }
     if (!strcmp(cmd, "reload")) { Tab *t = active_tab(w); if (t && !blank_tab(t)) navigate(t, t->url); return; }
+    if (!strcmp(cmd, "back")) { hist_go(w, -1); return; }
+    if (!strcmp(cmd, "fwd")) { hist_go(w, 1); return; }
     if (!strcmp(cmd, "min")) { ShowWindow(w->wnd, SW_MINIMIZE); return; }
     if (!strcmp(cmd, "max")) { ShowWindow(w->wnd, IsZoomed(w->wnd) ? SW_RESTORE : SW_MAXIMIZE); return; }
     if (!strcmp(cmd, "quit")) { PostMessageW(w->wnd, WM_CLOSE, 0, 0); return; }
@@ -2148,6 +2209,14 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         smooth_scroll(w, -GET_WHEEL_DELTA_WPARAM(wp) * 100 / WHEEL_DELTA, at.x, at.y - CONTENT_Y);
         return 0;
     }
+    case WM_SYSKEYDOWN:
+        /* (Alt+Left, Alt+Right: back, forward; other Alt keys to the system, as before) */
+        if (wp == VK_LEFT || wp == VK_RIGHT) { hist_go(w, wp == VK_LEFT ? -1 : 1); return 0; }
+        break;
+    case WM_XBUTTONUP:
+        /* (a mouse's back and forward buttons) */
+        hist_go(w, GET_XBUTTON_WPARAM(wp) == XBUTTON1 ? -1 : 1);
+        return TRUE;
     case WM_KEYDOWN:
         if (shortcut(wi, wp)) return 0;
         if (w->kb_ui && url_edit_key(w, wp)) return 0;
