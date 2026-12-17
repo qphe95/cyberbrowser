@@ -1130,7 +1130,23 @@ static GpuTexture **g_atlases, **g_images;
 static const DisplayList *window_list(const Client *c, int32_t dy, uint32_t h, uint32_t from);
 static const DisplayList *slotted(Client *c, const DisplayList *wl, int32_t dy);
 static int32_t window_top(const Client *c, int64_t y, uint32_t h, int dir);
+/* (the textures c's lists name, by font slot and image id, for drawing one of its
+ * lists: g_atlases and g_images hold whichever client's list was decoded last,
+ * the browser's own UI page's included, so every draw of a kept list outside its
+ * decode sets them again; drawn with another's, its text and images came out
+ * blank, as theverge.com's did scrolled during load) */
+static void bind_textures(const Client *c) {
+    if (!g_atlases) {
+        g_atlases = (GpuTexture **)calloc(GPU_FONT_SLOTS, sizeof(*g_atlases));
+        g_images = (GpuTexture **)calloc(GPU_MAX_IMAGES, sizeof(*g_images));
+        if (!g_atlases || !g_images) { free(g_atlases); free(g_images); g_atlases = NULL; g_images = NULL; return; }
+    }
+    for (int i = 0; i < GPU_FONT_SLOTS; i++) g_atlases[i] = c->ns.font[i] ? c->atlas[i].tex : NULL;
+    for (int i = 0; i < GPU_MAX_IMAGES; i++) g_images[i] = c->ns.image[i] ? c->images[i].tex : NULL;
+}
+
 static bool raster_ahead(Client *c, double now) {
+    { static int na_ = -1; if (na_ < 0) na_ = getenv("CYBER_NO_AHEAD") ? 1 : 0; if (na_) return false; }   /* (debug: no window drawn ahead) */
     if (!c->kept_ok || !c->target || !c->height || c->height >= c->at.height) return false;
     uint32_t wh = c->height, vh = c->at.view_h;
     int64_t at = layer_row(c, now);
@@ -1172,6 +1188,8 @@ static bool raster_ahead(Client *c, double now) {
     const DisplayList *wl = window_list(c, c->back_y, bend, c->back_done);
     if (!wl) { c->back_on = false; return false; }
     wl = slotted(c, wl, c->back_y);
+    bind_textures(c);
+    if (!g_atlases) { c->back_on = false; return false; }
     int32_t r[4] = { 0, (int32_t)c->back_done, (int32_t)c->width, (int32_t)(c->back_done + band > wh ? wh : c->back_done + band) };
     double t0 = stat_now();
     /* (the first band makes it, the size the window is) */
@@ -1287,8 +1305,7 @@ static bool decode_list(Client *c, const uint8_t *m, uint32_t len, GpuFrame *hea
         g_images = (GpuTexture **)calloc(GPU_MAX_IMAGES, sizeof(*g_images));
         if (!g_atlases || !g_images) return false;
     }
-    for (int i = 0; i < GPU_FONT_SLOTS; i++) g_atlases[i] = c->ns.font[i] ? c->atlas[i].tex : NULL;
-    for (int i = 0; i < GPU_MAX_IMAGES; i++) g_images[i] = c->ns.image[i] ? c->images[i].tex : NULL;
+    bind_textures(c);
     *head_out = head;
     *f_out = f;
     *dl_out = &dl;
@@ -1865,8 +1882,7 @@ static bool slots_step(Client *c) {
     }
     const DisplayList *wl = window_list(c, c->ras_y, c->height, 0);
     if (!wl) return active != 0;
-    for (int i = 0; i < GPU_FONT_SLOTS; i++) g_atlases[i] = c->ns.font[i] ? c->atlas[i].tex : NULL;
-    for (int i = 0; i < GPU_MAX_IMAGES; i++) g_images[i] = c->ns.image[i] ? c->images[i].tex : NULL;
+    bind_textures(c);
     double t0 = stat_now();
     g_be->set_damage(r);
     bool ok = g_be->render(&c->target, c->width, c->height, slotted(c, wl, c->ras_y), g_atlases, g_images);
@@ -1934,6 +1950,7 @@ static void frame(Client *c, const uint8_t *m, uint32_t len) {
     /* (images replaced: where the new list draws them added to what it changed, not all of it drawn) */
     bool img_only_ = c->images_changed && !c->other_changed;
     bool partial = c->has_damage && c->damage.frame == f.frame && same_place && g_be->set_damage && (!c->images_changed || img_only_);
+    { static int np_ = -1; if (np_ < 0) np_ = getenv("CYBER_NO_PARTIAL") ? 1 : 0; if (np_) partial = false; }   /* (debug: every frame drawn whole) */
     if (gpu_trace() && !partial)
         fprintf(stderr, "[gpu] frame %u whole: damage %d (for %u), same place %d (kept %d, w %u/%u, origin %u/%u, h %u/%u, rows %u/%u), images changed %d\n", f.frame, c->has_damage,
                 c->damage.frame, same_place, c->kept_ok, c->width, f.width, c->at.origin_y, head.origin_y, c->at.height, f.height, c->height, wh, c->images_changed);
@@ -2197,8 +2214,7 @@ static void redraw_image_id(Client *c, uint32_t rid) {
         if (wl->cmds[i].type == DL_IMAGE && wl->cmds[i].u.image.image_handle == (int)r.id) uses = true;
     if (!uses) return;
     wl = slotted(c, wl, c->ras_y);
-    for (int i = 0; i < GPU_FONT_SLOTS; i++) g_atlases[i] = c->ns.font[i] ? c->atlas[i].tex : NULL;
-    for (int i = 0; i < GPU_MAX_IMAGES; i++) g_images[i] = c->ns.image[i] ? c->images[i].tex : NULL;
+    bind_textures(c);
     double t0 = stat_now();
     if (gpu_trace()) fprintf(stderr, "[gpu] video redraw: window list %.1f ms, slotted %.1f ms (%d records)\n", tw1_ - tw_, t0 - tw1_, wl->count);
     /* (only where it shows: its commands' bounds, under their transforms) */
