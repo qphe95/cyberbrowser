@@ -374,7 +374,13 @@ static void upload_image_vec(Client *c, const uint8_t *m, uint32_t len) {
     TgImage t;
     TgVec v;
     if (!gpu_vec_parse(m, len, &c->ns, &t, &v)) {
-        fprintf(stderr, "[gpu] tab %u: malformed vector image (%u bytes)\n", c->tab, len);
+        fprintf(stderr, "[gpu] tab %u: malformed vector image (%u bytes", c->tab, len);
+        if (len >= 28) {
+            uint32_t h_[7];
+            memcpy(h_, m, sizeof h_);
+            fprintf(stderr, ": id %u, %ux%u, %u ops, %u floats, %u layers, %u clips", h_[0], h_[1], h_[2], h_[3], h_[4], h_[5], h_[6]);
+        }
+        fprintf(stderr, ")\n");
         return;
     }
     Res *r = &c->images[t.id];

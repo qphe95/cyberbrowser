@@ -572,7 +572,8 @@ static void vr_box(VecRec *R, int layer, const float box[4], float out[4])
 static int vr_layer(void *ud, int w, int h)
 {
     VecRec *R = (VecRec *)ud;
-    if (R->nlayers >= TG_VEC_MAX_LAYERS || w <= 0 || h <= 0 || w > 4096 || h > 4096) { R->bad = true; return -1; }
+    if (R->nlayers >= TG_VEC_MAX_LAYERS || w <= 0 || h <= 0 || w > GPU_MAX_VEC_SIDE || h > GPU_MAX_VEC_SIDE ||
+        (uint64_t)w * h > GPU_MAX_VEC_PX) { R->bad = true; return -1; }
     R->lay[R->nlayers][0] = (uint32_t)w;
     R->lay[R->nlayers][1] = (uint32_t)h;
     int k = R->nlayers++;

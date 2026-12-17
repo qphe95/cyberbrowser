@@ -611,15 +611,19 @@ static ImagePixels *decode_svg(const uint8_t *d, size_t n, int nw, int nh, int w
     if (ww >= (1 << 20) || wh >= (1 << 20)) ww = wh = 0;
     float scale = 1.0f;
     if (ww > 0 && wh > 0) scale = fmaxf((float)ww / sw, (float)wh / sh);
-    if (sw * scale > 4096.0f || sh * scale > 4096.0f) scale = 4096.0f / fmaxf(sw, sh);
+    /* (the GPU's bounds for a vector image, GPU_MAX_VEC_SIDE a side and GPU_MAX_VEC_PX in all: a long sprite drawn
+     * 1:1 rather than shrunk to its longest side's 4096) */
+    if (sw * scale > (float)GPU_MAX_VEC_SIDE || sh * scale > (float)GPU_MAX_VEC_SIDE) scale = (float)GPU_MAX_VEC_SIDE / fmaxf(sw, sh);
+    if ((double)sw * scale * sh * scale > (double)GPU_MAX_VEC_PX) scale = (float)sqrt((double)GPU_MAX_VEC_PX / ((double)sw * sh));
     int iw = (int)(sw * scale + 0.5f), ih = (int)(sh * scale + 0.5f);
     if (iw < 1) iw = 1;   /* (a sliver of a ratio: a pixel of it still, stretched where drawn) */
     if (ih < 1) ih = 1;
     /* (no ratio of its own: drawn into the size asked for, its viewport that) */
-    if ((dims & 8u) && !(dims & 4u) && ww > 0 && wh > 0 && ww <= 4096 && wh <= 4096) { iw = ww; ih = wh; }
+    if ((dims & 8u) && !(dims & 4u) && ww > 0 && wh > 0 && ww <= GPU_MAX_VEC_SIDE && wh <= GPU_MAX_VEC_SIDE &&
+        (uint64_t)ww * wh <= GPU_MAX_VEC_PX) { iw = ww; ih = wh; }
     int ow = 0, oh = 0;
     /* (drawn by the GPU: what it draws recorded; an <img> has no color context, currentColor is black) */
-    if (iw > 0 && ih > 0 && iw <= 4096 && ih <= 4096) {
+    if (iw > 0 && ih > 0 && iw <= GPU_MAX_VEC_SIDE && ih <= GPU_MAX_VEC_SIDE && (uint64_t)iw * ih <= GPU_MAX_VEC_PX) {
         uint8_t *blob = NULL;
         size_t bl = 0;
         ImagePixels *px = (ImagePixels *)calloc(1, sizeof(ImagePixels));

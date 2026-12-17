@@ -1354,6 +1354,9 @@ static void test_ui_core(void) {
     memcpy(m + sizeof(nv), "https://a.com/", 14);
     CHECK(ui_tab_message(TU_NAVIGATE, m, sizeof(nv) + 14, &u) == TU_NAVIGATE && u.new_tab == 1 &&
           !strcmp(u.text, "https://a.com/"));
+    nv.new_tab = 2;     /* (a link's menu) */
+    memcpy(m, &nv, sizeof(nv));
+    CHECK(ui_tab_message(TU_NAVIGATE, m, sizeof(nv) + 14, &u) == TU_NAVIGATE && u.new_tab == 2);
     CHECK(ui_tab_message(TU_NAVIGATE, m, sizeof(nv), &u) == 0);                      /* no URL */
     m[sizeof(nv) + 5] = 0;
     CHECK(ui_tab_message(TU_NAVIGATE, m, sizeof(nv) + 14, &u) == 0);                 /* a NUL in it */

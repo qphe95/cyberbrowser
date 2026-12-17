@@ -27,7 +27,7 @@
  * CYBER_UI_SCRIPT=<file>: run commands from a file, one per line, for tests:
  *   open URL | go URL | waitload [MS [QUIET]] (logs the load's timing) | wait MS | click X Y | scroll DY |
  *   smoothwheel X Y DY (a wheel notch's scroll, spread out as the mouse wheel's is) |
- *   select I | close | resize W H | shot FILE.bmp | log TEXT | quit |
+ *   select I | close | resize W H | shot FILE.bmp | log TEXT | quit | wrclick X Y (right-click; CYBER_LINK_MENU_PICK=n) |
  *   detach (the active tab into a new window) | attach W (into window W) |
  *   dragout | dragto W (the same, dragged with the mouse handlers) |
  *   window W (later commands act on window W) |
@@ -85,6 +85,7 @@ typedef struct Tab {
     unsigned frames;
     bool vis_told, visible;     /* what its process was last told (UT_VISIBLE) */
     UiGesture gesture;          /* its process's last click, for opening a tab */
+    UiGesture menu_gesture;     /* its last right-click, for a link's menu (TU_NAVIGATE new_tab 2) */
     int reuses;   /* (pages its process has loaded since it started) */
     bool spare;   /* (g_spare: a process for its site's next page, in no window) */
     /* A popup a page opened (window.open, TU_OPEN_POPUP): its opener (g_tabs index + 1, 0 none)
@@ -685,6 +686,59 @@ static void open_tab_in(int wi, const char *url) {
     update_chrome(&g_wins[wi]);
 }
 
+/* A new tab for url right after window wi's active one, left in the background (a link's "Open link in new tab"). */
+static void open_tab_behind(int wi, const char *url) {
+    Win *w = &g_wins[wi];
+    int ti = new_tab();
+    if (ti < 0 || !w->used) return;
+    int was = w->active;
+    snprintf(g_tabs[ti].url, sizeof(g_tabs[ti].url), "%s", url);
+    insert_tab(wi, ti, was + 1);
+    w->active = was;
+    start_process(&g_tabs[ti]);
+    update_chrome(w);
+}
+
+/* A link's menu (a right-click on a link the page left alone): shown from the window's own message, not from
+ * inside the tab's message being read, as TrackPopupMenu runs a message loop of its own. */
+#define WM_CYBER_LINK_MENU (WM_APP + 41)
+static char g_menu_url[PROTO_URL_MAX + 1];
+static void link_menu_post(Tab *t, const char *url) {
+    snprintf(g_menu_url, sizeof g_menu_url, "%s", url);
+    PostMessageW(g_wins[t->win].wnd, WM_CYBER_LINK_MENU, 0, 0);
+}
+static int new_window(int x, int y, int cw, int ch);
+static void clipboard_set(HWND owner, const char *u8);
+static void link_menu_show(int wi) {
+    if (wi < 0 || wi >= MAX_WINS || !g_wins[wi].used || !g_menu_url[0]) return;
+    Win *w = &g_wins[wi];
+    char url[PROTO_URL_MAX + 1];
+    snprintf(url, sizeof url, "%s", g_menu_url);
+    g_menu_url[0] = 0;
+    bool web = !strncmp(url, "http://", 7) || !strncmp(url, "https://", 8);
+    HMENU m = CreatePopupMenu();
+    if (!m) return;
+    UINT fl = MF_STRING | (web ? 0 : MF_GRAYED);
+    AppendMenuW(m, fl, 1, L"Open link in new tab");
+    AppendMenuW(m, fl, 2, L"Open link in new window");
+    AppendMenuW(m, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(m, MF_STRING, 3, L"Copy link address");
+    POINT at;
+    GetCursorPos(&at);
+    SetForegroundWindow(w->wnd);
+    /* (CYBER_LINK_MENU_PICK=<n>: item n taken without the menu shown, for scripts) */
+    const char *pick_ = getenv("CYBER_LINK_MENU_PICK");
+    int cmd = pick_ ? atoi(pick_) : (int)TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, at.x, at.y, 0, w->wnd, NULL);
+    if (!web && cmd != 3) cmd = 0;
+    DestroyMenu(m);
+    ui_log("[ui] link menu for %s: %d", url, cmd);
+    if (cmd == 1) open_tab_behind(wi, url);
+    else if (cmd == 2) {
+        int nw = new_window(CW_USEDEFAULT, CW_USEDEFAULT, w->cw, w->ch);
+        if (nw >= 0) open_tab_in(nw, url);
+    } else if (cmd == 3) clipboard_set(w->wnd, url);
+}
+
 /* Tab ti goes: its opener told (UT_POPUP_GONE), its popups left with none. */
 static void popup_links_drop(int ti) {
     Tab *t = &g_tabs[ti];
@@ -1188,6 +1242,15 @@ static void from_tab(Tab *t, const ChanMsg *m) {
         return;
     }
     case TU_NAVIGATE:
+        /* A link's menu: only for a right-click the user gave this tab, once (a page can't pop menus by itself) */
+        if (u.new_tab == 2) {
+            if (!ui_may_open_tab(&t->menu_gesture, GetTickCount())) {
+                ui_log("[ui] tab %u may not show a link menu now (no right-click): %s", t->id, u.text);
+                return;
+            }
+            link_menu_post(t, u.text);
+            return;
+        }
         /* A new tab only for a click the user gave this tab (ui_core.h). */
         if (u.new_tab && !ui_may_open_tab(&t->gesture, GetTickCount())) {
             ui_log("[ui] tab %u may not open a tab now (no click): %s", t->id, u.text);
@@ -1419,8 +1482,11 @@ static void send_active(Win *w, uint16_t type, const void *p, uint32_t n) {
     bool gesture = type == UT_CLICK;
     if (type == UT_MOUSE) gesture = ((const UtMouse *)p)->kind != UT_MOUSE_MOVE;
     if (type == UT_KEY) gesture = ((const UtKey *)p)->kind == UT_KEY_DOWN && !strcmp(((const UtKey *)p)->key, "Enter");
-    if (t && t->started && chan_send(&t->chan, type, p, n, 100) && gesture)
+    if (t && t->started && chan_send(&t->chan, type, p, n, 100) && gesture) {
         ui_gesture(&t->gesture, GetTickCount());    /* lets it open one tab */
+        if (type == UT_MOUSE && ((const UtMouse *)p)->kind == UT_MOUSE_UP && ((const UtMouse *)p)->button == 2)
+            ui_gesture(&t->menu_gesture, GetTickCount());   /* and show one link menu */
+    }
 }
 
 /* To the tab and, so the content moves at once, to the GPU process (over a
@@ -2003,6 +2069,9 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     }
     Win *w = &g_wins[wi];
     switch (msg) {
+    case WM_CYBER_LINK_MENU:
+        link_menu_show(wi);
+        return 0;
     case WM_NCCALCSIZE:
         /* No frame: the whole window is the client, but for the part a maximized window has
          * off the screen. */
@@ -2254,6 +2323,12 @@ static bool script_command(void) {
         SendMessageW(w->wnd, WM_MOUSEMOVE, 0, MAKELPARAM(a, b));
         SendMessageW(w->wnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(a, b));
         SendMessageW(w->wnd, WM_LBUTTONUP, 0, MAKELPARAM(a, b));
+        return true;
+    }
+    if (sscanf(g_cmd, "wrclick %d %d", &a, &b) == 2) {   /* (a right-click, window coordinates) */
+        SendMessageW(w->wnd, WM_MOUSEMOVE, 0, MAKELPARAM(a, b));
+        SendMessageW(w->wnd, WM_RBUTTONDOWN, MK_RBUTTON, MAKELPARAM(a, b));
+        SendMessageW(w->wnd, WM_RBUTTONUP, 0, MAKELPARAM(a, b));
         return true;
     }
     if (sscanf(g_cmd, "wmove %d %d", &a, &b) == 2) { SendMessageW(w->wnd, WM_MOUSEMOVE, 0, MAKELPARAM(a, b)); return true; }

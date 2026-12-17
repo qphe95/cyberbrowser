@@ -158,7 +158,8 @@ bool gpu_canvas_parse(const uint8_t *m, uint32_t len, TgCanvas *cv);
 /*@ requires \valid_read(m + (0 .. len - 1)) && \valid_read(ns) && \valid(t) && \valid(fx);
     requires \separated(t, fx, m + (0 .. len - 1), ns);
     assigns *t, *fx;
-    ensures \result ==> t->id < GPU_MAX_IMAGES && 1 <= t->width <= GPU_MAX_W && 1 <= t->height <= GPU_MAX_H &&
+    ensures \result ==> t->id < GPU_MAX_IMAGES && 1 <= t->width <= GPU_MAX_VEC_SIDE && 1 <= t->height <= GPU_MAX_VEC_SIDE &&
+        t->width * t->height <= GPU_MAX_VEC_PX &&
         1 <= fx->nops <= TG_FX_MAX_OPS && fx->ntab <= TG_FX_MAX_TAB &&
         len == TG_IMAGE_BYTES + TG_FX_BYTES + fx->nops * TG_FX_OP_BYTES + fx->ntab * 4 &&
         fx->source < GPU_MAX_IMAGES && ns->image[fx->source] != 0 && fx->source != t->id &&
@@ -170,7 +171,8 @@ bool gpu_fx_parse(const uint8_t *m, uint32_t len, const GpuClientRes *ns, TgImag
 #define TG_VEC_BYTES 16u
 #define TG_VEC_OP_BYTES 128u
 
-/*@ predicate vec_layer_ok{L}(uint8_t *l) = 1 <= g32(l) <= GPU_MAX_W && 1 <= g32(l + 4) <= GPU_MAX_H;
+/*@ predicate vec_layer_ok{L}(uint8_t *l) = 1 <= g32(l) <= GPU_MAX_VEC_SIDE && 1 <= g32(l + 4) <= GPU_MAX_VEC_SIDE &&
+        g32(l) * g32(l + 4) <= GPU_MAX_VEC_PX;
 
     predicate vec_op_ok{L}(uint8_t *o, GpuClientRes *ns, integer id, integer ntab, integer nlayers, integer nclips) =
         g32(o) < TG_VEC_NOPS && g32(o + 4) < nlayers &&
@@ -194,7 +196,8 @@ bool gpu_fx_parse(const uint8_t *m, uint32_t len, const GpuClientRes *ns, TgImag
 /*@ requires \valid_read(m + (0 .. len - 1)) && \valid_read(ns) && \valid(t) && \valid(v);
     requires \separated(t, v, m + (0 .. len - 1), ns);
     assigns *t, *v;
-    ensures \result ==> t->id < GPU_MAX_IMAGES && 1 <= t->width <= GPU_MAX_W && 1 <= t->height <= GPU_MAX_H &&
+    ensures \result ==> t->id < GPU_MAX_IMAGES && 1 <= t->width <= GPU_MAX_VEC_SIDE && 1 <= t->height <= GPU_MAX_VEC_SIDE &&
+        t->width * t->height <= GPU_MAX_VEC_PX &&
         1 <= v->nops <= TG_VEC_MAX_OPS && v->ntab <= TG_VEC_MAX_TAB && 1 <= v->nlayers <= TG_VEC_MAX_LAYERS &&
         v->nclips <= TG_VEC_MAX_CLIPS &&
         len == TG_IMAGE_BYTES + TG_VEC_BYTES + v->nlayers * 8 + v->nops * TG_VEC_OP_BYTES + v->ntab * 4 &&

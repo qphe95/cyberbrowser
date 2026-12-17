@@ -698,7 +698,7 @@ static bool send_image_in(int handle, int depth) {
         /* (one the GPU draws from vector paths: the images it draws from first) */
         g_image_gen[handle] = gen;
         TgVec v;
-        if (depth > 8 || dw > GPU_MAX_W || dh > GPU_MAX_H || fxn < sizeof(v)) return true;
+        if (depth > 8 || dw > GPU_MAX_VEC_SIDE || dh > GPU_MAX_VEC_SIDE || (uint64_t)dw * dh > GPU_MAX_VEC_PX || fxn < sizeof(v)) return true;
         memcpy(&v, fx, sizeof(v));
         size_t opo = sizeof(v) + (size_t)v.nlayers * 8;
         if (v.nops == 0 || v.nops > TG_VEC_MAX_OPS || v.nlayers == 0 || v.nlayers > TG_VEC_MAX_LAYERS ||
@@ -718,7 +718,7 @@ static bool send_image_in(int handle, int depth) {
     if (fx && fxt == TG_IMAGE_FX) {
         g_image_gen[handle] = gen;
         TgFx f;
-        if (depth > 8 || dw > GPU_MAX_W || dh > GPU_MAX_H || fxn < sizeof(f)) return true;
+        if (depth > 8 || dw > GPU_MAX_VEC_SIDE || dh > GPU_MAX_VEC_SIDE || (uint64_t)dw * dh > GPU_MAX_VEC_PX || fxn < sizeof(f)) return true;
         memcpy(&f, fx, sizeof(f));
         if (f.nops == 0 || f.nops > TG_FX_MAX_OPS || fxn != sizeof(f) + (size_t)f.nops * sizeof(TgFxOp) + (size_t)f.ntab * sizeof(float)) return true;
         if ((int)f.source == handle || !send_image((int)f.source, depth + 1)) return (int)f.source == handle;

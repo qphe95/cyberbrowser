@@ -3075,6 +3075,22 @@
         return d ? (global.__cyberRawElementFromPoint ? global.__cyberRawElementFromPoint(d, x, y) : d.elementFromPoint(x, y)) || d.documentElement : null;
     }
     function flatParent(n) { return n.assignedSlot || n.parentNode || n.host || null; }
+    /* A right-click's link (an <a> or <area> with an href, the hit or around it): its URL to the tab's top page's
+     * __cyberTabMenu, for the browser's menu.  A frame's goes to the top one's, which the tab reads. */
+    function linkMenu(t) {
+        for (var n = t, k = 0; n && k < 1000; n = flatParent(n), k++) {
+            if (n.nodeType !== 1 || !/^(a|area)$/.test(n.localName || '') || !n.hasAttribute('href') && !n.hasAttribute('xlink:href')) continue;
+            var h = n.href;
+            if (h && typeof h === 'object') h = h.animVal;
+            if (!h) h = n.getAttribute('href') || n.getAttribute('xlink:href');
+            var u;
+            try { u = new global.URL(String(h), n.baseURI).href; } catch (e) { return; }
+            var top = global;
+            try { if (global.top && typeof global.top.__cyberTabMenu === 'function') top = global.top; } catch (e) { }
+            if (typeof top.__cyberTabMenu === 'function') top.__cyberTabMenu(u);
+            return;
+        }
+    }
     /* (a disabled form control gets no mouse events, HTML 4.10.18.5) */
     function controlDisabled(el) {
         return /^(button|input|select|textarea|optgroup|option|fieldset)$/.test(el.localName || '') && el.matches(':disabled');
@@ -3984,6 +4000,13 @@
             pointer.buttons &= ~(button === 1 ? 4 : button === 2 ? 2 : 1 << button);
             if (pointer.over && pointer.over !== t && !pointer.over.isConnected) overTo(t, x, y);
             bothEvents(t, x, y, button, 'pointerup', 'mouseup');
+            /* (the secondary button let go: contextmenu, as Windows browsers send it, after mouseup.  Left alone over a
+             * link, the browser's menu for it -- open in a new tab -- the UI's to show: __cyberTabMenu) */
+            if (button === 2 && t.isConnected) {
+                var ci = mouseInit(x, y, 2);
+                ci.pointerId = 1; ci.pointerType = 'mouse'; ci.isPrimary = true;
+                if (trusted(t, global.PointerEvent || MouseEvent, 'contextmenu', ci)) linkMenu(t);
+            }
             var on = pointer.pressed && commonAncestor(pointer.pressed, t);
             pointer.pressed = null;
             if (on && on.nodeType === 1 && !inDisabledControl(on)) {

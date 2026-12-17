@@ -2045,17 +2045,19 @@ static void load_progress(void) {
  * for the UI, which allows one for a click it gave).  "new:<url>" for that. */
 static const char INPUT_JS[] =
     "globalThis.__cyberTabOpen = function (u) { globalThis.__cyber_tab_open_url = String(u); return true; };"
+    "globalThis.__cyberTabMenu = function (u) { globalThis.__cyber_tab_menu_url = String(u); };"
     "globalThis.__cyber_tab_input = function (kind, x, y, button) {"
     "  var I = globalThis.__cyberInput;"
     "  if (!I) return '';"
     "  globalThis.__cyber_tab_open_url = '';"
+    "  globalThis.__cyber_tab_menu_url = '';"
     "  if (kind === 0) I.move(x, y);"
     "  else if (kind === 1) { I.move(x, y); I.down(x, y, button); }"
     "  else if (kind === 2) { I.move(x, y); I.up(x, y, button); }"
     "  else if (kind === 3) { I.move(x, y); I.down(x, y, 0); I.up(x, y, 0); }"
-    "  var u = globalThis.__cyber_tab_open_url;"
-    "  globalThis.__cyber_tab_open_url = '';"
-    "  return u ? 'new:' + u : '';"
+    "  var u = globalThis.__cyber_tab_open_url, mu = globalThis.__cyber_tab_menu_url;"
+    "  globalThis.__cyber_tab_open_url = globalThis.__cyber_tab_menu_url = '';"
+    "  return u ? 'new:' + u : mu ? 'menu:' + mu : '';"
     "};"
     "globalThis.__cyber_tab_key = function (kind, k, noScroll) {"
     "  var I = globalThis.__cyberInput;"
@@ -2136,12 +2138,14 @@ static void input_result(JSContextHandle ctx, GCValue r) {
         return;
     }
     const char *s = JS_ToCString(ctx, r);
-    if (s && strncmp(s, "new:", 4) == 0 && strlen(s + 4) >= 1 && strlen(s + 4) <= PROTO_URL_MAX) {
+    /* ("menu:<url>": a right-click on a link the page didn't take, its menu the UI's to show) */
+    int menu_ = s && strncmp(s, "menu:", 5) == 0;
+    if (s && (strncmp(s, "new:", 4) == 0 || menu_) && strlen(s + 4 + menu_) >= 1 && strlen(s + 4 + menu_) <= PROTO_URL_MAX) {
         static uint8_t msg[sizeof(TuNavigate) + PROTO_URL_MAX];
-        TuNavigate nav = { 1 };
+        TuNavigate nav = { menu_ ? 2u : 1u };
         memcpy(msg, &nav, sizeof(nav));
-        size_t n = strlen(s + 4);
-        memcpy(msg + sizeof(nav), s + 4, n);
+        size_t n = strlen(s + 4 + menu_);
+        memcpy(msg + sizeof(nav), s + 4 + menu_, n);
         chan_send(&g_chan, TU_NAVIGATE, msg, (uint32_t)(sizeof(nav) + n), 1000);
     }
     { extern void timer_microtask_checkpoint(JSContextHandle ctx); timer_microtask_checkpoint(ctx); }

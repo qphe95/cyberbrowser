@@ -116,7 +116,9 @@ bool gpu_canvas_parse(const uint8_t *m, uint32_t len, TgCanvas *cv) {
 bool gpu_fx_parse(const uint8_t *m, uint32_t len, const GpuClientRes *ns, TgImage *t, TgFx *fx) {
     if (len < TG_IMAGE_BYTES + TG_FX_BYTES) return false;
     uint32_t id = rd32(m), w = rd32(m + 4), h = rd32(m + 8);
-    if (id >= GPU_MAX_IMAGES || w == 0 || h == 0 || w > GPU_MAX_W || h > GPU_MAX_H) return false;
+    /* (a vector image's bounds: an SVG's filtered or masked group is one, the size of the image it is drawn in) */
+    if (id >= GPU_MAX_IMAGES || w == 0 || h == 0 || w > GPU_MAX_VEC_SIDE || h > GPU_MAX_VEC_SIDE ||
+        (uint64_t)w * h > GPU_MAX_VEC_PX) return false;
     uint32_t src = rd32(m + TG_IMAGE_BYTES), nops = rd32(m + TG_IMAGE_BYTES + 4), ntab = rd32(m + TG_IMAGE_BYTES + 8);
     if (src >= GPU_MAX_IMAGES || ns->image[src] == 0 || src == id || nops == 0 || nops > TG_FX_MAX_OPS || ntab > TG_FX_MAX_TAB)
         return false;
@@ -146,7 +148,8 @@ bool gpu_fx_parse(const uint8_t *m, uint32_t len, const GpuClientRes *ns, TgImag
 bool gpu_vec_parse(const uint8_t *m, uint32_t len, const GpuClientRes *ns, TgImage *t, TgVec *v) {
     if (len < TG_IMAGE_BYTES + TG_VEC_BYTES) return false;
     uint32_t id = rd32(m), w = rd32(m + 4), h = rd32(m + 8);
-    if (id >= GPU_MAX_IMAGES || w == 0 || h == 0 || w > GPU_MAX_W || h > GPU_MAX_H) return false;
+    if (id >= GPU_MAX_IMAGES || w == 0 || h == 0 || w > GPU_MAX_VEC_SIDE || h > GPU_MAX_VEC_SIDE ||
+        (uint64_t)w * h > GPU_MAX_VEC_PX) return false;
     const uint8_t *hd = m + TG_IMAGE_BYTES;
     uint32_t nops = rd32(hd), ntab = rd32(hd + 4), nlayers = rd32(hd + 8), nclips = rd32(hd + 12);
     if (nops == 0 || nops > TG_VEC_MAX_OPS || ntab > TG_VEC_MAX_TAB || nlayers == 0 || nlayers > TG_VEC_MAX_LAYERS ||
@@ -164,7 +167,7 @@ bool gpu_vec_parse(const uint8_t *m, uint32_t len, const GpuClientRes *ns, TgIma
      */
     for (uint32_t k = 0; k < nlayers; k++) {
         uint32_t lw = rd32(lay + k * 8), lh = rd32(lay + k * 8 + 4);
-        if (lw == 0 || lh == 0 || lw > GPU_MAX_W || lh > GPU_MAX_H) return false;
+        if (lw == 0 || lh == 0 || lw > GPU_MAX_VEC_SIDE || lh > GPU_MAX_VEC_SIDE || (uint64_t)lw * lh > GPU_MAX_VEC_PX) return false;
     }
     const uint8_t *ops = lay + nlayers * 8;
     /*@ loop invariant 0 <= k <= nops;

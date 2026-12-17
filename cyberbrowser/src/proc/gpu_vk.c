@@ -2363,7 +2363,9 @@ static FxImg *vec_img(FxImg *f, uint32_t w, uint32_t h, bool eight) {
 static FxImg *vec_img_fit(FxImg *f, uint32_t w, uint32_t h, bool eight, bool fit) {
     if (!fit) return vec_img(f, w, h, eight);
     if (f->img.img && f->img.w >= w && f->img.h >= h) return f;
-    if (f->img.img) {
+    /* (grown to both sizes only within GPU_MAX_VEC_PX: a 10000 x 338 sprite's after a 4096 x 4096 image's would be a
+     * 10000 x 4096 half-float image, 330 MB) */
+    if (f->img.img && (uint64_t)(f->img.w > w ? f->img.w : w) * (f->img.h > h ? f->img.h : h) <= GPU_MAX_VEC_PX) {
         if (f->img.w > w) w = f->img.w;
         if (f->img.h > h) h = f->img.h;
     }

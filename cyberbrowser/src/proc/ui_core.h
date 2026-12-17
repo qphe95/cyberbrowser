@@ -14,7 +14,7 @@
  *                   are themselves, anything else is TAB_LOADING
  *   TU_WANT_WEBGPU  nothing
  *   TU_SCROLL_BOXES TuScrollBoxes, n <= PROTO_SCROLL_BOXES
- *   TU_NAVIGATE     TuNavigate (new_tab: one uint32, any nonzero is 1), then
+ *   TU_NAVIGATE     TuNavigate (new_tab: one uint32, 2 is 2, any other nonzero 1), then
  *                   a URL of 1 .. PROTO_URL_MAX bytes, none of them NUL
  *
  * The URL goes to the coordinator, which starts only http(s) and
@@ -35,7 +35,7 @@ typedef struct UiTabMsg {
     TuFrame frame;                  /* TU_FRAME */
     TuScrollBoxes boxes;            /* TU_SCROLL_BOXES */
     uint32_t state;                 /* TU_STATE: TAB_LOADING, TAB_LOADED or TAB_LOAD_FAILED */
-    uint32_t new_tab;               /* TU_NAVIGATE: 0 or 1 */
+    uint32_t new_tab;               /* TU_NAVIGATE: 0, 1 (a new tab) or 2 (a link's menu, for a right-click) */
     uint32_t text_len;              /* TU_TITLE, TU_NAVIGATE: of text */
     char text[PROTO_URL_MAX + 1];   /* the title or the URL, NUL-terminated after text_len */
 } UiTabMsg;
@@ -69,7 +69,7 @@ typedef struct UiGesture {
         out->boxes.n <= PROTO_SCROLL_BOXES;
     ensures \result == TU_NAVIGATE ==> type == TU_NAVIGATE &&
         sizeof(TuNavigate) < len <= sizeof(TuNavigate) + PROTO_URL_MAX &&
-        out->new_tab == (u32le(data) != 0 ? 1 : 0) && out->text_len == len - sizeof(TuNavigate) &&
+        out->new_tab == (u32le(data) == 2 ? 2 : u32le(data) != 0 ? 1 : 0) && out->text_len == len - sizeof(TuNavigate) &&
         (\forall integer i; 0 <= i < out->text_len ==>
             out->text[i] == (char)data[sizeof(TuNavigate) + i] && out->text[i] != 0) &&
         out->text[out->text_len] == 0;

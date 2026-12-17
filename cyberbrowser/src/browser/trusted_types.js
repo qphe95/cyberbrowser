@@ -36,6 +36,26 @@ function illegal(name) { return function () { throw TE("Failed to construct '" +
 
 /* ================================================================ the trusted types */
 var DATA = new WeakMap();
+/* (a trusted value made in another window's realm -- Google Docs makes its TrustedHTML with the top page's policy and
+ * sets it into an element in one of its frames, which Chrome takes: each realm has its own DATA, so a value not in
+ * this one's is looked for in its parents', through __cyberTTLookup, which only reads) */
+function dataOf(o) {
+    var d = DATA.get(o);
+    if (d || !win) return d;
+    try {
+        for (var w = win, k = 0; k < 32; k++) {
+            var p = w.parent;
+            if (!p || p === w) break;
+            w = p;
+            if (typeof p.__cyberTTLookup === 'function' && (d = p.__cyberTTLookup(o))) return d;
+        }
+    } catch (e) { }
+    return undefined;
+}
+if (win) Object.defineProperty(global, '__cyberTTLookup', { value: function (o) {
+    var d = isObj(o) ? DATA.get(o) : null;
+    return d ? { type: d.type, value: d.value } : null;
+} });
 function trustedClass(name) {
     var C = illegal(name);
     iface(name, C);
@@ -45,7 +65,7 @@ function trustedClass(name) {
 }
 var TrustedHTML = trustedClass('TrustedHTML'), TrustedScript = trustedClass('TrustedScript'), TrustedScriptURL = trustedClass('TrustedScriptURL');
 function make(C, name, value) { var o = Object.create(C.prototype); DATA.set(o, { type: name, value: value }); return o; }
-function isType(v, name) { var d = isObj(v) ? DATA.get(v) : null; return !!d && d.type === name; }
+function isType(v, name) { var d = isObj(v) ? dataOf(v) : null; return !!d && d.type === name; }
 /* fromLiteral (tentative): a template literal with no substitutions, its one string as the value (TrustedHTML's
  * normalized: parsed and serialized) */
 [[TrustedHTML, 'TrustedHTML'], [TrustedScript, 'TrustedScript'], [TrustedScriptURL, 'TrustedScriptURL']].forEach(function (p) {
@@ -248,8 +268,8 @@ function ttViolation(sink, sample) {
 /* Trusted Types "get Trusted Types-compliant parser options": options with a sanitizer or runScripts true are the default
  * policy's createParserOptions' to vet (given a copy, its sanitizer a Sanitizer); without one they are a violation. */
 function parserOptions(html, options, sink, el) {
-    var raw = function (h) { var d = isObj(h) ? DATA.get(h) : null; return d && d.type === 'TrustedHTML' ? d.value : null; };
-    var od = isObj(options) ? DATA.get(options) : null;
+    var raw = function (h) { var d = isObj(h) ? dataOf(h) : null; return d && d.type === 'TrustedHTML' ? d.value : null; };
+    var od = isObj(options) ? dataOf(options) : null;
     if (od && od.type === 'TrustedHTMLParserOptions') { var r0 = raw(html); return { html: r0 !== null ? r0 : String(html), options: od.value }; }
     if (bypass || !ttPolicies().length) return { html: html, options: options };
     var n = {}, vet = false;
@@ -280,7 +300,7 @@ function parserOptions(html, options, sink, el) {
 /* (a streaming unsafe sink's options: no markup to vet up front, so, enforced, the default policy's createParserOptions
  * decides them, and without one it is a violation) */
 function streamOptions(options, sink) {
-    var od = isObj(options) ? DATA.get(options) : null;
+    var od = isObj(options) ? dataOf(options) : null;
     if (od && od.type === 'TrustedHTMLParserOptions') return od.value;
     if (bypass || !ttPolicies().length) return options;
     var n = {};
@@ -315,7 +335,7 @@ function compliant(expected, input, sink, el, attr) {
         var po = PS.get(defaultPolicy).options.createParserOptions.call(undefined, { runScripts: sink === 'Range createContextualFragment' }, 'TrustedHTMLParserOptions', sink);
         if (!isObj(po) && ttViolation(sink, '')) throw TE("Failed to set '" + sink + "': the default policy's createParserOptions did not return an object.");
         if (isObj(po) && hasSanitizer(po)) {
-            var dv = isObj(input) ? DATA.get(input) : null;
+            var dv = isObj(input) ? dataOf(input) : null;
             return sanitizedMarkup(dv && dv.type === 'TrustedHTML' ? dv.value : String(input), po.sanitizer, el);
         }
     }
@@ -325,7 +345,7 @@ function compliant(expected, input, sink, el, attr) {
         expected = 'TrustedScript';
         sink = 'Element ' + a;
     }
-    var d = isObj(input) ? DATA.get(input) : null;
+    var d = isObj(input) ? dataOf(input) : null;
     if (d && d.type === expected) return d.value;
     var req = ttPolicies();
     if (!req.length) return typeof input === 'string' ? input : String(input);
@@ -378,7 +398,7 @@ Object.defineProperty(global, '__cyberTTWrapWrite', { configurable: true, value:
                 if (bypass || !ttPolicies().length) return orig.apply(this, arguments);
                 var all = true, text = '';
                 for (var i = 0; i < arguments.length; i++) {
-                    var v = arguments[i], dv = isObj(v) ? DATA.get(v) : null;
+                    var v = arguments[i], dv = isObj(v) ? dataOf(v) : null;
                     if (dv && dv.type === 'TrustedHTML') text += dv.value;
                     else { all = false; text += String(v); }
                 }
@@ -396,7 +416,7 @@ Object.defineProperty(global, '__cyberTTWrapWrite', { configurable: true, value:
 global.__cyberTTWrapWrite();
 /* (setTimeout / setInterval with code: a TrustedScript's text, else the string made compliant for the sink) */
 Object.defineProperty(global, '__cyberTTTimer', { configurable: true, value: function (v, interval) {
-    var d = isObj(v) ? DATA.get(v) : null;
+    var d = isObj(v) ? dataOf(v) : null;
     if (d && d.type === 'TrustedScript') return d.value;
     var sink = (win ? 'Window' : 'WorkerGlobalScope') + (interval ? ' setInterval' : ' setTimeout');
     return compliant('TrustedScript', v, sink, null);
@@ -437,8 +457,8 @@ Object.defineProperty(global, '__cyberTTBypass', { configurable: true, value: fu
 
 /* (the engine's: a value's trusted type data, the default policy's) */
 Object.defineProperty(global, '__cyberTrustedTypes', { configurable: true, value: {
-    typeOf: function (v) { var d = isObj(v) ? DATA.get(v) : null; return d ? d.type : null; },
-    valueOf: function (v) { var d = isObj(v) ? DATA.get(v) : null; return d ? d.value : null; },
+    typeOf: function (v) { var d = isObj(v) ? dataOf(v) : null; return d ? d.type : null; },
+    valueOf: function (v) { var d = isObj(v) ? dataOf(v) : null; return d ? d.value : null; },
     defaultPolicy: function () { return defaultPolicy; },
     required: function () { return !bypass && ttPolicies().length > 0; },
     parserOptions: parserOptions,

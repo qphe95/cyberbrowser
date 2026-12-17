@@ -78,7 +78,10 @@ uint16_t ui_tab_message(uint16_t type, const uint8_t *data, uint32_t len, UiTabM
         }
         out->text[n] = 0;
         out->text_len = n;
-        out->new_tab = rd32(data) ? 1 : 0;
+        {
+            uint32_t v = rd32(data);
+            out->new_tab = v == 2 ? 2u : v ? 1u : 0u;
+        }
         return TU_NAVIGATE;
     }
     default:

@@ -114,7 +114,7 @@ typedef struct TuFrame {
 } TuFrame;
 
 typedef struct TuNavigate {
-    uint32_t new_tab;   /* target=_blank: open in a new tab */
+    uint32_t new_tab;   /* 0 here; 1 target=_blank: open in a new tab; 2 the link a right-click was on: its menu */
 } TuNavigate;
 
 enum { TAB_LOADING = 1, TAB_LOADED, TAB_LOAD_FAILED };
@@ -587,6 +587,11 @@ enum {
 #define TG_VEC_EXTENDED 4u      /* flags: a radial gradient's focus outside it (plutovg's extended) */
 #define TG_VEC_MAX_OPS 65536
 #define TG_VEC_MAX_TAB (16u << 20)
+/* A vector image (TG_IMAGE_VEC): up to 16384 a side, as a raster image may be (GPU_IMAGE_MAX), within 4096 x 4096's
+ * pixels (its drawing's layers are half-float images that size).  Google Docs' icon sprite is 10000 x 338, drawn
+ * 1:1: held to 4096 wide it was drawn at 0.41 and blurred. */
+#define GPU_MAX_VEC_SIDE 16384
+#define GPU_MAX_VEC_PX (4096u * 4096u)
 #define TG_VEC_MAX_LAYERS 256
 #define TG_VEC_MAX_CLIPS 4096
 typedef struct TgVec {

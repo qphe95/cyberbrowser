@@ -5948,6 +5948,9 @@ static JSShapeHandle js_new_shape(JSContextHandle ctx, JSObjectHandle proto)
 
 /* The shape is cloned. The new shape is not inserted in the shape
    hash table */
+/* JSShape.ic_cached bit: a private shape inline caches don't take (js_shape_prepare_update) */
+#define IC_SHAPE_REFUSED 0x80
+#define IC_REFUSED(sh_) (SAFE_GET_OR((JSShapeHandle)(sh_), JSShapeHandle, ic_cached, 0) & IC_SHAPE_REFUSED)
 static JSShapeHandle js_clone_shape(JSContextHandle ctx, JSShapeHandle sh1)
 {
     JSShapeHandle sh = GC_HANDLE_NULL;
@@ -12456,13 +12459,27 @@ static int js_shape_prepare_update(JSContextHandle ctx, JSObjectHandle p,
     uint32_t idx = 0;    /* prevent warning */
 
     sh = GC_SHAPE_DEREF(js_obj_shape_handle(p));
-    if (SAFE_GET_OR(sh, JSShapeHandle, is_hashed, 0) || SAFE_GET_OR(sh, JSShapeHandle, ic_cached, 0)) {
+    if (SAFE_GET_OR(sh, JSShapeHandle, is_hashed, 0) || (SAFE_GET_OR(sh, JSShapeHandle, ic_cached, 0) & 3)) {
+        /* (a private shape an inline cache took, cloned again on every change after the cache took it back: a big
+         * object a page both reads by constant key and deletes from copied all its properties per delete, Google
+         * Docs' scroll filling the heap with them.  Its clone is one caches refuse (IC_SHAPE_REFUSED), changed in
+         * place from then on, as V8's dictionary mode) */
+        BOOL refuse_ = !SAFE_GET_OR(sh, JSShapeHandle, is_hashed, 0) && SAFE_GET_OR(sh, JSShapeHandle, prop_count, 0) >= 64;
         if (pprs)
             idx = *pprs - get_shape_prop(sh);
         /* clone the shape (the resulting one is no longer hashed) */
         sh = js_clone_shape(ctx, sh);
         if (!SAFE_VALID(sh))
             return -1;
+        if (refuse_) {
+            static int noted_;
+            SAFE_SET(sh, JSShapeHandle, ic_cached, IC_SHAPE_REFUSED);
+            if (SAFE_GET_OR(sh, JSShapeHandle, prop_count, 0) >= 4096 && noted_ < 4) {
+                noted_++;
+                fprintf(stderr, "[shape] %d-property object changed after an inline cache took it: caches now skip it\n",
+                        (int)SAFE_GET_OR(sh, JSShapeHandle, prop_count, 0));
+            }
+        }
         js_free_shape(ctx_rt, GC_SHAPE_DEREF(js_obj_shape_handle(p)));
         js_obj_set_shape_handle(p, SAFE_HANDLE(sh));
         if (pprs)
@@ -26200,6 +26217,8 @@ const GCValue *jit_get_field_ic(JitIC *ic, const GCValue *objv, JSAtom atom)
     /* Fill a way.  A private receiver shape only for its own properties
      * (see JSShape.ic_cached). */
     if (!SAFE_GET_OR((JSShapeHandle)sh, JSShapeHandle, is_hashed, 0)) {
+        if (IC_REFUSED(sh))
+            return v;
         if (holder != GC_HANDLE_NULL && !js_ic_private_proto_ok((JSShapeHandle)sh)) {
             CC_INC(ipc_miss_private);
             return v;
@@ -26345,6 +26364,8 @@ const GCValue *js_feedback_get_field(JitIC *ic, const GCValue *objv, JSAtom atom
     /* Fill a way.  A private receiver shape only for its own properties
      * (see JSShape.ic_cached). */
     if (!SAFE_GET_OR((JSShapeHandle)sh, JSShapeHandle, is_hashed, 0)) {
+        if (IC_REFUSED(sh))
+            return v;
         if (holder != GC_HANDLE_NULL && !js_ic_private_proto_ok((JSShapeHandle)sh))
             return v;
         SAFE_SET((JSShapeHandle)sh, JSShapeHandle, ic_cached, SAFE_GET_OR((JSShapeHandle)sh, JSShapeHandle, ic_cached, 0) | 1);
@@ -26485,7 +26506,7 @@ int js_feedback_put_field(JSContextHandle ctx, JitIC *ic, GCValue obj, JSAtom at
         JS_NOTE_WATCHED_WRITE(p);
         set_value(ctx, &pr->u.value, val);
         gc_write_barrier(GC_VALUE_GET_HANDLE(obj), GC_VALUE_GET_HANDLE(val));
-        if (!ic->mega) {
+        if (!ic->mega && !IC_REFUSED(sh)) {
             if (!SAFE_GET_OR((JSShapeHandle)sh, JSShapeHandle, is_hashed, 0))
                 SAFE_SET((JSShapeHandle)sh, JSShapeHandle, ic_cached, SAFE_GET_OR((JSShapeHandle)sh, JSShapeHandle, ic_cached, 0) | 1);  /* (| 1: bit 2, prototype ways cached, kept) */
             js_feedback_fill(ic, i, sh, GC_HANDLE_NULL, (uint32_t)(pr - js_obj_props_of(o)));
@@ -26554,7 +26575,7 @@ static JSProperty *js_feedback_private_field(JitIC *ic, JSObjectHandle p, JSAtom
     }
     if (!find_own_property(&pr, p, atom))
         return NULL;
-    if (!ic->mega) {
+    if (!ic->mega && !IC_REFUSED(sh)) {
         if (ic->epoch != atom) {    /* another private name: start over */
             ic->n = 0;
             ic->epoch = atom;
@@ -26682,6 +26703,8 @@ const GCValue *js_interp_get_field(const GCValue *objv, JSAtom atom, GCHandle *g
     }
     /* Filled as a feedback way is: a private receiver shape only for its own properties (JSShape.ic_cached). */
     if (!SAFE_GET_OR((JSShapeHandle)sh, JSShapeHandle, is_hashed, 0)) {
+        if (IC_REFUSED(sh))
+            return v;
         if (holder != GC_HANDLE_NULL && !js_ic_private_proto_ok((JSShapeHandle)sh))
             return v;
         SAFE_SET((JSShapeHandle)sh, JSShapeHandle, ic_cached, SAFE_GET_OR((JSShapeHandle)sh, JSShapeHandle, ic_cached, 0) | 1);
@@ -26739,6 +26762,8 @@ int js_interp_put_field(JSContextHandle ctx, GCValue obj, JSAtom atom, GCValue v
         JS_NOTE_WATCHED_WRITE(p);
         set_value(ctx, &pr->u.value, val);
         gc_write_barrier(GC_VALUE_GET_HANDLE(obj), GC_VALUE_GET_HANDLE(val));
+        if (IC_REFUSED(sh))
+            return 1;
         if (!SAFE_GET_OR((JSShapeHandle)sh, JSShapeHandle, is_hashed, 0))
             SAFE_SET((JSShapeHandle)sh, JSShapeHandle, ic_cached, SAFE_GET_OR((JSShapeHandle)sh, JSShapeHandle, ic_cached, 0) | 1);  /* (| 1: bit 2, prototype ways cached, kept) */
         e->shape = sh;
