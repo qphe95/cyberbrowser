@@ -2704,7 +2704,7 @@ void init_browser_api_impl(JSContextHandle ctx, GCValue global) {
     GCValue navigator = JS_NewObject(ctx);
     DEF_PROP_STR(ctx, navigator, "userAgent", CYBER_USER_AGENT);
     DEF_PROP_STR(ctx, navigator, "appName", "Netscape");
-    DEF_PROP_STR(ctx, navigator, "appVersion", "5.0 (" CYBER_UA_OS ") " CYBER_UA_TAIL);
+    DEF_PROP_STR(ctx, navigator, "appVersion", CYBER_USER_AGENT + 8);   /* (the user agent past "Mozilla/") */
     DEF_PROP_STR(ctx, navigator, "appCodeName", "Mozilla");
     DEF_PROP_STR(ctx, navigator, "platform", CYBER_NAV_PLATFORM);
     DEF_PROP_STR(ctx, navigator, "product", "Gecko");

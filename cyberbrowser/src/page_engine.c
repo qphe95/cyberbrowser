@@ -870,10 +870,10 @@ static char *fetch_start_page(const char *url, size_t *out_size, HtmlPageStream 
     int nheaders = 0;
     /* (an error status's page shown, as browsers do: a 404's, a 400 answering a form) */
     headers[nheaders++] = "X-Cyber-Flags: keep-errors";
-    headers[nheaders++] = "User-Agent: " CYBER_USER_AGENT;
+    headers[nheaders++] = cyber_user_agent_header();
     headers[nheaders++] = "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8";
     headers[nheaders++] = "Accept-Language: en-US,en;q=0.9";
-    headers[nheaders++] = "sec-ch-ua: " CYBER_SEC_CH_UA;
+    headers[nheaders++] = cyber_sec_ch_ua_header();
     headers[nheaders++] = CYBER_UA_MOBILE[0] ? "sec-ch-ua-mobile: ?1" : "sec-ch-ua-mobile: ?0";
     headers[nheaders++] = "sec-ch-ua-platform: \"" CYBER_CH_PLATFORM "\"";
     headers[nheaders++] = "sec-fetch-dest: document";

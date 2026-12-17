@@ -19,7 +19,15 @@
 /* The browser's one user agent: what every request's User-Agent and client hints say and what navigator says, for the
  * OS this build runs on.  (They had been three: requests Windows Chrome 120, the document's Windows Chrome 125, script
  * Linux Chrome 120; a server that compares them, a bot check's, saw a client that wasn't what it said) */
-#define CYBER_CHROME_MAJOR "159"   /* (kept near current stable: Google Docs banners "no longer supported" on old majors) */
+/* The Chrome major the user agent claims follows Chrome's release schedule by the date (cyber_chrome_major(),
+ * platform.c): a fixed one goes stale, and sites like Google Docs then call the browser unsupported.
+ * CYBER_CHROME_MAJOR=<n> in the environment overrides it. */
+const char *cyber_chrome_major(void);
+const char *cyber_user_agent(void);          /* "Mozilla/5.0 (...) ... Chrome/<major>.0.0.0 ..." */
+const char *cyber_user_agent_header(void);   /* "User-Agent: <ua>" */
+const char *cyber_sec_ch_ua(void);           /* the sec-ch-ua brand list */
+const char *cyber_sec_ch_ua_header(void);    /* "sec-ch-ua: <list>" */
+#define CYBER_CHROME_MAJOR cyber_chrome_major()
 /* (the browser's own name, after the Chrome token sites look for, as Edge and Opera do: Chrome-compatible, not Chrome) */
 #define CYBER_BROWSER_NAME "CyberBrowser"
 #define CYBER_BROWSER_MAJOR "0"
@@ -45,9 +53,8 @@
 #define CYBER_CH_PLATFORM "Linux"
 #define CYBER_UA_MOBILE ""
 #endif
-#define CYBER_UA_TAIL "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" CYBER_CHROME_MAJOR ".0.0.0 " CYBER_UA_MOBILE "Safari/537.36 " CYBER_BROWSER_NAME "/" CYBER_BROWSER_VERSION
-#define CYBER_USER_AGENT "Mozilla/5.0 (" CYBER_UA_OS ") " CYBER_UA_TAIL
-#define CYBER_SEC_CH_UA "\"" CYBER_BROWSER_NAME "\";v=\"" CYBER_BROWSER_MAJOR "\", \"Chromium\";v=\"" CYBER_CHROME_MAJOR "\", \"Not.A/Brand\";v=\"24\""
+#define CYBER_USER_AGENT cyber_user_agent()
+#define CYBER_SEC_CH_UA cyber_sec_ch_ua()
 
 #ifdef __cplusplus
 extern "C" {
