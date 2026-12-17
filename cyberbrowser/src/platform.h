@@ -19,7 +19,7 @@
 /* The browser's one user agent: what every request's User-Agent and client hints say and what navigator says, for the
  * OS this build runs on.  (They had been three: requests Windows Chrome 120, the document's Windows Chrome 125, script
  * Linux Chrome 120; a server that compares them, a bot check's, saw a client that wasn't what it said) */
-#define CYBER_CHROME_MAJOR "125"
+#define CYBER_CHROME_MAJOR "159"   /* (kept near current stable: Google Docs banners "no longer supported" on old majors) */
 /* (the browser's own name, after the Chrome token sites look for, as Edge and Opera do: Chrome-compatible, not Chrome) */
 #define CYBER_BROWSER_NAME "CyberBrowser"
 #define CYBER_BROWSER_MAJOR "0"

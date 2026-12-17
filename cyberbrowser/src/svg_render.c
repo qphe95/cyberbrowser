@@ -754,7 +754,29 @@ static int grp_end(void *tok, const char *filter, const float box[4], int margin
             free(b);
         }
         if (hd >= 0 && filter && svg_vec_filter_hook) { int h2 = svg_vec_filter_hook(filter, box, margin, w, h, hd); if (h2 >= 0) hd = h2; }
-        if (hd >= 0 && mask && svg_vec_mask_hook) { int h2 = svg_vec_mask_hook(mask, fill, stroke, view, space, w, h, hd); if (h2 >= 0) hd = h2; }
+        if (hd >= 0 && mask && !strncmp(mask, "svgmask:", 8)) {
+            /* (an SVG <mask> of the document's own (plutosvg render_element_grp): its content's luminance times
+             * its alpha, the element's alpha multiplied by it) */
+            int mh = atoi(mask + 8);
+            SvgFxProg *P = mh >= 0 ? (SvgFxProg *)calloc(1, sizeof(SvgFxProg)) : NULL;
+            if (P) {
+                P->nops = 4;
+                for (int k = 0; k < 4; k++) { P->ops[k].sub[2] = (float)w; P->ops[k].sub[3] = (float)h; P->ops[k].in2 = TG_FX_IN_NONE; }
+                TgFxOp *o = &P->ops[0];
+                o->op = TG_FX_IMAGE; o->in1 = TG_FX_IN_IMAGE | (uint32_t)mh;
+                o->p[2] = (float)w; o->p[3] = (float)h;
+                o = &P->ops[1];
+                o->op = TG_FX_MATRIX; o->in1 = TG_FX_IN_RESULT + 0;
+                o->p[15] = 0.2125f; o->p[16] = 0.7154f; o->p[17] = 0.0721f;
+                o = &P->ops[2];
+                o->op = TG_FX_COMPOSITE; o->in1 = TG_FX_IN_RESULT + 1; o->in2 = TG_FX_IN_RESULT + 0; o->p[0] = 1.0f;
+                o = &P->ops[3];
+                o->op = TG_FX_COMPOSITE; o->in1 = TG_FX_IN_SOURCE; o->in2 = TG_FX_IN_RESULT + 2; o->p[0] = 1.0f;
+                int h2 = svg_render_put_fx(P, hd, w, h);
+                free(P);
+                if (h2 >= 0) hd = h2;
+            }
+        } else if (hd >= 0 && mask && svg_vec_mask_hook) { int h2 = svg_vec_mask_hook(mask, fill, stroke, view, space, w, h, hd); if (h2 >= 0) hd = h2; }
     }
     free(R->ops);
     free(R->tab);

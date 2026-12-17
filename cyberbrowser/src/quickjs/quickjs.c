@@ -63378,6 +63378,17 @@ static force_inline int js_regexp_set_lastIndex(JSContextHandle ctx, GCValue thi
     return 0;
 }
 
+/* (a regexp stopped by its backtracking bound, or out of memory: its source and the text's length on stderr, the
+ * page's code not saying which one it was -- Google Docs' "An error occurred" after one) */
+#define str_val_for_oom_(s_) ((int)SAFE_GET_OR((s_), JSStringHandle, len, 0))
+static void re_oom_note(JSContextHandle ctx, GCValue re_obj, int text_len)
+{
+    GCValue src = JS_GetPropertyStr(ctx, re_obj, "source");
+    const char *cs = JS_IsException(src) ? NULL : JS_ToCString(ctx, src);
+    fprintf(stderr, "[regexp] stopped (backtracking bound or memory): /%.300s/ on %d chars\n", cs ? cs : "?", text_len);
+    if (JS_IsException(src)) (void)JS_GetException(ctx);
+}
+
 /* A memo of non-global, non-sticky matches (lastIndex not read): the same bytecode on the same text matches
  * at the same places, so the capture offsets are kept and the result built from them as from a match. Keyed by
  * the whole bytecode and text, compared byte for byte. YouTube's URL helpers split the same ~80 URLs with
@@ -63525,7 +63536,7 @@ static GCValue js_regexp_exec(JSContextHandle ctx, GCValue this_val,
                     goto fail;
             }
         } else {
-            JS_ThrowInternalError(ctx, "out of memory in regexp execution");
+            re_oom_note(ctx, this_val, str_val_for_oom_(str)); JS_ThrowInternalError(ctx, "out of memory in regexp execution");
             goto fail;
         }
     } else {
@@ -63749,7 +63760,7 @@ static GCValue js_regexp_replace(JSContextHandle ctx, GCValue this_val, GCValue 
                         goto fail;
                 }
             } else {
-                JS_ThrowInternalError(ctx, "out of memory in regexp execution");
+                re_oom_note(ctx, this_val, str_val_for_oom_(str)); JS_ThrowInternalError(ctx, "out of memory in regexp execution");
                 goto fail;
             }
             break;

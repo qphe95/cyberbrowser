@@ -3092,7 +3092,13 @@ static void emit_image_async(DisplayList *dl, const LayoutBox *box, const char *
     int handle = image_cache_request(g_image_cache, url, (int)ceilf(cw), (int)ceilf(ch));
     if (handle < 0) return;
     int img_w = 0, img_h = 0;
-    if (!image_cache_ready(g_image_cache, handle, &img_w, &img_h)) return;
+    bool rdy_ = image_cache_ready(g_image_cache, handle, &img_w, &img_h);
+    {   /* (CYBER_IMG_EMIT_LOG=1: each replaced image asked for, its handle, readiness and size) */
+        static int el_ = -1;
+        if (el_ < 0) { const char *e_ = getenv("CYBER_IMG_EMIT_LOG"); el_ = e_ && e_[0] == '1'; }
+        if (el_) fprintf(stderr, "[img-emit] %.80s box %.0fx%.0f at %.0f,%.0f hd %d ready %d %dx%d\n", url, cw, ch, cx, cy, handle, (int)rdy_, img_w, img_h);
+    }
+    if (!rdy_) return;
     if (img_w <= 0 || img_h <= 0) return;
     int nw = img_w, nh = img_h;
     image_cache_get_natural(g_image_cache, handle, &nw, &nh);
@@ -13316,6 +13322,9 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
             if (!sh_tmp || !css_layout_shadow_item(ctx, box, shk, sh_tmp) || sh_tmp->shadow_inset) continue;
             ss = sh_tmp;
         }
+        /* (one the box covers whole -- no offset, spread or blur: Material's resting elevation, 0 0 0 0 -- casts
+         * nothing; drawn, its antialiased edge outlined the box) */
+        if (ss->shadow_set && ss->shadow_x == 0.0f && ss->shadow_y == 0.0f && ss->shadow_spread <= 0.0f && ss->shadow_blur <= 0.0f) continue;
         if (ss->shadow_set && !(ctx->pieces && i < ctx->pieces_n && ctx->pieces[i].n > 0 && !box->s->shadow_multi) &&
             ((box->width > 0.0 && box->height > 0.0) || (ss->shadow_spread > 0.0f && box->width >= 0.0 && box->height >= 0.0))) {
             DisplayMask sm, rr;

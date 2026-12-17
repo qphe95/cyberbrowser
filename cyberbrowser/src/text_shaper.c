@@ -1987,6 +1987,9 @@ double text_shaper_outline_path(const TextShaper *s, const char *utf8, size_t n,
     while (p < end && *p) {
         const char *at = p;
         uint32_t cp = utf8_decode(&p);
+        /* (bidi controls and the other default ignorables: no glyph, no width -- Google Docs wraps every run of its
+         * canvas text in U+202D..U+202C, drawn as two missing-glyph boxes) */
+        if (ts_invisible(cp)) continue;
         int gi = 0, owner = 0;
         float xa = 0.0f;
         ts_metric(s, cp, &gi, &xa, &owner);

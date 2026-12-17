@@ -5855,8 +5855,9 @@ static void layout_apply_declaration_in(LayoutBox *box, const CssDeclaration *de
             }
         }
     }
-    /* Logical properties: for this box's writing mode and direction. */
-    if (strstr(prop, "block") || strstr(prop, "inline")) {
+    /* Logical properties: for this box's writing mode and direction (the corners' radii too, border-start-start-radius
+     * and the rest: neither word in their names, Google's Material buttons were square) */
+    if (strstr(prop, "block") || strstr(prop, "inline") || !strncmp(prop, "border-start-", 13) || !strncmp(prop, "border-end-", 11)) {
         char start[64], end[64], phys[64];
         if (css_logical_shorthand(prop, start, end)) {
             /* (a border's isn't two values: the same for both) */
@@ -30730,7 +30731,10 @@ static void layout_apply_stylesheet(LayoutContext *ctx, CssStylesheet *sheet)
     }
     if (hot_ok_) ctx->hot_n = ctx->hot_base = ctx->tree.count;
     for (int i = 0; i < ctx->tree.count; i++) {
-        if (md_ && hot_ok_ && i < md_n_ && !md_[md_n_ + i]) continue;
+        /* (every box the loop above cleared, under a changed one, as well as one with a change under it: one only
+         * under a change lost its node's image, painted as a plain box -- Google Docs' toolbar icons blank after
+         * the first partial layouts, back on a resize) */
+        if (md_ && hot_ok_ && i < md_n_ && !md_[i] && !md_[md_n_ + i]) continue;
         const LayoutStyle *cs = ctx->boxes[i].s;
         if (!cs || cs->skipped || cs->display == CSS_DISPLAY_NONE || cs->disp_contents || !cs->content_img) continue;
         HtmlNode *cn = css_layout_box_node(ctx, i);

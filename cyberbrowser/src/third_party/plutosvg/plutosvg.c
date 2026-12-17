@@ -27,6 +27,7 @@ enum {
     TAG_IMAGE,
     TAG_LINE,
     TAG_LINEAR_GRADIENT,
+    TAG_MASK,
     TAG_PATH,
     TAG_PATTERN,
     TAG_POLYGON,
@@ -64,6 +65,7 @@ enum {
     ATTR_HEIGHT,
     ATTR_HREF,
     ATTR_ID,
+    ATTR_MASK,
     ATTR_OFFSET,
     ATTR_OPACITY,
     ATTR_PATTERN_CONTENT_UNITS,
@@ -141,6 +143,7 @@ static int elementid(const char* data, size_t length)
         {"image", TAG_IMAGE},
         {"line", TAG_LINE},
         {"linearGradient", TAG_LINEAR_GRADIENT},
+        {"mask", TAG_MASK},
         {"path", TAG_PATH},
         {"pattern", TAG_PATTERN},
         {"polygon", TAG_POLYGON},
@@ -182,6 +185,7 @@ static int attributeid(const char* data, size_t length)
         {"height", ATTR_HEIGHT},
         {"href", ATTR_HREF},
         {"id", ATTR_ID},
+        {"mask", ATTR_MASK},
         {"offset", ATTR_OFFSET},
         {"opacity", ATTR_OPACITY},
         {"patternContentUnits", ATTR_PATTERN_CONTENT_UNITS},
@@ -234,6 +238,7 @@ static int cssattributeid(const char* data, size_t length)
         {"fill-opacity", ATTR_FILL_OPACITY},
         {"fill-rule", ATTR_FILL_RULE},
         {"filter", ATTR_FILTER},
+        {"mask", ATTR_MASK},
         {"opacity", ATTR_OPACITY},
         {"stop-color", ATTR_STOP_COLOR},
         {"stop-opacity", ATTR_STOP_OPACITY},
@@ -3242,7 +3247,22 @@ static void render_element_grp(const element_t* element, render_context_t* conte
     if(fv && (!fv->length || (fv->length == 4 && !strncmp(fv->data, "none", 4)))) fv = NULL;
     const string_t* mv = grp ? find_attribute(element, ATTR_CB_MASK, false) : NULL;
     if(mv && !mv->length) mv = NULL;
-    if(!fv && !mv) {
+    /* (cyberbrowser: an SVG mask="url(#m)" of the document itself (an SVG image's: an inline one's comes as
+     * cb-mask): the <mask>'s content recorded apart, in the element's user space, and the GPU takes its
+     * luminance as the element's alpha -- Google's icon sprites are 24-pixel squares masked to their glyphs) */
+    const element_t* mel = NULL;
+    if(grp && !mv) {
+        const string_t* nv = find_attribute(element, ATTR_MASK, false);
+        if(nv && nv->length) {
+            const char* it = nv->data;
+            string_t id;
+            if(parse_url_value(&it, nv->data + nv->length, &id)) {
+                mel = find_element(context->document, &id);
+                if(mel && mel->id != TAG_MASK) mel = NULL;
+            }
+        }
+    }
+    if(!fv && !mv && !mel) {
         render_element0(element, context, state);
         return;
     }
@@ -3255,10 +3275,56 @@ static void render_element_grp(const element_t* element, render_context_t* conte
     plutovg_surface_t* target = plutovg_canvas_get_surface(context->canvas);
     int w0 = plutovg_surface_get_width(target), h0 = plutovg_surface_get_height(target);
     /* (a filter: a margin round the surface, so what is drawn past its edges can blur or shadow in) */
-    int M = fv && !mv ? plutosvg_filter_margin : 0;
+    int M = fv && !mv && !mel ? plutosvg_filter_margin : 0;
     if((long long)(w0 + 2 * M) * (h0 + 2 * M) > 16LL * 1024 * 1024) M = 0;
     int w = w0 + 2 * M, h = h0 + 2 * M;
     const plutovg_recorder_t* keep_rec = plutovg_recorder;
+    int mask_hd = -1;
+    /* (a mask's layers, its content's and the element's, only the element's box on the surface, at OX OY: a sprite
+     * sheet's 53 masked icons were three surface-sized images each, ~360 MB of a 4096-wide sheet, and the GPU dropped
+     * them) */
+    int OX = 0, OY = 0;
+    if(mel) {
+        plutovg_rect_t eb = {0, 0, 0, 0}, ed;
+        /* (its object box is without its own transform: one with a transform keeps the whole surface) */
+        const string_t* tv_ = find_attribute(element, ATTR_TRANSFORM, false);
+        if(!(tv_ && tv_->length) && element_box(element, state, false, &eb)) {
+            plutovg_matrix_map_rect(&state->matrix, &eb, &ed);
+            int x0 = (int)floorf(ed.x) - 1, y0 = (int)floorf(ed.y) - 1, x1 = (int)ceilf(ed.x + ed.w) + 1, y1 = (int)ceilf(ed.y + ed.h) + 1;
+            if(x0 < 0) x0 = 0;
+            if(y0 < 0) y0 = 0;
+            if(x1 > w0) x1 = w0;
+            if(y1 > h0) y1 = h0;
+            if(x1 <= x0 || y1 <= y0)
+                return;   /* (all of it off the surface: nothing to draw) */
+            OX = x0; OY = y0; w = x1 - x0; h = y1 - y0;
+        }
+    }
+    plutovg_matrix_t keep_sm0 = state->matrix;
+    if(OX || OY) { plutovg_matrix_t t; plutovg_matrix_init_translate(&t, (float)-OX, (float)-OY); plutovg_matrix_multiply(&state->matrix, &state->matrix, &t); }
+    if(mel) {
+        void* mt = plutosvg_rec_group->begin(w, h);
+        plutovg_surface_t* msf = mt ? plutovg_surface_create(w, h) : NULL;
+        plutovg_canvas_t* mc = msf ? plutovg_canvas_create(msf) : NULL;
+        if(mc) {
+            plutovg_matrix_t m0;
+            plutovg_canvas_get_matrix(context->canvas, &m0);
+            if(OX || OY) { plutovg_matrix_t t; plutovg_matrix_init_translate(&t, (float)-OX, (float)-OY); plutovg_matrix_multiply(&m0, &m0, &t); }
+            plutovg_canvas_set_matrix(mc, &m0);
+            plutovg_canvas_t* kc = context->canvas;
+            context->canvas = mc;
+            render_state_t es;
+            render_state_begin(element, &es, state);
+            render_children(mel, context, &es);
+            render_state_end(&es);
+            context->canvas = kc;
+            plutovg_canvas_destroy(mc);
+        }
+        if(mt) mask_hd = plutosvg_rec_group->end(mt, NULL, NULL, 0, NULL, NULL, NULL, NULL, NULL, w, h);
+        if(msf) plutovg_surface_destroy(msf);
+        plutovg_recorder = keep_rec;
+        if(mask_hd < 0) mel = NULL;
+    }
     void* rec_tok = plutosvg_rec_group->begin(w, h);
     plutovg_surface_t* layer = rec_tok ? plutovg_surface_create(w, h) : NULL;
     plutovg_canvas_t* lc = layer ? plutovg_canvas_create(layer) : NULL;
@@ -3266,11 +3332,13 @@ static void render_element_grp(const element_t* element, render_context_t* conte
         if(layer) plutovg_surface_destroy(layer);
         if(rec_tok) plutosvg_rec_group->end(rec_tok, NULL, NULL, 0, NULL, NULL, NULL, NULL, NULL, 0, 0);
         plutovg_recorder = keep_rec;
+        state->matrix = keep_sm0;
         render_element0(element, context, state);
         return;
     }
     plutovg_matrix_t m;
     plutovg_canvas_get_matrix(context->canvas, &m);
+    if(OX || OY) { plutovg_matrix_t t; plutovg_matrix_init_translate(&t, (float)-OX, (float)-OY); plutovg_matrix_multiply(&m, &m, &t); }
     plutovg_matrix_t keep_sm = state->matrix;
     if(M) { plutovg_matrix_t t; plutovg_matrix_init_translate(&t, (float)M, (float)M); plutovg_matrix_multiply(&m, &m, &t); plutovg_matrix_multiply(&state->matrix, &state->matrix, &t); }
     plutovg_canvas_set_matrix(lc, &m);
@@ -3309,18 +3377,24 @@ static void render_element_grp(const element_t* element, render_context_t* conte
         const plutovg_matrix_t* SM = &state->matrix;
         if(fabsf(SM->b) < 1e-6f && fabsf(SM->c) < 1e-6f && SM->a > 1e-6f && SM->d > 1e-6f) { sp[0] = SM->a; sp[1] = SM->d; sp[2] = SM->e; sp[3] = SM->f; }
     }
+    if(mel && !mtext) {
+        mtext = (char*)malloc(32);
+        if(mtext) snprintf(mtext, 32, "svgmask:%d", mask_hd);
+    }
     int hd = plutosvg_rec_group->end(rec_tok, text, box, M, mtext, fbx, sbx, vbx, sp, w, h);
     free(text);
     free(mtext);
     plutovg_recorder = keep_rec;
+    state->matrix = keep_sm0;
     plutovg_surface_set_image(layer, hd);
     /* (the clip after the filter) */
     bool fclip = apply_clip_path(element, context, state);
     plutovg_canvas_save(keep);
     plutovg_canvas_reset_matrix(keep);
-    { plutovg_matrix_t tm; plutovg_matrix_init_translate(&tm, (float)-M, (float)-M);
+    { plutovg_matrix_t tm; plutovg_matrix_init_translate(&tm, (float)(OX - M), (float)(OY - M));
       plutovg_canvas_set_texture(keep, layer, PLUTOVG_TEXTURE_TYPE_PLAIN, 1.0f, &tm); }
-    plutovg_canvas_fill_rect(keep, 0.0f, 0.0f, (float)w0, (float)h0);
+    if(OX || OY || mel) plutovg_canvas_fill_rect(keep, (float)OX, (float)OY, (float)w, (float)h);
+    else plutovg_canvas_fill_rect(keep, 0.0f, 0.0f, (float)w0, (float)h0);
     plutovg_canvas_restore(keep);
     if(fclip)
         plutovg_canvas_restore(keep);
