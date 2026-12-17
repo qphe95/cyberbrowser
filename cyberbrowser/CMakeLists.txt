@@ -290,11 +290,12 @@ endif()
 # =============================================================================
 # Compile options
 # =============================================================================
+set(CYBER_OPT "-O2" CACHE STRING "the library's optimization level (gcc/clang), e.g. -O2 or -O3")
 if(NOT MSVC)
     target_compile_options(cyberbrowser_lib PRIVATE
         -Wall
         -Wextra
-        -O2
+        ${CYBER_OPT}
         -g
     )
 else()

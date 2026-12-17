@@ -577,7 +577,7 @@ void css_styledoc_free(CssStyleDoc *d)
  * the structure. */
 static struct {
     CssStyleDoc *d;
-    uint64_t serial, struct_gen;
+    uint64_t serial, struct_gen, index_gen;
     uint32_t attr_gen;
     int count;
 } g_sdc;
@@ -633,6 +633,176 @@ static bool sd_text_only(CssStyleDoc *d, HtmlDocument *doc, int n)
     return true;
 }
 
+/* (element i's shadow flag, as sd_element_features works it out) */
+static void sd_shadow_flag(CssStyleDoc *d, HtmlNode *node, int i)
+{
+    d->flags[i] &= (uint8_t)~DF_SHADOW;
+    if (!node->store_id) return;
+    NodeId r = node->store_id;
+    while (dom_parent(r)) r = dom_parent(r);
+    if (r != node->store_id && (dom_flags(r) & DOMF_SHADOW_ROOT) && g_dom.host[dom_slot(r)]) d->flags[i] |= DF_SHADOW;
+}
+
+/* (the element children of parent P: positions, element siblings, type positions; as styledoc_build) */
+static void sd_kids(CssStyleDoc *d, HtmlDocument *doc, int P, int n, int **kv, int *kcap)
+{
+#define SDK_N(i) ((HtmlNode *)(doc->array.buffer + (size_t)(i) * doc->array.node_size))
+    int k = 0;
+    for (int c = SDK_N(P)->array_node.first_child; c >= 0 && c < n; c = SDK_N(c)->array_node.next_sibling) {
+        if (!d->is_elem[c] || d->parent[c] != P) continue;
+        if (k == *kcap) { int nc = *kcap ? *kcap * 2 : 64; int *nv = realloc(*kv, (size_t)nc * sizeof(int)); if (!nv) return; *kv = nv; *kcap = nc; }
+        (*kv)[k++] = c;
+    }
+    int *v = *kv;
+    CssAtom tk_[64], *tk = k <= 64 ? tk_ : malloc((size_t)k * sizeof(CssAtom));
+    if (!tk) return;
+    for (int a = 0; a < k; a++) {
+        int c = v[a];
+        d->prev_elem[c] = a > 0 ? v[a - 1] : -1;
+        d->next_elem[c] = a + 1 < k ? v[a + 1] : -1;
+        d->pos_first[c] = a + 1;
+        d->pos_last[c] = k - a;
+        tk[a] = d->tag[c];
+        const HtmlNode *tn_ = SDK_N(c);
+        uint32_t ns_ = tn_->store_id ? dom_ns(tn_->store_id) : DOM_NS_HTML;
+        if (ns_ != DOM_NS_HTML) {
+            char kb_[160];
+            int kl_ = snprintf(kb_, sizeof kb_, "%u|%s", (unsigned)ns_, tn_->tag_name ? tn_->tag_name : "");
+            if (kl_ > 0 && kl_ < (int)sizeof kb_) tk[a] = css_atom_intern(kb_, (size_t)kl_);
+        }
+    }
+    if (k <= 64) {
+        for (int a = 0; a < k; a++) {
+            int before = 0, after = 0;
+            for (int b = 0; b < k; b++) if (tk[b] == tk[a]) { if (b <= a) before++; if (b >= a) after++; }
+            d->type_first[v[a]] = before;
+            d->type_last[v[a]] = after;
+        }
+    } else {
+        size_t natoms = css_atom_count() + 1;
+        int32_t *cnt = calloc(natoms, sizeof(int32_t));
+        if (cnt) {
+            for (int a = 0; a < k; a++) d->type_first[v[a]] = ++cnt[tk[a]];
+            for (int a = 0; a < k; a++) cnt[tk[a]] = 0;
+            for (int a = k - 1; a >= 0; a--) d->type_last[v[a]] = ++cnt[tk[a]];
+            free(cnt);
+        }
+    }
+    if (tk != tk_) free(tk);
+#undef SDK_N
+}
+
+/* (the cached features brought up to the document after nodes were added, removed or moved, its indices kept:
+ * only the parents whose element children changed are worked out again, and the new or changed elements' features
+ * read; the tree order is walked again.  Rebuilt whole, each of YouTube's forced layouts after an insertion
+ * copied every element's features: ~12% of an append layout.  False (d unchanged or to be dropped): build it.
+ * CYBER_STYLEDOC_SPLICE=0: built) */
+static bool styledoc_update(CssStyleDoc *d, HtmlDocument *doc, int n, uint32_t seen)
+{
+    static int env = -1;
+    if (env < 0) { const char *e = getenv("CYBER_STYLEDOC_SPLICE"); env = !(e && e[0] == '0'); }
+    int on = d->count;
+    if (!env || n < on || d->ns_flags != (g_css_attr_any_ns | (g_css_type_ns << 1))) return false;
+#define SDU_N(i) ((HtmlNode *)(doc->array.buffer + (size_t)(i) * doc->array.node_size))
+    /* (a node under a slot: its selector parent is worked out apart, styledoc_build) */
+    for (int i = 0; i < n; i++) {
+        HtmlNode *node = SDU_N(i);
+        if (node->array_node.state != PO_ARRAY_NODE_ACTIVE) continue;
+        int p = node->array_node.parent;
+        if (p >= n) return false;
+        if (p >= 0) { HtmlNode *pn = SDU_N(p); if (pn->type == HTML_NODE_ELEMENT && pn->tag_name && !strcmp(pn->tag_name, "slot")) return false; }
+    }
+    if (n > on) {
+        size_t m = (size_t)n + 1;
+#define SDU_GROW(f, T) do { T *nv_ = realloc(d->f, m * sizeof(T)); if (!nv_) return false; d->f = nv_; } while (0)
+        SDU_GROW(is_elem, uint8_t); SDU_GROW(flags, uint8_t); SDU_GROW(state, uint32_t); SDU_GROW(tag, CssAtom); SDU_GROW(id, CssAtom);
+        SDU_GROW(cls_off, uint32_t); SDU_GROW(cls_n, uint16_t); SDU_GROW(attr_off, uint32_t); SDU_GROW(attr_n, uint16_t);
+        SDU_GROW(parent, int32_t); SDU_GROW(pos_first, int32_t); SDU_GROW(pos_last, int32_t); SDU_GROW(type_first, int32_t);
+        SDU_GROW(type_last, int32_t); SDU_GROW(prev_elem, int32_t); SDU_GROW(next_elem, int32_t); SDU_GROW(sub_end, int32_t);
+        SDU_GROW(rank, int32_t); SDU_GROW(ord, int32_t); SDU_GROW(store_id, uint32_t);
+#undef SDU_GROW
+        for (int i = on; i <= n; i++) {
+            d->is_elem[i] = 0; d->flags[i] = 0; d->state[i] = 0; d->tag[i] = d->id[i] = 0;
+            d->cls_off[i] = d->attr_off[i] = 0; d->cls_n[i] = d->attr_n[i] = 0;
+            d->parent[i] = -1; d->pos_first[i] = d->pos_last[i] = d->type_first[i] = d->type_last[i] = 0;
+            d->prev_elem[i] = d->next_elem[i] = -1; d->sub_end[i] = 0; d->rank[i] = -1; d->ord[i] = 0; d->store_id[i] = 0;
+        }
+        d->count = n;
+    }
+    uint8_t *mark = calloc((size_t)n + 1, 1), *need = calloc((size_t)n + 1, 1);
+    if (!mark || !need) { free(mark); free(need); return false; }
+    bool moved = false;
+#define SDU_CLEAR(i) do { \
+        if (d->is_elem[i]) d->pool_live -= d->cls_n[i] + d->attr_n[i]; \
+        d->is_elem[i] = 0; d->flags[i] = 0; d->state[i] = 0; d->tag[i] = d->id[i] = 0; d->cls_n[i] = d->attr_n[i] = 0; \
+        d->pos_first[i] = d->pos_last[i] = d->type_first[i] = d->type_last[i] = 0; d->prev_elem[i] = d->next_elem[i] = -1; \
+    } while (0)
+    for (int i = 0; i < n; i++) {
+        HtmlNode *node = SDU_N(i);
+        bool was = i < on && (d->is_elem[i] || d->parent[i] >= 0 || d->store_id[i]);
+        if (node->array_node.state != PO_ARRAY_NODE_ACTIVE) {
+            if (was) {
+                if (d->parent[i] >= 0) mark[d->parent[i]] = 1;
+                SDU_CLEAR(i);
+                d->parent[i] = -1;
+                d->store_id[i] = 0;
+            }
+            continue;
+        }
+        int p = node->array_node.parent;
+        bool el = node->type == HTML_NODE_ELEMENT;
+        bool fresh = !was || d->store_id[i] != node->store_id || (d->is_elem[i] != 0) != el;
+        if (fresh) {
+            if (was && d->parent[i] >= 0) mark[d->parent[i]] = 1;
+            if (was) SDU_CLEAR(i);
+            if (p >= 0) mark[p] = 1;
+            if (el) { need[i] = 1; d->is_elem[i] = 1; if (p < 0) d->pos_first[i] = d->pos_last[i] = d->type_first[i] = d->type_last[i] = 1; }
+        } else if (d->parent[i] != p) {
+            if (d->parent[i] >= 0) mark[d->parent[i]] = 1;
+            if (p >= 0) mark[p] = 1;
+            moved = true;
+            if (el && p < 0) { d->pos_first[i] = d->pos_last[i] = d->type_first[i] = d->type_last[i] = 1; d->prev_elem[i] = d->next_elem[i] = -1; }
+        } else if (el) {
+            /* (its next element sibling: a node moved among the same parent's children) */
+            int nx = node->array_node.next_sibling;
+            while (nx >= 0 && nx < n && SDU_N(nx)->type != HTML_NODE_ELEMENT) nx = SDU_N(nx)->array_node.next_sibling;
+            if (nx >= n) nx = -1;
+            if (p >= 0 && nx != d->next_elem[i]) mark[p] = 1;
+            if (node->attr_gen > seen) need[i] = 2;
+        }
+        d->parent[i] = p;
+        d->store_id[i] = node->store_id;
+        if (el) {
+            if (node->array_node.first_child >= 0) d->flags[i] |= DF_HAS_CHILD;
+            else d->flags[i] &= (uint8_t)~DF_HAS_CHILD;
+        }
+    }
+#undef SDU_CLEAR
+    /* (an element whose first element child changed without its own children list's: marked through that child) */
+    size_t est = 64;
+    for (int i = 0; i < n; i++) if (need[i]) est += sd_atom_estimate(SDU_N(i));
+    css_atom_reserve(est);
+    for (int i = 0; i < n; i++) {
+        if (!need[i]) continue;
+        if (need[i] == 2) d->pool_live -= d->cls_n[i] + d->attr_n[i];
+        uint8_t keep_ = d->flags[i] & DF_HAS_CHILD;
+        d->flags[i] = keep_;
+        sd_element_features(d, SDU_N(i), i);
+    }
+    /* (moved nodes: the shadow flag of everything below them, as a build reads it) */
+    if (moved)
+        for (int i = 0; i < n; i++) if (d->is_elem[i] && !need[i]) sd_shadow_flag(d, SDU_N(i), i);
+    int *kv = NULL, kcap = 0;
+    for (int P = 0; P < n; P++)
+        if (mark[P] && SDU_N(P)->array_node.state == PO_ARRAY_NODE_ACTIVE) sd_kids(d, doc, P, n, &kv, &kcap);
+    free(kv);
+    free(mark);
+    free(need);
+    sd_order(d, doc, n);
+#undef SDU_N
+    return true;
+}
+
 const CssStyleDoc *css_styledoc_get(HtmlDocument *doc)
 {
     int n = (int)po_array_count(&doc->array);
@@ -667,6 +837,15 @@ const CssStyleDoc *css_styledoc_get(HtmlDocument *doc)
         g_sdc_stats.reused++;
         same = true;
     }
+    if (!same && d && g_sdc.serial == doc->serial && g_sdc.index_gen == doc->index_gen && styledoc_update(d, doc, n, g_sdc.attr_gen)) {
+        g_sdc.struct_gen = doc->struct_gen;
+        g_sdc.attr_gen = doc->attr_gen;
+        g_sdc.count = n;
+        g_sdc_stats.updated++;
+        same = true;
+        /* (replaced entries outweigh the live ones: built afresh) */
+        if (d->pool_n > 2 * d->pool_live + 65536) same = false;
+    }
     if (!same) {
         /* The same document with nodes added, removed or moved: the
          * elements that stayed keep their features. */
@@ -678,6 +857,7 @@ const CssStyleDoc *css_styledoc_get(HtmlDocument *doc)
         g_sdc.d = d = nd;
         g_sdc.serial = doc->serial;
         g_sdc.struct_gen = doc->struct_gen;
+        g_sdc.index_gen = doc->index_gen;
         g_sdc.attr_gen = doc->attr_gen;
         g_sdc.count = n;
         g_sdc_stats.built++;

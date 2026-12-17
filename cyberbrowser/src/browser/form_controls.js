@@ -2505,17 +2505,18 @@
             var rcs = csOf(root);
             walk(root, rcs ? (rcs.whiteSpace || 'normal') : 'normal', rcs ? rcs.textTransform : 'none', !rcs || (rcs.visibility !== 'hidden' && rcs.visibility !== 'collapse'));
             /* (required line breaks: none at the ends, the largest of a run) */
-            var s = '', pending = 0, started = false;
+            /* (the pieces joined once: += copied the growing text at every piece) */
+            var parts = [], pending = 0, started = false;
             popSpaces();
             for (var i = 0; i < out.length; i++) {
                 var x = out[i];
                 if (typeof x === 'object' && x.req) { if (started) pending = Math.max(pending, x.req); continue; }
                 var str = typeof x === 'string' ? x : ' ';
                 if (!started && x.cs) continue;
-                if (pending) { s += '\n\n'.slice(0, pending); pending = 0; }
-                s += str; started = true;
+                if (pending) { parts.push(pending === 1 ? '\n' : '\n\n'); pending = 0; }
+                parts.push(str); started = true;
             }
-            return s;
+            return parts.join('');
         }
         function rendered(el) {
             if (!el.isConnected) return el.textContent;

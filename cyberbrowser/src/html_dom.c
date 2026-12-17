@@ -2499,6 +2499,27 @@ static bool mir_is_sheet_tag(const char *tag) {
     return tag && (strcmp(tag, "style") == 0 || strcmp(tag, "link") == 0);
 }
 
+/* Whether a <link>'s attributes make it a style sheet: a "stylesheet" token in its rel (ASCII case-insensitive).
+ * Any other link (YouTube's rel=canonical, its href changed at every playlist switch) styles nothing, and an
+ * attribute change of one laid the whole page out again as a sheet change.  CYBER_LINK_SHEET_ANY=1: every link. */
+static bool mir_link_styles(const HtmlAttribute *list) {
+    static int any_env = -1;
+    if (any_env < 0) { const char *e = cyber_getenv("CYBER_LINK_SHEET_ANY"); any_env = e && e[0] == '1'; }
+    if (any_env) return true;
+    for (const HtmlAttribute *a = list; a; a = a->next) {
+        if (!a->name || strcmp(a->name, "rel") != 0) continue;
+        for (const char *p = a->value ? a->value : ""; *p;) {
+            while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == '\f') p++;
+            const char *q = p;
+            while (*q && *q != ' ' && *q != '\t' && *q != '\n' && *q != '\r' && *q != '\f') q++;
+            if (q - p == 10 && strncasecmp(p, "stylesheet", 10) == 0) return true;
+            p = q;
+        }
+        return false;
+    }
+    return false;
+}
+
 static void mir_map_put_in(MirrorMap *m, NodeId id, int idx) {
     if (2 * (m->n + 1) > m->cap) {
         uint32_t nc = m->cap ? m->cap * 2 : 16384;
@@ -2904,7 +2925,9 @@ static bool mir_read_attrs(NodeId s, int idx, const char *tag_lower, bool in_svg
             mir_log(HTML_MIRROR_ATTRS, s, old_list, hn->attributes);
             g_mir_style_only = false;
             if (state_changed && g_mir.nlog) g_mir.log[g_mir.nlog - 1].state_changed = 1;
-            if (mir_is_sheet_tag(tag_lower)) mir_log(HTML_MIRROR_SHEETS, s, NULL, NULL);
+            if (mir_is_sheet_tag(tag_lower) &&
+                (tag_lower[0] != 'l' || mir_link_styles(old_list) || mir_link_styles(hn->attributes)))
+                mir_log(HTML_MIRROR_SHEETS, s, NULL, NULL);
         }
     }
     if (direct) {
@@ -3772,6 +3795,7 @@ static void mir_reorder(void) {
     }
     po_array_reorder(&d->array);
     d->struct_gen++;
+    d->index_gen++;
     mir_map_clear(&g_mir.map);
     n = po_array_count(&d->array);
     for (size_t i = 0; i < n; i++) {

@@ -1308,6 +1308,9 @@ typedef struct LayoutContext {
      * LAYOUT_PSEUDO_DOM0 on.  pseudo_rec: what each element's style said
      * (const struct PseudoRec *, per document-built node, this pass). */
     int base_count;
+    /* (a tree carried over after children changed, layout_tree_carry: its box count, its hot bits and style
+     * slots remapped to the new indices, for the pass mask before pseudo boxes are attached; 0 otherwise) */
+    int carry_base;
     struct HtmlNode *pseudo_nodes;
     int pseudo_nodes_n;
     const void **pseudo_rec;
@@ -1377,6 +1380,8 @@ bool css_layout_uses_last_of(const LayoutContext *ctx);
 bool css_layout_style_unchanged(LayoutContext *ctx, int idx, int dom_now);
 /* (after a false from it: whether the styles differed only in colors, no geometry) */
 bool css_layout_style_unchanged_but_colors(void);
+/* (the last "no" of css_layout_style_unchanged: its own style the same, only the custom properties it hands down differ) */
+bool css_layout_style_unchanged_but_props(void);
 bool css_layout_has_any(const LayoutContext *ctx);
 bool css_layout_has_sibling_relative(const LayoutContext *ctx);
 bool css_layout_has_sibling_deep(const LayoutContext *ctx);   /* (one also reaching into a sibling's subtree) */

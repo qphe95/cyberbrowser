@@ -831,7 +831,14 @@ void timer_microtask_checkpoint(JSContextHandle ctx) {
     g_anim_task_ms = 0;
     JSRuntimeHandle rt = JS_GetRuntime(ctx);
     JSContextHandle pctx = GC_HANDLE_NULL;
-    for (int guard = 0; guard < 100000 && JS_ExecutePendingJob(rt, &pctx) > 0; guard++) {}
+    /* (debug, CYBER_MT_LOG=<ms>: a checkpoint longer than that printed with its job count) */
+    static double mt_log = -1.0;
+    if (mt_log < 0.0) { const char *e_ = cyber_getenv("CYBER_MT_LOG"); mt_log = e_ ? atof(e_) : 0.0; }
+    double mt0_ = mt_log > 0.0 ? platform_get_time_ms() : 0.0;
+    int mt_n_ = 0;
+    for (int guard = 0; guard < 100000 && JS_ExecutePendingJob(rt, &pctx) > 0; guard++) { mt_n_++; }
+    if (mt_log > 0.0 && platform_get_time_ms() - mt0_ >= mt_log)
+        fprintf(stderr, "[mt] checkpoint %.1f ms, %d jobs\n", platform_get_time_ms() - mt0_, mt_n_);
     task_end(ctx);
     if (g_rejection_count) {
         /* (HTML "notify about rejected promises": the ones this checkpoint finds, their events in a task queued now,

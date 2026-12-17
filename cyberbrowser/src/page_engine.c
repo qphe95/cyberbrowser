@@ -526,6 +526,7 @@ void frame_api_set_main_doc(NodeId doc);
 extern NodeId g_dom_document;
 extern NodeId g_dom_index_root;
 extern uint64_t g_dom_layout_requests;
+uint64_t g_frame_built_n, g_frame_built_req;   /* (frame_api_resize_tick: page_frame_box_info) */
 static unsigned g_inits;            /* init_browser_context calls */
 static bool g_snap_taking, g_snap_failed;
 static char g_next_origin[256], g_snap_origin[256];
@@ -1712,6 +1713,8 @@ void page_frame_build(PageFrame *f, HtmlDocument *doc, ImageCache *images, int w
         return;
     }
     f->valid = true;
+    g_frame_built_n++;
+    g_frame_built_req = g_dom_layout_requests;
     /* Images first requested while building the list (mask images,
      * backgrounds) finish loading here, within a bound (a slow CDN must not
      * hold the frame): taken one turn at a time, each arrival laid the page
@@ -1916,6 +1919,34 @@ ImageCache *page_image_cache(void) {
 
 PageFrame *page_frame(void) {
     return &g_frame;
+}
+
+/* (g_frame_built_n/_req, above: frames whose layout was built, and the document's change count then;
+ * frame_api_resize_tick reads its frames' sizes from that layout instead of forcing one of its own) */
+
+/* Element id's box in the last frame's layout: rendered (it and no ancestor display: none; no box: not), its content
+ * box's size and its zoom, as layout_api.c's layout_query_rendered/_content_size/_zoom read the query layout's.
+ * False: no frame layout of the page's document. */
+bool page_frame_box_info(uint32_t id, bool *rendered, double *w, double *h, double *zoom)
+{
+    PageFrame *f = &g_frame;
+    LayoutContext *lc = &f->layout;
+    *rendered = false; *w = *h = 0.0; *zoom = 1.0;
+    if (!f->valid || !lc->ids || lc->tree.count <= 0 || !id) return false;
+    int n = lc->base_count > 0 && lc->base_count < lc->tree.count ? lc->base_count : lc->tree.count;
+    int idx = -1;
+    for (int i = 0; i < n; i++) if (lc->ids[i] == id) { idx = i; break; }
+    if (idx < 0) return true;
+    bool shown = true;
+    for (int i = idx; i >= 0; i = lc->tree.nodes[i].parent_idx)
+        if (lc->boxes[i].s && lc->boxes[i].s->display == CSS_DISPLAY_NONE) { shown = false; break; }
+    *rendered = shown;
+    const LayoutBox *b = &lc->boxes[idx];
+    if (!b->s) return true;
+    *w = floor(b->width - b->s->border_left - b->s->border_right - b->s->padding_left - b->s->padding_right + 0.5);
+    *h = floor(b->height - b->s->border_top - b->s->border_bottom - b->s->padding_top - b->s->padding_bottom + 0.5);
+    *zoom = b->s->zoom > 0.0f ? (double)b->s->zoom : 1.0;
+    return true;
 }
 
 char *page_serialize(void) {
@@ -2659,6 +2690,7 @@ void page_note_input(void) { g_input_at = gc_os_now_ns() / 1000000ull; }
 /* (a same-document navigation: history.pushState of the top document, dom_events.js via __cyberNavNote) */
 static unsigned long long g_nav_at;
 void page_note_nav(void) { g_nav_at = gc_os_now_ns() / 1000000ull; }
+unsigned long long page_ms_since_nav(void) { return g_nav_at ? gc_os_now_ns() / 1000000ull - g_nav_at : ~0ull >> 1; }
 unsigned long long page_ms_since_input(void) { return g_input_at ? gc_os_now_ns() / 1000000ull - g_input_at : ~0ull >> 1; }
 
 void page_turn(bool run_timers, bool wait, int width, int height, PageTurn *out) {

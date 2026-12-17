@@ -281,3 +281,102 @@ per-node array is rebuilt. So the order of work:
 Already tried today: forced layouts no longer restyle everything after one style-map flip (as frames
 don't; `CYBER_LQ_MAPS_ALL=1` restores it). Exact (keep-verify 0 differ) but the layout after a flip still
 reuses nothing (~33 ms), so little gained.
+
+## 9. Stable box indices across child-list changes (2026-12-16)
+
+**Why.** On the live YouTube playlist switch, layouts after a child-list change (the tree rebuilt by
+`layout_tree_carry`) are ~120 of ~300 layouts over two switches and cost 8-10 ms each against ~5 ms for the
+rest (`CYBER_LPH_SPLIT=1` with `CYBER_LPH_FROM/UNTIL`). The extra is the rebuild and everything keyed by
+index starting over: `flow_old` remaps, in-place layout off, snapshots copied whole.
+
+**What the changes are** (`CYBER_CARRY_LOG=1`, two switches, 104 rebuilds of ~11,700 boxes): 87 both add and
+remove (~130 boxes each), 10 add only (~18), 7 remove only (~54); none moves a kept box out of tree order.
+So ~99% of boxes could keep their index.
+
+**Done so far.** The style document is spliced instead of rebuilt (`css_style.c styledoc_update`, keyed on
+`HtmlDocument.index_gen`, bumped only by `mir_reorder`; `CYBER_STYLEDOC_SPLICE=0` off; checked by
+`CYBER_STYLEDOC_VERIFY=1`): append layout on the replay bench 3.13 -> 2.70 ms, live rebuilt layouts 10.3 -> 9.7 ms.
+
+**Plan.**
+1. `layout_build_index_map` numbers boxes by the old tree where it can: a kept node (store id in the old
+   `ids`) gets its old index, a new node takes a freed index (a removed box's), leftovers past the end.
+   Then `flow_old` is the identity but for new boxes.
+2. Index-order readers to audit (a subtree as the indices after it): `display_list.c subtree_end` /
+   `last_base_child` (~20 callers; pseudo boxes past `base_count` are already handled apart), any
+   `for (k = i + 1; k < end; k++)` walk. layout_api's query side and the style pass use preorder positions
+   (`g_lq_pos/g_lq_end`, `at[]`, `pre_end`) and are fine.
+3. In-place layout (section 7) with a mostly-identity map: new boxes' records stale, treated as written.
+4. Checks: `CYBER_LAYOUT_KEEP_VERIFY=2` (35-37 pre-existing differences on a switch run),
+   `CYBER_LAYOUT_INPLACE_VERIFY=1`, the replay bench's append scenario.
+
+**Audit size (2026-12-16, later).** The tree build numbers boxes in preorder on purpose
+(`layout_build_index_map`: "Layout and painting take a box's subtree to be the indices after it up to the next
+box not under it"). The display list is built on that: masks, clip regions, opacity groups and canvas/contents
+ranges are index ranges `[i, subtree_end(i))` tested by `mask_covers` (87 sites over `mask_start/mask_end`,
+`reg_start/reg_end`, `grp_s/grp_e`, `ct_end`, `subtree_end`, `i + 1` ends in display_list.c), with pseudo boxes
+past `base_count` mapped to their document box apart. Converting it means moving those ranges to preorder
+positions (`tree.preorder` covers pseudo boxes after `layout_rebuild_orders`, which would also remove the
+`base_count` special cases), plus finding index comparisons used as tree order (sort tiebreaks). Checking needs
+paint comparisons (screenshots of YouTube/GitHub/Wikipedia before and after), since keep-verify compares boxes only.
+
+**Checking tool (2026-12-16).** `CYBER_DL_HASH=1` prints each built display list's hash (raw bytes, and
+`fields` = type/geometry/colour/flags only). On the deterministic replays (`tests/jit/replays.txt`, run as
+replay.sh does) yt-home, yt-search, news-bbc and wiki-us give identical hashes run to run, so a range-to-position
+conversion of display_list.c can be checked byte-for-byte there; yt-dQw4w9WgXcQ does not (frame count and fields
+vary between identical runs), so the watch page needs screenshots. Script: scratchpad dlh.sh <exe> <out>.
+
+**First step, concretely.** display_list.c build_display_list_impl: masks/regions/opacity groups/ct ranges are
+(start box, end) with end = `subtree_end(i)` or `i + 1`, tested by `mask_covers`/`mask_covers_at`/direct `<`.
+Give the pass a position array (preorder incl. pseudo boxes, from `tree.preorder`), make `subtree_end` return a
+position end, `i + 1` ends `pos[i] + 1`, comparisons on `pos[i]`; `dl_subtree_union` walks `preorder[pos..end)`.
+The four `base_count` special cases then go. With today's numbering output must hash identically.
+Estimated gain of the whole stable-index project on the switch block: ~60-100 ms (layouts after inserts 9.7 -> ~5 ms).
+
+**Step 1 done (2026-12-16, uncommitted): display list ranges in tree positions.** display_list.c `dl_positions`
+builds per-build `t_pos`/`t_pend` from `tree.preorder` (all boxes, pseudo and anonymous too); `subtree_end` returns
+a position end, `mask_covers`/`mask_covers_at` compare positions, `i + 1` ends are `DL_POS(i) + 1`,
+`dl_subtree_union`/`dl_opacity_overlaps`/`paint_context`'s deep fallback walk `t_pre`. `DL_ON(ctx)` guards every use
+(positions belong to the build's layout). `CYBER_DL_POS=0`: the old index ranges. Check: screenshots of yt-home,
+yt-search, news-bbc identical; wiki-us identical in repeat runs (its screenshot itself varies ~1 run in 4). Hashes
+differ on wiki-us by one known semantic: an inline rounded box's "own painting only" mask used to cover its pseudo
+children (old mask_covers mapped them to their element), now only the box -- correct per CSS (no clip on an inline
+with overflow visible), invisible there. Tools: CYBER_DL_HASH=1, CYBER_DL_DUMP=<path>.
+Next: the paint order itself (`order`, `ol_later`, sort tiebreaks) and css_layout.c / layout_api.c / hit testing
+for index-as-tree-order assumptions, then stable numbering in layout_build_index_map.
+
+**Audit of index-as-tree-order (2026-12-16).** 23 sites; 18 break with non-preorder indices, 5 heuristic/fallback.
+Most use one idiom for a subtree's end (`end = idx; while (end>=0 && next_sibling<0) end = parent; end = next_sibling or count`)
+then `for (k = idx+1; k < end; k++)`: css_layout.c 34374 (layout_intrinsic_width spanner), 35673 (mc_tree_end, used by
+mc_push_lines/_in, mc_push_walk), 38139/38172 (layout_multicol, mc_has_text), 38297 (text-box-trim), 56935/56964 (text-fit),
+58949/58979 (layout_place_absolute inline CB fragments), 64052 (marker text top), 27198 (ruby <rt> scan), display_list.c 508
+(background start overflow), 5765 (+5635 dl_no_text_between: text decorations first/last text). Order comparisons:
+57873/57888 (static_in_ltr_run bidi neighbours), 57959 (layout_static_position `c < idx`), 58163/58272/58308 (anchor
+collect "tree order", last anchor wins, `x > self`), 60451 ruby_col_cmp tiebreak. Also ~43 `base_count` doc-vs-pseudo
+tests and the pseudo-pair arithmetic `(idx - base_count)/2` -- stable indices must keep document boxes below base_count
+(e.g. new boxes in freed document slots only; a new box with no free slot forces a full renumber), and hot_sync only
+refreshes i >= hot_n. Fine: hit testing (dom_api.c links), paint_walk/paint_sort_z, layout_api (g_lq_pos/end), style pass.
+Fix pattern: a per-layout position array from tree.preorder (as display_list.c dl_positions) and loops over preorder.
+Bug found and fixed in step 1: build_display_list_impl's blended-descendants loop mixed a position end with indices.
+
+**Audit sites converted (2026-12-16 evening, uncommitted).** The css_layout.c and display_list.c range loops now walk
+the links (`lt_next_in`/`lt_skip_in`/`lt_prev` in css_layout.c, `dl_next_in`/`dl_skip_in` in display_list.c), keeping
+the old "document boxes only" sets with `k < base_count` filters; multicol's run ranges are (first box, stop box or -1);
+`mc_tree_end`/`mc_desc_last` gone; the anchor list and its `x > self` use a tree-order position array built in
+`layout_anchor_collect` (`g_anchor_pos`, saved/restored with the list). `layout_static_position`'s `c < idx` is a
+"before idx among siblings" flag; text decorations' `o < i` is `o != i` (o is i or its ancestor). Left: ruby_col_cmp's
+index tiebreak (heuristic), the layout_api CYBER_DUMP_KIDS debug dump, display_list fallback paths with DL_POS off.
+Check: yt-home, yt-search, news-bbc hash identically to before; wiki-us dumps vary run to run in both builds today
+(image handle order), screenshots fall in the same variants.
+
+**Doubt about the payoff (2026-12-16).** youtube-playlist-switch memory (2026-12-14): a rebuild's tree mechanics are
+~1.3 ms (rs ck 0.45, detach 0.18, build 0.24, remap 0.44); most of the rebuilt-vs-kept gap (9.2 vs 6.1 ms) is styling
+and laying out the genuinely new nodes, which stable indices don't remove. So the 60-100 ms estimate above is an upper
+bound; the likely gain is nearer the ~75 ms per window of tree mechanics plus whatever in-place layout recovers. Before
+step 2, measure what in-place layout would skip on a rebuilt layout (CYBER_LPH_SPLIT stage table, rebuilt vs kept).
+
+**Payoff re-measured, project shelved (2026-12-16 night).** Inside YouTube's long task (the ~700 ms timer task that
+holds the switch) there are 11 forced layouts, 107-130 ms in all (CYBER_LQ_LOG=1, "took" lines between "@@Y moving"
+and the task's load-trace line). What stable indices would remove from each rebuilt layout: the tree mechanics
+(~1.3 ms, youtube-playlist-switch memory 2026-12-14) plus in-place layout's gain (~5% of a layout, section 7,
+~0.5 ms), so at most ~2 ms x 11 = ~20 ms of the task. Not worth the remaining audit and renumbering; the link-walk
+conversions (done) stay as harmless groundwork.

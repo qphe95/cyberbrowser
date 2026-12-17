@@ -3418,6 +3418,21 @@ T2Code *t2_compile(const T2Source *src)
     T2Code *tc = NULL;
     uint32_t n_spills = 0;
     int *block_first = NULL;
+    /* (debug, QJS_T2_BISECT=lo-hi: only the compilations numbered lo..hi-1 made; the rest refused) */
+    {
+        static long bis_lo = -2, bis_hi;
+        static long bis_n;
+        if (bis_lo == -2) {
+            const char *e = getenv("QJS_T2_BISECT");
+            bis_lo = -1;
+            if (e) { char *end; bis_lo = strtol(e, &end, 10); bis_hi = *end == '-' ? strtol(end + 1, NULL, 10) : bis_lo + 1; }
+        }
+        if (bis_lo >= 0) {
+            long k = bis_n++;
+            if (k < bis_lo || k >= bis_hi) return NULL;
+            if (getenv("QJS_T2_BISECT_LOG")) fprintf(stderr, "[t2-bisect] #%ld %s\n", k, src->name ? src->name : "?");
+        }
+    }
     t2_obj_layout();
     if (g_t2_count < 0) g_t2_count = getenv("QJS_T2_COUNT") != NULL;
     B.src = src;

@@ -2854,10 +2854,51 @@ int frame_api_resize_tick(void) {
     static int every = -1;
     if (every < 0) { const char *e = getenv("CYBER_FRAME_CHECK_MS"); every = e && *e ? atoi(e) : 100; }
     bool check = seen_rendered != changes && now - last >= (unsigned long long)every;
+    /* (from the page's last frame's layout when one was built since the last look: forcing a layout of its own here
+     * every 100 ms while the page changed was ~10 ms of each YouTube playlist switch before its video played, and
+     * more in the long task after; one forced at most every second when no frame comes.  CYBER_FRAME_CHECK_FROM_FRAME=0:
+     * always forced, as before) */
+    static int from_env = -1;
+    if (from_env < 0) { const char *e = getenv("CYBER_FRAME_CHECK_FROM_FRAME"); from_env = !(e && e[0] == '0'); }
+    extern uint64_t g_frame_built_n, g_frame_built_req;
+    extern bool page_frame_box_info(uint32_t id, bool *rendered, double *w, double *h, double *zoom);
+    static uint64_t used_frame_n;
+    static unsigned long long last_forced;
+    bool from_frame = false;
+    if (check && from_env) {
+        if (g_frame_built_n != used_frame_n && g_frame_built_req > seen_rendered) from_frame = true;
+        else if (now - last_forced < 1000) check = false;
+    }
     /* (too soon: a turn must still come for it, on an idle page too) */
     if (seen_rendered != changes && !check) timer_anim_wake(g_frames->parent);
-    if (check) {
+    if (check && from_frame) {
+        bool all_ = true;
+        for (Frame *f = g_frames; f && all_; f = f->next) {
+            if (f->dead || f->popup || !f->ctx || f->state != FRAME_LOADED) continue;
+            bool r_; double w_, h_, z_;
+            /* (a frame inside a frame: its box is in that frame's document, not the page's) */
+            extern JSContextHandle page_engine_context(void);
+            if (f->parent != page_engine_context() || !page_frame_box_info(f->iframe, &r_, &w_, &h_, &z_)) all_ = false;
+        }
+        if (!all_) from_frame = false;
+    }
+    if (check && from_frame) {
         last = now;
+        used_frame_n = g_frame_built_n;
+        seen_rendered = g_frame_built_req;
+        for (Frame *f = g_frames; f; f = f->next) {
+            if (f->dead || f->popup || !f->ctx || f->state != FRAME_LOADED) continue;
+            bool r_; double w_, h_, z_;
+            page_frame_box_info(f->iframe, &r_, &w_, &h_, &z_);
+            f->hidden = !r_;
+            f->box_w = r_ ? w_ : 0.0;
+            f->box_h = r_ ? h_ : 0.0;
+            f->zoom = z_;
+        }
+        if (seen_rendered != changes) timer_anim_wake(g_frames->parent);
+    } else if (check) {
+        last = now;
+        last_forced = now;
         seen_rendered = changes;
         for (Frame *f = g_frames; f; f = f->next) {
             if (f->dead || f->popup || !f->ctx || f->state != FRAME_LOADED) continue;

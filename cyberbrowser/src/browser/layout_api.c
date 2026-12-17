@@ -160,6 +160,7 @@ static bool g_lq_text_boxless;
  * queries that found it as before. */
 static bool g_lq_anchor_tried[LQ_ANCHOR_MAX];
 static bool g_lq_anchor_colors[LQ_ANCHOR_MAX];   /* (restyled on demand: only its colors differ) */
+static bool g_lq_anchor_props[LQ_ANCHOR_MAX];    /* (restyled on demand: its own style the same, only custom properties differ) */
 static uint64_t g_lq_ondemand_kept;
 static int g_lq_nanchor;
 /* Per layout index: preorder position and one past its subtree's last. */
@@ -849,6 +850,7 @@ static bool lq_anchor_add(int a, int bound, bool has, bool kept, bool sib, bool 
                 g_lq_anchor_sibx[i] = sx;
                 g_lq_anchor_tried[i] = false;
                 g_lq_anchor_colors[i] = false;
+                g_lq_anchor_props[i] = false;
                 g_lq_anchor_ver++;
             }
             return true;
@@ -865,6 +867,7 @@ static bool lq_anchor_add(int a, int bound, bool has, bool kept, bool sib, bool 
         g_lq_anchor_kept[w] = g_lq_anchor_kept[i];
         g_lq_anchor_tried[w] = g_lq_anchor_tried[i];
         g_lq_anchor_colors[w] = g_lq_anchor_colors[i];
+        g_lq_anchor_props[w] = g_lq_anchor_props[i];
         g_lq_anchor_sibx[w] = g_lq_anchor_sibx[i];
         g_lq_anchor_sib[w++] = g_lq_anchor_sib[i];
     }
@@ -876,6 +879,7 @@ static bool lq_anchor_add(int a, int bound, bool has, bool kept, bool sib, bool 
     g_lq_anchor_kept[g_lq_nanchor] = kept;
     g_lq_anchor_tried[g_lq_nanchor] = false;
     g_lq_anchor_colors[g_lq_nanchor] = false;
+    g_lq_anchor_props[g_lq_nanchor] = false;
     g_lq_anchor_sibx[g_lq_nanchor] = sibx;
     g_lq_anchor_sib[g_lq_nanchor++] = sib;
     g_lq_anchor_ver++;
@@ -1179,6 +1183,13 @@ static bool lq_has_free(int qi, int top, int sq, int sc)
 
 static bool lq_anchor_style_kept(int i);
 static bool g_lq_sheet_keyed;   /* (a keyed sheet change among the anchors, lq_note_keyed_sheet) */
+/* (the elements a keyed sheet change's keys found, by store id: only they and what inherits from them may style
+ * otherwise than the cached style set says; g_lq_keyed_all: not noted, any may) */
+static uint32_t g_lq_keyed_ids[64];
+static int g_lq_keyed_n;
+static bool g_lq_keyed_all;
+static int g_lq_keyed_env = -1;
+static bool lq_keyed_reaches(int box);
 
 /* Query box qi wholly before anchor i, inside `bound`. */
 static bool lq_before_independent(int qi, int i, int bound)
@@ -1251,7 +1262,9 @@ static bool lq_anchor_style_kept(int i)
 {
     /* (a keyed sheet change pending: the cached style set lacks its rules, so no restyle on demand, and an anchor's
      * style held only as noted with its change) */
-    if (g_lq_sheet_keyed) return g_lq_anchor_kept[i];
+    /* (CYBER_LQ_KEYED_FINE=0: every anchor's, as before; else only an anchor a found element is or holds) */
+    if (g_lq_keyed_env < 0) { const char *e_ = cyber_getenv("CYBER_LQ_KEYED_FINE"); g_lq_keyed_env = !(e_ && e_[0] == '0'); }
+    if (g_lq_sheet_keyed && (!g_lq_keyed_env || lq_keyed_reaches(g_lq_anchor[i]))) return g_lq_anchor_kept[i];
     static int env = -1;
     if (env < 0) { const char *e = cyber_getenv("CYBER_LQ_ONDEMAND"); env = !(e && e[0] == '0'); }
     if (g_lq_anchor_kept[i]) return true;
@@ -1267,6 +1280,7 @@ static bool lq_anchor_style_kept(int i)
     if (dom < 0) return false;
     if (!css_layout_style_unchanged(&g_lq_layout, ci, dom)) {
         g_lq_anchor_colors[i] = css_layout_style_unchanged_but_colors();
+        g_lq_anchor_props[i] = css_layout_style_unchanged_but_props();
         return g_lq_anchor_colors[i] && colors_env && g_lq_ask != LQ_ASK_STYLE;
     }
     g_lq_anchor_kept[i] = true;
@@ -1325,6 +1339,54 @@ static bool lq_fixed_holds(int qi, int i)
 }
 
 /* Can query box qi keep its geometry through the change at anchor i? */
+static bool lq_anchor_style_kept(int i);
+/* (a width asked of box qi inside anchor ci, whose children changed: qi's width comes down from ci through boxes that
+ * each fill their container (or, out of flow, their containing block) whatever their siblings, none of them restyled
+ * (on demand: :nth-child and sibling rules), and ci keeps its own width (lq_chain_free from it, no scrollbar of its
+ * own to gain) -- YouTube's player reads its width after each insertion elsewhere in the page.
+ * CYBER_LQ_INSIDE_WIDTH=0: laid out) */
+static bool lq_inside_width_holds(int qi, int i)
+{
+    static int env = -1;
+    if (env < 0) { const char *e = cyber_getenv("CYBER_LQ_INSIDE_WIDTH"); env = !(e && e[0] == '0'); }
+    int ci = g_lq_anchor[i];
+    if (!env || !g_lq_width_only || qi == ci || g_lq_anchor_has[i] || g_lq_anchor_sibx[i] || !g_lq_ids) return false;
+    if (!lq_anchor_is_ancestor_or_self(ci, qi)) return false;
+    /* (every box from qi up to ci computes the style it had) */
+    for (int a = qi; a >= 0; a = lq_parent(a)) {
+        if (!(g_lq_kind[a] & LQ_KIND_TEXT)) {
+            if (a == ci) { if (!g_lq_anchor_kept[i] && !lq_anchor_style_kept(i)) LQ_NO("inside width: anchor restyled"); break; }
+            if (g_lq_sheet_keyed && lq_keyed_reaches(a)) LQ_NO("inside width: under a keyed sheet's element");
+            int dom = html_mirror_index_of(g_lq_doc, g_lq_ids[a]);
+            if (dom < 0 || !css_layout_style_unchanged(&g_lq_layout, a, dom)) LQ_NO("inside width: restyled on the way");
+        }
+        if (a == ci) break;
+    }
+    int a = qi;
+    for (int k = 0; k < 512; k++) {
+        if (!lq_width_free(a)) return false;
+        const LayoutBox *b = lq_box(a);
+        int up = lq_oof(b) ? lq_containing_block(a) : lq_parent(a);
+        if (up < 0 || !lq_anchor_is_ancestor_or_self(ci, up) || up == ci) {
+            /* (sized by ci or something above it) */
+            if (!lq_oof(b)) {
+                const LayoutBox *P = lq_box(ci);
+                if (!lq_block_container(ci) || P->s->display == CSS_DISPLAY_GRID) LQ_NO("inside width: not a block container");
+                if (b->s->overflow != 0 && !b->s->float_side) LQ_NO("inside width: beside floats");
+            }
+            if (up == ci || (up >= 0 && lq_anchor_is_ancestor_or_self(up, ci)) || up < 0) {
+                const LayoutStyle *cs = lq_box(ci)->s;
+                int oy = cs->ovf_axv ? cs->ovf_axv >> 4 : cs->overflow;
+                if (oy == 2 || oy == 3) LQ_NO("inside width: anchor may gain a scrollbar");
+                return lq_chain_free(ci, -1);
+            }
+            return true;
+        }
+        a = up;
+    }
+    return false;
+}
+
 static bool lq_anchor_independent(int qi, int i)
 {
     int ci = g_lq_anchor[i], bound = g_lq_anchor_bound[i];
@@ -1348,7 +1410,12 @@ static bool lq_anchor_independent(int qi, int i)
     }
     if (g_lq_end[qi] <= g_lq_pos[ci]) return lq_before_independent(qi, i, bound);
     if (qi != ci && lq_anchor_is_ancestor_or_self(qi, ci)) return lq_contains_independent(qi, ci, bound, g_lq_anchor_has[i]);
-    if (qi == ci && lq_anchor_style_kept(i)) {
+    /* (a width asked of the anchor itself whose own style holds but for the custom properties it hands down: those
+     * restyle only boxes inside it, which a width free of its content (lq_chain_free) does not read -- YouTube's player
+     * flips classes that set variables for its controls, then reads its width.  CYBER_LQ_PROPS_KEPT=0: laid out) */
+    static int props_env_ = -1;
+    if (props_env_ < 0) { const char *e_ = cyber_getenv("CYBER_LQ_PROPS_KEPT"); props_env_ = !(e_ && e_[0] == '0'); }
+    if (qi == ci && (lq_anchor_style_kept(i) || (props_env_ && g_lq_width_only && g_lq_anchor_props[i]))) {
         /* Its own style holds: as for a change inside it, but an attribute
          * may restyle its later siblings, which a flex container sizes it by. */
         int p = lq_parent(qi);
@@ -1358,6 +1425,7 @@ static bool lq_anchor_independent(int qi, int i)
         g_lq_confined = true;
         return r_;
     }
+    if (qi != ci && lq_inside_width_holds(qi, i)) return true;
     LQ_NO("after or at the change");
 }
 
@@ -1496,23 +1564,27 @@ static bool lq_self_region_size_holds(int qi)
 {
     static int env = -1;
     if (env < 0) { const char *e = cyber_getenv("CYBER_LQ_SELF_REGION"); env = !(e && e[0] == '0'); }
-    if (!env || g_lq_ask != LQ_ASK_SIZE || !lq_marks() || g_lq_mark[qi] != 2) return false;
+#define SRH_NO_(r) do { if (g_lq_log > 1) fprintf(stderr, "[LQ] self region size for <%s>: no, %s (ask %d)\n", g_lq_who ? dom_tag_name(g_lq_who) : "?", r, (int)g_lq_ask); return false; } while (0)
+    if (!env) return false;
+    if (g_lq_ask != LQ_ASK_SIZE) SRH_NO_("not a size ask");
+    if (!lq_marks() || g_lq_mark[qi] != 2) SRH_NO_("not marked 2");
     bool root = false;
     for (int i = 0; i < g_lq_ndirty; i++) if (g_lq_dirty[i] == qi && !g_lq_dirty_move[i]) root = true;
-    if (!root) return false;
+    if (!root) SRH_NO_("not a region root");
     int lp = lq_parent(qi);
-    if (lp >= 0 && g_lq_mark[lp] == 2) return false;
+    if (lp >= 0 && g_lq_mark[lp] == 2) SRH_NO_("parent marked");
     for (NodeId a = dom_parent(g_lq_who); a && dom_kind(a) == DOM_K_ELEMENT; a = dom_parent(a)) {
         int ai = lq_box_index(a);
-        if (ai >= 0 && g_lq_mark[ai] == 2) return false;
+        if (ai >= 0 && g_lq_mark[ai] == 2) SRH_NO_("ancestor marked");
     }
     const LayoutBox *b = lq_box(qi);
-    if (!lq_oof(b) || b->s->display == CSS_DISPLAY_NONE || b->s->display == CSS_DISPLAY_INLINE) return false;
+    if (!lq_oof(b) || b->s->display == CSS_DISPLAY_NONE || b->s->display == CSS_DISPLAY_INLINE) SRH_NO_("not out of flow");
     for (int ax = 0; ax < 2; ax++) {
         int v = b->s->ovf_axv ? (ax ? b->s->ovf_axv >> 4 : b->s->ovf_axv & 15) : b->s->overflow;
-        if (v == 2 || v == 3) return false;   /* (auto or scroll: a scrollbar may come or go) */
+        if (v == 2 || v == 3) SRH_NO_("scrollable");   /* (auto or scroll: a scrollbar may come or go) */
     }
-    if (b->s->width_keyword || !lq_width_free(qi) || !lq_height_free(qi, -1)) return false;
+    if (b->s->width_keyword || !lq_width_free(qi) || !lq_height_free(qi, -1)) SRH_NO_("size not free");
+#undef SRH_NO_
     return true;
 }
 
@@ -1677,6 +1749,7 @@ static bool lq_note_one(const HtmlMirrorChange *c, char *why, size_t cap, bool a
 static bool lq_note_keyed_sheet(HtmlDocument *doc, const HtmlMirrorChange *c, char *why, size_t cap, bool anchors)
 {
     if (!c->keys || !anchors) return false;
+    if (!g_lq_sheet_keyed) { g_lq_keyed_n = 0; g_lq_keyed_all = false; }
     g_lq_sheet_keyed = true;
     static const char *const style_name = "style";
     static HtmlAttribute was = { "style", "", NULL }, now = { "style", "--cyber-keyed-sheet: 1", NULL };
@@ -1710,7 +1783,9 @@ static bool lq_note_keyed_sheet(HtmlDocument *doc, const HtmlMirrorChange *c, ch
             }
         }
         if (!hit) continue;
-        if (++found > 64) { snprintf(why, cap, "keyed stylesheet: too many elements"); return false; }
+        if (++found > 64) { g_lq_keyed_all = true; snprintf(why, cap, "keyed stylesheet: too many elements"); return false; }
+        if (g_lq_keyed_n < 64) g_lq_keyed_ids[g_lq_keyed_n++] = (uint32_t)hn->store_id;
+        else g_lq_keyed_all = true;
         HtmlMirrorChange f;
         memset(&f, 0, sizeof f);
         f.id = (uint32_t)hn->store_id;
@@ -1722,6 +1797,17 @@ static bool lq_note_keyed_sheet(HtmlDocument *doc, const HtmlMirrorChange *c, ch
     }
     if (g_lq_log > 1) fprintf(stderr, "[LQ] keyed stylesheet: %d elements (%.120s)\n", found, c->keys);
     return true;
+}
+
+/* (box, or a box it is under, one of the elements a keyed sheet change found) */
+static bool lq_keyed_reaches(int box)
+{
+    if (g_lq_keyed_all || !g_lq_ids) return true;
+    if (!g_lq_keyed_n) return false;
+    for (int a = box; a >= 0; a = lq_parent(a))
+        for (int k = 0; k < g_lq_keyed_n; k++)
+            if (g_lq_ids[a] == g_lq_keyed_ids[k]) return true;
+    return false;
 }
 
 /* Add the regions of every change since the cached layout; false when one
@@ -2198,6 +2284,13 @@ static __attribute__((noinline)) bool lq_ensure(JSContextHandle ctx)
         extern bool css_layout_styles_gone(const LayoutContext *ctx);
         if (maps_all_env || css_layout_styles_gone(&g_lq_layout)) g_lq_style_all = true;
         if (g_lq_log) fprintf(stderr, "[LQ] style maps moved%s\n", g_lq_style_all ? ": all restyled next" : "");
+        /* (one flip, its styles still there: the boxes it holds are as they were, a flip changes no element's style; an
+         * answer nothing else moved stays, the flip left for the next layout to take up, as one for any other reason does.
+         * Forced alone, it was an 18 ms layout of each YouTube playlist switch before its video started.
+         * CYBER_LQ_MAPS_KEEP=0: laid out at the flip, as before) */
+        static int maps_keep_env = -1;
+        if (maps_keep_env < 0) { const char *e_ = cyber_getenv("CYBER_LQ_MAPS_KEEP"); maps_keep_env = !(e_ && e_[0] == '0'); }
+        if (maps_keep_env && !g_lq_style_all) maps_moved = false;
     }
     bool relayout = g_lq_valid && (lq_relayout_asked() || lq_anim_moved() || img_gen != g_lq_img_gen || maps_moved);
     if (relayout) snprintf(why, sizeof(why), "%s", lq_relayout_asked() ? "relayout request" : img_gen != g_lq_img_gen ? "image size" :

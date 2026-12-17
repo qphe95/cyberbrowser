@@ -3663,13 +3663,18 @@ load:
             sampler_report(url);   /* (a page loaded in a process of its own reports here: no next page) */
         }
         /* The function bodies compiled ahead and not called by now: dropped,
-         * 2 s after the load event and every 10 s after (CYBER_LQ_TRIM=0: kept). */
+         * 2 s after the load event and every 10 s after (CYBER_LQ_TRIM=0: kept), never within 3 s of input
+         * or a same-document navigation (a YouTube playlist click's work ran beside a trim's ~10-30 ms of frees;
+         * CYBER_LQ_TRIM_INPUT=0: any time) */
         {
             static unsigned long long next_trim;
-            static int trim_on = -1;
+            static int trim_on = -1, trim_input = -1;
             if (trim_on < 0) { const char *e = cyber_getenv("CYBER_LQ_TRIM"); trim_on = !(e && e[0] == '0'); }
+            if (trim_input < 0) { const char *e = cyber_getenv("CYBER_LQ_TRIM_INPUT"); trim_input = !(e && e[0] == '0'); }
+            extern unsigned long long page_ms_since_input(void), page_ms_since_nav(void);
             unsigned long long now_t = GetTickCount64();
-            if (trim_on && now_t - loaded_at > 2000 && now_t >= next_trim) {
+            if (trim_on && now_t - loaded_at > 2000 && now_t >= next_trim &&
+                (!trim_input || (page_ms_since_input() >= 3000 && page_ms_since_nav() >= 3000))) {
                 extern int js_lazy_units_trim(void);
                 int n = js_lazy_units_trim();
                 heaps_release();

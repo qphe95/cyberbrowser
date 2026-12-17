@@ -115,6 +115,22 @@ static void dl_fix_clear(DisplayList *dl, int extra)
 
 /* (the last rectangle snapped to whole pixels: where it was put, and how far each edge moved to get there) */
 #define DL_SNAP_MARK 7777.0f
+/* (a subtree in tree order by its links, not by index: the box after k in root's subtree, or -1;
+ *  dl_skip_in: the one after k's own subtree) */
+static inline int dl_skip_in(const LayoutContext *ctx, int k, int root)
+{
+    const LayoutNodeRef *nd = ctx->tree.nodes;
+    while (k >= 0 && k != root) {
+        if (nd[k].next_sibling_idx >= 0) return nd[k].next_sibling_idx;
+        k = nd[k].parent_idx;
+    }
+    return -1;
+}
+static inline int dl_next_in(const LayoutContext *ctx, int k, int root)
+{
+    int c = ctx->tree.nodes[k].first_child_idx;
+    return c >= 0 ? c : dl_skip_in(ctx, k, root);
+}
 static __thread float t_snap_at[4], t_snap_by[4];
 static __thread bool t_snap_on;
 bool display_list_add_rect(DisplayList *dl, float x, float y, float w, float h,
@@ -504,10 +520,8 @@ static void emit_background_image_one(const LayoutContext *ctx, DisplayList *dl,
             bool scrolled_ = css_layout_box_offset(ctx, bi, &sx, &sy);
             {
                 double mnx = ax, mny = ay;
-                int end_ = bi;
-                while (end_ >= 0 && ctx->tree.nodes[end_].next_sibling_idx < 0) end_ = ctx->tree.nodes[end_].parent_idx;
-                end_ = end_ >= 0 ? ctx->tree.nodes[end_].next_sibling_idx : ctx->tree.count;
-                for (int k = bi + 1; k < end_ && k < ctx->tree.count; k++) {
+                for (int k = dl_next_in(ctx, bi, bi); k >= 0; k = dl_next_in(ctx, k, bi)) {
+                    if (k >= ctx->base_count) continue;
                     const LayoutBox *kb = &ctx->boxes[k];
                     if (kb->s->display == CSS_DISPLAY_NONE || kb->s->position == CSS_POSITION_FIXED || (kb->width <= 0.0 && kb->height <= 0.0)) continue;
                     const HtmlNode *kn_ = css_layout_box_node(ctx, k);
@@ -5631,11 +5645,12 @@ static void dl_deco_line(DisplayList *dl, float x0, float x1, float y, float t, 
     }
 }
 
-/* (no text box in [a, b) with fragments: nothing of a box painted there) */
-static bool dl_no_text_between(const LayoutContext *ctx, int a, int b)
+/* (no document text box with fragments in root's subtree from box a (tree order) up to box b, -1 its end:
+ *  nothing of a box painted there) */
+static bool dl_no_text_between(const LayoutContext *ctx, int root, int a, int b)
 {
-    for (int j = a; j < b; j++)
-        if (ctx->text_frags && j < ctx->text_frags_n && ctx->text_frags[j].n > 0) return false;
+    for (int j = a; j >= 0 && j != b; j = dl_next_in(ctx, j, root))
+        if (ctx->text_frags && j < ctx->text_frags_n && j < ctx->base_count && ctx->text_frags[j].n > 0) return false;
     return true;
 }
 
@@ -5759,24 +5774,21 @@ static void dl_text_decorations(DisplayList *dl, const LayoutContext *ctx, int i
         if (t < 1.0f) t = 1.0f;
         float x0 = x, x1 = x + w;
         /* (the inset at the decorating box's own start and end) */
-        if ((rs->td_in[0] != 0.0f || rs->td_in[1] != 0.0f || rs->td_in_auto || rs->td_in_cpct[0] != 0.0f || rs->td_in_cpct[1] != 0.0f) && o < i) {
+        if ((rs->td_in[0] != 0.0f || rs->td_in[1] != 0.0f || rs->td_in_auto || rs->td_in_cpct[0] != 0.0f || rs->td_in_cpct[1] != 0.0f) && o != i) {
             float in0 = rs->td_in_auto ? (float)(rfs / 16.0) : rs->td_in[0], in1 = rs->td_in_auto ? (float)(rfs / 16.0) : rs->td_in[1];
-            int end = o;
-            while (end >= 0 && ctx->tree.nodes[end].next_sibling_idx < 0) end = ctx->tree.nodes[end].parent_idx;
-            end = end >= 0 ? ctx->tree.nodes[end].next_sibling_idx : ctx->tree.count;
             /* (a percentage of the decorating box's length: sliced, all its lines' together; cloned, this line's) */
             float base = w;
             if (((rs->td_in_pct & 3) || rs->td_in_cpct[0] != 0.0f || rs->td_in_cpct[1] != 0.0f) && !rs->bdb_clone && ctx->text_frags) {
                 double tot = 0.0;
-                for (int j = o + 1; j < end && j < ctx->text_frags_n; j++)
-                    for (int fq = 0; fq < ctx->text_frags[j].n; fq++) tot += ctx->text_frags[j].f[fq].w;
+                for (int j = dl_next_in(ctx, o, o); j >= 0; j = dl_next_in(ctx, j, o))
+                    if (j < ctx->text_frags_n && j < ctx->base_count) for (int fq = 0; fq < ctx->text_frags[j].n; fq++) tot += ctx->text_frags[j].f[fq].w;
                 if (tot > 0.0) base = (float)tot;
             }
             if (rs->td_in_pct & 1) in0 *= base;
             if (rs->td_in_pct & 2) in1 *= base;
             in0 += rs->td_in_cpct[0] * base;   /* (a calc()'s percentage part) */
             in1 += rs->td_in_cpct[1] * base;
-            bool at0 = q == 0 && dl_no_text_between(ctx, o + 1, i), at1 = q == nq - 1 && end > i && dl_no_text_between(ctx, i + 1, end);
+            bool at0 = q == 0 && dl_no_text_between(ctx, o, dl_next_in(ctx, o, o), i), at1 = q == nq - 1 && dl_no_text_between(ctx, o, dl_next_in(ctx, i, o), -1);
             if (rs->bdb_clone && ctx->text_frags && i < ctx->text_frags_n && ctx->text_frags[i].n == nq) {
                 /* (cloned: at each line's start and end) */
                 const LayoutTextFrag *f = ctx->text_frags[i].f;
@@ -8817,8 +8829,50 @@ static int last_base_child(const LayoutContext *ctx, int e, int base)
     return -1;
 }
 
+/* (box positions in tree order, every box's (pseudo and anonymous ones too), and one past each box's subtree's last:
+ * a subtree is the positions [t_pos[i], t_pend[i]).  Made at each build (dl_positions); NULL: the old numbering's,
+ * a document-built box's subtree its indices after it (CYBER_DL_POS=0).  Ranges below hold a start box and an end
+ * position) */
+static __thread int *t_pos, *t_pend, *t_pre;
+static __thread int *t_pos_buf, *t_pend_buf, t_pos_cap;
+static __thread const LayoutContext *t_pos_ctx;
+#define DL_ON(c) (t_pos && t_pos_ctx == (c))
+#define DL_POS(i) (DL_ON(ctx) ? t_pos[i] : (i))
+static void dl_positions(const LayoutContext *ctx)
+{
+    static int env = -1;
+    if (env < 0) { const char *e = getenv("CYBER_DL_POS"); env = !(e && e[0] == '0'); }
+    t_pos = t_pend = t_pre = NULL;
+    t_pos_ctx = NULL;
+    int n = ctx->tree.count;
+    if (!env || !ctx->tree.preorder || n <= 0) return;
+    if (t_pos_cap < n) {
+        int *na = (int *)realloc(t_pos_buf, (size_t)n * sizeof(int));
+        if (!na) return;
+        t_pos_buf = na;
+        int *nb = (int *)realloc(t_pend_buf, (size_t)n * sizeof(int));
+        if (!nb) return;
+        t_pend_buf = nb;
+        t_pos_cap = n;
+    }
+    int *pos = t_pos_buf, *pend = t_pend_buf;
+    const int *pre = ctx->tree.preorder;
+    for (int k = 0; k < n; k++) pos[k] = -1;
+    for (int k = 0; k < n; k++) { int x = pre[k]; if (x < 0 || x >= n || pos[x] >= 0) return; pos[x] = k; }
+    for (int k = 0; k < n; k++) if (pos[k] < 0) return;   /* (a box the order missed: the old numbering's ranges) */
+    for (int k = n - 1; k >= 0; k--) {
+        int x = pre[k], last = k + 1;
+        for (int c = ctx->tree.nodes[x].first_child_idx; c >= 0; c = ctx->tree.nodes[c].next_sibling_idx)
+            if (pend[c] > last) last = pend[c];
+        pend[x] = last;
+    }
+    t_pos = pos; t_pend = pend; t_pre = (int *)pre;
+    t_pos_ctx = ctx;
+}
+
 static int subtree_end(const LayoutContext *ctx, int i)
 {
+    if (DL_ON(ctx)) return t_pend[i];
     int base = ctx->base_count > 0 && ctx->base_count < ctx->tree.count ? ctx->base_count : ctx->tree.count;
     int e = i;
     if (i >= base) {
@@ -8837,11 +8891,11 @@ static int subtree_end(const LayoutContext *ctx, int i)
 /* (the boxes of box i's subtree together, its own rect grown to them: what a layer of it holds) */
 static void dl_subtree_union(const LayoutContext *ctx, int i, float *x, float *y, float *w, float *h)
 {
-    int end = subtree_end(ctx, i);
-    if (end - i > 4000) return;
+    int end = subtree_end(ctx, i), p0 = DL_POS(i);
+    if (end - p0 > 4000) return;
     double x0 = *x, y0 = *y, x1 = *x + *w, y1 = *y + *h;
-    for (int k = i + 1; k < end; k++) {
-        const LayoutBox *b = &ctx->boxes[k];
+    for (int kp = p0 + 1; kp < end; kp++) {
+        const LayoutBox *b = &ctx->boxes[DL_ON(ctx) ? t_pre[kp] : kp];
         if (!b->s || b->s->display == CSS_DISPLAY_NONE || !(b->width > 0.0) || !(b->height > 0.0)) continue;
         if (!isfinite(b->x) || !isfinite(b->y)) continue;
         if (b->x < x0) x0 = b->x;
@@ -8857,9 +8911,10 @@ static void dl_subtree_union(const LayoutContext *ctx, int i, float *x, float *y
 static bool dl_opacity_overlaps(const LayoutContext *ctx, int i, int end)
 {
     if (ctx->boxes[i].s->letter_spacing < -0.01) return true;
-    if (end - i > 400) return false;
+    if (end - DL_POS(i) > 400) return false;
     int n = 0, nb = 0;   /* (paints; of them backgrounds and borders) */
-    for (int k = i; k < end; k++) {
+    for (int kp = DL_POS(i); kp < end; kp++) {
+        int k = DL_ON(ctx) ? t_pre[kp] : kp;
         const LayoutStyle *ks = ctx->boxes[k].s;
         if (!ks || ks->display == CSS_DISPLAY_NONE) continue;
         if (ks->bf_n) return false;   /* (a backdrop filter in it: as it was) */
@@ -8867,7 +8922,7 @@ static bool dl_opacity_overlaps(const LayoutContext *ctx, int i, int end)
         bool paints = ks->background_color_a > 0.0f || ks->background_image_url[0] || ks->border_top > 0.0 || ks->border_bottom > 0.0 ||
                       ks->border_left > 0.0 || ks->border_right > 0.0;
         if (paints && ctx->boxes[k].width > 0.0 && ctx->boxes[k].height > 0.0) nb++;
-        if (!paints && k > i) {   /* (text painted over a background) */
+        if (!paints && k != i) {   /* (text painted over a background) */
             HtmlNode *tn = css_layout_box_node(ctx, k);
             paints = tn && tn->type == HTML_NODE_TEXT && tn->text_content && strspn(tn->text_content, " \t\n\r") < tn->text_len;
         }
@@ -8880,6 +8935,7 @@ static bool dl_opacity_overlaps(const LayoutContext *ctx, int i, int end)
  * the document-built box it hangs under)? */
 static bool mask_covers(const LayoutContext *ctx, int i, int start, int end)
 {
+    if (DL_ON(ctx)) return t_pos[start] <= t_pos[i] && t_pos[i] < end;
     if (start <= i && i < end) return true;
     int base = ctx->base_count;
     if (base <= 0 || i < base || start >= base) return false;
@@ -8889,6 +8945,7 @@ static bool mask_covers(const LayoutContext *ctx, int i, int start, int end)
 /* (mask_covers with box i's document-built box, id, found once: for a loop over many masks) */
 static int mask_doc_box(const LayoutContext *ctx, int i)
 {
+    if (DL_ON(ctx)) return i;
     int base = ctx->base_count;
     if (base <= 0 || i < base) return i;
     while (i >= base) i = ctx->tree.nodes[i].parent_idx;
@@ -8896,6 +8953,7 @@ static int mask_doc_box(const LayoutContext *ctx, int i)
 }
 static inline bool mask_covers_at(const LayoutContext *ctx, int i, int id, int start, int end)
 {
+    if (DL_ON(ctx)) return t_pos[start] <= t_pos[i] && t_pos[i] < end;
     if (start <= i && i < end) return true;
     return i != id && start < ctx->base_count && start <= id && id < end;
 }
@@ -10102,6 +10160,45 @@ bool css_layout_build_display_list(LayoutContext *ctx, DisplayList *dl)
         text_shaper_span_cache_begin(true);
         ok = build_display_list_once(ctx, dl);
         text_shaper_span_cache_end();
+    }
+    /* (CYBER_DL_HASH=1: a hash of what was built, its commands and masks, for comparing two builds' lists) */
+    {
+        static int hash_env = -1;
+        if (hash_env < 0) hash_env = getenv("CYBER_DL_HASH") ? 1 : 0;
+        if (hash_env && ok) {
+            uint64_t h_ = 1469598103934665603ull;
+            const unsigned char *p_ = (const unsigned char *)dl->cmds;
+            for (size_t k_ = 0; p_ && k_ < (size_t)dl->count * sizeof(DisplayListCmd); k_++) h_ = (h_ ^ p_[k_]) * 1099511628211ull;
+            p_ = (const unsigned char *)dl->masks;
+            for (size_t k_ = 0; p_ && k_ < (size_t)dl->mask_count * sizeof(DisplayMask); k_++) h_ = (h_ ^ p_[k_]) * 1099511628211ull;
+            /* (and of the fields alone: type, place, color, flags -- no union, no padding) */
+            uint64_t g_ = 1469598103934665603ull;
+            for (int k_ = 0; k_ < dl->count; k_++) {
+                const DisplayListCmd *c_ = &dl->cmds[k_];
+                float v_[8] = { c_->x, c_->y, c_->w, c_->h, c_->r, c_->g, c_->b, c_->a };
+                unsigned char t_[7] = { (unsigned char)c_->type, c_->fix, c_->comp, c_->slot };
+                const unsigned char *q_ = (const unsigned char *)v_;
+                for (size_t b_ = 0; b_ < sizeof v_; b_++) g_ = (g_ ^ q_[b_]) * 1099511628211ull;
+                for (size_t b_ = 0; b_ < 4; b_++) g_ = (g_ ^ t_[b_]) * 1099511628211ull;
+            }
+            fprintf(stderr, "[dl-hash] %d boxes, %d commands, %d masks: %016llx fields %016llx\n", ctx->tree.count, dl->count, dl->mask_count,
+                    (unsigned long long)h_, (unsigned long long)g_);
+            /* (CYBER_DL_DUMP=<path>: the last list built, one line a command, then the masks) */
+            const char *dp_ = getenv("CYBER_DL_DUMP");
+            FILE *df_ = dp_ ? fopen(dp_, "w") : NULL;
+            if (df_) {
+                for (int k_ = 0; k_ < dl->count; k_++) {
+                    const DisplayListCmd *c_ = &dl->cmds[k_];
+                    fprintf(df_, "c %d %.2f %.2f %.2f %.2f %.3f %.3f %.3f %.3f m%d f%d\n", (int)c_->type, c_->x, c_->y, c_->w, c_->h,
+                            c_->r, c_->g, c_->b, c_->a, c_->u.mask_index, c_->fix);
+                }
+                for (int k_ = 0; k_ < dl->mask_count; k_++) {
+                    const DisplayMask *m_ = &dl->masks[k_];
+                    fprintf(df_, "m %d %.2f %.2f %.2f %.2f\n", m_->kind, m_->x, m_->y, m_->w, m_->h);
+                }
+                fclose(df_);
+            }
+        }
     }
     t_dl_last_ctx = ctx;
     t_dl_last_n = dl->count;
@@ -11990,7 +12087,7 @@ static void paint_context(const LayoutContext *ctx, int root, PaintVec *out, int
     if (depth > 200) {   /* (pathologically deep: its subtree in tree order) */
         pv_push(out, root);
         int e = subtree_end(ctx, root);
-        for (int k = root + 1; k < e; k++) pv_push(out, k);
+        for (int kp = DL_POS(root) + 1; kp < e; kp++) pv_push(out, DL_ON(ctx) ? t_pre[kp] : kp);
         return;
     }
     PaintLayers L;
@@ -12250,6 +12347,7 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
     float grp_o[64];
     enum { REG_MAX = 512 };
     int reg_start[REG_MAX], reg_end[REG_MAX], reg_idx[REG_MAX], nreg = 0;
+    dl_positions(ctx);
     int canvas_src = canvas_background(ctx, dl);
     if (canvas_src == -2) return false;
 
@@ -12820,7 +12918,10 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
         else if (i != ctx->tree.root_idx && paint_is_context(ctx, i) && !box->s->blend && !box->s->filt_n && !box->s->filt_url && !(box->s->opacity_set && box->s->opacity < 0.999) && nmask < 64) {
             int se = subtree_end(ctx, i);
             bool blended = false;
-            for (int q = i + 1; q < se && !blended; q++) blended = ctx->boxes[q].s && ctx->boxes[q].s->blend && ctx->boxes[q].s->display != CSS_DISPLAY_NONE;
+            for (int qp = DL_POS(i) + 1; qp < se && !blended; qp++) {
+                int q = DL_ON(ctx) ? t_pre[qp] : qp;
+                blended = ctx->boxes[q].s && ctx->boxes[q].s->blend && ctx->boxes[q].s->display != CSS_DISPLAY_NONE;
+            }
             if (blended) {
                 DisplayMask m;
                 memset(&m, 0, sizeof m);
@@ -12923,7 +13024,7 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
                 mask_start[nmask] = i;
                 mask_end[nmask] = subtree_end(ctx, i);
                 mask_idx[nmask] = mi;
-                if (nreg < REG_MAX && mask_end[nmask] > i + 1) {
+                if (nreg < REG_MAX && mask_end[nmask] > DL_POS(i) + 1) {
                     reg_start[nreg] = i; reg_end[nreg] = mask_end[nmask]; reg_idx[nreg] = mi; nreg++;
                 }
                 nmask++;
@@ -13041,7 +13142,7 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
                     mask_start[nmask] = i;
                     mask_end[nmask] = subtree_end(ctx, i);
                     mask_idx[nmask] = mi;
-                    if (nreg < REG_MAX && mask_end[nmask] > i + 1) {
+                    if (nreg < REG_MAX && mask_end[nmask] > DL_POS(i) + 1) {
                         reg_start[nreg] = i; reg_end[nreg] = mask_end[nmask]; reg_idx[nreg] = mi; nreg++;
                     }
                     nmask++;
@@ -13120,7 +13221,7 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
                     mask_start[nmask] = i;
                     mask_end[nmask] = subtree_end(ctx, i);
                     mask_idx[nmask] = mi;
-                    if (nreg < REG_MAX && mask_end[nmask] > i + 1) {
+                    if (nreg < REG_MAX && mask_end[nmask] > DL_POS(i) + 1) {
                         reg_start[nreg] = i; reg_end[nreg] = mask_end[nmask]; reg_idx[nreg] = mi; nreg++;
                     }
                     nmask++;
@@ -13227,9 +13328,9 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
                     /* (an inline box: overflow does not apply) */
                     bool inl_box = box->s->display == CSS_DISPLAY_INLINE && !is_replaced_tag(node);
                     bool clip_sub_ = (box->s->overflow != 0 || box->s->overflow_clip || is_replaced_tag(node) || dl_paint_contained(box)) && !one_axis && !inl_box;
-                    mask_end[nmask] = clip_sub_ ? subtree_end(ctx, i) : i + 1;
+                    mask_end[nmask] = clip_sub_ ? subtree_end(ctx, i) : DL_POS(i) + 1;
                     /* (what it clips: its subtree, pseudo-elements alone too) */
-                    bool kids_ = mask_end[nmask] > i + 1 || (clip_sub_ && ctx->tree.nodes[i].first_child_idx >= 0);
+                    bool kids_ = mask_end[nmask] > DL_POS(i) + 1 || (clip_sub_ && ctx->tree.nodes[i].first_child_idx >= 0);
                     mask_idx[nmask] = mi;
                     /* (overflow clipped by a box with borders: its content by the padding box's inner curve, opened from its first child on) */
                     float bw4[4] = { (float)box->s->border_top, (float)box->s->border_right, (float)box->s->border_bottom, (float)box->s->border_left };
@@ -13270,7 +13371,7 @@ static bool build_display_list_impl(LayoutContext *ctx, DisplayList *dl, float (
                         int mi2 = im.w > 0.0f && im.h > 0.0f ? dl_add_mask(dl, &im) : -1;
                         if (mi2 >= 0) {
                             reg_start[nreg] = i; reg_end[nreg] = mask_end[nmask]; reg_idx[nreg] = mi2; nreg++;
-                            mask_end[nmask] = i + 1;   /* (the outer curve: its own painting only) */
+                            mask_end[nmask] = DL_POS(i) + 1;   /* (the outer curve: its own painting only) */
                         } else inner = false;
                     }
                     if (!inner && nreg < REG_MAX && kids_) {

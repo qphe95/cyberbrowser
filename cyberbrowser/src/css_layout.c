@@ -858,6 +858,35 @@ static void layout_build_preorder_recursive(LayoutContext *ctx, int idx, int *pr
     }
 }
 
+/* (a subtree in tree order by its links, not by index: the box after k in root's subtree, or -1;
+ *  lt_skip_in: the one after k's own subtree) */
+static inline int lt_skip_in(const LayoutContext *ctx, int k, int root)
+{
+    const LayoutNodeRef *nd = ctx->tree.nodes;
+    while (k >= 0 && k != root) {
+        if (nd[k].next_sibling_idx >= 0) return nd[k].next_sibling_idx;
+        k = nd[k].parent_idx;
+    }
+    return -1;
+}
+static inline int lt_next_in(const LayoutContext *ctx, int k, int root)
+{
+    int c = ctx->tree.nodes[k].first_child_idx;
+    return c >= 0 ? c : lt_skip_in(ctx, k, root);
+}
+/* (the box before k in tree order: its previous sibling's last descendant, else its parent) */
+static inline int lt_prev(const LayoutContext *ctx, int k)
+{
+    const LayoutNodeRef *nd = ctx->tree.nodes;
+    int p = nd[k].prev_sibling_idx;
+    if (p < 0) return nd[k].parent_idx;
+    for (int c = nd[p].first_child_idx; c >= 0; c = nd[p].first_child_idx) {
+        while (nd[c].next_sibling_idx >= 0) c = nd[c].next_sibling_idx;
+        p = c;
+    }
+    return p;
+}
+
 static void layout_build_postorder_recursive(LayoutContext *ctx, int idx, int *postorder, int *pos)
 {
     for (int c = ctx->tree.nodes[idx].first_child_idx; c >= 0; c = ctx->tree.nodes[c].next_sibling_idx) {
@@ -2322,7 +2351,7 @@ static unsigned char *layout_pd_build_(LayoutContext *ctx, int mode)
 {
     static int env = -1, log_ = -1;
     if (env < 0) { const char *e = cyber_getenv("CYBER_PASS_DIRTY"); env = !(e && e[0] == '0'); log_ = cyber_getenv("CYBER_PASS_DIRTY_LOG") != NULL; }
-    int n = ctx->tree.count, base = ctx->base_count;
+    int n = ctx->tree.count, base = mode == 1 && ctx->carry_base > 0 ? ctx->carry_base : ctx->base_count;
     if (!env || !ctx->tree_kept || !ctx->style_left || !ctx->ids || base <= 0 || base > n) return NULL;
     unsigned char *d = (unsigned char *)calloc((size_t)n + 1, 2);
     if (!d) return NULL;
@@ -2367,7 +2396,7 @@ static unsigned char *layout_pd_build_(LayoutContext *ctx, int mode)
             int p = ctx->tree.nodes[i].parent_idx;
             if (d[n + i] && p >= 0 && p < n) d[n + p] = 1;
         }
-        if (log_) fprintf(stderr, "[pass-dirty] before the passes: %d boxes, %d changed, %d under a changed one\n", n, nd_, na_);
+        if (log_) fprintf(stderr, "[pass-dirty] before the passes: ctx %p %d boxes, %d changed, %d under a changed one\n", (void *)ctx, n, nd_, na_);
         return d;
     }
     bool hot_ = hot_sync(ctx);
@@ -20112,13 +20141,67 @@ static uint64_t ctx_host_target(const char *s, const char *e)
     return 0;
 }
 
+/* (an element's feature keys -- tag, attribute names, id, classes -- by its attr_hash, which covers its tag and
+ * attributes: many elements share one.  Per thread, direct-mapped; a whole-tree restyle scan hashed every class
+ * of ~12,500 elements a byte at a time, each forced layout.  CYBER_FEAT_CACHE=0: hashed each time) */
+typedef struct { uint64_t h; uint64_t *k; uint32_t n; } FeatEntry;
+#define FEAT_TAB_N 8192
+static __thread FeatEntry *g_feat_tab;
+static const uint64_t *feat_keys(const HtmlNode *hn, uint32_t *n_out)
+{
+    static int env = -1;
+    if (env < 0) { const char *e = cyber_getenv("CYBER_FEAT_CACHE"); env = !(e && e[0] == '0'); }
+    uint64_t ah = hn->attr_hash;
+    if (!env || !ah) return NULL;
+    if (!g_feat_tab && !(g_feat_tab = (FeatEntry *)calloc(FEAT_TAB_N, sizeof(FeatEntry)))) return NULL;
+    FeatEntry *e = &g_feat_tab[(ah ^ (ah >> 29)) & (FEAT_TAB_N - 1)];
+    if (e->h == ah && e->k) { *n_out = e->n; return e->k; }
+    uint32_t n = 0, cap = 8;
+    uint64_t *k = (uint64_t *)malloc(cap * sizeof(uint64_t));
+    if (!k) return NULL;
+#define FEAT_PUT_(v) do { if (n == cap) { uint64_t *nk_ = (uint64_t *)realloc(k, (cap *= 2) * sizeof(uint64_t)); if (!nk_) { free(k); return NULL; } k = nk_; } k[n++] = (v); } while (0)
+    if (hn->tag_name) FEAT_PUT_(has_key('t', hn->tag_name, strlen(hn->tag_name)));
+    for (HtmlAttribute *a = hn->attributes; a; a = a->next) {
+        if (!a->name) continue;
+        FEAT_PUT_(has_key('[', a->name, strlen(a->name)));
+        const char *v = a->value ? a->value : "";
+        if (strcmp(a->name, "id") == 0) {
+            if (v[0]) FEAT_PUT_(has_key('#', v, strlen(v)));
+        } else if (strcmp(a->name, "class") == 0) {
+            for (const char *c = v; *c;) {
+                while (*c == ' ' || *c == '\t' || *c == '\n' || *c == '\r' || *c == '\f') c++;
+                const char *x = c;
+                while (*x && *x != ' ' && *x != '\t' && *x != '\n' && *x != '\r' && *x != '\f') x++;
+                if (x > c) FEAT_PUT_(has_key('.', c, (size_t)(x - c)));
+                c = x;
+            }
+        }
+    }
+#undef FEAT_PUT_
+    free(e->k);
+    e->h = ah; e->k = k; e->n = n;
+    *n_out = n;
+    return k;
+}
+
 /* Does element `hn` carry one of the features in `t`? */
 static bool ctx_targets_match(const StyleKeySet *t, const HtmlNode *hn)
 {
+    if (!t->n) return false;
     if (hn->store_id) {   /* (a shadow host, by its NodeId: ctx_host_target) */
         char id_[16];
-        int l_ = snprintf(id_, sizeof id_, "%u", (unsigned)hn->store_id);
-        if (l_ > 0 && keyset_has(t, has_key('h', id_, (size_t)l_))) return true;
+        int l_ = 0;
+        { char r_[16]; int m_ = 0; unsigned v_ = (unsigned)hn->store_id; do { r_[m_++] = (char)('0' + v_ % 10); v_ /= 10; } while (v_);
+          while (m_) id_[l_++] = r_[--m_]; }
+        if (keyset_has(t, has_key('h', id_, (size_t)l_))) return true;
+    }
+    {
+        uint32_t fn_ = 0;
+        const uint64_t *fk_ = feat_keys(hn, &fn_);
+        if (fk_) {
+            for (uint32_t i = 0; i < fn_; i++) if (keyset_has(t, fk_[i])) return true;
+            return false;
+        }
     }
     if (hn->tag_name && keyset_has(t, has_key('t', hn->tag_name, strlen(hn->tag_name)))) return true;
     for (HtmlAttribute *a = hn->attributes; a; a = a->next) {
@@ -21258,6 +21341,22 @@ static void style_cache_store(StylePass *P, uint64_t global, const StyleGenAfter
     ctx->sc_order = failed ? 0 : g_sc.order;
     ctx->sc_global = global;
     if (!keep) g_sc_maps_live = style_maps_bytes();
+}
+
+/* How much of the base URL the style cache's key takes: up to the last '/' of its path (CYBER_SC_BASE_DIR=0: all
+ * of it).  A relative url() resolves the same against any URL of one directory (fragment-only ones are not
+ * resolved), so a pushState to another query -- YouTube's /watch?v= on each playlist switch -- no longer
+ * changes the key: it threw the whole cache away, a full restyle and no flow reuse in the switch's first
+ * forced layouts (23-69 ms each). */
+static size_t style_base_key_len(const char *u)
+{
+    static int env = -1;
+    size_t n = strlen(u), q = strcspn(u, "?#"), k;
+    if (env < 0) { const char *e = cyber_getenv("CYBER_SC_BASE_DIR"); env = !(e && e[0] == '0'); }
+    if (!env) return n;
+    for (k = q; k > 0 && u[k - 1] != '/'; k--)
+        ;
+    return k > 0 ? k : n;
 }
 
 static StyleThread *style_thread(StylePass *P)
@@ -25073,10 +25172,13 @@ static bool layout_style_same_but_colors(const LayoutStyle *a, const LayoutStyle
 
 static bool g_style_unchanged_colors;   /* (css_layout_style_unchanged: the last "no" differed only in colors) */
 bool css_layout_style_unchanged_but_colors(void) { return g_style_unchanged_colors; }
+static bool g_style_unchanged_props;
+bool css_layout_style_unchanged_but_props(void) { return g_style_unchanged_props; }
 
 bool css_layout_style_unchanged(LayoutContext *ctx, int idx, int dom_now)
 {
     g_style_unchanged_colors = false;
+    g_style_unchanged_props = false;
     if (!ctx || !ctx->style_pass || ctx->style_pass != g_sc.passes || !g_sc.global || idx < 0 ||
         idx >= ctx->tree.count || !ctx->doc)
         return false;
@@ -25132,10 +25234,13 @@ bool css_layout_style_unchanged(LayoutContext *ctx, int idx, int dom_now)
     if (!same && style_props_equal(ctx->custom_props[idx], ce->props) && after == (ce->has_after != 0) &&
         (!after || strncmp(T->gen[0].text, sc_after(ce), 256) == 0) && layout_style_same_but_colors(box->s, sc_style(ce)))
         g_style_unchanged_colors = true;
+    if (!same && layout_style_same(box, sc_style(ce)) && after == (ce->has_after != 0) &&
+        (!after || strncmp(T->gen[0].text, sc_after(ce), 256) == 0))
+        g_style_unchanged_props = true;
     if (!same && cyber_getenv("CYBER_LQ_STYLE_DIFF")) {
         /* (which bytes of the style differ: offsets into LayoutStyle) */
         const unsigned char *a_ = (const unsigned char *)box->s, *b_ = (const unsigned char *)sc_style(ce);
-        char buf_[512]; int bn_ = 0;
+        char buf_[512]; int bn_ = 0; buf_[0] = 0;
         for (size_t o_ = 0; o_ < sizeof(LayoutStyle) && bn_ < 480; o_++)
             if (a_[o_] != b_[o_]) { size_t s_ = o_; while (o_ + 1 < sizeof(LayoutStyle) && a_[o_ + 1] != b_[o_ + 1]) o_++;
                 bn_ += snprintf(buf_ + bn_, sizeof buf_ - bn_, " %zu-%zu", s_, o_); }
@@ -26764,7 +26869,6 @@ static const char *layout_textarea_text(LayoutContext *ctx, int i)
     return n->text_content && n->text_content[0] ? n->text_content : NULL;
 }
 
-static int mc_tree_end(const LayoutContext *ctx, int idx);
 static bool layout_first_line_color(const LayoutContext *ctx, int idx, unsigned char in, uint32_t in_rgba, uint32_t *rgba);
 static double ifc_tab_width(LayoutContext *ctx, int box, double pos);
 static bool layout_marker_inside(const LayoutBox *b, const PseudoRec *r)
@@ -26789,6 +26893,7 @@ static void layout_pseudo_attach(LayoutContext *ctx, bool em_defer)
 {
     int base = ctx->tree.count;
     ctx->base_count = base;
+    ctx->carry_base = 0;
     double _st_t = layout_now_ms();
     t_pold_ctx = ctx;
     t_pold_shift = false;
@@ -27134,8 +27239,8 @@ static void layout_pseudo_attach(LayoutContext *ctx, bool em_defer)
                         /* (dropped, the first line taller over its text for a ruby annotation: down with it) */
                         if (wm_il == 0) {
                             double ov_ = 0.0;
-                            int e_ = mc_tree_end(ctx, owner);
-                            for (int q = owner + 1; q < e_ && q < ctx->tree.count; q++) {
+                            for (int q = lt_next_in(ctx, owner, owner); q >= 0; q = lt_next_in(ctx, q, owner)) {
+                                if (q >= ctx->base_count) continue;
                                 HtmlNode *qn = css_layout_box_node(ctx, q);
                                 if (!qn || qn->type != HTML_NODE_ELEMENT || !qn->tag_name) continue;
                                 if (!strcasecmp(qn->tag_name, "br")) break;
@@ -30168,7 +30273,7 @@ static void layout_apply_stylesheet(LayoutContext *ctx, CssStylesheet *sheet)
             sc_global = style_mix(sc_global, &set_gen, sizeof(set_gen));
             sc_global = style_mix(sc_global, &ctx->viewport_width, sizeof(ctx->viewport_width));
             sc_global = style_mix(sc_global, &ctx->viewport_height, sizeof(ctx->viewport_height));
-            sc_global = style_mix(sc_global, ctx->base_url, strlen(ctx->base_url));
+            sc_global = style_mix(sc_global, ctx->base_url, style_base_key_len(ctx->base_url));
             sc_global = style_mix(sc_global, &P.em_defer, sizeof(P.em_defer));
             /* (what container queries read) */
             sc_global = style_mix(sc_global, &g_cq_gen, sizeof(g_cq_gen));
@@ -30185,7 +30290,7 @@ static void layout_apply_stylesheet(LayoutContext *ctx, CssStylesheet *sheet)
                 uint64_t rest = 1469598103934665603ull;
                 rest = style_mix(rest, &ctx->viewport_width, sizeof(ctx->viewport_width));
                 rest = style_mix(rest, &ctx->viewport_height, sizeof(ctx->viewport_height));
-                rest = style_mix(rest, ctx->base_url, strlen(ctx->base_url));
+                rest = style_mix(rest, ctx->base_url, style_base_key_len(ctx->base_url));
                 rest = style_mix(rest, &P.em_defer, sizeof(P.em_defer));
                 rest = style_mix(rest, &g_cq_gen, sizeof(g_cq_gen));
                 rest = style_mix(rest, &g_unit_font_gen, sizeof(g_unit_font_gen));
@@ -30574,7 +30679,11 @@ static void layout_apply_stylesheet(LayoutContext *ctx, CssStylesheet *sheet)
     int hot_was_ = ctx->hot ? ctx->hot_base : 0;
     /* (the boxes nothing changed in or above, their style, hot bits and node as the last layout left them:
      * passed by, persistent layout; layout_pd_build_) */
-    unsigned char *md_ = ctx->tree.count == ctx->base_count ? layout_pd_build_(ctx, 1) : NULL;
+    unsigned char *md_ = ctx->tree.count == ctx->base_count || (ctx->carry_base > 0 && ctx->tree.count == ctx->carry_base) ?
+                         layout_pd_build_(ctx, 1) : NULL;
+    if (!md_ && cyber_getenv("CYBER_PASS_DIRTY_LOG"))
+        fprintf(stderr, "[pass-dirty] no mask before the passes: ctx %p count %d base %d kept %d style_left %d preorder %d hot %d\n", (void *)ctx, ctx->tree.count, ctx->base_count,
+                (int)ctx->tree_kept, ctx->style_left != NULL, ctx->tree.preorder != NULL, ctx->hot != NULL);
     int md_n_ = ctx->tree.count;
     bool hot_ok_ = hot_reserve(ctx, ctx->tree.count);
     ctx->hot_n = 0;
@@ -34305,11 +34414,8 @@ static double layout_intrinsic_width(LayoutContext *ctx, int idx, bool want_max)
         /* (a spanner deeper than a child: its width in the content's, so one column of it) */
         bool deep_span = false;
         {
-            int end = idx;
-            while (end >= 0 && ctx->tree.nodes[end].next_sibling_idx < 0) end = ctx->tree.nodes[end].parent_idx;
-            end = end >= 0 ? ctx->tree.nodes[end].next_sibling_idx : ctx->tree.count;
-            for (int q = idx + 1; q < end && q < ctx->tree.count && !deep_span; q++)
-                deep_span = layout_box(ctx, q)->s->column_span_all && ctx->tree.nodes[q].parent_idx != idx;
+            for (int q = lt_next_in(ctx, idx, idx); q >= 0 && !deep_span; q = lt_next_in(ctx, q, idx))
+                deep_span = q < ctx->base_count && layout_box(ctx, q)->s->column_span_all && ctx->tree.nodes[q].parent_idx != idx;
         }
         double inner = want_max || (!b->s->column_width_set && !deep_span) ? n * per + (n - 1) * gap : per;
         /* (a spanner: across all the columns, its own width at least) */
@@ -35415,27 +35521,14 @@ static double mc_tb_trim(LayoutContext *ctx, int idx, int side, bool edge, doubl
     }
     return 0.0;
 }
-static int mc_tree_end(const LayoutContext *ctx, int idx);
-/* (lines k0 to k1 of them, s0 moved already; what is on them: the boxes j0 to j1) */
+/* (lines k0 to k1 of them, s0 moved already; what is on them: the boxes in tree order from j0 up to j1, -1 the subtree's end) */
 static __thread int t_mcw_root = -1;   /* (the fragmented flow's own box: its padding outside the columns) */
-/* (the largest tree index in box j's subtree) */
-static int mc_desc_last(const LayoutContext *ctx, int j)
-{
-    int m = j, st[64], sp = 0;
-    for (int c = ctx->tree.nodes[j].first_child_idx; c >= 0; c = ctx->tree.nodes[c].next_sibling_idx) if (sp < 64) st[sp++] = c;
-    while (sp > 0) {
-        int c = st[--sp];
-        if (c > m) m = c;
-        for (int k = ctx->tree.nodes[c].first_child_idx; k >= 0; k = ctx->tree.nodes[k].next_sibling_idx) if (sp < 64) st[sp++] = k;
-    }
-    return m;
-}
 static double mc_push_lines_in(LayoutContext *ctx, int idx, double top, double H, int k0, int k1, double s0, int j0, int j1)
 {
     LayoutLineList *ll = &ctx->lines[idx];
     int n = k1, n_all = ll->n;
     while (n > k0 + 1 && ll->h[n - 1] <= 0.01) n--;   /* (an empty last line, a float alone on it: no line for widows) */
-    bool later = k0 > 0 || j0 != idx + 1;   /* (a run after other content of the block: its first line may go too) */
+    bool later = k0 > 0 || j0 != ctx->tree.nodes[idx].first_child_idx;   /* (a run after other content of the block: its first line may go too) */
     if (idx == t_mcw_root && layout_box(ctx, idx)->s->position == CSS_POSITION_ABSOLUTE) later = true;   /* (an abspos walked alone: it doesn't move, its line does) */
     const LayoutStyle *bs = layout_box(ctx, idx)->s;
     int orph = bs->orphans ? bs->orphans : 2, wid = bs->widows ? bs->widows : 2;
@@ -35454,7 +35547,7 @@ static double mc_push_lines_in(LayoutContext *ctx, int idx, double top, double H
     bool any = false;
     unsigned char *hg = (unsigned char *)calloc((size_t)n_all + 1, 1);   /* (lines that hang) */
     /* (text-box-trim, a fragment at a time: off the line that starts a column, off the one that ends it when it fits so) */
-    bool firstblk = k0 == 0 && !later, lastblk = j1 >= mc_tree_end(ctx, idx);
+    bool firstblk = k0 == 0 && !later, lastblk = j1 < 0;
     double own0 = 0.0, ownx = 0.0;
     bool ch0 = false, chx = false;
     double ts_first = mc_tb_trim(ctx, idx, 0, firstblk, &own0, &ch0);
@@ -35549,8 +35642,8 @@ static double mc_push_lines_in(LayoutContext *ctx, int idx, double top, double H
     if (!any) { free(sh); free(hg); return s0; }
     for (int k = n; k < n_all; k++) sh[k] = s;
     /* (what is on the lines: text fragments, atomic inlines, inline boxes) */
-    int end = j1;
-    for (int j = j0; j < end && j < ctx->tree.count; j++) {
+    for (int j = j0, jn; j >= 0 && j != j1; j = jn) {
+        jn = lt_next_in(ctx, j, idx);
         LayoutBox *b = layout_box(ctx, j);
         if (b->s->display == CSS_DISPLAY_NONE || b->s->position == CSS_POSITION_ABSOLUTE || b->s->position == CSS_POSITION_FIXED ||
             b->s->float_side) {
@@ -35565,10 +35658,7 @@ static double mc_push_lines_in(LayoutContext *ctx, int idx, double top, double H
                     if (b->has_static) b->static_dy += dsh;
                 }
             }
-            int e = j;
-            while (e >= 0 && ctx->tree.nodes[e].next_sibling_idx < 0 && e != idx) e = ctx->tree.nodes[e].parent_idx;
-            if (e == idx || e < 0) break;
-            j = ctx->tree.nodes[e].next_sibling_idx - 1;
+            jn = lt_skip_in(ctx, j, idx);
             continue;
         }
         HtmlNode *hn = css_layout_box_node(ctx, j);
@@ -35585,7 +35675,7 @@ static double mc_push_lines_in(LayoutContext *ctx, int idx, double top, double H
             /* (an atomic inline: it and what's in it) */
             b->mc_hang = hg && hg[mc_line_at(ll, b->y)] ? 1 : 0;
             layout_move_box(ctx, j, b->x, b->y + sh[mc_line_at(ll, b->y)]);
-            j = mc_desc_last(ctx, j);   /* (past what is in it: its descendants' indices, not its next sibling's) */
+            jn = lt_skip_in(ctx, j, idx);   /* (past what is in it) */
             continue;
         }
         /* (an inline box: its own edge, and its pieces per line) */
@@ -35602,15 +35692,9 @@ static double mc_push_lines_in(LayoutContext *ctx, int idx, double top, double H
     return s;
 }
 
-static int mc_tree_end(const LayoutContext *ctx, int idx)
-{
-    int end = idx;
-    while (end >= 0 && ctx->tree.nodes[end].next_sibling_idx < 0) end = ctx->tree.nodes[end].parent_idx;
-    return end >= 0 ? ctx->tree.nodes[end].next_sibling_idx : ctx->tree.count;
-}
 static double mc_push_lines(LayoutContext *ctx, int idx, double top, double H)
 {
-    return mc_push_lines_in(ctx, idx, top, H, 0, ctx->lines[idx].n, 0.0, idx + 1, mc_tree_end(ctx, idx));
+    return mc_push_lines_in(ctx, idx, top, H, 0, ctx->lines[idx].n, 0.0, ctx->tree.nodes[idx].first_child_idx, -1);
 }
 
 /* (any in-flow child of idx that is a block: its lines aren't the whole of it) */
@@ -36115,7 +36199,6 @@ static double mc_hang_cut(LayoutBox *cb, int h0, bool held)
 
 static bool grid_row_line(int idx, int r, double *start, double *end);
 static __thread int t_walk_par = -1, t_walk_only = -1;   /* (only this child of that box walked: an item that is a container too) */
-static int mc_tree_end(const LayoutContext *ctx, int idx);
 static double mc_push_lines_in(LayoutContext *ctx, int idx, double top, double H, int k0, int k1, double s0, int j0, int j1);
 /* (a forced break between two of its in-flow children, or theirs, a few levels down) */
 static bool mc_forced_inside(LayoutContext *ctx, int c, int depth)
@@ -36196,7 +36279,7 @@ static double mc_push_walk(LayoutContext *ctx, int idx, double top, double H, in
                     }
                 }
                 if (ok && k1 > k0) {
-                    shift = mc_push_lines_in(ctx, idx, top, H, k0, k1, shift, c, nb >= 0 ? nb : mc_tree_end(ctx, idx));
+                    shift = mc_push_lines_in(ctx, idx, top, H, k0, k1, shift, c, nb);
                     prev = -1;
                     c = last;
                     continue;
@@ -38071,8 +38154,8 @@ static bool layout_multicol(LayoutContext *ctx, int idx)
         /* (overflow counts: a column a descendant reaches into has content) */
         if (H > 0.5) {
             double top_ = box->y + box->padding_top + box->s->border_top + box->fs_cofs;
-            int se_ = mc_tree_end(ctx, idx);
-            for (int q = idx + 1; q < se_ && q < ctx->tree.count; q++) {
+            for (int q = lt_next_in(ctx, idx, idx); q >= 0; q = lt_next_in(ctx, q, idx)) {
+                if (q >= ctx->base_count) continue;
                 const LayoutBox *qb = layout_box(ctx, q);
                 if (qb->s->display == CSS_DISPLAY_NONE || qb->height <= 0.0 || qb->s->position != CSS_POSITION_STATIC || qb->s->float_side) continue;
                 int pq_ = ctx->tree.nodes[q].parent_idx;
@@ -38103,10 +38186,8 @@ static bool layout_multicol(LayoutContext *ctx, int idx)
 /* (text in the subtree of i: lines, which don't break across columns) */
 static bool mc_has_text(const LayoutContext *ctx, int i)
 {
-    int end = i;
-    while (end >= 0 && ctx->tree.nodes[end].next_sibling_idx < 0) end = ctx->tree.nodes[end].parent_idx;
-    end = end >= 0 ? ctx->tree.nodes[end].next_sibling_idx : ctx->tree.count;
-    for (int q = i + 1; q < end && q < ctx->tree.count; q++) {
+    for (int q = lt_next_in(ctx, i, i); q >= 0; q = lt_next_in(ctx, q, i)) {
+        if (q >= ctx->base_count) continue;
         HtmlNode *n = css_layout_box_node(ctx, q);
         if (n && n->type == HTML_NODE_TEXT && !layout_text_is_whitespace(css_layout_node_text(ctx, n))) return true;
     }
@@ -38228,11 +38309,9 @@ static void layout_text_box_trim(LayoutContext *ctx, int idx)
                 }
                 /* (the end: inline content after it on the same line, its text no lower, still that line) */
                 if (side == 1 && edge != pick && !isnan(froot)) {
-                    int end = idx;
-                    while (end >= 0 && ctx->tree.nodes[end].next_sibling_idx < 0) end = ctx->tree.nodes[end].parent_idx;
-                    end = end >= 0 ? ctx->tree.nodes[end].next_sibling_idx : ctx->tree.count;
                     bool same = true;
-                    for (int x = pick + 1; x < end && x < ctx->tree.count && same; x++) {
+                    for (int x = lt_next_in(ctx, pick, idx); x >= 0 && same; x = lt_next_in(ctx, x, idx)) {
+                        if (x >= ctx->base_count) continue;
                         const LayoutBox *xb = layout_box(ctx, x);
                         if (xb->s->display != CSS_DISPLAY_INLINE && layout_is_in_flow(xb)) same = false;
                         if (x < ctx->text_frags_n)
@@ -45569,16 +45648,22 @@ static void layout_unit_job(Job *j)
  * and sized.  Equivalent to calling layout_node_serial on each in order: the
  * subtrees touch only their own boxes, and with no float in any of them the
  * shared float stack is only read. */
+static bool flow_unit_clean(const LayoutContext *ctx, int idx);
 static void layout_units(LayoutContext *ctx, const int *idx, int n)
 {
     bool par = g_lpar.enabled && n >= 2;
     int total = 0;
     extern __thread bool t_wm_across_ext;
     if (par && t_wm_across_ext) par = false;
+    /* (a unit whose subtree is as the last layout recorded is copied back, a few boxes' work whatever its size: the
+     * jobs' handoff and wait cost more than that -- YouTube's forced layouts, 99% of boxes clean, waited on helpers.
+     * CYBER_UNITS_CLEAN=0: counted by size) */
+    static int clean_env_ = -1;
+    if (clean_env_ < 0) { const char *e_ = cyber_getenv("CYBER_UNITS_CLEAN"); clean_env_ = !(e_ && e_[0] == '0'); }
     if (par) {
         for (int i = 0; i < n; i++) {
             if (g_lpar.has_float[idx[i]] || ctx->boxes[idx[i]].s->writing_mode != 0) { par = false; break; }
-            total += g_lpar.subtree[idx[i]];
+            total += clean_env_ && flow_unit_clean(ctx, idx[i]) ? 1 : g_lpar.subtree[idx[i]];
         }
         if (par && total < g_lpar.min_nodes) par = false;
         if (!par && total >= g_lpar.min_nodes) atomic_fetch_add(&g_lpar.serial_regions, 1);
@@ -55444,6 +55529,11 @@ typedef struct LayoutFlow {
      * those bytes, the stamp put back. ev UINT32_MAX: none) */
     struct FlowShiftSave { double x, y; float cy, ms, md; uint32_t w, ev; } *sh;
 } LayoutFlow;
+static bool flow_unit_clean(const LayoutContext *ctx, int idx)
+{
+    const LayoutFlow *F = ctx->flow;
+    return F && F->pass == 1 && F->reuse && F->clean && idx >= 0 && idx < F->clean_cap && F->clean[idx];
+}
 
 /* (box c changed now: not a move only) */
 static inline void flow_wst_set(LayoutFlow *F, int c)
@@ -56855,15 +56945,12 @@ static void layout_node_serial(LayoutContext *ctx, int idx)
     b = &ctx->boxes[idx];
     /* (text-fit, one factor for all its lines: its widest line to its width, its text that much bigger or smaller, laid out again) */
     if (b->s && b->s->text_fit && !t_in_text_fit && b->s->writing_mode == 0 && ctx->text_frags && b->content_width > 0.0) {
-        int end = idx;
-        while (end >= 0 && ctx->tree.nodes[end].next_sibling_idx < 0) end = ctx->tree.nodes[end].parent_idx;
-        end = end >= 0 ? ctx->tree.nodes[end].next_sibling_idx : ctx->tree.count;
         /* (the text's lines: frags whose em boxes overlap one line, its extent theirs) */
         enum { TFL = 64 };
         double ly0[TFL], ly1[TFL], lx0[TFL], lx1[TFL], maxw = 0.0;
         int nl = 0;
-        for (int x = idx; x < end && x < ctx->tree.count; x++) {
-            if (x >= ctx->text_frags_n) continue;
+        for (int x = idx; x >= 0; x = lt_next_in(ctx, x, idx)) {
+            if (x >= ctx->text_frags_n || x >= ctx->base_count) continue;
             const LayoutTextFragList *tl = &ctx->text_frags[x];
             double fsz = ctx->boxes[x].s->font_size > 0.0 ? ctx->boxes[x].s->font_size : 16.0;
             for (int q = 0; q < tl->n; q++) {
@@ -56885,9 +56972,9 @@ static void layout_node_serial(LayoutContext *ctx, int idx)
         if (b->s->text_fit_max > 0.0f && b->s->text_fit == 1 && f > b->s->text_fit_max) f = b->s->text_fit_max;
         if (b->s->text_fit_max > 0.0f && b->s->text_fit == 2 && f < b->s->text_fit_max) f = b->s->text_fit_max;
         if (fabs(f - 1.0) > 1e-4) {
-            for (int x = idx; x < end && x < ctx->tree.count; x++) {
+            for (int x = idx; x >= 0; x = lt_next_in(ctx, x, idx)) {
                 LayoutBox *xb = &ctx->boxes[x];
-                if (!xb->s) continue;
+                if (!xb->s || x >= ctx->base_count) continue;
                 LayoutStyle *ns = layout_slot_take(ctx);
                 if (!ns) continue;
                 *ns = *xb->s;
@@ -57794,7 +57881,9 @@ static int static_in_ltr_run(const LayoutContext *ctx, int idx, bool emb_rtl)   
     /* (its placeholder a neutral: left-to-right between left-to-right text, digits before counting as right-to-left) */
     if (!ctx->text_frags) return -1;
     int prev = -1, next = -1;
-    for (int k = idx - 1, n = 0; k >= 0 && n < 64 && prev < 0; k--, n++) {
+    for (int k = lt_prev(ctx, idx), n = 0; k >= 0 && n < 64 && prev < 0; k = lt_prev(ctx, k)) {
+        if (k >= ctx->base_count) continue;
+        n++;
         const LayoutBox *kb = &ctx->boxes[k];
         if (layout_box_is_block_level(kb) && kb->s->display != CSS_DISPLAY_INLINE) break;
         if (k >= ctx->text_frags_n || ctx->text_frags[k].n <= 0) continue;
@@ -57808,12 +57897,9 @@ static int static_in_ltr_run(const LayoutContext *ctx, int idx, bool emb_rtl)   
             if (q > 0 && isdigit((unsigned char)tx[q - 1])) prev = 0;   /* (a number: as right-to-left, for neutrals) */
         }
     }
-    int end = idx;
-    while (end >= 0 && ctx->tree.nodes[end].next_sibling_idx < 0) end = ctx->tree.nodes[end].parent_idx;
-    end = end >= 0 ? ctx->tree.nodes[end].next_sibling_idx : ctx->tree.count;
-    int after = idx;
-    { int nx = ctx->tree.nodes[idx].next_sibling_idx; after = nx >= 0 ? nx : end; }
-    for (int k = after, n = 0; k >= 0 && k < ctx->tree.count && n < 64 && next < 0; k++, n++) {
+    for (int k = lt_skip_in(ctx, idx, -1), n = 0; k >= 0 && n < 64 && next < 0; k = lt_next_in(ctx, k, -1)) {
+        if (k >= ctx->base_count) continue;
+        n++;
         const LayoutBox *kb = &ctx->boxes[k];
         if (layout_box_is_block_level(kb) && kb->s->display != CSS_DISPLAY_INLINE) break;
         if (k >= ctx->text_frags_n || ctx->text_frags[k].n <= 0) continue;
@@ -57874,13 +57960,14 @@ static void layout_static_position(LayoutContext *ctx, int idx, double *sx, doub
         (layout_box(ctx, p)->s->vertical_align == 1 || layout_box(ctx, p)->s->vertical_align == 3)) {
         const LayoutBox *C_ = layout_box(ctx, p);
         double ctop = C_->y + C_->s->border_top + C_->padding_top, bottom = ctop;
-        bool first = true;
+        bool first = true, past_ = false;
         for (int c = ctx->tree.nodes[p].first_child_idx; c >= 0; c = ctx->tree.nodes[c].next_sibling_idx) {
+            if (c == idx) past_ = true;
             const LayoutBox *k = layout_box(ctx, c);
             if (!layout_is_in_flow(k) || k->s->float_side || k->s->display == CSS_DISPLAY_NONE) continue;
             HtmlNode *kn_ = layout_node_dom(ctx, ctx->tree.nodes[c].dom_node_idx);
             if (kn_ && kn_->type == HTML_NODE_TEXT && layout_text_is_whitespace(css_layout_node_text(ctx, kn_))) continue;   /* (white space: no content) */
-            if (c < idx) first = false;
+            if (!past_) first = false;
             double e = k->y + k->height + k->margin_bottom;
             if (e > bottom) bottom = e;
         }
@@ -58076,6 +58163,7 @@ static void layout_static_position0(LayoutContext *ctx, int idx, double *sx, dou
    several threads, and one may start inside another) */
 static __thread int *g_anchor_boxes;     /* the boxes with an anchor-name, in tree order */
 static __thread int g_anchor_n;
+static __thread int *g_anchor_pos;       /* (each box's tree-order position, in the same allocation) */
 static __thread LayoutContext *g_anchor_ctx;   /* (the layout the list is of) */
 
 static void layout_anchor_collect(LayoutContext *ctx)
@@ -58085,10 +58173,15 @@ static void layout_anchor_collect(LayoutContext *ctx)
     g_anchor_boxes = NULL;
     g_anchor_ctx = ctx;
     if (!g_layout_anchor_any) return;
-    g_anchor_boxes = (int *)malloc((size_t)ctx->tree.count * sizeof(int));
+    g_anchor_boxes = (int *)malloc((size_t)ctx->tree.count * 2 * sizeof(int));
     if (!g_anchor_boxes) return;
-    for (int i = 0; i < ctx->tree.count; i++)
+    g_anchor_pos = g_anchor_boxes + ctx->tree.count;
+    for (int i = 0; i < ctx->tree.count; i++) g_anchor_pos[i] = ctx->tree.count;   /* (not in the tree: after it) */
+    int np = 0;
+    for (int i = ctx->tree.root_idx; i >= 0; i = lt_next_in(ctx, i, -1)) {
+        g_anchor_pos[i] = np++;
         if (ctx->boxes[i].s->anchor_name && ctx->boxes[i].s->display != CSS_DISPLAY_NONE) g_anchor_boxes[g_anchor_n++] = i;
+    }
 }
 
 static bool anchor_list_has(const char *list, const char *name, size_t nl)
@@ -58229,7 +58322,7 @@ static int layout_anchor_find_(LayoutContext *ctx, int self, const char *name, s
         /* (the last of its containing blocks before the query's: laid out before it) */
         int x = a, guard = 0;
         for (int c = anchor_cb_of(ctx, x); c != cb && c >= 0 && guard < 4096; c = anchor_cb_of(ctx, x), guard++) x = c;
-        if (anchor_out_of_flow(ctx, x) && x > self) continue;
+        if (anchor_out_of_flow(ctx, x) && g_anchor_pos[x] > g_anchor_pos[self]) continue;
         /* (in the top layer, unless this is in the same one or one after it) */
         int atl = anchor_top_layer_of(ctx, a);
         if (atl >= 0) {
@@ -58869,14 +58962,12 @@ static void layout_place_absolute(LayoutContext *ctx, int idx)
         /* (vertical: the lines across x, each fragment along y; the first line the right one, vertical-rl) */
         const LayoutBox *a = layout_box(ctx, anc);
         bool rl = a->s->writing_mode == 1 || a->s->writing_mode == 3;
-        int end = anc;
-        while (end >= 0 && ctx->tree.nodes[end].next_sibling_idx < 0) end = ctx->tree.nodes[end].parent_idx;
-        end = end >= 0 ? ctx->tree.nodes[end].next_sibling_idx : ctx->tree.count;
         double fk = 0.0, lk = 0.0;
         bool any = false;
         for (int pass = 0; pass < 2; pass++) {
             double f0 = 1e30, f1 = -1e30, l0 = 1e30, l1 = -1e30;
-            for (int j = anc + 1; j < end && j < ctx->text_frags_n; j++) {
+            for (int j = lt_next_in(ctx, anc, anc); j >= 0; j = lt_next_in(ctx, j, anc)) {
+                if (j >= ctx->text_frags_n || j >= ctx->base_count) continue;
                 const LayoutTextFragList *tf = &ctx->text_frags[j];
                 const LayoutBox *tb = layout_box(ctx, j);
                 for (int q = 0; q < tf->n; q++) {
@@ -58899,13 +58990,11 @@ static void layout_place_absolute(LayoutContext *ctx, int idx)
     }
     if (anc >= 0 && layout_box(ctx, anc)->s->display == CSS_DISPLAY_INLINE && layout_box(ctx, anc)->s->writing_mode == 0 && ctx->text_frags) {
         const LayoutBox *a = layout_box(ctx, anc);
-        int end = anc;
-        while (end >= 0 && ctx->tree.nodes[end].next_sibling_idx < 0) end = ctx->tree.nodes[end].parent_idx;
-        end = end >= 0 ? ctx->tree.nodes[end].next_sibling_idx : ctx->tree.count;
         double fy = 1e30, ly = -1e30;
         for (int pass = 0; pass < 2; pass++) {
             double f0 = 1e30, f1 = -1e30, l0 = 1e30, l1 = -1e30;
-            for (int j = anc + 1; j < end && j < ctx->text_frags_n; j++) {
+            for (int j = lt_next_in(ctx, anc, anc); j >= 0; j = lt_next_in(ctx, j, anc)) {
+                if (j >= ctx->text_frags_n || j >= ctx->base_count) continue;
                 const LayoutTextFragList *tf = &ctx->text_frags[j];
                 const LayoutBox *tb = layout_box(ctx, j);
                 for (int q = 0; q < tf->n; q++) {
@@ -60152,7 +60241,7 @@ static void layout_flow_job(Job *j)
 {
     LayoutContext *ctx = (LayoutContext *)j->ctx;
     /* (the anchor list: this layout's own, the one it may run inside kept) */
-    int *anchor_was = g_anchor_boxes, anchor_n_was = g_anchor_n;
+    int *anchor_was = g_anchor_boxes, anchor_n_was = g_anchor_n, *anchor_pos_was = g_anchor_pos;
     LayoutContext *anchor_ctx_was = g_anchor_ctx;
     g_anchor_boxes = NULL;
     g_anchor_n = 0;
@@ -60201,6 +60290,7 @@ static void layout_flow_job(Job *j)
     STAGE("fj: absolute");
     free(g_anchor_boxes);
     g_anchor_boxes = anchor_was;
+    g_anchor_pos = anchor_pos_was;
     g_anchor_n = anchor_n_was;
     g_anchor_ctx = anchor_ctx_was;
     layout_flow_snap(ctx, true);
@@ -61647,6 +61737,12 @@ static bool layout_tree_carry(LayoutContext *ctx, HtmlDocument *doc, bool prune)
             ctx->boxes[i].s = ctx->slot[i];
         }
     }
+    if (cyber_getenv("CYBER_CARRY_LOG")) {
+        int rem_ = 0, add_ = 0, moved_ = 0, last_ = -1;
+        for (int o = 0; o < on; o++) rem_ += !used[o];
+        for (int i = 0; ctx->flow_old && i < n; i++) { if (ctx->flow_old[i] < 0) add_++; else { if (ctx->flow_old[i] < last_) moved_++; last_ = ctx->flow_old[i]; } }
+        fprintf(stderr, "[carry] %d -> %d boxes: %d removed, %d added, %d out of order\n", on, n, rem_, add_, moved_);
+    }
     for (int o = 0; ok && o < on; o++)
         if (!used[o]) { layout_slot_give(ctx, old.slot[o]); old.slot[o] = NULL; }
     free(tab);
@@ -61655,6 +61751,10 @@ static bool layout_tree_carry(LayoutContext *ctx, HtmlDocument *doc, bool prune)
     css_layout_tree_free(&old);
     STAGE("t: free old");
     if (!ok) { css_layout_tree_free(ctx); return false; }
+    /* (CYBER_CARRY_MASK=0: no pass mask on a carried tree, every box looked at) */
+    static int carry_mask_ = -1;
+    if (carry_mask_ < 0) { const char *e_ = cyber_getenv("CYBER_CARRY_MASK"); carry_mask_ = !(e_ && e_[0] == '0'); }
+    ctx->carry_base = carry_mask_ && ctx->hot && ctx->hot_base == n ? n : 0;
     return true;
 }
 
@@ -63962,11 +64062,8 @@ int css_layout_marker_tab(const LayoutContext *ctx, int idx)
 
 double css_layout_marker_text_top(LayoutContext *ctx, int idx, double *font_size)
 {
-    int end = idx;
-    while (end >= 0 && ctx->tree.nodes[end].next_sibling_idx < 0) end = ctx->tree.nodes[end].parent_idx;
-    end = end >= 0 ? ctx->tree.nodes[end].next_sibling_idx : ctx->tree.count;
-    if (end < 0 || end > ctx->tree.count) end = ctx->tree.count;
-    for (int x = idx + 1; x < end && x < ctx->text_frags_n; x++) {
+    for (int x = lt_next_in(ctx, idx, idx); x >= 0; x = lt_next_in(ctx, x, idx)) {
+        if (x >= ctx->text_frags_n || x >= ctx->base_count) continue;
         const LayoutTextFragList *tl = &ctx->text_frags[x];
         if (!ctx->text_frags || tl->n <= 0 || tl->f[0].w <= 0.0) continue;
         *font_size = ctx->boxes[x].s->font_size;

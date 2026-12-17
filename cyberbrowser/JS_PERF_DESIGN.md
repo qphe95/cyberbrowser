@@ -1588,3 +1588,39 @@ against it costing more than it gains on code that runs once. N6 brings T2 to th
 - CPython: [PEP 744, JIT compilation](https://peps.python.org/pep-0744/) (tier 2 micro-ops and
   the copy-and-patch backend).
 - `JIT_DESIGN.md` (T1, M0–M4) and `GC_PAUSELESS_DESIGN.md` (references, allocation, barriers).
+
+### 6.9 YouTube playlist switch, 2026-12-16: what is left is raw JS speed
+
+The switch's long task (the one that holds back the 0.3 s playback check) is a single YouTube timer task,
+691 ms in a traced run, ~780 ms median over 18-switch A/Bs; the 1.0-1.3 s goal needs ~550 ms. Inside it:
+YouTube's signals library (producer/consumer link nodes, `consumerOnSignalRead`, effects re-run under
+try/finally, computed getters as closures) and its rendering, ~5.4 M calls and ~11 M get_field per switch
+(2026-12-15 counters). Ruled out on 2026-12-16 by same-run A/Bs: T2 on (test262-clean in `QJS_T2=stress`, no
+gain), the collector's major trigger at 128 MB (noise over three runs), three fewer forced layouts, IO ticks
+(outside the task). Calls cost ~20 ns; in-interpreter call tricks were slower (2026-12-15).
+What could reach the goal is N7 for this pattern: T2 inlining small monomorphic callees across several levels
+(the signal read, `Po`, `FB$`, getters), shape-guarded slot loads/stores without helper calls, and allocation
+sinking for the `{producer, consumer, ...}` link objects -- with T2 first made net-neutral on cold code
+(threshold, compile cost off the main thread). A signals micro-benchmark extracted from the bundle
+(scratch ytdump1/1074008_*.js offsets 74485, 75107, 76738, 82332, 92082) is the first tool to build.
+
+**Budget for the 550 ms target (2026-12-16 night).** The ~700 ms task: forced layouts 107-130 ms (11), the rest JS.
+Bounds measured so far: removing every JS call's interpreter overhead ~110-140 ms per switch (2026-12-15, ~3.4 M of
+the switch's 5.4 M calls fall in the task's second, so ~80-100 ms in the task); halving the forced layouts ~60 ms;
+stable box indices ~20 ms (shelved). Only both of the first two, nearly perfect, reach ~550 ms. The call work:
+JS-to-JS calls (OP_call/call_method/tail_call/return, quickjs.c ~23180-23340) handled inside the running
+JS_CallInternal loop -- caller's pc/sp/b/var_buf/arg_buf/fb kept in its JSInterpFrame on the JS stack (not TLS:
+the 2026-12-15 TLS version was slower, ~29 vs ~21 ns per noop call), callee frame from js_stack_frame_enter_core,
+exceptions unwinding frame by frame in the same loop; generators, async, C functions, bound functions and
+constructors keep the recursive path. Gate: sigyt.js round_us 297 -> <=220 interpreted, test262 identical,
+QJS_T2 modes and GC stress clean; then the switch A/B (three runs).
+Why an in-loop call is not a small change here: JS_CallInternal keeps ~24 values of a frame's state in C locals
+(caller_ctx, ctx, p, b, sf, pc, sp, stack_buf, var_buf, arg_buf, var_refs, var_refs_handle, sf_var_refs, func_obj,
+this_obj, new_target, argc, argv, flags, pool_depth, fb, fb_bc, the call's opcode and argc). A C call saves only the
+7 callee-saved registers -- the rest already sits in the caller's C frame -- so moving calls into the loop must save
+and restore all ~24 per call, which is why the 2026-12-15 attempt was slower. A win needs the frame state made
+frame-resident first (the loop reading pc/sp/b/var_buf through one frame pointer, as Ignition's register file does),
+i.e. a rewrite of the dispatch loop's state handling across all ~250 opcode bodies, before any call change.
+Frame set-up itself (js_stack_frame_enter_core, 15% of sigyt.js): by line, the operand-stack clear 2.8%, the
+arg/var fills ~2.2%, the header stores ~1.7%; each needed as the collector marks a frame's whole operand stack.
+Skipping the clear (marking only to a saved sp) would need sp stored at every allocation point: <1% of the switch.

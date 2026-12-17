@@ -57,6 +57,8 @@
     X(ipc_miss_stale)               /* ... the same key, not answered (epoch moved, or a getter) */ \
     X(ipc_miss_unhashed)            /* ... the receiver's shape private (unhashed) */ \
     X(ipc_hit_unhashed)             /* hits on a private receiver shape */ \
+    X(ipc_get_nofb)                 /* interpreter get_field through the global cache: no feedback vector */ \
+    X(ipc_get_mega)                 /* ... a megamorphic site */ \
     X(shape_clone_delete)           /* js_shape_prepare_update cloned a hashed shape (delete, attribute change) */ \
     X(concat_flat)                  /* JS_ConcatString1: flat copies made */ \
     X(concat_flat_bytes)            /* ... their lengths */ \

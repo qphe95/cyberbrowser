@@ -661,7 +661,10 @@ size_t gc_core_format_holes(GCRegion *r) {
         /* Allocations come zeroed: so does the hole, here on the sweeping
          * thread rather than the allocating one. */
         zero_hole(r, hs, he);
-        decommit_hole_pages(r, hs, he);
+        /* (QJS_GC_HOLE_DECOMMIT=0: a hole's whole pages kept committed) */
+        static int hole_dec_ = -1;
+        if (hole_dec_ < 0) { const char *e_ = getenv("QJS_GC_HOLE_DECOMMIT"); hole_dec_ = !(e_ && e_[0] == '0'); }
+        if (hole_dec_) decommit_hole_pages(r, hs, he);
         /* Marks stick between cycles (marked = old): objects allocated here
          * must start unmarked. */
         for (uint32_t g = gc_core_granule_of(r, (void *)hs), ge = gc_core_granule_of(r, (void *)he); g < ge; g++) {

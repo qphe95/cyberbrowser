@@ -5105,6 +5105,30 @@ static void copy_str16(uint16_t *dst, const JSStringHandle p, int offset, int le
     }
 }
 
+/* (debug, a callprof window with QJS_CONCAT_LOG: flat concatenation bytes by the JS function doing them) */
+#define CONCAT_LOG_N 8192
+static BOOL js_class_has_bytecode(JSClassID class_id);
+static __thread struct { GCHandle b; uint32_t n; uint64_t bytes; uint64_t big; } *t_concat_log;
+static __attribute__((noinline)) void concat_log_note(JSContextHandle ctx, uint32_t len)
+{
+    JSStackFrame *sf = js_rt_current_stack_frame(ctx_rt);
+    GCHandle b = GC_HANDLE_NULL;
+    if (sf && JS_VALUE_GET_TAG(sf->cur_func) == JS_TAG_OBJECT) {
+        JSObjectHandle p = JS_VALUE_GET_OBJ(sf->cur_func);
+        if (js_class_has_bytecode(SAFE_GET_OR(p, JSObjectHandle, class_id, 0)))
+            b = SAFE_GET_OR(p, JSObjectHandle, u.func.function_bytecode_handle, GC_HANDLE_NULL);
+    }
+    uint32_t h = ((uint32_t)b * 0x9e3779b1u) >> 19, k;
+    for (k = 0; k < 64; k++) {
+        uint32_t i = (h + k) & (CONCAT_LOG_N - 1);
+        if (t_concat_log[i].b == b || t_concat_log[i].b == GC_HANDLE_NULL) {
+            t_concat_log[i].b = b; t_concat_log[i].n++; t_concat_log[i].bytes += len;
+            if (len >= 256) t_concat_log[i].big++;
+            return;
+        }
+    }
+}
+
 static GCValue JS_ConcatString1(JSContextHandle ctx,
                                 const JSStringHandle p1, const JSStringHandle p2)
 {
@@ -5118,6 +5142,8 @@ static GCValue JS_ConcatString1(JSContextHandle ctx,
     is_wide_char = SAFE_GET_OR(p1, JSStringHandle, is_wide_char, 0) | SAFE_GET_OR(p2, JSStringHandle, is_wide_char, 0);
     CC_INC(concat_flat);
     CC_ADD(concat_flat_bytes, len);
+    if (unlikely(t_concat_log != NULL))
+        concat_log_note(ctx, len);
     if (len >= 256) CC_INC(concat_flat_big);
     p = js_alloc_string(ctx, len, is_wide_char);
     if (!SAFE_VALID(p))
@@ -18399,6 +18425,38 @@ static no_inline int js_strict_eq_slow(JSContextHandle ctx, GCValue *sp,
     return 0;
 }
 
+/* === / !== without the call for the common cases (YouTube's signals compare objects and undefined:
+ * js_strict_eq_slow was ~3% of the signals bench): the same tag of a kind compared by identity, or tags that
+ * cannot be equal.  QJS_SEQ_FAST=0: always the call. */
+static int g_seq_fast = -1;
+static inline __attribute__((always_inline)) int js_strict_eq_quick(JSContextHandle ctx, GCValue *sp, BOOL is_neq)
+{
+    int t1 = JS_VALUE_GET_TAG(sp[-2]), t2 = JS_VALUE_GET_TAG(sp[-1]);
+    if (unlikely(g_seq_fast < 0)) { const char *e = getenv("QJS_SEQ_FAST"); g_seq_fast = !(e && e[0] == '0'); }
+    if (likely(g_seq_fast)) {
+        if (t1 == t2) {
+            if (t1 == JS_TAG_OBJECT) {
+                sp[-2] = JS_NewBool(ctx, (GC_VALUE_GET_HANDLE(sp[-2]) == GC_VALUE_GET_HANDLE(sp[-1])) ^ is_neq);
+                return 0;
+            }
+            if (t1 == JS_TAG_UNDEFINED || t1 == JS_TAG_NULL) {
+                sp[-2] = JS_NewBool(ctx, !is_neq);
+                return 0;
+            }
+            if (t1 == JS_TAG_BOOL) {
+                sp[-2] = JS_NewBool(ctx, (JS_VALUE_GET_BOOL(sp[-2]) == JS_VALUE_GET_BOOL(sp[-1])) ^ is_neq);
+                return 0;
+            }
+        } else if ((t1 == JS_TAG_OBJECT || t1 == JS_TAG_UNDEFINED || t1 == JS_TAG_NULL || t1 == JS_TAG_BOOL) ||
+                   (t2 == JS_TAG_OBJECT || t2 == JS_TAG_UNDEFINED || t2 == JS_TAG_NULL || t2 == JS_TAG_BOOL)) {
+            /* (one side has a tag no other tag's value equals) */
+            sp[-2] = JS_NewBool(ctx, is_neq);
+            return 0;
+        }
+    }
+    return js_strict_eq_slow(ctx, sp, is_neq);
+}
+
 static __exception int js_operator_in(JSContextHandle ctx, GCValue *sp)
 {
     GCValue op1 = GC_UNDEFINED, op2 = GC_UNDEFINED;
@@ -22255,6 +22313,41 @@ static __thread JSContextHandle t_callprof_ctx;
 /* (with CYBER_CALLPROF on: interpreter cache misses per atom, [0] private receiver shape, [1] other) */
 #define IPCMISS_N (1u << 20)
 static __thread uint32_t (*t_ipcmiss)[5];
+/* (debug, QJS_IPC_VERIFY=1: every global-cache read checked against a walk of the chain; a difference printed) */
+static int g_ipc_verify = -1;
+static __attribute__((noinline)) void ipc_verify_read(JSContextHandle ctx, GCValue obj, JSAtom atom, const GCValue *got, const char *where)
+{
+    JSObjectHandle p = JS_VALUE_GET_OBJ(obj);
+    JSObjectHandle p0 = p;
+    JSProperty *pr;
+    JSShapeProperty *prs;
+    GCValue want = JS_UNDEFINED;
+    int depth = 0;
+    for (; p; depth++) {
+        prs = find_own_property(&pr, p, atom);
+        if (prs) {
+            if (prs->flags & JS_PROP_TMASK) return;   /* (a getter or a var ref: not checked) */
+            want = pr->u.value;
+            break;
+        }
+        if (SAFE_GET_OR(p, JSObjectHandle, is_exotic, false)) return;
+        GCHandle ph = js_object_get_proto_handle_atomic(p);
+        if (!ph) break;
+        p = (JSObjectHandle)ph;
+    }
+    if (memcmp(&want, got, sizeof(GCValue)) != 0) {
+        char ab[64];
+        JSShapeHandle sh = (JSShapeHandle)SAFE_GET_OR(p0, JSObjectHandle, shape_handle, GC_HANDLE_NULL);
+        fprintf(stderr, "[ipc-verify] %s: %s got tag %d want tag %d (depth %d, receiver shape %u hashed %d ic_cached %d)\n", where,
+                JS_AtomGetStr(ctx, ab, sizeof(ab), atom), JS_VALUE_GET_TAG(*got), JS_VALUE_GET_TAG(want), depth,
+                (unsigned)sh, (int)SAFE_GET_OR(sh, JSShapeHandle, is_hashed, 0), (int)SAFE_GET_OR(sh, JSShapeHandle, ic_cached, 0));
+    }
+}
+
+/* per atom, in a callprof window: [0] reads at megamorphic interpreter sites, [1] of them on a private shape,
+ * [2] sites turned megamorphic, [3] ... with a private shape among the 5, [4] ... all 5 own at one slot,
+ * [5] ... all 5 own (any slot), [6] ... with a prototype holder */
+static __thread uint32_t (*t_megard)[7];
 
 static __attribute__((noinline)) void callprof_dump(JSContextHandle ctx);
 /* CYBER_CALLPROF_FROM / _UNTIL=<console prefix> (cyber_sampler.c): counts start at the first and every function
@@ -22266,6 +22359,14 @@ void JS_CallProfMark(int until)
     if (!until) {
         if (!t_ipcmiss) t_ipcmiss = js_plain_calloc(IPCMISS_N, sizeof(*t_ipcmiss));
         else memset(t_ipcmiss, 0, sizeof(*t_ipcmiss) * IPCMISS_N);
+        if (getenv("QJS_CONCAT_LOG")) {
+            if (!t_concat_log) t_concat_log = js_plain_calloc(CONCAT_LOG_N, sizeof(*t_concat_log));
+            else memset(t_concat_log, 0, sizeof(*t_concat_log) * CONCAT_LOG_N);
+        }
+        if (getenv("QJS_MEGA_LOG")) {
+            if (!t_megard) t_megard = js_plain_calloc(IPCMISS_N, sizeof(*t_megard));
+            else memset(t_megard, 0, sizeof(*t_megard) * IPCMISS_N);
+        }
         memset(t_callprof_h, 0, sizeof(GCHandle) * CALLPROF_N);
         memset(t_callprof_n, 0, sizeof(uint32_t) * CALLPROF_N);
         return;
@@ -22298,6 +22399,26 @@ void JS_CallProfMark(int until)
         fprintf(f, "%u %s %s:%d:%d\n", t_callprof_n[i], nm, fnm, line, col);
     }
     fprintf(f, "# total %llu\n", (unsigned long long)total);
+    if (t_concat_log) {
+        for (int i = 0; i < CONCAT_LOG_N; i++) {
+            if (t_concat_log[i].bytes < 20000) continue;
+            JSFunctionBytecodeHandle b = (JSFunctionBytecodeHandle)t_concat_log[i].b;
+            char nm[80] = "?", fnm[200] = "?";
+            int line = -1, col = -1;
+            if (b && gc_handle_live(b) && gc_handle_get_type_inline(b) == JS_GC_OBJ_TYPE_FUNCTION_BYTECODE) {
+                JSAtom a = SAFE_GET_OR(b, JSFunctionBytecodeHandle, func_name, JS_ATOM_NULL);
+                if (a != JS_ATOM_NULL) { const char *s = JS_AtomToCString(ctx, a); if (s) snprintf(nm, sizeof(nm), "%s", s); }
+                if (SAFE_GET_OR(b, JSFunctionBytecodeHandle, has_debug, 0)) {
+                    const char *s = JS_AtomToCString(ctx, SAFE_GET_OR(b, JSFunctionBytecodeHandle, debug.filename, 0));
+                    if (s) { size_t l = strlen(s); snprintf(fnm, sizeof(fnm), "%s", l > 120 ? s + l - 120 : s); }
+                    line = find_line_num(ctx, b, 0, &col);
+                }
+            }
+            fprintf(f, "#concat %llu bytes %u n %llu big %s %s:%d:%d\n", (unsigned long long)t_concat_log[i].bytes, t_concat_log[i].n,
+                    (unsigned long long)t_concat_log[i].big, nm, fnm, line, col);
+        }
+        memset(t_concat_log, 0, sizeof(*t_concat_log) * CONCAT_LOG_N);
+    }
     if (t_ipcmiss) {
         for (uint32_t a = 0; a < IPCMISS_N; a++)
             if (t_ipcmiss[a][0] + t_ipcmiss[a][1] >= 200) {
@@ -22306,6 +22427,15 @@ void JS_CallProfMark(int until)
                 fprintf(f, "#ipcmiss %u %u %s class %u %s exotic %u stale %u\n", t_ipcmiss[a][0], t_ipcmiss[a][1], s ? s : "?", t_ipcmiss[a][2], cn_ ? cn_ : "?", t_ipcmiss[a][3], t_ipcmiss[a][4]);
             }
         memset(t_ipcmiss, 0, sizeof(*t_ipcmiss) * IPCMISS_N);
+    }
+    if (t_megard) {
+        for (uint32_t a = 0; a < IPCMISS_N; a++)
+            if (t_megard[a][0] >= 2000) {
+                const char *s = JS_AtomToCString(ctx, (JSAtom)a);
+                fprintf(f, "#mega %u priv %u sites %u privsite %u sameslot %u allown %u proto %u %s\n", t_megard[a][0], t_megard[a][1],
+                        t_megard[a][2], t_megard[a][3], t_megard[a][4], t_megard[a][5], t_megard[a][6], s ? s : "?");
+            }
+        memset(t_megard, 0, sizeof(*t_megard) * IPCMISS_N);
     }
     fclose(f);
     fprintf(stderr, "[callprof] window written: %llu calls\n", (unsigned long long)total);
@@ -24188,7 +24318,16 @@ static GCValue JS_CallInternal(JSContextHandle caller_ctx, GCValue func_obj,
                            interpreter's global cache, js_interp_get_field) */ \
                         const GCValue *v_;                              \
                         GCHandle getter_;                               \
+                        if (__builtin_expect(g_cyber_counters_on, 0)) { \
+                            if (fb) CC_INC(ipc_get_mega); else CC_INC(ipc_get_nofb); } \
+                        if (unlikely(t_megard != NULL) && fb && atom < IPCMISS_N) { \
+                            JSObject *o_ = GC_DEREF_H(p, JSObjectHandle); \
+                            t_megard[atom][0]++;                        \
+                            if (!SAFE_GET_OR((JSShapeHandle)o_->shape_handle, JSShapeHandle, is_hashed, 0)) t_megard[atom][1]++; } \
                         if ((v_ = js_interp_get_field(&obj, atom, &getter_))) { \
+                            if (unlikely(g_ipc_verify)) {               \
+                                if (g_ipc_verify < 0) g_ipc_verify = getenv("QJS_IPC_VERIFY") != NULL; \
+                                if (g_ipc_verify) ipc_verify_read(ctx, obj, atom, v_, fb ? "interp mega" : "interp nofb"); } \
                             val = *v_;                                  \
                         } else if (getter_ != GC_HANDLE_NULL) {         \
                             JS_SF_SET_PC(sf, pc);                       \
@@ -25405,8 +25544,8 @@ static GCValue JS_CallInternal(JSContextHandle caller_ctx, GCValue func_obj,
             OP_CMP(OP_gte, >=, js_relational_slow(ctx, sp, (OPCodeEnum)opcode));
             OP_CMP(OP_eq, ==, js_eq_slow(ctx, sp, 0));
             OP_CMP(OP_neq, !=, js_eq_slow(ctx, sp, 1));
-            OP_CMP(OP_strict_eq, ==, js_strict_eq_slow(ctx, sp, 0));
-            OP_CMP(OP_strict_neq, !=, js_strict_eq_slow(ctx, sp, 1));
+            OP_CMP(OP_strict_eq, ==, js_strict_eq_quick(ctx, sp, 0));
+            OP_CMP(OP_strict_neq, !=, js_strict_eq_quick(ctx, sp, 1));
 
         CASE(OP_in):
             JS_SF_SET_PC(sf, pc);
@@ -25823,6 +25962,19 @@ const GCValue *jit_field_ref(GCHandle h, JSAtom atom)
  * site's ways (each entry has its own epoch).  Its entries belong to the
  * heap of g_ic_keep_epoch. */
 #define JIT_MEGA_SIZE 8192
+/* Ways a site fills before it is megamorphic (QJS_IC_WAYS, 1..JIT_IC_WAYS; 16 compiled in was tried: no gain).  YouTube's signal nodes (Object.create
+ * of a few node prototypes, fields added in varying orders) meet 5-16 shapes at one read; past the ways each read
+ * is a global-cache lookup, a cache miss in a 640 KB table. */
+static int g_ic_ways_n;
+static inline int js_ic_ways(void)
+{
+    if (unlikely(!g_ic_ways_n)) {
+        const char *e = getenv("QJS_IC_WAYS");
+        int n = e ? atoi(e) : JIT_IC_WAYS;
+        g_ic_ways_n = n < 1 ? 1 : n > JIT_IC_WAYS ? JIT_IC_WAYS : n;
+    }
+    return g_ic_ways_n;
+}
 typedef struct JitMegaEntry {
     GCHandle shape;
     JSAtom atom;
@@ -26059,8 +26211,18 @@ const GCValue *jit_get_field_ic(JitIC *ic, const GCValue *objv, JSAtom atom)
             ;
     }
     CC_INC(ic_fill);
-    if (!ic->mega && i >= JIT_IC_WAYS)
+    if (!ic->mega && i >= js_ic_ways()) {
         ic->mega = 1;
+        if (unlikely(t_megard != NULL) && atom < IPCMISS_N) {
+            int priv = !SAFE_GET_OR((JSShapeHandle)sh, JSShapeHandle, is_hashed, 0), same = holder == GC_HANDLE_NULL, own = same, pro = !same;
+            for (int k = 0; k < ic->n; k++) {
+                if (!SAFE_GET_OR((JSShapeHandle)ic->shape[k], JSShapeHandle, is_hashed, 0)) priv = 1;
+                if (ic->holder[k] != GC_HANDLE_NULL) { own = same = 0; pro = 1; }
+                else if (ic->slot[k] != slot) same = 0;
+            }
+            t_megard[atom][2]++; t_megard[atom][3] += priv; t_megard[atom][4] += same; t_megard[atom][5] += own; t_megard[atom][6] += pro;
+        }
+    }
     if (ic->mega) {
         JitMegaEntry *e = jit_mega_entry(sh, atom);
         e->shape = sh;
@@ -26189,7 +26351,7 @@ const GCValue *js_feedback_get_field(JitIC *ic, const GCValue *objv, JSAtom atom
         for (i = 0; i < n && ic->shape[i] != sh; i++)
             ;
     }
-    if (i >= JIT_IC_WAYS) {
+    if (i >= js_ic_ways()) {
         ic->mega = 1;
         ic->n = 0;
         return v;
@@ -26211,7 +26373,7 @@ const GCValue *js_feedback_get_field(JitIC *ic, const GCValue *objv, JSAtom atom
 /* Fill way i of ic (i == ic->n: a new one) unless the site has too many. */
 static inline void js_feedback_fill(JitIC *ic, int i, GCHandle sh, GCHandle holder, uint32_t slot)
 {
-    if (i >= JIT_IC_WAYS) {
+    if (i >= js_ic_ways()) {
         ic->mega = 1;
         ic->n = 0;
         return;
@@ -26311,7 +26473,7 @@ int js_feedback_put_field(JSContextHandle ctx, JitIC *ic, GCValue obj, JSAtom at
         gc_write_barrier(GC_VALUE_GET_HANDLE(obj), GC_VALUE_GET_HANDLE(val));
         if (!ic->mega) {
             if (!SAFE_GET_OR((JSShapeHandle)sh, JSShapeHandle, is_hashed, 0))
-                SAFE_SET((JSShapeHandle)sh, JSShapeHandle, ic_cached, 1);
+                SAFE_SET((JSShapeHandle)sh, JSShapeHandle, ic_cached, SAFE_GET_OR((JSShapeHandle)sh, JSShapeHandle, ic_cached, 0) | 1);  /* (| 1: bit 2, prototype ways cached, kept) */
             js_feedback_fill(ic, i, sh, GC_HANDLE_NULL, (uint32_t)(pr - js_obj_props_of(o)));
         }
         return 1;
@@ -26385,7 +26547,7 @@ static JSProperty *js_feedback_private_field(JitIC *ic, JSObjectHandle p, JSAtom
             i = 0;
         }
         if (!SAFE_GET_OR((JSShapeHandle)sh, JSShapeHandle, is_hashed, 0))
-            SAFE_SET((JSShapeHandle)sh, JSShapeHandle, ic_cached, 1);
+            SAFE_SET((JSShapeHandle)sh, JSShapeHandle, ic_cached, SAFE_GET_OR((JSShapeHandle)sh, JSShapeHandle, ic_cached, 0) | 1);  /* (| 1: bit 2, prototype ways cached, kept) */
         js_feedback_fill(ic, i, sh, GC_HANDLE_NULL, (uint32_t)(pr - js_obj_props_of(o)));
     }
     return pr;
@@ -26564,7 +26726,7 @@ int js_interp_put_field(JSContextHandle ctx, GCValue obj, JSAtom atom, GCValue v
         set_value(ctx, &pr->u.value, val);
         gc_write_barrier(GC_VALUE_GET_HANDLE(obj), GC_VALUE_GET_HANDLE(val));
         if (!SAFE_GET_OR((JSShapeHandle)sh, JSShapeHandle, is_hashed, 0))
-            SAFE_SET((JSShapeHandle)sh, JSShapeHandle, ic_cached, 1);
+            SAFE_SET((JSShapeHandle)sh, JSShapeHandle, ic_cached, SAFE_GET_OR((JSShapeHandle)sh, JSShapeHandle, ic_cached, 0) | 1);  /* (| 1: bit 2, prototype ways cached, kept) */
         e->shape = sh;
         e->atom = atom;
         e->holder = GC_HANDLE_NULL;
@@ -27277,6 +27439,10 @@ GCValue t2_get_field_miss(JSInterpFrame *F, GCValue obj, JitIC *ic, JSAtom atom)
     /* (a megamorphic site: the interpreter's global cache, as the interpreter reads one -- js_feedback_get_field
      * walks the chain at every read of one) */
     v = ic->mega && g_ipc_on > 0 ? js_interp_get_field(&obj, atom, &getter) : js_feedback_get_field(ic, &obj, atom, &getter);
+    if (unlikely(g_ipc_verify) && v) {
+        if (g_ipc_verify < 0) g_ipc_verify = getenv("QJS_IPC_VERIFY") != NULL;
+        if (g_ipc_verify) ipc_verify_read(F->ctx, obj, atom, v, ic->mega ? "t2 miss mega" : "t2 miss site");
+    }
     if (likely(v))
         return *v;
     if (getter != GC_HANDLE_NULL)
