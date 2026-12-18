@@ -2037,6 +2037,7 @@ static double layout_note_minmax(LayoutBox *box, int which, const char *value)
 {
     double *cur[4] = { &box->s->min_width, &box->s->max_width, &box->s->min_height, &box->s->max_height };
     unsigned char bit = (unsigned char)(1u << which);
+    box->s->mm_fn[which] = NULL;
     box->s->minmax_stretch &= (unsigned char)~bit;
     box->s->minmax_content &= (unsigned char)~bit;
     if ((which & 2) && !t_in_csz && (strstr(value, "min-content") || strstr(value, "max-content") || strstr(value, "fit-content")) && !strchr(value, '(')) {
@@ -2066,6 +2067,13 @@ static double layout_note_minmax(LayoutBox *box, int which, const char *value)
         box->s->minmax_pct_bits |= bit;
     } else {
         box->s->minmax_pct_bits &= (unsigned char)~bit;
+    }
+    /* (min(961px, 100%): which side wins depends on the containing block; what it came to against the viewport
+     * kept for now, the expression worked out again at layout) */
+    if (fn_ && pct_nonlinear(value)) {
+        box->s->mm_fn[which] = layout_intern(value, strlen(value));
+        if (!(box->s->minmax_pct_bits & bit)) { box->s->minmax_pct[which] = 0.0; box->s->minmax_base[which] = l.px; }
+        box->s->minmax_pct_bits |= bit;
     }
     return l.px;
 }
@@ -2110,6 +2118,12 @@ static void layout_resolve_minmax_pcts(LayoutBox *box, double cb_width, double c
         if (i == 3 && basis <= 0.0) { *fields[i] = -1.0; continue; }
         /* (a min size with nothing to go by: its percentages 0, the rest of a calc() kept) */
         double v = basis > 0.0 ? box->s->minmax_base[i] + box->s->minmax_pct[i] * basis : (i == 0 || i == 2) ? box->s->minmax_base[i] : 0.0;
+        if (box->s->mm_fn[i] && basis > 0.0) {
+            double h0_ = t_pct_hint;
+            t_pct_hint = basis;
+            v = css_layout_len_px_at(box->s->mm_fn[i], box->s->font_size, basis);
+            t_pct_hint = h0_;
+        }
         *fields[i] = v > 0.0 ? v : 0.0;
     }
 }
@@ -22586,6 +22600,7 @@ static bool layout_apply_wide_keyword(LayoutBox *box, const LayoutBox *parent,
             box->s->minmax_pct_bits = (unsigned char)((box->s->minmax_pct_bits & ~bit) | (parent->s->minmax_pct_bits & bit));
             box->s->minmax_pct[mm[i].which] = parent->s->minmax_pct[mm[i].which];
             box->s->minmax_base[mm[i].which] = parent->s->minmax_base[mm[i].which];
+            box->s->mm_fn[mm[i].which] = parent->s->mm_fn[mm[i].which];
             return true;
         }
         if (strcasecmp(prop, "flex-direction") == 0) { box->s->flex_direction = parent->s->flex_direction; return true; }
@@ -39292,6 +39307,7 @@ typedef struct {
     int cp0, cp1;         /* its code points in the paragraph's (when gathered) */
     float tls;            /* a word's letter-spacing after its last character (none at a line's end) */
     float jls;            /* (text-justify: inter-character: the room after each of its characters) */
+    double ellr;          /* (text-overflow's cut: its right edge before it, 0 none) */
 } IfcTok;
 
 enum {
@@ -41999,6 +42015,10 @@ static void ifc_ellipsis(LayoutContext *ctx, IfcItems *I, int a, int b, double l
     double sh = minx - left, room = limit - end;
     int mode = !force || end < -1e29 || sh <= 0.5 ? 0 : room < 0.5 ? 2 : fabs(room - sh) < 0.5 ? 1 : 0;
     for (int q = a; q < b && mode; q++) if (I->t[q].kind != IFC_FLOAT) I->t[q].x -= sh;
+    /* (where its text would have reached: the elements' sizes as scripts see them) */
+    if (!force)
+        for (int q = a; q < b; q++)
+            if (!I->t[q].drop && (I->t[q].kind == IFC_WORD || I->t[q].kind == IFC_SPACE)) I->t[q].ellr = I->t[q].x + I->t[q].w;
     ifc_ellipsis_cut(ctx, I, a, b, limit, force);
     if (!mode) return;
     double ew = 0.0;
@@ -44738,14 +44758,16 @@ static void ifc_layout(LayoutContext *ctx, int idx, int c0, int stop, const IfcR
                     pc->h = h;
                 }
             }
+            layout_box(ctx, el->box)->ell_extra = 0.0f;
             el->pc0 = pc0;
             continue;
         }
-        double x0 = 1e30, x1 = -1e30, atom_h = 0.0;
+        double x0 = 1e30, x1 = -1e30, atom_h = 0.0, xr_ = -1e30;
         int L0 = -1, L1 = -1;
         bool has_text = false;
         for (int q = el->tok0; q < el->tok1; q++) {
             const IfcTok *t = &I.t[q];
+            if (t->ellr > xr_) xr_ = t->ellr;
             if (t->drop || t->kind == IFC_CTL || t->kind == IFC_ABS) continue;
             if (t->kind == IFC_WORD || t->kind == IFC_SPACE) has_text = true;
             if (t->kind == IFC_ATOM) {
@@ -44790,6 +44812,7 @@ static void ifc_layout(LayoutContext *ctx, int idx, int c0, int stop, const IfcR
         double eA = V.el[e].A;
         eb->x = x0;
         eb->width = x1 - x0;
+        eb->ell_extra = !bidi && L0 >= 0 && L0 == L1 && xr_ > x1 + 0.01 ? (float)(xr_ - x1) : 0.0f;
         if (L0 < 0 || nlines == 0) {
             int q = el->tok0 < I.n ? el->tok0 : -1;
             eb->y = q >= 0 && nlines > 0 ? ltop[I.t[q].line < nlines ? I.t[q].line : nlines - 1] : cur->y;
@@ -64184,7 +64207,7 @@ int css_layout_client_rects(const LayoutContext *ctx, int idx, double (*out)[4],
     if (b->width <= 0.0 && b->height <= 0.0 && b->s->display != CSS_DISPLAY_INLINE) return 0;
     out[0][0] = b->x;
     out[0][1] = b->y;
-    out[0][2] = b->width;
+    out[0][2] = b->width + (b->s->display == CSS_DISPLAY_INLINE ? b->ell_extra : 0.0f);
     out[0][3] = b->height;
     return b->width > 0.0 || b->height > 0.0 ? 1 : 0;
 }

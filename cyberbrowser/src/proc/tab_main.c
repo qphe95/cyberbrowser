@@ -3866,8 +3866,15 @@ load:
         if (input || t.had_timers || t.had_images) { waiting_since = 0; continue; }
         if ((t.new_frame || page_needs_layout()) && !virtual_time) continue;
         /* Idle: a script this page compiled goes into the bytecode cache
-         * (one a turn: each is a full compile). */
-        if (code_cache_flush(page_engine_context(), 1)) continue;
+         * (one a turn: each is a full compile).  Not while the user is at it: a big
+         * one (Google Docs') takes the thread for 100-300 ms, a scroll's next frames
+         * behind it; after a second and a half without input (CYBER_CC_QUIET_MS) */
+        {
+            extern unsigned long long page_ms_since_input(void);
+            static long long quiet_ = -1;
+            if (quiet_ < 0) { const char *e_ = getenv("CYBER_CC_QUIET_MS"); quiet_ = e_ ? atoll(e_) : 1500; }
+            if (page_ms_since_input() >= (unsigned long long)quiet_ && code_cache_flush(page_engine_context(), 1)) continue;
+        }
         /* Idle: sleep until input, the next timer, or (with a fetch or an
          * image in flight) a short while. */
         DWORD ms = 50;

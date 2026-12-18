@@ -3140,7 +3140,7 @@ bool layout_query_element_box(JSContextHandle ctx, GCValue element, LayoutQueryB
     const LayoutBox *b = &g_lq_layout.boxes[idx];
     out->x = b->x;
     out->y = b->y;
-    out->width = b->width;
+    out->width = b->width + (b->s->display == CSS_DISPLAY_INLINE ? b->ell_extra : 0.0f);   /* (as without text-overflow's cut) */
     out->height = b->height;
     out->border_top = b->s->border_top;
     out->border_right = b->s->border_right;
@@ -3345,7 +3345,7 @@ static double lq_metric_value(LayoutContext *L, int idx, int which, NodeId id, b
                !(is_tag(id, "iframe") || is_tag(id, "img") || is_tag(id, "video") || is_tag(id, "canvas") ||
                  is_tag(id, "embed") || is_tag(id, "object"));
     switch (which) {
-    case M_OFFSET_W: return b->width / mz;
+    case M_OFFSET_W: return (b->width + (inl ? b->ell_extra : 0.0f)) / mz;
     case M_OFFSET_H: return b->height / mz;
     case M_CLIENT_W: if (b->s->table_role == 1 && !inl) return b->width / mz;
                      return inl ? 0 : (b->width - b->s->border_left - b->s->border_right) / mz;
@@ -3430,7 +3430,7 @@ static GCValue lq_metric(JSContextHandle ctx, GCValue this_val, int which)
                !(is_tag(id, "iframe") || is_tag(id, "img") || is_tag(id, "video") || is_tag(id, "canvas") ||
                  is_tag(id, "embed") || is_tag(id, "object"));
     switch (which) {
-    case M_OFFSET_W: return lq_int(ctx, b->width / mz);
+    case M_OFFSET_W: return lq_int(ctx, (b->width + (inl ? b->ell_extra : 0.0f)) / mz);
     case M_OFFSET_H: return lq_int(ctx, b->height / mz);
     case M_OFFSET_T:
     case M_OFFSET_L: {

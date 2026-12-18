@@ -8445,6 +8445,9 @@ static void gc_weak_registry_drop_dead(JSHandleArray *arr, int kind)
  * keeping them alive, and updates them when it is resized or detached.
  * Drop the views the cycle condemned before the sweep frees them, and the
  * lists of condemned buffers. */
+/* (an ArrayBuffer record's header word, type and size: one in the list that no longer has it is a slot used again
+ * by something else, its views list not one; dropped, not read) */
+static uint32_t g_abuf_info;
 static void gc_weak_prune_buffer_views(void)
 {
     JSHandleArray *arr = &g_gcr.viewed_buffers;
@@ -8452,6 +8455,8 @@ static void gc_weak_prune_buffer_views(void)
     for (uint32_t i = 0; i < arr->count; i++) {
         GCHandle abuf = arr->handles[i];
         if (!gc_handle_array_entry_is_valid(abuf) || !gc_handle_live(abuf)) continue;
+        GCHeader *hd_ = gc_header_from_handle(abuf);
+        if (!hd_ || (g_abuf_info && hd_->info != g_abuf_info)) continue;
         GCHandleList *views = js_abuf_typed_arrays(abuf);
         if (gc_object_is_dead(abuf)) {
             gc_handle_list_clear_and_free(views);
@@ -72795,6 +72800,7 @@ static GCValue js_array_buffer_constructor3(JSContextHandle ctx,
     abuf_handle = gc_alloc(sizeof(JSArrayBuffer), JS_GC_OBJ_TYPE_DATA);
     if (abuf_handle == GC_HANDLE_NULL)
         goto fail;
+    if (!g_abuf_info) { GCHeader *hd_ = gc_header_from_handle(abuf_handle); if (hd_) g_abuf_info = hd_->info; }
     abuf = (JSArrayBufferHandle)(abuf_handle);
     {
         JSArrayBuffer *abuf_ptr = SAFE_PTR(abuf, JSArrayBufferHandle);
@@ -75632,6 +75638,9 @@ static GCValue js_dataview_constructor(JSContextHandle ctx,
         SAFE_SET(ta, JSTypedArrayHandle, length, len);
         SAFE_SET(ta, JSTypedArrayHandle, track_rab, track_rab);
         /* WARNING: Using raw pointer - js_create_from_ctor may trigger GC */
+        /* (listed for the weak step as a typed array's buffer is: its dead views dropped) */
+        if (abuf_ptr->typed_arrays.count == 0)
+            gc_handle_array_add(&g_gcr.viewed_buffers, SAFE_GET_OR((JSObjectHandle)GC_VALUE_GET_HANDLE(buffer), JSObjectHandle, u.array_buffer_handle, GC_HANDLE_NULL));
         gc_handle_list_push(&abuf_ptr->typed_arrays, ta_handle);
         SAFE_SET_HANDLE(p, JSObjectHandle, u.typed_array_handle, ta_handle);
     }

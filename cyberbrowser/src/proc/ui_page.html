@@ -143,6 +143,7 @@ body.full #screen{display:flex}
   <div id="nav">
     <button id="bback" title="Back (Alt+Left)" disabled><svg viewBox="0 0 12 12"><path d="M11 6H1.5M5.5 1.5L1 6L5.5 10.5" fill="none" stroke="currentColor" stroke-width="1.5"/></svg></button>
     <button id="bfwd" title="Forward (Alt+Right)" disabled><svg viewBox="0 0 12 12"><path d="M1 6H10.5M6.5 1.5L11 6L6.5 10.5" fill="none" stroke="currentColor" stroke-width="1.5"/></svg></button>
+    <button id="brel" title="Reload (Ctrl+R)" disabled><svg viewBox="0 0 12 12"><path d="M10.2 3.8A4.75 4.75 0 1 0 10.75 6" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M11.25 0.75V4.4H7.6" fill="none" stroke="currentColor" stroke-width="1.5"/></svg></button>
   </div>
   <div id="sec" class="sys">SYS</div>
   <div id="uw"><span class="pr">&gt;</span><input id="url" spellcheck="false" autocomplete="off"></div>
@@ -250,6 +251,7 @@ body.full #screen{display:flex}
     }
     $('bback').disabled = !S.bk;
     $('bfwd').disabled = !S.fw;
+    $('brel').disabled = S.c === 'new' || S.c === 'none';
     $('maxp').setAttribute('d', S.m ? 'M2.5 0.5H9.5V7.5M0.5 2.5H7.5V9.5H0.5Z' : 'M0.5 0.5H9.5V9.5H0.5Z');
   }
 
@@ -364,6 +366,7 @@ body.full #screen{display:flex}
   $('retry').addEventListener('click', function () { send('reload'); });
   $('bback').addEventListener('click', function () { send('back'); });
   $('bfwd').addEventListener('click', function () { send('fwd'); });
+  $('brel').addEventListener('click', function () { send('reload'); });
   /* (a click into the bar selects its text once the click has put the caret; a focus from a new
    * tab or Ctrl+L has selected it already, and a select later would take the first keys typed) */
   var clickFocus = false;

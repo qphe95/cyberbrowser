@@ -9991,6 +9991,25 @@ static int dl_sslot_env(void)
     if (v < 0) { const char *e = getenv("CYBER_SCROLL_SLOTS"); v = !(e && e[0] == '0'); }
     return v;
 }
+/* (a fixed box's containing block, as the paint walk finds it: -1 the viewport) */
+static int dl_fixed_cb_box(LayoutContext *ctx, int i)
+{
+    if (dl_top_layer_box(ctx, i)) return -1;
+    for (int q = ctx->tree.nodes[i].parent_idx; q >= 0; q = ctx->tree.nodes[q].parent_idx) {
+        if (dl_paint_contained(&ctx->boxes[q]) || (ctx->boxes[q].s->abs_cb != 1024 && dl_abs_cb(ctx, q)) ||
+            (ctx->tree.nodes[q].parent_idx < 0 && (ctx->boxes[q].s->abs_cb & 128u))) return q;
+        if (dl_top_layer_box(ctx, q)) return -1;
+    }
+    return -1;
+}
+/* (CYBER_SSLOT_FIXED=1: a scroller with a fixed box in it a slot too, the box drawn apart.  Off: on Google Docs the
+ * editor's slot was drawn but not moved, the document still until the scroll ended; unfinished) */
+static int dl_sslot_fixed_env(void)
+{
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("CYBER_SSLOT_FIXED"); v = e && e[0] == '1'; }
+    return v;
+}
 /* (the scrollers of ctx that can be: scrolling down, a scroller's size, outermost, nothing in them that
  * paints apart from their content (fixed, sticky, anchored, the top layer, positioned against what is
  * outside them, an animation's slot or layer); their boxes in out, how many) */
@@ -10034,9 +10053,16 @@ static int dl_sslots_pick(LayoutContext *ctx, const LayoutSlot *sl, int na, cons
         if (j < 0 || bad[j]) continue;
         const LayoutStyle *s = ctx->boxes[q].s;
         if (!s) continue;
-        if (s->position == CSS_POSITION_FIXED || ctx->boxes[q].anc_used || dl_top_layer_box(ctx, q)) {
+        /* (a fixed box on the viewport: drawn where it is, apart from the slot (the walk); one whose containing block
+         * is in the scroller: its content, moved with it; one contained outside it: not either) */
+        bool fix_ok_ = false;
+        if (s->position == CSS_POSITION_FIXED && dl_sslot_fixed_env() && !ctx->boxes[q].anc_used && !dl_top_layer_box(ctx, q)) {
+            int cb_ = dl_fixed_cb_box(ctx, q);
+            fix_ok_ = cb_ < 0 || an[cb_] == j || isS[cb_] == j;
+        }
+        if ((s->position == CSS_POSITION_FIXED && !fix_ok_) || ctx->boxes[q].anc_used || dl_top_layer_box(ctx, q)) {
             bad[j] = true;
-            if (lg) { const HtmlNode *qn = css_layout_box_node(ctx, q); fprintf(stderr, "[sslot] box %d refused: <%s> pos %d anc %d\n", out[j], qn && qn->tag_name ? qn->tag_name : "?", (int)s->position, ctx->boxes[q].anc_used); }
+            if (lg) { const HtmlNode *qn = css_layout_box_node(ctx, q); const char *qc_ = qn && qn->store_id ? dom_get_attr_str(qn->store_id, "class") : NULL; fprintf(stderr, "[sslot] box %d refused: <%s.%.50s> box %d pos %d anc %d %.0fx%.0f at %.0f,%.0f vis %d\n", out[j], qn && qn->tag_name ? qn->tag_name : "?", qc_ ? qc_ : "", q, (int)s->position, ctx->boxes[q].anc_used, ctx->boxes[q].width, ctx->boxes[q].height, ctx->boxes[q].x, ctx->boxes[q].y, (int)s->visibility); }
             continue;
         }
         if (s->position == CSS_POSITION_ABSOLUTE) {
@@ -10656,6 +10682,11 @@ static bool build_display_list_once(LayoutContext *ctx, DisplayList *dl)
                 fixed = true;
                 if (t_vfix) t_vfix[i] = 1;
                 if (t_stk) t_stk[i] = 0;
+                /* (in a scroller the GPU process moves: not moved with it, drawn where it is, its subtree too) */
+                if (ss_in && ss_in[i] >= 0 && ss_st) {
+                    ss_st[i] = 1;
+                    if (t_slot && i < t_slot_n) t_slot[i] = 0;
+                }
                 /* (the frame scrolls as a whole with the viewport: this stays) */
                 if (off) { off[i][0] = -view_x; off[i][1] = -view_y; }
             }

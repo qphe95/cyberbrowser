@@ -656,6 +656,9 @@ typedef struct LayoutStyle {    /* Parsed CSS width/height values before box-siz
      * when that is indefinite).  Order min-w, max-w, min-h, max-h; bit i of
      * minmax_pct_bits set when entry i has a percentage part. */
     double minmax_pct[4], minmax_base[4];
+    /* (a min/max size with min()/max()/clamp() over percentages, as written: worked out at layout against the
+     * containing block, as px + pct can't hold it; NULL none) */
+    const char *mm_fn[4];
     unsigned char minmax_pct_bits;
     /* >0 if width/height had a percentage part; *_pct_px is the px addend
      * of a calc() mix (calc(100% - 20px) = 100% and -20px). */
@@ -958,6 +961,8 @@ typedef struct LayoutBox {
     double opacity_eff;
     double ell_start;           /* (right to left: how far before the content edge the furthest would have begun; negative, 0 none) */
     double ell_end;             /* (text-overflow cut its lines: where the furthest would have ended, for its scroll range; 0 none) */
+    float ell_extra;            /* (an inline element text-overflow cut: how much wider it is without the cut, for its size as scripts
+                                 * ask it (offsetWidth, getClientRects): an ellipsis only paints; 0 none) */
     /* What layout works out per box that styles, shared between boxes
      * (layout_style_intern), cannot hold.  Font-registry slot for the
      * family / weight / style (resolved after the cascade, before layout;
