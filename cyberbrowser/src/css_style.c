@@ -221,7 +221,9 @@ static void sd_pool_push(CssStyleDoc *d, CssAtom a, const char *v)
 /* Upper bound on the atoms compiling a selector interns: each is a name, a value or a nested selector's text, so at
  * most one per run of name characters or quoted string, doubled for forms made from one (lowered, prefixed).
  * (Was half the text's length: YouTube's long class names reserved a 16 MB table plus an 8 MB id index.) */
-static size_t sel_atom_estimate(const char *s)
+size_t css_sel_atom_estimate(const char *s);
+static size_t sel_atom_estimate(const char *s) { return css_sel_atom_estimate(s); }
+size_t css_sel_atom_estimate(const char *s)
 {
     size_t runs = 0;
     bool in = false;
@@ -2743,9 +2745,12 @@ static CssStyleSet *styleset_compile(const CssStyleSet *from, CssStylesheet *con
     for (int s = 0; s < count; s++) {
         if (have[s] || !sheets[s]) continue;
         nrules += sheets[s]->rule_count;
-        for (int r = 0; r < sheets[s]->rule_count; r++)
-            if (sheets[s]->rules[r].selector_text)
-                est += sel_atom_estimate(sheets[s]->rules[r].selector_text);
+        for (int r = 0; r < sheets[s]->rule_count; r++) {
+            const CssRule *ru_ = &sheets[s]->rules[r];
+            if (!ru_->selector_text) continue;
+            /* (the parse job's estimate, when it is of this text) */
+            est += ru_->atom_est && ru_->fp_sel == ru_->selector_text ? ru_->atom_est : sel_atom_estimate(ru_->selector_text);
+        }
     }
     css_atom_reserve(est);
     S->atom_html = atom_cstr("html");

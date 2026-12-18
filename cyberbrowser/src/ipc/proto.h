@@ -460,7 +460,8 @@ enum {
     TG_CAN_FREE,        /* target dropped */
     TG_CAN_FILL,        /* the path's coverage in the paint, then the filter, shadow and operator (canvas2d.c's
                          * c2d_finish): segments seg_off.. (x0 y0 x1 y1 each), or glyph groups grp_off.. (each a
-                         * segment start and count, covered apart and together over each other) */
+                         * segment start and count, then the glyph's box x0 y0 x1 y1 in the target, outside which it
+                         * covers nothing; covered apart and together over each other) */
     TG_CAN_CLIP,        /* target out (a clip): clip's coverage (or all) times the path's, rounded to 255ths */
     TG_CAN_CLEAR,       /* the path's coverage cleared from target, inside clip */
     TG_CAN_PUT,         /* bytes byte_off.. (iw x ih straight RGBA) at (dx, dy): its part x0 y0 x1 y1 written as is */

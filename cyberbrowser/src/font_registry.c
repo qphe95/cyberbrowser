@@ -1556,11 +1556,69 @@ bool font_palette_values_get(const char *families, const char *name, int *kind, 
 /* (both scans run over every sheet's text at each layout that collects the
  * sheets, a couple of MB on github.com: from one '@' to the next by memchr,
  * not a byte at a time, ~13 -> ~1 ms) */
-static void ppv_scan(const char *css, size_t len)
+/* (css_at_offsets: CYBER_AT_MEMO=0 off) */
+#define ATM_N 64
+static struct { const char *css; size_t len; uint64_t key; const char *at; uint32_t *offs; int n; } g_atm[ATM_N];
+static int g_atm_next;
+static pthread_mutex_t g_atm_mu = PTHREAD_MUTEX_INITIALIZER;
+int css_at_offsets(const char *css, size_t len, const char *at, uint32_t **offs)
 {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("CYBER_AT_MEMO"); on = !(e && e[0] == '0'); }
+    *offs = NULL;
+    size_t al = strlen(at);
+    if (!on || !css || len < 4096 || len > 0xffffffffu) return -1;
+    uint64_t key = (uint64_t)len * 1099511628211ull;
+    size_t step = len > 65536 ? len / 65536 + 1 : 1;
+    for (size_t k = 0; k < len; k += step) { key ^= (unsigned char)css[k]; key *= 1099511628211ull; }
+    pthread_mutex_lock(&g_atm_mu);
+    for (int i = 0; i < ATM_N; i++) {
+        if (g_atm[i].css == css && g_atm[i].len == len && g_atm[i].key == key && g_atm[i].at && !strcmp(g_atm[i].at, at)) {
+            int n = g_atm[i].n;
+            uint32_t *o = n ? (uint32_t *)malloc((size_t)n * sizeof *o) : NULL;
+            if (n && !o) { pthread_mutex_unlock(&g_atm_mu); return -1; }
+            if (n) memcpy(o, g_atm[i].offs, (size_t)n * sizeof *o);
+            pthread_mutex_unlock(&g_atm_mu);
+            /* (each still names it) */
+            int m = 0;
+            for (int k = 0; k < n; k++)
+                if (o[k] + 1 + al <= len && css[o[k]] == '@' && !strncasecmp(css + o[k] + 1, at, al)) o[m++] = o[k];
+            *offs = o;
+            return m;
+        }
+    }
+    pthread_mutex_unlock(&g_atm_mu);
+    int n = 0, cap = 0;
+    uint32_t *o = NULL;
     const char *end = css + len;
     for (const char *p = css; p < end; p++) {
         p = (const char *)memchr(p, '@', (size_t)(end - p));
+        if (!p) break;
+        if ((size_t)(end - p) < 1 + al || strncasecmp(p + 1, at, al)) continue;
+        if (n == cap) { cap = cap ? cap * 2 : 8; uint32_t *g = (uint32_t *)realloc(o, (size_t)cap * sizeof *o); if (!g) { free(o); return -1; } o = g; }
+        o[n++] = (uint32_t)(p - css);
+    }
+    uint32_t *keep = n ? (uint32_t *)malloc((size_t)n * sizeof *keep) : NULL;
+    if (!n || keep) {
+        if (n) memcpy(keep, o, (size_t)n * sizeof *keep);
+        pthread_mutex_lock(&g_atm_mu);
+        int i = g_atm_next++ % ATM_N;
+        free(g_atm[i].offs);
+        g_atm[i].css = css; g_atm[i].len = len; g_atm[i].key = key; g_atm[i].at = at; g_atm[i].offs = keep; g_atm[i].n = n;
+        pthread_mutex_unlock(&g_atm_mu);
+    }
+    *offs = o;
+    return n;
+}
+
+static void ppv_scan(const char *css, size_t len)
+{
+    const char *end = css + len;
+    uint32_t *ao_ = NULL;
+    int an_ = css_at_offsets(css, len, "font-palette-values", &ao_), ai_ = 0;
+    if (an_ == 0) return;
+    for (const char *p = css; p < end; p++) {
+        p = an_ > 0 ? css_at_next(css, ao_, an_, &ai_, p) : (const char *)memchr(p, '@', (size_t)(end - p));
         if (!p) break;
         if ((size_t)(end - p) < 20 || (p[1] | 0x20) != 'f' || strncasecmp(p, "@font-palette-values", 20)) continue;
         const char *q = p + 20;
@@ -1571,7 +1629,7 @@ static void ppv_scan(const char *css, size_t len)
         while (ob < end && *ob != '{') ob++;
         const char *cb = ob;
         while (cb < end && *cb != '}') cb++;
-        if (cb >= end) return;
+        if (cb >= end) break;
         PpvEntry e;
         memset(&e, 0, sizeof e);
         snprintf(e.name, sizeof e.name, "%.*s", (int)(ne - q), q);
@@ -1616,6 +1674,7 @@ static void ppv_scan(const char *css, size_t len)
         pthread_mutex_unlock(&g_ffv_mu);
         p = cb;
     }
+    free(ao_);
 }
 
 void font_feature_values_reset(void)
@@ -1696,13 +1755,16 @@ static int ffv_layer_rank(const char *css, size_t pos)
 static void ffv_scan(const char *css, size_t len)
 {
     const char *end = css + len;
+    uint32_t *ao_ = NULL;
+    int an_ = css_at_offsets(css, len, "font-feature-values", &ao_), ai_ = 0;
+    if (an_ == 0) return;
     for (const char *p = css; p < end; p++) {
-        p = (const char *)memchr(p, '@', (size_t)(end - p));
+        p = an_ > 0 ? css_at_next(css, ao_, an_, &ai_, p) : (const char *)memchr(p, '@', (size_t)(end - p));
         if (!p) break;
         if ((size_t)(end - p) < 19 || (p[1] | 0x20) != 'f' || strncasecmp(p, "@font-feature-values", 20)) continue;
         const char *q = p + 20, *ob = q;
         while (ob < end && *ob != '{') ob++;
-        if (ob >= end) return;
+        if (ob >= end) break;
         /* the families, comma separated */
         char fams[8][64];
         int nf = 0;
@@ -1784,6 +1846,7 @@ static void ffv_scan(const char *css, size_t len)
         }
         p = b - 1;
     }
+    free(ao_);
 }
 
 void font_registry_scan_rules(const char *css, size_t len)
@@ -1978,6 +2041,8 @@ int font_registry_load_pending(void)
     int *src = (int *)malloc((size_t)n * sizeof(int));
     int *uniq = (int *)malloc((size_t)n * sizeof(int));
     int nu = 0;
+    LARGE_INTEGER fq0_, fq1_, fqf_;
+    QueryPerformanceCounter(&fq0_);
     for (int t = 0; src && uniq && t < n; t++) {
         src[t] = t;
         for (int u = 0; u < t; u++) if (strcmp(jobs[u].url, jobs[t].url) == 0) { src[t] = src[u]; break; }
@@ -1996,6 +2061,10 @@ int font_registry_load_pending(void)
     }
 
     int ready = shared;
+    QueryPerformanceCounter(&fq1_);
+    QueryPerformanceFrequency(&fqf_);
+    if (getenv("CYBER_FONT_LOG"))
+        fprintf(stderr, "[fonts] %d fetched (%d files) in %.1f ms, on the thread that asked\n", n, nu, (fq1_.QuadPart - fq0_.QuadPart) * 1e3 / fqf_.QuadPart);
     pthread_mutex_lock(&g_mu);
     for (int t = 0; t < n; t++) {
         WebFace *w = &g_web[which[t]];

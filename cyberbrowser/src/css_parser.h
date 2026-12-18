@@ -53,6 +53,7 @@ typedef struct CssDeclaration {
     bool important;
     unsigned char feature;  /* CSS_FEAT_* this property is (css_note_property), or 0 */
     unsigned char invalid;  /* layout's cache of css_value_invalid: 0 not known yet, 1 valid, 2 invalid */
+    unsigned char paint;    /* layout's cache of style_prop_paint_only(property): 0 not known yet, 1 paint only, 2 not */
 } CssDeclaration;
 
 /* Forward declaration of the lazily-compiled selector representation. */
@@ -77,6 +78,17 @@ typedef struct CssRule {
      * selector text for every DOM node it is tested against. NULL until first
      * used (or if compilation yielded no usable selector). */
     CssCompiledSelector *compiled;
+    /* (layout's: selector_text's hash and length, for the text at fp_sel -- a style set's fingerprint) */
+    const char *fp_sel;
+    uint64_t fp_hash;
+    size_t fp_len;
+    /* (worked out where the sheet is parsed, on its parse job's thread: the style set compile's atom estimate
+     * for the selector at fp_sel (0: not known), and whether the lay_n declarations at lay_decls set layout
+     * (0 not known, 1 no, 2 yes)) */
+    uint32_t atom_est;
+    unsigned char lay;
+    int lay_n;
+    const void *lay_decls;
 } CssRule;
 
 /* A parsed stylesheet. */

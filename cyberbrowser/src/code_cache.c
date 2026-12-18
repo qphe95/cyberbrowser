@@ -195,6 +195,216 @@ static void note_url(const uint8_t sha[32], const char *key, const char *src, si
     p->wasm = false;
 }
 
+/* ---- entries read ahead (any thread) ----
+ * A script's entry loaded as soon as its fetch is in (dom_fetch.c's worker: the source hashed before the response is
+ * handed out, the entry read from the store after), so the read is done by the time the script runs.  Google Docs'
+ * load spent ~100 ms of its main thread in the store's reads, its later scripts arriving while the first ran.
+ * Classic scripts only (a module's key has its URL).  CYBER_CC_WARM=0: off. */
+#define WARM_MAX 64
+typedef struct Warm { uint8_t sha[32]; int state; uint8_t *data; size_t len; uint64_t serial; } Warm;   /* state: 0 free, 1 loading, 2 found, 3 none */
+static Warm g_warm[WARM_MAX];
+static uint64_t g_warm_serial;
+static CRITICAL_SECTION g_warm_cs;
+static CONDITION_VARIABLE g_warm_cv;
+static INIT_ONCE g_warm_once = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK warm_init(PINIT_ONCE o, PVOID p, PVOID *c) {
+    (void)o; (void)p; (void)c;
+    InitializeCriticalSection(&g_warm_cs);
+    InitializeConditionVariable(&g_warm_cv);
+    return TRUE;
+}
+static bool warm_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("CYBER_CC_WARM"); on = !(e && e[0] == '0'); }
+    return on;
+}
+int code_cache_warm_begin(const char *src, size_t len) {
+    const CodeCacheStore *st = g_store;
+    if (!st || !warm_on() || !src || len < CC_MIN_SOURCE || len > CC_MAX_SOURCE) return -1;
+    uint8_t sha[32];
+    if (src_sha256((const unsigned char *)src, len, sha) != 0) return -1;
+    InitOnceExecuteOnce(&g_warm_once, warm_init, NULL, NULL);
+    EnterCriticalSection(&g_warm_cs);
+    int slot = -1;
+    for (int i = 0; i < WARM_MAX; i++) if (g_warm[i].state && !memcmp(g_warm[i].sha, sha, 32)) { LeaveCriticalSection(&g_warm_cs); return -1; }
+    for (int i = 0; i < WARM_MAX && slot < 0; i++) if (!g_warm[i].state) slot = i;
+    if (slot < 0) {   /* (full: the oldest one read and not taken goes) */
+        for (int i = 0; i < WARM_MAX; i++)
+            if (g_warm[i].state >= 2 && (slot < 0 || g_warm[i].serial < g_warm[slot].serial)) slot = i;
+        if (slot >= 0) { free(g_warm[slot].data); g_warm[slot].data = NULL; }
+    }
+    if (slot >= 0) {
+        memcpy(g_warm[slot].sha, sha, 32);
+        g_warm[slot].state = 1;
+        g_warm[slot].len = 0;
+        g_warm[slot].serial = ++g_warm_serial;
+    }
+    LeaveCriticalSection(&g_warm_cs);
+    return slot;
+}
+void code_cache_warm_finish(int slot) {
+    if (slot < 0 || slot >= WARM_MAX) return;
+    const CodeCacheStore *st = g_store;
+    char key[33];
+    EnterCriticalSection(&g_warm_cs);
+    key_of(g_warm[slot].sha, key);
+    LeaveCriticalSection(&g_warm_cs);
+    uint8_t *data = NULL;
+    size_t dlen = 0;
+    bool found = st && st->load(key, &data, &dlen);
+    EnterCriticalSection(&g_warm_cs);
+    g_warm[slot].data = found ? data : NULL;
+    g_warm[slot].len = found ? dlen : 0;
+    g_warm[slot].state = found ? 2 : 3;
+    WakeAllConditionVariable(&g_warm_cv);
+    LeaveCriticalSection(&g_warm_cs);
+    {
+        extern double page_load_trace_clock(void);
+        double t_ = page_load_trace_clock();
+        if (t_ > 0.0) fprintf(stderr, "[load-trace] %.1f code cache entry ready: %zu KB%s\n", t_, dlen >> 10, found ? "" : " (none)");
+    }
+    if (!found) free(data);
+}
+/* ---- inline scripts read ahead ----
+ * The document's bytes scanned as they arrive (page_engine.c's early fetch thread): each complete inline classic
+ * <script> long enough to be cached copied out (newlines as the HTML parser leaves them) and its entry read on a
+ * thread of its own, as a fetched script's is.  Docs' second load spent ~77 ms of its main thread before
+ * DOMContentLoaded in the store's round trips for its inline scripts, 3.5-19 ms each.  A copy whose text differs
+ * from the parser's only misses (the entry is matched by its source's hash).  CYBER_CC_WARM_INLINE=0: off. */
+typedef struct IwJob { char *src; size_t len; struct IwJob *next; } IwJob;
+static CRITICAL_SECTION g_iw_cs;
+static CONDITION_VARIABLE g_iw_cv;
+static INIT_ONCE g_iw_once = INIT_ONCE_STATIC_INIT;
+static IwJob *g_iw_head, *g_iw_tail;
+static bool g_iw_thread;
+static size_t g_iw_pos;                    /* (the document's bytes scanned so far: the fetch thread's) */
+static BOOL CALLBACK iw_init(PINIT_ONCE o, PVOID p, PVOID *c) {
+    (void)o; (void)p; (void)c;
+    InitializeCriticalSection(&g_iw_cs);
+    InitializeConditionVariable(&g_iw_cv);
+    return TRUE;
+}
+static DWORD WINAPI iw_thread(void *arg) {
+    (void)arg;
+    for (;;) {
+        EnterCriticalSection(&g_iw_cs);
+        while (!g_iw_head) SleepConditionVariableCS(&g_iw_cv, &g_iw_cs, INFINITE);
+        IwJob *j = g_iw_head;
+        g_iw_head = j->next;
+        if (!g_iw_head) g_iw_tail = NULL;
+        LeaveCriticalSection(&g_iw_cs);
+        int slot = code_cache_warm_begin(j->src, j->len);
+        free(j->src);
+        free(j);
+        code_cache_warm_finish(slot);
+    }
+    return 0;
+}
+static bool iw_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("CYBER_CC_WARM_INLINE"); on = !(e && e[0] == 0x30); }
+    return on && warm_on();
+}
+void code_cache_inline_warm_reset(void) { g_iw_pos = 0; }
+static const char *iw_find_ci(const char *p, const char *end, const char *pat, size_t pl) {
+    for (; p + pl <= end; p++) {
+        const char *q = (const char *)memchr(p, pat[0], (size_t)(end - p));
+        if (!q || q + pl > end) return NULL;
+        size_t i = 1;
+        while (i < pl && (q[i] | 0x20) == pat[i]) i++;
+        if (i == pl) return q;
+        p = q;
+    }
+    return NULL;
+}
+/* (whether a <script> tag's attributes, [a, b), name an inline classic script: no src, no type but a JS one) */
+static bool iw_classic_inline(const char *a, const char *b) {
+    char t[512];
+    size_t n = (size_t)(b - a) < sizeof t - 1 ? (size_t)(b - a) : sizeof t - 1;
+    for (size_t i = 0; i < n; i++) t[i] = (char)(a[i] >= 0x41 && a[i] <= 0x5a ? a[i] + 32 : a[i]);
+    t[n] = 0;
+    for (const char *q = t; (q = strstr(q, "src")); q += 3) {
+        bool start = q == t || q[-1] == 0x20 || q[-1] == 0x09 || q[-1] == 0x0a || q[-1] == 0x0d || q[-1] == 0x2f;
+        const char *r = q + 3;
+        while (*r == 0x20 || *r == 0x09 || *r == 0x0a || *r == 0x0d) r++;
+        if (start && (*r == 0x3d || *r == 0 || *r == 0x20 || *r == 0x3e)) return false;
+    }
+    const char *ty = strstr(t, "type");
+    if (ty) {
+        const char *r = ty + 4;
+        while (*r == 0x20 || *r == 0x09) r++;
+        if (*r == 0x3d) {
+            r++;
+            while (*r == 0x20 || *r == 0x09 || *r == 0x22 || *r == 0x27) r++;
+            if (*r && *r != 0x22 && *r != 0x27 && *r != 0x20 && *r != 0x3e && !strstr(r, "javascript") && !strstr(r, "ecmascript")) return false;
+            if (strstr(r, "module")) return false;
+        }
+    }
+    return true;
+}
+/* The document's bytes so far, [0, n) (the fetch thread, as each piece arrives): its new complete inline scripts
+ * read ahead. */
+void code_cache_inline_warm_feed(const char *buf, size_t n) {
+    if (!g_store || !iw_on() || !buf) return;
+    const char *end = buf + n;
+    for (;;) {
+        if (g_iw_pos >= n) return;
+        const char *s = iw_find_ci(buf + g_iw_pos, end, "<script", 7);
+        if (!s) { g_iw_pos = n > 8 ? n - 8 : 0; return; }
+        if (s + 7 >= end) { g_iw_pos = (size_t)(s - buf); return; }
+        char c = s[7];
+        if (!(c == 0x20 || c == 0x09 || c == 0x0a || c == 0x0d || c == 0x3e || c == 0x2f)) { g_iw_pos = (size_t)(s - buf) + 7; continue; }
+        const char *gt = (const char *)memchr(s + 7, 0x3e, (size_t)(end - s - 7));
+        if (!gt) { g_iw_pos = (size_t)(s - buf); return; }
+        const char *close = iw_find_ci(gt + 1, end, "</script", 8);
+        if (!close) { g_iw_pos = (size_t)(s - buf); return; }
+        g_iw_pos = (size_t)(close - buf) + 8;
+        size_t len = (size_t)(close - gt - 1);
+        if (len < CC_MIN_SOURCE || len > CC_MAX_SOURCE || !iw_classic_inline(s + 7, gt)) continue;
+        char *src = (char *)malloc(len + 1);
+        IwJob *j = (IwJob *)malloc(sizeof *j);
+        if (!src || !j) { free(src); free(j); return; }
+        size_t k = 0;
+        for (const char *q = gt + 1; q < close; q++) {
+            if (*q == 0x0d) { src[k++] = 0x0a; if (q + 1 < close && q[1] == 0x0a) q++; }
+            else src[k++] = *q;
+        }
+        if (k < CC_MIN_SOURCE) { free(src); free(j); continue; }
+        j->src = src;
+        j->len = k;
+        j->next = NULL;
+        InitOnceExecuteOnce(&g_iw_once, iw_init, NULL, NULL);
+        EnterCriticalSection(&g_iw_cs);
+        if (g_iw_tail) g_iw_tail->next = j; else g_iw_head = j;
+        g_iw_tail = j;
+        if (!g_iw_thread) {
+            HANDLE th = CreateThread(NULL, 64 * 1024, iw_thread, NULL, 0, NULL);
+            if (th) { CloseHandle(th); g_iw_thread = true; }
+        }
+        WakeConditionVariable(&g_iw_cv);
+        LeaveCriticalSection(&g_iw_cs);
+    }
+}
+
+/* (an entry read ahead for sha: 1 found (*data taken), 0 none in the store, -1 not read ahead) */
+static int warm_take(const uint8_t sha[32], uint8_t **data, size_t *len) {
+    if (!warm_on()) return -1;
+    InitOnceExecuteOnce(&g_warm_once, warm_init, NULL, NULL);
+    EnterCriticalSection(&g_warm_cs);
+    int r = -1;
+    for (int i = 0; i < WARM_MAX; i++) {
+        if (!g_warm[i].state || memcmp(g_warm[i].sha, sha, 32)) continue;
+        while (g_warm[i].state == 1) SleepConditionVariableCS(&g_warm_cv, &g_warm_cs, INFINITE);
+        if (g_warm[i].state == 2) { *data = g_warm[i].data; *len = g_warm[i].len; r = 1; }
+        else r = 0;
+        g_warm[i].data = NULL;
+        g_warm[i].state = 0;
+        break;
+    }
+    LeaveCriticalSection(&g_warm_cs);
+    return r;
+}
+
 static GCValue lookup_as(JSContextHandle ctx, const char *src, size_t len, const char *url);
 GCValue code_cache_lookup(JSContextHandle ctx, const char *src, size_t len) {
     return lookup_as(ctx, src, len, NULL);
@@ -240,7 +450,8 @@ static GCValue lookup_as(JSContextHandle ctx, const char *src, size_t len, const
     g_stats.hash_ms += t1 - t0;
     uint8_t *data = NULL;
     size_t dlen = 0;
-    if (!g_store->load(key, &data, &dlen)) {
+    int warm = url ? -1 : warm_take(sha, &data, &dlen);
+    if (warm == 0 || (warm < 0 && !g_store->load(key, &data, &dlen))) {
         g_stats.misses++;
         if (getenv("CYBER_CODE_CACHE_LOG")) fprintf(stderr, "[code-cache] miss %s %zu KB %.120s\n", url ? "module" : "script", len >> 10, url ? url : "");
         note_url(sha, key, src, len, url);
@@ -546,7 +757,13 @@ bool code_cache_flush(JSContextHandle ctx, int max) {
          *  out of the module map, where the page's own is; its imports not
          *  resolved: resolving loads them, in this realm (the page's) -- a
          *  frame's, by the page's import map, fetched as URLs that 404) */
-        GCValue fn = JS_Eval(ctx, p.src, p.len, p.url ? p.url : "<cached>",
+        /* (CYBER_CODE_CACHE_NAMED=1, for profiles: a classic script's functions named by its length, "<cached:N>",
+         *  so samples tell the scripts apart) */
+        static int named_ = -1;
+        if (named_ < 0) { const char *e_ = getenv("CYBER_CODE_CACHE_NAMED"); named_ = e_ && e_[0] == '1'; }
+        char nm_[32];
+        snprintf(nm_, sizeof nm_, "<cached:%zu>", (size_t)p.len);
+        GCValue fn = JS_Eval(ctx, p.src, p.len, p.url ? p.url : named_ ? nm_ : "<cached>",
                              (p.url ? JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_NO_RESOLVE : JS_EVAL_TYPE_GLOBAL) |
                              JS_EVAL_FLAG_COMPILE_ONLY | JS_EVAL_FLAG_NO_LAZY);
         free(p.url);

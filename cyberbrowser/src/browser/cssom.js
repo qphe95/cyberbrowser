@@ -3488,6 +3488,40 @@
         if (!sh[SHEET].origin_clean) throw domException("Failed to read the 'cssRules' property from 'CSSStyleSheet': Cannot access rules", 'SecurityError');
     }
     getter(CSSStyleSheet.prototype, 'cssRules', function () { checkOrigin(this); return ruleList(sheetRules(this), this); });
+    /* The @font-face rules of these sheets, as document.fonts sees them (top level and in @media, @supports and
+     * @layer blocks; sheets not readable skipped).  platform_api.js asked every sheet's cssRules on each FontFaceSet
+     * query, through the getters: Google Docs' load spent ~1 s there.  A sheet not parsed yet whose text has no
+     * @font-face is left unparsed. */
+    /* ('@font-face' in text, any case: at each '@', not a case-folding regexp over all of it -- 25 ms on Docs' 4 MB sheet) */
+    function hasFontFace(tx) {
+        if (tx.indexOf('@font-face') >= 0) return true;
+        for (var i = tx.indexOf('@'); i >= 0; i = tx.indexOf('@', i + 1))
+            if (tx.substr(i + 1, 9).toLowerCase() === 'font-face') return true;
+        return false;
+    }
+    function fontFaceRules(sheets) {
+        var out = [];
+        var walk = function (rules) {
+            for (var i = 0; i < rules.length; i++) {
+                var r = rules[i], k = r.__kind;
+                if (k === 'font-face') out.push(r);
+                else if (r.__rules && (k === 'media' || k === 'supports' || k === 'layer')) walk(r.__rules);
+            }
+        };
+        for (var s = 0; s < sheets.length; s++) {
+            var sh = sheets[s], st = sh && sh[SHEET];
+            if (!st || !st.origin_clean) continue;
+            if (!st.rules) {
+                /* (the answer kept for this text: Docs' 4 MB sheet has none, and the fonts are asked often) */
+                var tx = st.text || '';
+                if (st.facesText !== tx) { st.facesText = tx; st.hasFaces = hasFontFace(tx); }
+                if (!st.hasFaces) continue;
+            }
+            walk(sheetRules(sh));
+        }
+        return out;
+    }
+    Object.defineProperty(global, '__cyberFontFaceRules', { configurable: true, value: fontFaceRules });
     getter(CSSStyleSheet.prototype, 'rules', function () { checkOrigin(this); return ruleList(sheetRules(this), this); });
     getter(CSSStyleSheet.prototype, 'ownerRule', function () { return this[SHEET].ownerRule || null; });
     getter(StyleSheet.prototype, 'type', function () { return 'text/css'; });

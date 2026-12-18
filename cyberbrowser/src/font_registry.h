@@ -100,6 +100,15 @@ bool font_registry_set_default_file(const char *path);
 int font_feature_values_get(const char *family, const char *kind, const char *name, int *vals, int cap);
 void font_feature_values_reset(void);
 void font_registry_scan_rules(const char *css, size_t len);
+/* Where css has "@<at>" (ASCII case-insensitive), as a big sheet text is handed to the scanners at each layout:
+ * the offsets memoed per text (its address, length and sampled bytes), checked again at each use.  *offs is the
+ * caller's to free.  -1: not memoed (a small text, or out of memory): scan it. */
+int css_at_offsets(const char *css, size_t len, const char *at, uint32_t **offs);
+/* (the next of them at or after p, or NULL; i walks them) */
+static inline const char *css_at_next(const char *css, const uint32_t *offs, int n, int *i, const char *p) {
+    while (*i < n && css + offs[*i] < p) (*i)++;
+    return *i < n ? css + offs[*i] : NULL;
+}
 bool font_registry_shaper_slanted(const struct TextShaper *s);   /* (a web face slanted by its descriptor, or variable) */
 void font_registry_set_no_oblique(bool on);   /* (italic: no oblique face for it; font-synthesis-style: oblique-only) */   /* (@font-feature-values, @font-palette-values alone) */
 /* (@font-palette-values --name, for a font-family list: its base palette (kind 0 none, 1 light,

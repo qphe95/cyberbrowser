@@ -1883,7 +1883,8 @@
         if (typeof global.structuredClone === 'function') return global.structuredClone(v);
         return v;
     }
-    function task(fn) { global.setTimeout(fn, 0); }
+    /* (a task of the browser's: one the parser's timer hold lets run, timer_api.c) */
+    function task(fn) { var q = global.__cyberQueueTask; if (typeof q === 'function') q(fn); else global.setTimeout(fn, 0); }
     var PORT = Symbol('port');
     function MessagePort() { throw new TypeError('Illegal constructor'); }
     MessagePort.prototype = Object.create(ETP);

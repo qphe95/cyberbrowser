@@ -2453,26 +2453,29 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
         var cssFaces = function (set) {
             var doc = global.document, out = [];
             if (!doc || set !== doc.fonts || !global.FontFace) return out;
+            var face = function (r) {
+                var f = cssFaceOf.get(r);
+                if (!f) {
+                    var st = r.style, get = function (n) { return st ? st.getPropertyValue(n) : ''; };
+                    var fam = get('font-family').trim().replace(/^(["'])(.*)\1$/, '$2');
+                    var init = {}, map = { style: 'font-style', weight: 'font-weight', stretch: 'font-stretch', width: 'font-width',
+                        unicodeRange: 'unicode-range', featureSettings: 'font-feature-settings', variationSettings: 'font-variation-settings',
+                        display: 'font-display', ascentOverride: 'ascent-override', descentOverride: 'descent-override', lineGapOverride: 'line-gap-override' };
+                    Object.keys(map).forEach(function (k) { var v = get(map[k]); if (v) init[k] = v; });
+                    try { f = new global.FontFace(fam, get('src') || 'local(none)', init); } catch (e) { f = null; }
+                    if (f) cssFaceOf.set(r, f);
+                }
+                if (f) out.push(f);
+            };
             var walk = function (rules) {
                 for (var i = 0; rules && i < rules.length; i++) {
                     var r = rules[i];
-                    if (r.type === 5) {
-                        var f = cssFaceOf.get(r);
-                        if (!f) {
-                            var st = r.style, get = function (n) { return st ? st.getPropertyValue(n) : ''; };
-                            var fam = get('font-family').trim().replace(/^(["'])(.*)\1$/, '$2');
-                            var init = {}, map = { style: 'font-style', weight: 'font-weight', stretch: 'font-stretch', width: 'font-width',
-                                unicodeRange: 'unicode-range', featureSettings: 'font-feature-settings', variationSettings: 'font-variation-settings',
-                                display: 'font-display', ascentOverride: 'ascent-override', descentOverride: 'descent-override', lineGapOverride: 'line-gap-override' };
-                            Object.keys(map).forEach(function (k) { var v = get(map[k]); if (v) init[k] = v; });
-                            try { f = new global.FontFace(fam, get('src') || 'local(none)', init); } catch (e) { f = null; }
-                            if (f) cssFaceOf.set(r, f);
-                        }
-                        if (f) out.push(f);
-                    } else if (r.cssRules && (r.type === 4 || r.type === 12 || r.__kind === 'layer')) walk(r.cssRules);
+                    if (r.type === 5) face(r);
+                    else if (r.cssRules && (r.type === 4 || r.type === 12 || r.__kind === 'layer')) walk(r.cssRules);
                 }
             };
-            var sheets = doc.styleSheets;
+            var sheets = doc.styleSheets, rulesOf = global.__cyberFontFaceRules;
+            if (rulesOf) { rulesOf(sheets).forEach(face); return out; }
             for (var s = 0; s < sheets.length; s++) { try { walk(sheets[s].cssRules); } catch (e) { /* (not readable) */ } }
             return out;
         };
@@ -7935,6 +7938,7 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
         /* (what the engine's object doesn't have: the document's times, from its time origin, its own events as they come;
          * the fetch's phases at the origin, no redirects nor unload of another document known) */
         var seen = {};
+        var docResponse = global.__cyberDocResponse;
         var originEpoch = function () { if (!seen.o) seen.o = Math.round(Date.now() - nativeNow()); return seen.o; };
         var nowEpoch = function () { return Math.round(originEpoch() + nativeNow()); };
         onWin('DOMContentLoaded', function () { if (!seen.dclS) { seen.domInteractive = seen.dclS = nowEpoch(); } }, true);
@@ -7942,14 +7946,20 @@ if (win && !Object.getOwnPropertyDescriptor(global, 'crossOriginIsolated')) {
         onWin('load', function () { if (!seen.loadS) seen.domComplete = seen.loadS = nowEpoch(); }, true);
         onWin('load', function () { if (!seen.loadE) seen.loadE = Math.max(nowEpoch(), seen.loadS || 0); });
         var synth = function (k) {
-            /* (before its DOMContentLoaded, its own: what its realm's clock says; after, just before it, a reload's later) */
-            var o = seen.dclS ? seen.dclS - 2 : originEpoch();
+            /* (the navigation's start: its realm's time origin, before and after DOMContentLoaded alike -- it was put 2 ms
+             * before DOMContentLoaded once that came, so a page timing its own load from navigationStart (Google Docs'
+             * reports) saw ~2 ms, and PerformanceNavigationTiming's times, relative to it, were all near 0) */
+            var o = originEpoch();
             if (!o) return 0;
             switch (k) {
             case 'navigationStart': case 'fetchStart': case 'domainLookupStart': case 'domainLookupEnd': case 'connectStart':
             case 'connectEnd': case 'requestStart': return o;
             case 'secureConnectionStart': return /^https:/.test(String(global.location && global.location.protocol)) ? o : 0;
-            case 'responseStart': case 'responseEnd': case 'domLoading': return o + 1;
+            case 'responseStart': case 'responseEnd': case 'domLoading': {
+                /* (when the document's bytes came, the engine's record of its response, not before the navigation) */
+                var dr = typeof docResponse === 'function' ? docResponse() : null, rv = dr ? Math.round(+dr[k === 'responseEnd' ? 1 : 0]) : 0;
+                return rv > o ? rv : o + 1;
+            }
             case 'domInteractive': return seen.domInteractive || 0;
             case 'domContentLoadedEventStart': return seen.dclS || 0;
             case 'domContentLoadedEventEnd': return seen.dclE || 0;

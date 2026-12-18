@@ -364,7 +364,13 @@ void cyber_sampler_mark(const char *msg) {
     }
 #endif
     if (!init) { init = 1; until = getenv("CYBER_SAMPLE_UNTIL"); from = getenv("CYBER_SAMPLE_FROM"); }
-    if (from && from[0] && msg && !strncmp(msg, from, strlen(from))) InterlockedExchange(&g_from_wait, 0);
+    if (from && from[0] && msg && !strncmp(msg, from, strlen(from)) && g_from_wait) {
+        InterlockedExchange(&g_from_wait, 0);
+        /* (when, on the load trace clock: samples are a tick apart from here, for windows cut by time) */
+        extern double page_load_trace_clock(void);
+        double c_ = page_load_trace_clock();
+        if (c_ > 0.0) fprintf(stderr, "[load-trace] %.1f sampler from\n", c_);
+    }
     {
         static const char *cf, *cu;
         static int ci, seen;
@@ -476,3 +482,28 @@ void cyber_sampler_mark(const char *msg) { (void)msg; }
 void cyber_sampler_register_thread(void) {}
 void cyber_heapcheck_start(void) {}
 #endif
+
+/* (a profiling build: CYBER_PGO_DUMP_LOAD=1, the profile written at each load event as well -- tab_main.c is built
+ * outside the instrumented library, so the call is made from here) */
+void cyber_pgo_dump_load(void)
+{
+    {   /* (CYBER_COUNTERS_MARK=@load: the counters printed at each load event) */
+        const char *cm = getenv("CYBER_COUNTERS_MARK");
+        extern void cyber_counters_dump_mark(const char *msg);
+        if (cm && !strcmp(cm, "@load")) cyber_counters_dump_mark("@load");
+    }
+    if (getenv("QJS_SHAPE_NEW_LOG")) {
+        extern uint32_t g_js_context;
+        extern void JS_ShapeNewLogDump(uint32_t ctx);
+        JS_ShapeNewLogDump(g_js_context);
+    }
+#if CYBER_PGO_GEN
+    if (getenv("CYBER_PGO_DUMP_LOAD")) {
+        extern void __gcov_dump(void);
+        extern void __gcov_reset(void);
+        __gcov_dump();
+        __gcov_reset();
+        fprintf(stderr, "[pgo] profile written at the load event\n");
+    }
+#endif
+}

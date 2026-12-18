@@ -817,7 +817,9 @@ void gc_core_note_allocation(size_t bytes, bool young) {
         if (g_conc.old_bytes >= major) trigger(TRIG_MAJOR);
         /* The collector is not keeping up: collect synchronously at the
          * next poll instead of letting the heap grow without bound. */
-        if (g_conc.old_bytes >= 8 * g_core.config.major_trigger && !g_conc.force_full) {
+        static size_t force_mul;
+        if (__builtin_expect(!force_mul, 0)) { const char *e = getenv("QJS_GC_FORCE_MUL"); force_mul = e && atoi(e) > 0 ? (size_t)atoi(e) : 8; }
+        if (g_conc.old_bytes >= force_mul * g_core.config.major_trigger && !g_conc.force_full) {
             g_conc.force_full = true;
             request_poll();
         }

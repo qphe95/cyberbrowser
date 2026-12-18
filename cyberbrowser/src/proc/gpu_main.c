@@ -63,6 +63,7 @@ typedef struct Res {
 
 typedef struct Client {
     uint32_t tab;
+    bool presented;                     /* a frame of it presented in a window (its first: its messages not cut for vsync before) */
     char site[SITE_MAX];
     Chan chan;                          /* side 1: the GPU process */
     BigRx rx;
@@ -167,6 +168,17 @@ typedef struct Client {
         bool remade;                    /* (made again by the last vec_slots_apply) */
     } vsi[8];
     int nvsi;
+    /* (big vector images (an icon sprite: Google Docs' 10000x338, 2319 ops, ~60 ms of the GPU before its first
+     * frame) drawn only where frames use them, a tile at a time; all of one before anything else reads it) */
+    struct LazyVec {
+        uint32_t id, w, h, nops, ntab, nclips;
+        uint32_t layer[2];
+        TgVecOp *ops;
+        float *tab;
+        uint8_t *done;                  /* (a tile's drawn: LAZY_TILE square, tx across) */
+        uint32_t tx, ty, left;          /* (tiles across, down, and not drawn) */
+    } lazy[4];
+    int nlazy;
     double defer_since;
     void *host;                         /* (its arena imported, g_be->host_import; tried once) */
     bool host_pend;                     /* (a frame of it the GPU may still be reading: the arena's mark past it then) */
@@ -202,6 +214,170 @@ static const GpuBackend *g_be;
 static Window g_windows[MAX_WINDOWS];
 
 /* ---- a tab's resources --------------------------------------------------------- */
+
+#define LAZY_TILE 64
+static GpuTexture **g_atlases, **g_images;
+static void lazy_drop(Client *c, int k) {
+    free(c->lazy[k].ops); free(c->lazy[k].tab); free(c->lazy[k].done);
+    c->lazy[k] = c->lazy[--c->nlazy];
+}
+static int lazy_find(const Client *c, uint32_t id) {
+    for (int k = 0; k < c->nlazy; k++) if (c->lazy[k].id == id) return k;
+    return -1;
+}
+/* (tiles tx0..tx1, ty0..ty1 (exclusive) of lazy image k drawn where not yet: their box, once) */
+static bool gpu_trace(void);
+static void lazy_draw(Client *c, int k, uint32_t tx0, uint32_t ty0, uint32_t tx1, uint32_t ty1) {
+    struct LazyVec *e = &c->lazy[k];
+    if (tx1 > e->tx) tx1 = e->tx;
+    if (ty1 > e->ty) ty1 = e->ty;
+    uint32_t a0 = tx1, b0 = ty1, a1 = 0, b1 = 0;
+    for (uint32_t y = ty0; y < ty1; y++)
+        for (uint32_t x = tx0; x < tx1; x++)
+            if (!e->done[y * e->tx + x]) {
+                if (x < a0) a0 = x;
+                if (y < b0) b0 = y;
+                if (x + 1 > a1) a1 = x + 1;
+                if (y + 1 > b1) b1 = y + 1;
+            }
+    if (a1 <= a0 || b1 <= b0) return;
+    int32_t R[4] = { (int32_t)(a0 * LAZY_TILE), (int32_t)(b0 * LAZY_TILE), (int32_t)(a1 * LAZY_TILE), (int32_t)(b1 * LAZY_TILE) };
+    if (R[2] > (int32_t)e->w) R[2] = (int32_t)e->w;
+    if (R[3] > (int32_t)e->h) R[3] = (int32_t)e->h;
+    Res *r = &c->images[e->id];
+    if (!g_images) return;
+    for (int i = 0; i < GPU_MAX_IMAGES; i++) g_images[i] = c->ns.image[i] ? c->images[i].tex : NULL;
+    double t0 = 0;
+    if (gpu_trace()) { LARGE_INTEGER q, f; QueryPerformanceCounter(&q); QueryPerformanceFrequency(&f); t0 = q.QuadPart * 1000.0 / f.QuadPart; }
+    /* (only the ops reaching the part: a fill's pixels past its box are none of its, the part is all that is
+     * drawn; clips kept, the fills after them may use them.  A copy: texture_vec rewrites them in place) */
+    static TgVecOp *sel;
+    static uint32_t sel_cap;
+    if (e->nops > sel_cap) {
+        TgVecOp *ns_ = (TgVecOp *)realloc(sel, (size_t)e->nops * sizeof(TgVecOp));
+        if (!ns_) return;
+        sel = ns_;
+        sel_cap = e->nops;
+    }
+    uint32_t ns = 0;
+    for (uint32_t i = 0; i < e->nops; i++) {
+        const TgVecOp *o = &e->ops[i];
+        if (o->op == TG_VEC_FILL && (o->box[2] <= R[0] || o->box[0] >= R[2] || o->box[3] <= R[1] || o->box[1] >= R[3])) continue;
+        sel[ns++] = *o;
+    }
+    if (!ns) { sel[0] = e->ops[0]; sel[0].box[0] = sel[0].box[1] = sel[0].box[2] = sel[0].box[3] = 0; ns = 1; }
+    if (!g_be->texture_vec(&r->tex, e->w, e->h, (const uint32_t (*)[2])e->layer, 1, e->nclips, sel, ns, e->tab, e->ntab, g_images, R)) return;
+    for (uint32_t y = b0; y < b1; y++)
+        for (uint32_t x = a0; x < a1; x++)
+            if (!e->done[y * e->tx + x]) { e->done[y * e->tx + x] = 1; e->left--; }
+    if (gpu_trace()) { LARGE_INTEGER q, f; QueryPerformanceCounter(&q); QueryPerformanceFrequency(&f);
+        fprintf(stderr, "[gpu] vector image %u drawn at %d,%d-%d,%d: %.1f ms, %u tiles left\n", e->id, R[0], R[1], R[2], R[3], q.QuadPart * 1000.0 / f.QuadPart - t0, e->left); }
+    if (!e->left) lazy_drop(c, k);
+}
+/* (image id drawn whole if it is a lazy one: something other than a frame reads it) */
+static void lazy_one_(Client *c, uint32_t id, const char *why) {
+    int k = c->nlazy ? lazy_find(c, id) : -1;
+    if (k < 0) return;
+    if (gpu_trace()) fprintf(stderr, "[gpu] vector image %u drawn whole: %s\n", id, why);
+    int n = c->nlazy;
+    lazy_draw(c, k, 0, 0, c->lazy[k].tx, c->lazy[k].ty);
+    if (c->nlazy == n) lazy_drop(c, k);   /* (failed: left as it is) */
+}
+#define lazy_one(c, id) lazy_one_(c, id, __func__)
+/* (the tiles the kept list's images use of lazy ones drawn: before it is drawn) */
+static void lazy_frame(Client *c) {
+    if (!c->nlazy) return;
+    for (int i = 0; i < c->kept.count && c->nlazy; i++) {
+        const DisplayListCmd *q = &c->kept.cmds[i];
+        int id = q->type == DL_IMAGE ? q->u.image.image_handle : (q->type == DL_MASK_BEGIN || q->type == DL_SHADOW) && q->u.mask_index >= 0 && q->u.mask_index < c->kept.mask_count ? c->kept.masks[q->u.mask_index].image_handle : -1;
+        if (id < 0) continue;
+        int k = lazy_find(c, (uint32_t)id);
+        if (k < 0) continue;
+        struct LazyVec *e = &c->lazy[k];
+        /* (per axis up to two spans of the image's texels it samples, and texels per page pixel) */
+        float sp[2][2][2];   /* [axis][span][from, to] */
+        int nsp[2];
+        float per[2];
+        if (q->type != DL_IMAGE) {
+            /* (an image mask: the part of it over the box it masks, wrapped where it repeats) */
+            const DisplayMask *mk = &c->kept.masks[q->u.mask_index];
+            if (mk->kind != 1 || !(mk->iw > 0) || !(mk->ih > 0)) {
+                if (gpu_trace()) fprintf(stderr, "[gpu] vector image %u drawn whole: a mask of kind %d\n", e->id, mk->kind);
+                lazy_draw(c, k, 0, 0, e->tx, e->ty);
+                continue;
+            }
+            /* (the box it masks, cut to what is drawn under it (to its MASK_END): clipped by an overflow
+             * already -- Docs' icons mask a sprite-sized box in a 24 px one) */
+            float mx0 = mk->x, my0 = mk->y, mx1 = mk->x + mk->w, my1 = mk->y + mk->h;
+            if (q->type == DL_MASK_BEGIN) {
+                float cx0 = 1e30f, cy0 = 1e30f, cx1 = -1e30f, cy1 = -1e30f;
+                int depth = 0;
+                bool odd = false;
+                for (int j = i + 1; j < c->kept.count; j++) {
+                    const DisplayListCmd *r_ = &c->kept.cmds[j];
+                    if (r_->type == DL_MASK_BEGIN) { depth++; continue; }
+                    if (r_->type == DL_MASK_END) { if (!depth--) break; continue; }
+                    if (r_->type == DL_XFORM) { odd = true; break; }
+                    if (r_->x < cx0) cx0 = r_->x;
+                    if (r_->y < cy0) cy0 = r_->y;
+                    if (r_->x + r_->w > cx1) cx1 = r_->x + r_->w;
+                    if (r_->y + r_->h > cy1) cy1 = r_->y + r_->h;
+                }
+                if (!odd) {
+                    if (cx0 > mx0) mx0 = cx0;
+                    if (cy0 > my0) my0 = cy0;
+                    if (cx1 < mx1) mx1 = cx1;
+                    if (cy1 < my1) my1 = cy1;
+                    if (mx1 <= mx0 || my1 <= my0) continue;
+                }
+            }
+            float bo[2] = { mx0 - mk->ix, my0 - mk->iy }, bl[2] = { mx1 - mx0, my1 - my0 }, isz[2] = { mk->iw, mk->ih };
+            if (gpu_trace()) fprintf(stderr, "[gpu] mask of vector image %u: box %.1f,%.1f %.1fx%.1f, image at %.1f,%.1f %.1fx%.1f, repeat %d\n", e->id, mk->x, mk->y, mk->w, mk->h, mk->ix, mk->iy, mk->iw, mk->ih, mk->repeat);
+            float tex[2] = { (float)e->w, (float)e->h };
+            for (int ax = 0; ax < 2; ax++) {
+                float sc = tex[ax] / isz[ax];
+                per[ax] = sc;
+                bool rep = (mk->repeat >> ax) & 1;
+                float a = bo[ax], b = bo[ax] + bl[ax];
+                if (!rep) {
+                    if (a < 0) a = 0;
+                    if (b > isz[ax]) b = isz[ax];
+                    nsp[ax] = b > a;
+                    sp[ax][0][0] = a * sc; sp[ax][0][1] = b * sc;
+                } else if (bl[ax] >= isz[ax]) {
+                    nsp[ax] = 1; sp[ax][0][0] = 0; sp[ax][0][1] = tex[ax];
+                } else {
+                    float st = fmodf(a, isz[ax]);
+                    if (st < 0) st += isz[ax];
+                    float en = st + bl[ax];
+                    if (en <= isz[ax]) { nsp[ax] = 1; sp[ax][0][0] = st * sc; sp[ax][0][1] = en * sc; }
+                    else { nsp[ax] = 2; sp[ax][0][0] = st * sc; sp[ax][0][1] = tex[ax]; sp[ax][1][0] = 0; sp[ax][1][1] = (en - isz[ax]) * sc; }
+                }
+            }
+        } else {
+            float u0 = q->u.image.u0, v0 = q->u.image.v0, u1 = q->u.image.u1, v1 = q->u.image.v1;
+            if (u0 > u1) { float t_ = u0; u0 = u1; u1 = t_; }
+            if (v0 > v1) { float t_ = v0; v0 = v1; v1 = t_; }
+            if (!(u0 >= 0.0f && v0 >= 0.0f && u1 <= 1.0f && v1 <= 1.0f)) { if (gpu_trace()) fprintf(stderr, "[gpu] vector image %u drawn whole: uv %.4f %.4f %.4f %.4f\n", e->id, u0, v0, u1, v1); lazy_draw(c, k, 0, 0, e->tx, e->ty); continue; }
+            nsp[0] = nsp[1] = 1;
+            sp[0][0][0] = u0 * e->w; sp[0][0][1] = u1 * e->w;
+            sp[1][0][0] = v0 * e->h; sp[1][0][1] = v1 * e->h;
+            per[0] = q->w > 0 ? (u1 - u0) * e->w / q->w : 1.0f;
+            per[1] = q->h > 0 ? (v1 - v0) * e->h / q->h : 1.0f;
+        }
+        /* (past what it samples by what a smaller mipmap level's filter reaches) */
+        float m = 4.0f * (per[0] > per[1] ? per[0] : per[1]) + 4.0f;
+        if (m > 256.0f) m = 256.0f;
+        for (int i = 0; i < nsp[0]; i++)
+            for (int j = 0; j < nsp[1] && k < c->nlazy && c->lazy[k].id == e->id; j++) {
+                float x0 = sp[0][i][0] - m, y0 = sp[1][j][0] - m, x1 = sp[0][i][1] + m, y1 = sp[1][j][1] + m;
+                if (x0 < 0) x0 = 0;
+                if (y0 < 0) y0 = 0;
+                if (x1 <= x0 || y1 <= y0) continue;
+                lazy_draw(c, k, (uint32_t)x0 / LAZY_TILE, (uint32_t)y0 / LAZY_TILE, (uint32_t)(x1 / LAZY_TILE) + 1, (uint32_t)(y1 / LAZY_TILE) + 1);
+            }
+    }
+}
 
 static void res_free(Res *r) {
     if (r->tex && g_be->texture_free) g_be->texture_free(r->tex);
@@ -319,6 +495,13 @@ static void upload_image_fx(Client *c, const uint8_t *m, uint32_t len) {
         g_images = (GpuTexture **)calloc(GPU_MAX_IMAGES, sizeof(*g_images));
         if (!g_atlases || !g_images) return;
     }
+    if (c->nlazy) {
+        lazy_one(c, fx.source);
+        for (uint32_t k = 0; k < fx.nops; k++) {
+            if (ops[k].in1 & TG_FX_IN_IMAGE) lazy_one(c, ops[k].in1 & ~TG_FX_IN_IMAGE);
+            if (ops[k].in2 & TG_FX_IN_IMAGE) lazy_one(c, ops[k].in2 & ~TG_FX_IN_IMAGE);
+        }
+    }
     for (int i = 0; i < GPU_MAX_IMAGES; i++) g_images[i] = c->ns.image[i] ? c->images[i].tex : NULL;
     GpuTexture *src = c->images[fx.source].tex;
     if (!src || !g_be->texture_fx(&r->tex, t.width, t.height, ops, fx.nops, tab, fx.ntab, src, g_images, fx.flags)) return;
@@ -370,9 +553,11 @@ static uint32_t sl_n(const Client *c, uint32_t f);
 static bool props_read(Client *c, uint32_t f, float out[TG_SLOT_MAX][7], float vec[TG_SLOT_MAX][4], uint32_t *seq, uint32_t *active);
 
 static bool gpu_trace(void);
+static double stat_now(void);
 static void upload_image_vec(Client *c, const uint8_t *m, uint32_t len) {
     TgImage t;
     TgVec v;
+    double vt0_ = stat_now();
     if (!gpu_vec_parse(m, len, &c->ns, &t, &v)) {
         fprintf(stderr, "[gpu] tab %u: malformed vector image (%u bytes", c->tab, len);
         if (len >= 28) {
@@ -396,6 +581,7 @@ static void upload_image_vec(Client *c, const uint8_t *m, uint32_t len) {
     }
     r->drawn = true;
     c->ns.image[t.id] = 0;
+    if (gpu_trace()) fprintf(stderr, "[gpu] vector image %u: %ux%u, %u ops, %u floats, %u layers\n", t.id, t.width, t.height, v.nops, v.ntab, v.nlayers);
     /* (out of the message, aligned) */
     static uint32_t (*layers)[2];
     static TgVecOp *ops;
@@ -465,8 +651,43 @@ static void upload_image_vec(Client *c, const uint8_t *m, uint32_t len) {
             kept_->vh = vec_values_hash(kept_->ops, kept_->nops, (const float (*)[4])sv_, sn_);
         }
     }
+    double vt1_ = stat_now();
+    if (c->nlazy) {
+        int k_ = lazy_find(c, t.id);
+        if (k_ >= 0) lazy_drop(c, k_);   /* (made again: what it was is gone) */
+        for (uint32_t k = 0; k < v.nops && c->nlazy; k++) if (ops[k].paint == TG_VEC_TEXTURE && ops[k].src < GPU_MAX_IMAGES) lazy_one(c, ops[k].src);
+    }
     for (int i = 0; i < GPU_MAX_IMAGES; i++) g_images[i] = c->ns.image[i] ? c->images[i].tex : NULL;
+    double vt2_ = stat_now();
+    static int lazy_on = -1;
+    if (lazy_on < 0) { const char *e_ = getenv("CYBER_VEC_LAZY"); lazy_on = !e_ || e_[0] != '0'; }
+    if (lazy_on && !slotted_ && v.nlayers == 1 && v.nops >= 256 && (uint64_t)t.width * t.height >= (1u << 20) && c->nlazy < 4 &&
+        layers[0][0] == t.width && layers[0][1] == t.height) {
+        struct LazyVec *e = &c->lazy[c->nlazy];
+        memset(e, 0, sizeof(*e));
+        e->tx = (t.width + LAZY_TILE - 1) / LAZY_TILE;
+        e->ty = (t.height + LAZY_TILE - 1) / LAZY_TILE;
+        e->ops = (TgVecOp *)malloc((size_t)v.nops * sizeof(TgVecOp));
+        e->tab = (float *)malloc((size_t)(v.ntab ? v.ntab : 1) * sizeof(float));
+        e->done = (uint8_t *)calloc((size_t)e->tx * e->ty, 1);
+        if (e->ops && e->tab && e->done) {
+            memcpy(e->ops, ops, (size_t)v.nops * sizeof(TgVecOp));
+            if (v.ntab) memcpy(e->tab, tab, (size_t)v.ntab * sizeof(float));
+            e->id = t.id; e->w = t.width; e->h = t.height; e->nops = v.nops; e->ntab = v.ntab; e->nclips = v.nclips;
+            e->layer[0] = t.width; e->layer[1] = t.height;
+            e->left = e->tx * e->ty;
+            c->nlazy++;
+            /* (no texture until a part is drawn: what was there is dropped, a part made empty first) */
+            if (r->tex && g_be->texture_free) { g_be->texture_free(r->tex); r->tex = NULL; }
+            c->ns.image[t.id] = 1;
+            c->images_changed = true; img_changed(c, t.id);
+            if (gpu_trace()) fprintf(stderr, "[gpu] vector image %u kept to draw where used (%ux%u tiles)\n", t.id, e->tx, e->ty);
+            return;
+        }
+        free(e->ops); free(e->tab); free(e->done);
+    }
     if (!g_be->texture_vec(&r->tex, t.width, t.height, (const uint32_t (*)[2])layers, v.nlayers, v.nclips, ops, v.nops, tab, v.ntab, g_images, NULL)) return;
+    if (gpu_trace() && stat_now() - vt0_ > 5.0) fprintf(stderr, "[gpu] vector image %u: parse and copy %.1f, images %.1f, made %.1f ms\n", t.id, vt1_ - vt0_, vt2_ - vt1_, stat_now() - vt2_);
     c->ns.image[t.id] = 1;
     c->images_changed = true; img_changed(c, t.id);
     if (kept_) kept_->tex = r->tex;
@@ -537,6 +758,7 @@ static bool vec_slots_apply(Client *c, const float (*m)[4], uint32_t n, const fl
             if (R[3] > (int32_t)e->h) R[3] = (int32_t)e->h;
             if (R[2] <= R[0] || R[3] <= R[1]) continue;   /* (nothing it draws changed) */
         }
+        for (uint32_t k = 0; k < e->nops && c->nlazy; k++) if (e->ops[k].paint == TG_VEC_TEXTURE && e->ops[k].src < GPU_MAX_IMAGES) lazy_one(c, e->ops[k].src);
         for (int i = 0; i < GPU_MAX_IMAGES; i++) g_images[i] = c->ns.image[i] ? c->images[i].tex : NULL;
         if (g_be->texture_vec(&r->tex, e->w, e->h, (const uint32_t (*)[2])e->layers, e->nlayers, e->nclips, ops, e->nops, tab, e->ntab, g_images, whole ? NULL : R)) {
             if (r->tex != e->tex) whole = true;
@@ -630,6 +852,10 @@ static void canvas_draw(Client *c, const uint8_t *m, uint32_t len) {
     if (c->bytes + c->can_bytes + more > GPU_CLIENT_BYTES + (GPU_CLIENT_BYTES >> 1)) {
         fprintf(stderr, "[gpu] tab %u: over its %llu MB for resources, canvas drawing dropped\n", c->tab, GPU_CLIENT_BYTES >> 20);
         return;
+    }
+    for (uint32_t k = 0; k < cv.nops && c->nlazy; k++) {
+        if ((ops[k].op == TG_CAN_FILL && ops[k].paint == 4) || ops[k].op == TG_CAN_COPY || ops[k].op == TG_CAN_LAYER_END) lazy_one(c, ops[k].src);
+        if (ops[k].flags & TG_CAN_TWIN) lazy_one(c, ops[k].src2);
     }
     for (int i = 0; i < GPU_MAX_IMAGES; i++) {
         g_ct[i] = c->images[i].tex;
@@ -1142,12 +1368,13 @@ static int32_t window_top(const Client *c, int64_t y, uint32_t h, int dir);
  * the browser's own UI page's included, so every draw of a kept list outside its
  * decode sets them again; drawn with another's, its text and images came out
  * blank, as theverge.com's did scrolled during load) */
-static void bind_textures(const Client *c) {
+static void bind_textures(Client *c) {
     if (!g_atlases) {
         g_atlases = (GpuTexture **)calloc(GPU_FONT_SLOTS, sizeof(*g_atlases));
         g_images = (GpuTexture **)calloc(GPU_MAX_IMAGES, sizeof(*g_images));
         if (!g_atlases || !g_images) { free(g_atlases); free(g_images); g_atlases = NULL; g_images = NULL; return; }
     }
+    lazy_frame(c);
     for (int i = 0; i < GPU_FONT_SLOTS; i++) g_atlases[i] = c->ns.font[i] ? c->atlas[i].tex : NULL;
     for (int i = 0; i < GPU_MAX_IMAGES; i++) g_images[i] = c->ns.image[i] ? c->images[i].tex : NULL;
 }
@@ -1274,6 +1501,7 @@ static void present_dirty(void) {
             }
         }
         if (gpu_trace()) fprintf(stderr, "[gpu] %.1f present row %d (page y %d; %u scrolls ahead, curve %lld ahead [frame y %u seq %u, seen %lld, to %.0f, %u steps]%s): %.1f ms\n", t0, row, (int)(row + (int64_t)c->ras_y + (int64_t)c->at.origin_y), c->nscrolls, (long long)curve_ahead(c, t0), c->at.scroll_y, c->at.scroll_seq, (long long)c->seen_cum, c->curve.to, c->nsteps, over ? ", overlays" : "", stat_now() - t0);
+        if (presented) c->presented = true;
         if (presented && !w->shown) {
             w->shown = true;
             GuShown s = { c->tab, (uint64_t)(uintptr_t)w->hwnd };
@@ -2561,6 +2789,7 @@ static void gpu_audio_poll(void) {
 }
 
 static void client_free(Client *c) {
+    while (c->nlazy) lazy_drop(c, c->nlazy - 1);
     for (int i = 0; i < GPU_FONT_SLOTS; i++) res_free(&c->atlas[i]);
     for (int i = 0; c->images && i < GPU_MAX_IMAGES; i++)
         if (c->images[i].p.px || c->images[i].tex) res_free(&c->images[i]);
@@ -2765,6 +2994,17 @@ static void gpu_fine_timer(void) {
     if (set) set(5000, TRUE, &actual);   /* (100 ns units: 0.5 ms) */
 }
 
+static double slow_ms(void) {   /* (CYBER_GPU_SLOW_MS: a message traced as slow past it, 6) */
+    static double m = -1.0;
+    if (m < 0.0) { const char *e = getenv("CYBER_GPU_SLOW_MS"); m = e ? atof(e) : 6.0; }
+    return m;
+}
+static double msg_margin(void) {
+    static double m = -1.0;
+    if (m < 0.0) { const char *e = getenv("CYBER_GPU_MSG_MARGIN_MS"); m = e ? atof(e) : 1.5; if (m < 0.0) m = 0.0; }
+    return m;
+}
+
 int cb_gpu_main(int argc, char **argv) {
     gpu_fine_timer();
     /* (CYBER_SAMPLE_GPU=1 with CYBER_SAMPLE: this process sampled too, as tabs are) */
@@ -2812,9 +3052,11 @@ int cb_gpu_main(int argc, char **argv) {
             }
         }
         double t_in = stat_now();
+        extern double g_vk_wait_ms; extern unsigned g_vk_waits;
         for (int i = 0; i < MAX_CLIENTS; i++) {
             Client *c = g_clients[i];
             int got;
+            double w_in_ = g_vk_wait_ms; unsigned n_in_ = g_vk_waits;
             /* (no tab's frames held back while scrolling: one draws only the window,
              * mostly only what changed, and a present due goes first; held, the
              * page's own changes, its sidebar's, waited behind the scroll) */
@@ -2823,10 +3065,16 @@ int cb_gpu_main(int argc, char **argv) {
             while (c && (got = big_recv(&c->chan, &c->rx)) > 0) {
                 double tm_ = gpu_trace() ? stat_now() : 0.0;
                 client_message(c);
-                if (gpu_trace() && stat_now() - tm_ > 6.0) fprintf(stderr, "[gpu] %.1f slow message type %u (%u bytes): %.1f ms\n", tm_, (unsigned)c->rx.type, c->rx.total, stat_now() - tm_);
-                if (g_moving && stat_now() - g_last_vsync >= g_period * 0.6) break;
+                if (gpu_trace() && stat_now() - tm_ > slow_ms()) fprintf(stderr, "[gpu] %.1f slow message type %u (%u bytes): %.1f ms\n", tm_, (unsigned)c->rx.type, c->rx.total, stat_now() - tm_);
+                /* (until CYBER_GPU_MSG_MARGIN_MS, 1.5, before the next vsync: at 0.6 of the period, a tab's queue behind
+                 * the UI's loading animation went ~3 ms a refresh and Google Docs' first frame waited ~300 ms in it) */
+                /* (a tab not yet shown: its first frame first -- what moves is mostly the UI's loading screen, there
+                 * only until that frame; CYBER_GPU_FIRST_CUT=1 cut it too) */
+                static int first_cut = -1;
+                if (first_cut < 0) { const char *e = getenv("CYBER_GPU_FIRST_CUT"); first_cut = e && e[0] == '1'; }
+                if (g_moving && (c->presented || first_cut) && stat_now() - g_last_vsync >= g_period - msg_margin()) break;
             }
-            if (gpu_trace() && c && stat_now() - t_in > 1.0) fprintf(stderr, "[gpu] %.1f took tab %u's messages: %.1f ms\n", t_in, c->tab, stat_now() - t_in);
+            if (gpu_trace() && c && stat_now() - t_in > 1.0) fprintf(stderr, "[gpu] %.1f took tab %u's messages: %.1f ms (waited %.1f ms in %u waits for the GPU)\n", t_in, c->tab, stat_now() - t_in, g_vk_wait_ms - w_in_, g_vk_waits - n_in_);
             if (c && got < 0) {
                 fprintf(stderr, "[gpu] tab %u broke its channel\n", c->tab);
                 revoke(c->tab);

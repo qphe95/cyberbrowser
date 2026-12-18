@@ -38,6 +38,7 @@ NodeId frame_container_of_document(NodeId doc);   /* (frame_api.c) */
 
 #include <pthread.h>
 #include <string.h>
+#include <emmintrin.h>
 #include <stdlib.h>
 #define CB_STRTOD_MACRO
 #include "cb_strtod.h"
@@ -13320,12 +13321,27 @@ static int sheet_split(const char *s, size_t n, size_t *starts, int max_chunks)
     int k = 0;
     starts[k++] = 0;
     /* (@namespace: its prefixes reach the rules after it, in one parse) */
-    for (size_t i = 0; i + 10 <= n; i++)
-        if (s[i] == '@' && !strncasecmp(s + i + 1, "namespace", 9)) return k;
+    for (const char *a_ = s; (a_ = memchr(a_, '@', n - (size_t)(a_ - s))) != NULL; a_++)
+        if ((size_t)(a_ - s) + 10 <= n && !strncasecmp(a_ + 1, "namespace", 9)) return k;
     size_t next = g_sheet_chunk;
     int depth = 0;
     char quote = 0;
+    /* (outside a string: the bytes that are none of { } " ' / passed 16 at a time) */
+    const __m128i q1_ = _mm_set1_epi8('{'), q2_ = _mm_set1_epi8('}'), q3_ = _mm_set1_epi8('"'),
+                  q4_ = _mm_set1_epi8('\''), q5_ = _mm_set1_epi8('/');
     for (size_t i = 0; i < n && k < max_chunks; i++) {
+        if (!quote) {
+            while (i + 16 <= n) {
+                __m128i v_ = _mm_loadu_si128((const __m128i *)(s + i));
+                __m128i m_ = _mm_or_si128(_mm_or_si128(_mm_cmpeq_epi8(v_, q1_), _mm_cmpeq_epi8(v_, q2_)),
+                                          _mm_or_si128(_mm_or_si128(_mm_cmpeq_epi8(v_, q3_), _mm_cmpeq_epi8(v_, q4_)),
+                                                       _mm_cmpeq_epi8(v_, q5_)));
+                int bits_ = _mm_movemask_epi8(m_);
+                if (bits_) { i += (size_t)__builtin_ctz((unsigned)bits_); break; }
+                i += 16;
+            }
+            if (i >= n) break;
+        }
         char c = s[i];
         if (quote) {
             if (c == '\\' && i + 1 < n) i++;
@@ -13351,11 +13367,19 @@ static int sheet_split(const char *s, size_t n, size_t *starts, int max_chunks)
     return k;
 }
 
+static void rule_precompute(CssRule *r);
+static bool style_prop_paint_only(const char *p);
+static int g_rule_pre_env = -1;
 static void parse_chunk_job(Job *j)
 {
     ParseTask *t = (ParseTask *)j->ctx;
     int k = (int)j->a;
     t->chunk[k] = css_stylesheet_parse_range(t->text, t->len, t->start[k], t->start[k + 1], &t->end[k]);
+    /* (what the style set's compile and fingerprint ask of each rule, worked out here, in parallel: on the main
+     * thread it was ~10 ms of Docs' first layout.  CYBER_RULE_PRE=0: not) */
+    CssStylesheet *c_ = t->chunk[k];
+    if (c_ && g_rule_pre_env > 0)
+        for (int r = 0; r < c_->rule_count; r++) rule_precompute(&c_->rules[r]);
 }
 
 static void parse_merge_cont(Job *j)
@@ -13528,6 +13552,9 @@ static void layout_sheet_list_resolve(LayoutStyleSheetList *list)
         task_item[ntasks++] = i;
     }
     if (ntasks > 0) {
+        /* (the paint-only table made here, before the jobs read it) */
+        if (g_rule_pre_env < 0) { const char *e_ = getenv("CYBER_RULE_PRE"); g_rule_pre_env = !(e_ && e_[0] == '0'); }
+        (void)style_prop_paint_only("color");
         ParseBatch b = { tasks, ntasks };
         job_graph_run(job_new(parse_batch_job, NULL, &b, 0, 0));
     }
@@ -13604,7 +13631,7 @@ typedef struct StyleSetEntry {
 } StyleSetEntry;
 static uint64_t g_styleset_gen;
 
-#define STYLESET_CACHE_MAX 4
+#define STYLESET_CACHE_MAX 8   /* (Google Docs: its page and three frames each a set, laid out in turn: 4 evicted each other) */
 static StyleSetEntry g_styleset_cache[STYLESET_CACHE_MAX];
 
 static void mentions_join(void);
@@ -13765,8 +13792,8 @@ static CssStyleSet *layout_styleset_get(LayoutStyleSheetList *list, double vw, d
             for (int k = 0; k < list->count; k++)
                 for (int m = 0; m < o->n; m++)
                     if (o->sheets[m] == list->entries[k]) { same++; break; }
-            fprintf(stderr, "[css] style set miss: %d sheets (was %d), %d kept, viewport %s\n",
-                    list->count, o->n, same, o->vw != vw || o->vh != vh ? "changed" : "same");
+            fprintf(stderr, "[css] style set miss: %d sheets (was %d), %d kept, viewport %s (%gx%g)\n",
+                    list->count, o->n, same, o->vw != vw || o->vh != vh ? "changed" : "same", vw, vh);
             for (int i = 0; i < STYLESET_CACHE_MAX; i++) {
                 const StyleSetEntry *e_ = &g_styleset_cache[i];
                 if (!e_->set) continue;
@@ -14194,7 +14221,8 @@ static __thread bool t_sheet_note;
 static char *css_sheet_absolute_urls(const char *t, size_t n, const char *base)
 {
     bool any = false;
-    for (size_t i = 0; i + 4 <= n && !any; i++) if (!strncasecmp(t + i, "url(", 4)) any = true;
+    /* (a byte compare first: strncasecmp at each byte of a 1 MB sheet was most of this on Google Docs) */
+    for (size_t i = 0; i + 4 <= n && !any; i++) if ((t[i] | 0x20) == 'u' && !strncasecmp(t + i, "url(", 4)) any = true;
     if (!any) return NULL;
     size_t cap = n * 2 + 256, o = 0;
     char *out = (char *)malloc(cap);
@@ -14209,7 +14237,7 @@ static char *css_sheet_absolute_urls(const char *t, size_t n, const char *base)
             memcpy(out + o, t + i, j - i); o += j - i; i = j;
             continue;
         }
-        bool ws = i == 0 || !(isalnum((unsigned char)t[i - 1]) || t[i - 1] == '-' || t[i - 1] == '_');
+        bool ws = (t[i] | 0x20) == 'u' && (i == 0 || !(isalnum((unsigned char)t[i - 1]) || t[i - 1] == '-' || t[i - 1] == '_'));
         if (ws && i + 4 <= n && !strncasecmp(t + i, "url(", 4)) {
             size_t a = i + 4;
             while (a < n && isspace((unsigned char)t[a])) a++;
@@ -14253,8 +14281,11 @@ static char *css_sheet_absolute_urls(const char *t, size_t n, const char *base)
                 continue;
             }
         }
-        if (o + 2 > cap) { cap = cap * 2; char *g = (char *)realloc(out, cap); if (!g) { free(out); return NULL; } out = g; }
-        out[o++] = t[i++];
+        /* (up to the next byte that can start a comment or a url(, as one copy) */
+        size_t j = i + 1;
+        while (j < n && t[j] != '/' && (t[j] | 0x20) != 'u') j++;
+        if (o + (j - i) + 2 > cap) { cap = (o + (j - i)) * 2 + 256; char *g = (char *)realloc(out, cap); if (!g) { free(out); return NULL; } out = g; }
+        memcpy(out + o, t + i, j - i); o += j - i; i = j;
     }
     out[o] = 0;
     if (!changed) { free(out); return NULL; }
@@ -18345,9 +18376,21 @@ typedef struct StyleMentions {
      * containing none of them before or after flips none.  -1: a [style] test of another kind. */
     char style_subs[8][48];
     int style_subs_n;
+    /* (the selectors' fingerprint, mentions_fp; other generations whose sets have the same selectors: these
+     * mentions serve them too.  Google Docs built its 21,000-rule set 8 times in its load, each scanned anew) */
+    uint64_t fp;
+    uint64_t alias[8];
+    int nalias;
 } StyleMentions;
+static bool mentions_is(const StyleMentions *m, uint64_t gen)
+{
+    if (!gen) return false;
+    if (m->gen == gen) return true;
+    for (int i = 0; i < m->nalias; i++) if (m->alias[i] == gen) return true;
+    return false;
+}
 
-#define STYLE_MENTIONS_SLOTS 4
+#define STYLE_MENTIONS_SLOTS 8
 static StyleMentions g_mentions[STYLE_MENTIONS_SLOTS];
 static int g_mentions_next;
 
@@ -18410,11 +18453,35 @@ static bool style_prop_paint_only(const char *p);
 
 /* Does rule r set a property that can move or resize a box (anything but
  * paint; custom properties count, as other rules may lay out by them)? */
+static bool rule_sets_layout_(const CssRule *r);
 static bool rule_sets_layout(const CssRule *r)
 {
+    if (r->lay && r->lay_decls == (const void *)r->declarations && r->lay_n == r->declaration_count) return r->lay == 2;
+    return rule_sets_layout_(r);
+}
+size_t css_sel_atom_estimate(const char *s);
+static void rule_precompute(CssRule *r)
+{
+    if (r->selector_text) {
+        r->fp_len = strlen(r->selector_text);
+        r->fp_hash = style_mix(0x84222325cbf29ce4ull, r->selector_text, r->fp_len) | 1;
+        r->fp_sel = r->selector_text;
+        size_t e = css_sel_atom_estimate(r->selector_text);
+        r->atom_est = e > 0xffffffffu ? 0 : (uint32_t)e;
+    }
+    r->lay = rule_sets_layout_(r) ? 2 : 1;
+    r->lay_decls = r->declarations;
+    r->lay_n = r->declaration_count;
+}
+static bool rule_sets_layout_(const CssRule *r)
+{
+    /* (each declaration's answer kept on it: a style set's fingerprint asks for every rule's, each build) */
     for (int i = 0; i < r->declaration_count; i++) {
-        const char *p = r->declarations[i].property;
-        if (p && !style_prop_paint_only(p)) return true;
+        CssDeclaration *d = &r->declarations[i];
+        if (!d->property) continue;
+        unsigned char c = __atomic_load_n(&d->paint, __ATOMIC_RELAXED);
+        if (!c) { c = style_prop_paint_only(d->property) ? 1 : 2; __atomic_store_n(&d->paint, c, __ATOMIC_RELAXED); }
+        if (c == 2) return true;
     }
     return false;
 }
@@ -18646,15 +18713,164 @@ static pthread_t g_mb_thread;
 static volatile bool g_mb_pending;
 static StyleMentions g_mb_out;
 static const CssStyleSet *g_mb_set;
-static uint64_t g_mb_gen;
+static uint64_t g_mb_gen, g_mb_fp;
+static uint64_t g_mb_alias[8];
+static int g_mb_nalias;
+/* (what a scan reads of a set: each selector and whether its rule sets layout; 0 when off, CYBER_MENTIONS_FP=0) */
+static uint64_t mentions_fp_(const CssStyleSet *set);
+/* (a generation's fingerprint, worked out once: a set is not changed once built) */
+static uint64_t styleset_fp(const CssStyleSet *set, uint64_t gen)
+{
+    static struct { uint64_t gen, fp; const CssStyleSet *set; int nr; } memo[16];
+    static int next;
+    int nr = css_styleset_rule_count(set);
+    for (int i = 0; gen && i < 16; i++)
+        if (memo[i].gen == gen && memo[i].set == set && memo[i].nr == nr) return memo[i].fp;
+    uint64_t fp = mentions_fp_(set);
+    if (gen) { memo[next].gen = gen; memo[next].fp = fp; memo[next].set = set; memo[next].nr = nr; next = (next + 1) & 15; }
+    return fp;
+}
+static uint64_t mentions_fp_(const CssStyleSet *set)
+{
+    static int on_ = -1;
+    if (on_ < 0) { const char *e_ = cyber_getenv("CYBER_MENTIONS_FP"); on_ = !(e_ && e_[0] == '0'); }
+    if (!on_) return 0;
+    uint64_t h = 0x9e3779b97f4a7c15ull;
+    int nr = css_styleset_rule_count(set);
+    for (int r = 0; r < nr; r++) {
+        const CssRule *rule = css_styleset_rule(set, r);
+        if (!rule || !rule->selector_text) { h = (h ^ 0xffu) * 0x100000001b3ull; continue; }
+        CssRule *rw = (CssRule *)rule;
+        if (rw->fp_sel != rule->selector_text || !rw->fp_hash) {
+            rw->fp_len = strlen(rule->selector_text);
+            rw->fp_hash = style_mix(0x84222325cbf29ce4ull, rule->selector_text, rw->fp_len) | 1;
+            rw->fp_sel = rule->selector_text;
+        }
+        h = (h ^ rw->fp_hash ^ (rule_sets_layout(rule) ? 0x5bd1e995u : 0x27d4eb2fu) ^ rw->fp_len) * 0x100000001b3ull;
+        h ^= h >> 29;
+    }
+    h ^= (uint64_t)nr * 0xff51afd7ed558ccdull;
+    return h ? h : 1;
+}
+/* (src's mentions added to dst: the same as one scan of both rule ranges) */
+static void keyset_merge(StyleKeySet *dst, const StyleKeySet *src, bool *fail)
+{
+    for (uint32_t i = 0; i < src->cap; i++) if (src->slot[i]) keyset_add(dst, src->slot[i], fail);
+}
+static void mentions_merge(StyleMentions *dst, const StyleMentions *src)
+{
+    bool fail = false;
+    keyset_merge(&dst->keys, &src->keys, &fail);
+    keyset_merge(&dst->attr_any, &src->attr_any, &fail);
+    keyset_merge(&dst->attr_named, &src->attr_named, &fail);
+    keyset_merge(&dst->attr_guarded, &src->attr_guarded, &fail);
+    keyset_merge(&dst->subj, &src->subj, &fail);
+    keyset_merge(&dst->sib_left, &src->sib_left, &fail);
+    if (fail) dst->unknown = true;
+    dst->empty |= src->empty;
+    dst->last_of |= src->last_of;
+    dst->subj_all |= src->subj_all;
+    dst->unknown |= src->unknown;
+    dst->style_nonsubj |= src->style_nonsubj;
+    dst->style_in_has |= src->style_in_has;
+    dst->sib_left_all |= src->sib_left_all;
+    if (src->style_subs_n < 0) dst->style_subs_n = -1;
+    for (int k = 0; dst->style_subs_n >= 0 && k < src->style_subs_n; k++) {
+        int j = 0;
+        for (; j < dst->style_subs_n; j++) if (!strcasecmp(dst->style_subs[j], src->style_subs[k])) break;
+        if (j < dst->style_subs_n) continue;
+        if (dst->style_subs_n >= 8) { dst->style_subs_n = -1; break; }
+        memcpy(dst->style_subs[dst->style_subs_n++], src->style_subs[k], sizeof dst->style_subs[0]);
+    }
+}
+typedef struct MentionsPart { StyleMentions m; const CssStyleSet *set; int r0, r1; } MentionsPart;
+static void *mentions_part_thread(void *arg)
+{
+    MentionsPart *pt = (MentionsPart *)arg;
+    for (int r = pt->r0; r < pt->r1; r++) {
+        const CssRule *rule = css_styleset_rule(pt->set, r);
+        if (rule && rule->selector_text) mentions_scan(&pt->m, rule->selector_text, rule_sets_layout(rule));
+    }
+    return NULL;
+}
+
 static void mentions_scan_all(StyleMentions *m, const CssStyleSet *set)
 {
-    for (int r = 0, nr = css_styleset_rule_count(set); r < nr; r++) {
+    /* (a big set's selectors scanned in parts on threads of their own, merged: Google Docs' 21,000 rules took
+     * ~20 ms on one, and its first layouts waited for them.  :has() records on this thread, in order.
+     * CYBER_MENTIONS_PARTS=1: one) */
+    static int parts_ = -1;
+    if (parts_ < 0) { const char *e_ = cyber_getenv("CYBER_MENTIONS_PARTS"); parts_ = e_ ? atoi(e_) : 4; if (parts_ < 1) parts_ = 1; if (parts_ > 8) parts_ = 8; }
+    int nr_ = css_styleset_rule_count(set);
+    if (parts_ > 1 && nr_ >= 4000) {
+        MentionsPart pt[8];
+        pthread_t th[8];
+        bool started[8] = { false };
+        memset(pt, 0, sizeof pt);
+        for (int i = 0; i < parts_; i++) {
+            pt[i].set = set;
+            pt[i].r0 = (int)((long long)nr_ * i / parts_);
+            pt[i].r1 = (int)((long long)nr_ * (i + 1) / parts_);
+        }
+        for (int i = 1; i < parts_; i++) started[i] = pthread_create(&th[i], NULL, mentions_part_thread, &pt[i]) == 0;
+        pt[0].m = *m;   /* (this thread's part into m itself) */
+        mentions_part_thread(&pt[0]);
+        *m = pt[0].m;
+        for (int r = 0; r < nr_; r++) {
+            const CssRule *rule = css_styleset_rule(set, r);
+            if (rule && rule->selector_text) has_scan_selector(&m->has, rule->selector_text);
+        }
+        for (int i = 1; i < parts_; i++) {
+            if (started[i]) pthread_join(th[i], NULL);
+            else mentions_part_thread(&pt[i]);
+            mentions_merge(m, &pt[i].m);
+            mentions_free(&pt[i].m);
+        }
+        if (cyber_getenv("CYBER_MENTIONS_CHECK")) {   /* (the parts against one serial scan) */
+            StyleMentions one;
+            memset(&one, 0, sizeof one);
+            MentionsPart all = { .set = set, .r0 = 0, .r1 = nr_ };
+            mentions_part_thread(&all);
+            one = all.m;
+            const StyleKeySet *a_[6] = { &m->keys, &m->attr_any, &m->attr_named, &m->attr_guarded, &m->subj, &m->sib_left };
+            const StyleKeySet *b_[6] = { &one.keys, &one.attr_any, &one.attr_named, &one.attr_guarded, &one.subj, &one.sib_left };
+            int bad = 0;
+            for (int k = 0; k < 6; k++) {
+                if (a_[k]->n != b_[k]->n) bad++;
+                for (uint32_t i = 0; i < b_[k]->cap; i++) if (b_[k]->slot[i] && !keyset_has(a_[k], b_[k]->slot[i])) bad++;
+            }
+            if (m->empty != one.empty || m->last_of != one.last_of || m->subj_all != one.subj_all || m->unknown != one.unknown ||
+                m->style_nonsubj != one.style_nonsubj || m->style_in_has != one.style_in_has || m->sib_left_all != one.sib_left_all ||
+                m->style_subs_n != one.style_subs_n) bad++;
+            fprintf(stderr, "[mentions] %d rules in %d parts: %s (%u keys)\n", nr_, parts_, bad ? "DIFFER" : "same as one scan", m->keys.n);
+            mentions_free(&one);
+        }
+        return;
+    }
+    static int tm_ = -1;
+    if (tm_ < 0) tm_ = cyber_getenv("CYBER_MENTIONS_TIME") != NULL;
+    double t_m = 0, t_h = 0, t_l = 0;
+    size_t chars = 0;
+    int nr = css_styleset_rule_count(set);
+    for (int r = 0; r < nr; r++) {
         const CssRule *rule = css_styleset_rule(set, r);
         if (!rule || !rule->selector_text) continue;
-        mentions_scan(m, rule->selector_text, rule_sets_layout(rule));
+        if (!tm_) {
+            mentions_scan(m, rule->selector_text, rule_sets_layout(rule));
+            has_scan_selector(&m->has, rule->selector_text);
+            continue;
+        }
+        double a0 = layout_now_ms();
+        bool lay = rule_sets_layout(rule);
+        double a1 = layout_now_ms();
+        mentions_scan(m, rule->selector_text, lay);
+        double a2 = layout_now_ms();
         has_scan_selector(&m->has, rule->selector_text);
+        double a3 = layout_now_ms();
+        t_l += a1 - a0; t_m += a2 - a1; t_h += a3 - a2;
+        chars += strlen(rule->selector_text);
     }
+    if (tm_) fprintf(stderr, "[mentions] %d rules, %zu selector chars: layout test %.1f ms, scan %.1f ms, :has scan %.1f ms\n", nr, chars, t_l, t_m, t_h);
 }
 static void *mentions_thread(void *arg)
 {
@@ -18674,6 +18890,10 @@ static void mentions_join(void)
         *m = g_mb_out;
         memset(&g_mb_out, 0, sizeof g_mb_out);
         m->gen = g_mb_gen;
+        m->fp = g_mb_fp;
+        memcpy(m->alias, g_mb_alias, sizeof m->alias);
+        m->nalias = g_mb_nalias;
+        g_mb_nalias = 0;
         g_mb_pending = false;
         if (g_css_log > 0)
             fprintf(stderr, "[css] mentions: %u keys%s%s%s\n", m->keys.n, m->unknown ? ", unknown" : "",
@@ -18686,7 +18906,17 @@ static void mentions_build(const CssStyleSet *set, uint64_t gen)
 {
     mentions_join();
     for (int i = 0; i < STYLE_MENTIONS_SLOTS; i++)
-        if (g_mentions[i].gen == gen) return;
+        if (mentions_is(&g_mentions[i], gen)) return;
+    /* (the same selectors as a set already scanned or being scanned: its mentions) */
+    uint64_t fp = styleset_fp(set, gen);
+    for (int i = 0; fp && i < STYLE_MENTIONS_SLOTS; i++) {
+        StyleMentions *o = &g_mentions[i];
+        if (!o->gen || o->fp != fp) continue;
+        if (o->nalias < 8) o->alias[o->nalias++] = gen;
+        else { memmove(o->alias, o->alias + 1, 7 * sizeof o->alias[0]); o->alias[7] = gen; }
+        if (g_css_log > 0) fprintf(stderr, "[css] mentions: set %llu has %llu's selectors\n", (unsigned long long)gen, (unsigned long long)o->gen);
+        return;
+    }
     /* A set extending one we have the mentions of: add its new rules to
      * those (a superset; a lookup by the old generation then finds nothing,
      * which callers treat as "everything matters"). */
@@ -18703,6 +18933,8 @@ static void mentions_build(const CssStyleSet *set, uint64_t gen)
                 has_scan_selector(&m->has, rule->selector_text);
             }
             m->gen = gen;
+            m->fp = fp;
+            m->nalias = 0;
             return;
         }
     }
@@ -18712,6 +18944,8 @@ static void mentions_build(const CssStyleSet *set, uint64_t gen)
         memset(&g_mb_out, 0, sizeof g_mb_out);
         g_mb_set = set;
         g_mb_gen = gen;
+        g_mb_fp = fp;
+        g_mb_nalias = 0;
         if (pthread_create(&g_mb_thread, NULL, mentions_thread, NULL) == 0) { g_mb_pending = true; return; }
     }
     StyleMentions *m = &g_mentions[g_mentions_next];
@@ -18719,6 +18953,7 @@ static void mentions_build(const CssStyleSet *set, uint64_t gen)
     mentions_free(m);
     mentions_scan_all(m, set);
     m->gen = gen;
+    m->fp = fp;
     if (g_css_log > 0)
         fprintf(stderr, "[css] mentions: %u keys%s%s%s\n", m->keys.n, m->unknown ? ", unknown" : "",
                 m->has.any ? ", :has()" : "", m->empty ? ", :empty" : "");
@@ -18729,7 +18964,7 @@ static const StyleMentions *mentions_peek(const LayoutContext *ctx)
 {
     if (!ctx || !ctx->style_gen) return NULL;
     for (int i = 0; i < STYLE_MENTIONS_SLOTS; i++)
-        if (g_mentions[i].gen == ctx->style_gen) return g_mentions[i].unknown ? NULL : &g_mentions[i];
+        if (mentions_is(&g_mentions[i], ctx->style_gen)) return g_mentions[i].unknown ? NULL : &g_mentions[i];
     return NULL;
 }
 static const StyleMentions *mentions_of(const LayoutContext *ctx)
@@ -18737,7 +18972,7 @@ static const StyleMentions *mentions_of(const LayoutContext *ctx)
     mentions_join();
     if (!ctx || !ctx->style_gen) return NULL;
     for (int i = 0; i < STYLE_MENTIONS_SLOTS; i++)
-        if (g_mentions[i].gen == ctx->style_gen) return g_mentions[i].unknown ? NULL : &g_mentions[i];
+        if (mentions_is(&g_mentions[i], ctx->style_gen)) return g_mentions[i].unknown ? NULL : &g_mentions[i];
     return NULL;
 }
 
@@ -18804,8 +19039,44 @@ static bool style_prop_paint_only(const char *p)
          * inline names at each video switch, each a whole-page region for the reads after it) */
         "view-transition-name", "view-transition-class",
     };
-    for (size_t i = 0; i < sizeof(exact) / sizeof(exact[0]); i++)
-        if (strcasecmp(p, exact[i]) == 0) return true;
+    /* (the exact names in a table by their lowercased hash, made once: a strcasecmp against each of them, for each
+     * declaration of each rule, was most of a style set's fingerprint and its mentions scan.  CYBER_PPO_TABLE=0: the
+     * list walked) */
+    enum { PPO_CAP = 256 };
+    static uint64_t tab[PPO_CAP];
+    static const char *tabn[PPO_CAP];
+    static int tab_state;   /* (0 not made, 1 made, -1 off) */
+    if (!tab_state) {
+        const char *e_ = cyber_getenv("CYBER_PPO_TABLE");
+        tab_state = e_ && e_[0] == '0' ? -1 : 1;
+        for (size_t i = 0; tab_state > 0 && i < sizeof(exact) / sizeof(exact[0]); i++) {
+            uint64_t h = 1469598103934665603ull;
+            for (const char *q = exact[i]; *q; q++) h = (h ^ (unsigned char)*q) * 1099511628211ull;
+            uint32_t k = (uint32_t)(h >> 40) & (PPO_CAP - 1);
+            while (tabn[k]) k = (k + 1) & (PPO_CAP - 1);
+            tab[k] = h;
+            tabn[k] = exact[i];
+        }
+    }
+    if (tab_state > 0) {
+        uint64_t h = 1469598103934665603ull;
+        size_t n_ = 0;
+        for (const char *q = p; *q && n_ < 64; q++, n_++) {
+            unsigned char c = (unsigned char)*q;
+            if (c >= 'A' && c <= 'Z') c += 32;
+            h = (h ^ c) * 1099511628211ull;
+        }
+        if (n_ < 64) {
+            for (uint32_t k = (uint32_t)(h >> 40) & (PPO_CAP - 1); tabn[k]; k = (k + 1) & (PPO_CAP - 1))
+                if (tab[k] == h && strcasecmp(p, tabn[k]) == 0) return true;
+        } else {
+            for (size_t i = 0; i < sizeof(exact) / sizeof(exact[0]); i++)
+                if (strcasecmp(p, exact[i]) == 0) return true;
+        }
+    } else {
+        for (size_t i = 0; i < sizeof(exact) / sizeof(exact[0]); i++)
+            if (strcasecmp(p, exact[i]) == 0) return true;
+    }
     static const char *const prefix[] = {
         "background", "transition", "animation", "mask", "-webkit-mask", "scrollbar-",
     };
@@ -30355,6 +30626,35 @@ static void layout_apply_stylesheet(LayoutContext *ctx, CssStylesheet *sheet)
             g_root_units_moved = 0;
             static StyleCtxFeatures cf;
             mentions_build(P.set, set_gen);
+            /* (the context features and :has() subjects of the same selectors as the set these describe, or as the
+             * one parked: theirs, no scan.  Google Docs' layouts went from its page to its frames and back, each
+             * switch a scan of the page's 21,000 rules.  CYBER_CTX_PARK=0: scanned anew) */
+            static int park_on_ = -1;
+            if (park_on_ < 0) { const char *e_ = cyber_getenv("CYBER_CTX_PARK"); park_on_ = !(e_ && e_[0] == '0'); }
+#define CTX_PARK_N 4
+            static StyleCtxFeatures cf_park[CTX_PARK_N];
+            static HasSubjects has_park[CTX_PARK_N];
+            static uint64_t cur_fp, park_fp[CTX_PARK_N], park_used[CTX_PARK_N], park_clock;
+            uint64_t fp_ = g_has_gen != set_gen && park_on_ ? styleset_fp(P.set, set_gen) : 0;
+            int pk_ = -1;
+            for (int i = 0; fp_ && i < CTX_PARK_N && pk_ < 0; i++) if (park_fp[i] == fp_) pk_ = i;
+            if (fp_ && g_has_gen && fp_ == cur_fp) {
+                css_layout_has_flip_reset();   /* (as a scan would: another document's, maybe) */
+                g_has_content++;
+                g_has_gen = set_gen;
+                g_has.gen = set_gen;
+                if (g_css_log > 0) fprintf(stderr, "[css] context features: the same selectors (set %llu)\n", (unsigned long long)set_gen);
+            } else if (pk_ >= 0) {
+                StyleCtxFeatures tc = cf; cf = cf_park[pk_]; cf_park[pk_] = tc;
+                HasSubjects th = g_has; g_has = has_park[pk_]; has_park[pk_] = th;
+                uint64_t tf = cur_fp; cur_fp = park_fp[pk_]; park_fp[pk_] = g_has_gen ? tf : 0;
+                park_used[pk_] = ++park_clock;
+                css_layout_has_flip_reset();
+                g_has_content++;
+                g_has_gen = set_gen;
+                g_has.gen = set_gen;
+                if (g_css_log > 0) fprintf(stderr, "[css] context features: the parked set's (set %llu)\n", (unsigned long long)set_gen);
+            }
             if (g_has_gen != set_gen) {
                 /* An extension of the set these describe: scan its new
                  * rules only. */
@@ -30362,12 +30662,25 @@ static void layout_apply_stylesheet(LayoutContext *ctx, CssStylesheet *sheet)
                 int first = 0;
                 bool has_changed = false;
                 if (!(g_has_gen && styleset_base_of(set_gen, &base_gen, &first) && base_gen == g_has_gen)) {
+                    if (park_on_ && cur_fp && g_has_gen) {   /* (these parked, in the slot used longest ago) */
+                        int v_ = 0;
+                        for (int i = 1; i < CTX_PARK_N; i++) if (park_used[i] < park_used[v_]) v_ = i;
+                        has_free(&has_park[v_]);
+                        ctx_features_free(&cf_park[v_]);
+                        cf_park[v_] = cf;
+                        has_park[v_] = g_has;
+                        park_fp[v_] = cur_fp;
+                        park_used[v_] = ++park_clock;
+                        memset(&cf, 0, sizeof cf);
+                        memset(&g_has, 0, sizeof g_has);
+                    }
                     has_free(&g_has);
                     css_layout_has_flip_reset();
                     ctx_features_free(&cf);
                     first = 0;
                     has_changed = true;
                 }
+                cur_fp = fp_;
                 bool has_seen_ = false;
                 if (ctx_scan_rules_par(&cf, &g_has, P.set, first, css_styleset_rule_count(P.set), &has_seen_)) {
                     if (has_seen_) has_changed = true;
@@ -30551,7 +30864,10 @@ static void layout_apply_stylesheet(LayoutContext *ctx, CssStylesheet *sheet)
         if (P.text_styles[i]) style_share_unref(atomic_load(&P.text_styles[i]));   /* (an arena one: not shared, nothing) */
     free((void *)P.text_styles);
     STAGE("style (parallel)");
-    mentions_join();   /* (the set's mentions, scanned meanwhile: in their slot before the set may go) */
+    /* (the set's mentions, scanned meanwhile, are joined when first asked for (mentions_of) or before the set goes
+     * (its free, styleset_cache_drop, the next build): Google Docs' first layouts waited ~45 ms here for its 4 MB sheet's
+     * scan.  CYBER_MENTIONS_JOIN=1: joined here, as before) */
+    { static int mj_ = -1; if (mj_ < 0) { const char *e_ = cyber_getenv("CYBER_MENTIONS_JOIN"); mj_ = e_ && e_[0] == '1'; } if (mj_) mentions_join(); }
 
     /* Merge: generated ::after strings in document order, arenas, stats. */
     int gen_total = 0;

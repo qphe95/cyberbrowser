@@ -72,7 +72,33 @@ typedef struct {
     // Arguments
     int arg_count;
     int arg_handles[MAX_TIMER_ARGS];  // Indices into callback storage for args
+    int task_src;                     /* a task the browser queued (timer_queue_task), not the page's timer */
+    unsigned long long delay_req;     /* the delay asked for (ms) */
 } Timer;
+
+/* (html_media_extract.c run_script: while the page's parser pumps after a script, the page's timers wait) */
+int g_timer_parser_hold;
+static int g_add_task_src;
+/* (no longer than CYBER_PARSER_HOLD_MS past its time: a timer starved that long runs, as a scheduler's starvation
+ * guard lets normal-priority tasks past loading ones; 0: held until the parser yields) */
+static int g_parser_hold_ms = -1;
+static inline bool timer_held(const Timer *t, unsigned long long now) {
+    if (!g_timer_parser_hold || t->task_src || t->type == TIMER_TYPE_RAF) return false;
+    /* Which: by default (t) timeouts and intervals with a delay.  Google Docs loads its modules from a 200 ms
+     * timeout chain (~125 ms a step) that ran between its document's model chunks and held its load event till
+     * ~2.4 s (Chrome fires it before that chain, ~0.4 s); YouTube's watch page instead needs its zero-delay
+     * timeouts and idle callbacks while it parses: holding those too (a) put its title ~200 ms later.
+     * CYBER_PARSER_HOLD_KIND: a = all the page's timers, d = delayed ones and idle callbacks, z = zero-delay
+     * timeouts and idle callbacks, i = idle callbacks only, t = delayed timeouts only (the default) */
+    static int kind_ = -1;
+    if (kind_ < 0) { const char *e = getenv("CYBER_PARSER_HOLD_KIND"); kind_ = e && e[0] ? e[0] : 't'; }
+    if (kind_ == 'i' && t->type != TIMER_TYPE_IDLE_CALLBACK) return false;
+    if (kind_ == 't' && (t->type == TIMER_TYPE_IDLE_CALLBACK || t->delay_req == 0)) return false;
+    if (kind_ == 'd' && t->type != TIMER_TYPE_IDLE_CALLBACK && t->delay_req == 0) return false;
+    if (kind_ == 'z' && t->type != TIMER_TYPE_IDLE_CALLBACK && t->delay_req != 0) return false;
+    if (g_parser_hold_ms < 0) { const char *e = getenv("CYBER_PARSER_HOLD_MS"); g_parser_hold_ms = e ? atoi(e) : 0; }
+    return g_parser_hold_ms <= 0 || now < t->trigger_time + (unsigned long long)g_parser_hold_ms;
+}
 
 // Timer storage and management
 typedef struct {
@@ -245,6 +271,8 @@ int add_timer(JSContextHandle ctx, TimerType type, GCValue callback,
     timer->interval = (type == TIMER_TYPE_INTERVAL) ? delay_ms : 0;
     timer->active = 1;
     timer->realm = ctx;
+    timer->task_src = g_add_task_src;
+    timer->delay_req = delay_ms;
     
     // Store callback
     int cb_handle = store_callback(ctx, callback);
@@ -360,7 +388,7 @@ int find_due_timer(unsigned long long current_time) {
         Timer *t = &g_timer_state.timers[i];
         /* (equal times: the one set first, by id; slots are reused, so their order is not the timers', HTML "run steps
          * after a timeout" waits for the earlier ones with the same timeout) */
-        if (t->id > 0 && !timer_waits(t) && t->trigger_time <= current_time &&
+        if (t->id > 0 && !timer_waits(t) && t->trigger_time <= current_time && !timer_held(t, current_time) &&
             (t->trigger_time < earliest_time || (t->trigger_time == earliest_time && t->id < due_id))) {
             earliest_time = t->trigger_time;
             due_id = t->id;
@@ -518,7 +546,7 @@ void execute_timer(JSContextHandle ctx, int id) {
             }
             GCValue s_ = JS_IsFunction(ctx, cb_) ? JS_ToString(ctx, cb_) : JS_UNDEFINED;
             const char *c_ = JS_IsString(s_) ? JS_ToCString(ctx, s_) : NULL;
-            snprintf(g_timer_desc, sizeof g_timer_desc, "type %d: %.150s", ty_, c_ ? c_ : "?");
+            snprintf(g_timer_desc, sizeof g_timer_desc, "type %d delay %llu: %.150s", ty_, timer->delay_req, c_ ? c_ : "?");
             for (char *p_ = g_timer_desc; *p_; p_++) if (*p_ == '\n' || *p_ == '\r') *p_ = ' ';
             if (c_) JS_FreeCString(ctx, c_);
             if (JS_IsException(s_)) JS_GetException(ctx);
@@ -1545,5 +1573,17 @@ GCValue js_scheduler_yield(JSContextHandle ctx, GCValue this_val, int argc, GCVa
 /* quickjs.c's js_host_queue_task: fn queued as a task (a timer due now), as
  * a dynamic import() continues once its fetch is in. */
 bool timer_queue_task(JSContextHandle ctx, GCValue fn) {
-    return add_timer(ctx, TIMER_TYPE_TIMEOUT, fn, 0, 0, NULL) > 0;
+    g_add_task_src = 1;
+    bool ok = add_timer(ctx, TIMER_TYPE_TIMEOUT, fn, 0, 0, NULL) > 0;
+    g_add_task_src = 0;
+    return ok;
+}
+
+/* __cyberQueueTask(fn): fn queued as a task of the browser's (a port message's, dom_events.js task), which the
+ * parser's timer hold lets run */
+GCValue js_cyber_queue_task(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    (void)this_val;
+    if (argc < 1 || !JS_IsFunction(ctx, argv[0])) return JS_ThrowTypeError(ctx, "__cyberQueueTask: not a function");
+    timer_queue_task(ctx, argv[0]);
+    return JS_UNDEFINED;
 }

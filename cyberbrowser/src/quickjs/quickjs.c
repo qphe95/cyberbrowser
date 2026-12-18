@@ -1105,6 +1105,8 @@ static void *bc_resize_array(void *ptr, size_t elem_size, int *psize, int req_si
 static void *js_plain_realloc(void *p, size_t n) { return realloc(p, n); }
 static void *js_plain_calloc(size_t n, size_t size) { return calloc(n, size); }
 static void js_plain_free(void *p) { free(p); }
+static __thread void *t_rxm_slot;   /* (js_compile_regexp's memo, this thread's: JS_WorkerThreadEnd frees it) */
+static void js_rxm_free_all(void);
 static __thread void *t_nac_slot;   /* (JS_NewAtomLen's C-string atom cache, this thread's: JS_WorkerThreadEnd frees it) */
 
 /* Free malloc'd memory for bytecode serialization */
@@ -5257,6 +5259,7 @@ static uint32_t string_rope_get_len(GCValue val)
         return SAFE_GET_OR(GC_VALUE_GET_HANDLE(val), JSStringRopeHandle, len, 0);
 }
 
+static GCValue js_linearize_string_rope(JSContextHandle ctx, GCValue rope);
 static int js_string_rope_compare(JSContextHandle ctx, GCValue op1,
                                   GCValue op2, BOOL eq_only)
 {
@@ -5271,6 +5274,20 @@ static int js_string_rope_compare(JSContextHandle ctx, GCValue op1,
        different length */
     if (eq_only && len1 != len2)
         return 1; 
+    /* (a rope against itself: equal, without a walk over its leaves) */
+    if (JS_VALUE_GET_TAG(op1) == JS_TAG_STRING_ROPE && JS_VALUE_GET_TAG(op2) == JS_TAG_STRING_ROPE &&
+        JS_VALUE_GET_STRING_ROPE_HANDLE(op1) == JS_VALUE_GET_STRING_ROPE_HANDLE(op2))
+        return 0;
+    /* (ropes flattened first, the flat copy kept in each: Google Docs compares the same long ropes of many small
+     * leaves again and again (Object.is), ~50 ms of its load walking them leaf by leaf.  CYBER_ROPE_CMP_FLAT=0: walked) */
+    {
+        static int flat_ = -1;
+        if (flat_ < 0) { const char *e_ = getenv("CYBER_ROPE_CMP_FLAT"); flat_ = !(e_ && e_[0] == '0'); }
+        if (flat_ && ctx) {
+            if (JS_VALUE_GET_TAG(op1) == JS_TAG_STRING_ROPE) { GCValue f_ = js_linearize_string_rope(ctx, op1); if (JS_IsException(f_)) JS_GetException(ctx); else op1 = f_; }
+            if (JS_VALUE_GET_TAG(op2) == JS_TAG_STRING_ROPE) { GCValue f_ = js_linearize_string_rope(ctx, op2); if (JS_IsException(f_)) JS_GetException(ctx); else op2 = f_; }
+        }
+    }
     len = min_uint32(len1, len2);
     string_rope_iter_init(&it1, op1);
     string_rope_iter_init(&it2, op2);
@@ -5328,7 +5345,12 @@ static GCValue js_linearize_string_rope(JSContextHandle ctx, GCValue rope)
     if (string_buffer_concat_value(b, rope))
         goto fail;
     ret = string_buffer_end(b);
-    if (0) {
+    /* (kept in the rope: each later use of it was another copy of the whole string -- Google Docs' load made
+     * 6.2 GB of them, ~2.6 s of full collections.  Upstream keeps it only when the rope is shared (a refcount);
+     * here there is none to ask.  QJS_ROPE_KEEP=0: not kept) */
+    static int keep_ = -1;
+    if (keep_ < 0) { const char *e_ = getenv("QJS_ROPE_KEEP"); keep_ = !(e_ && e_[0] == '0'); }
+    if (keep_ && !JS_IsException(ret)) {
         /* update the rope so that it won't need to be linearized again */
         
         
@@ -5904,6 +5926,10 @@ static JSShapeHandle js_new_shape_nohash(JSContextHandle ctx, JSObjectHandle pro
     SAFE_SET(sh, JSShapeHandle, hash, 0);  /* Initialize hash */
     SAFE_SET(sh, JSShapeHandle, ic_cached, 0);
     js_shape_forget_transition(sh);
+    {
+        JSShape *z_ = GC_DEREF_H(sh, JSShapeHandle);
+        if (z_) { z_->streak = 0; z_->reused = 0; z_->own_query = 0; }
+    }
     /* CRITICAL FIX: Root shapes immediately to prevent them from being freed
      * while objects still reference them. Shapes should outlive objects that use them.
      * This prevents the "shape freed while object still references it" crash. */
@@ -6331,6 +6357,7 @@ static int compact_properties(JSContextHandle ctx, JSObjectHandle p)
 /* Shapes with this many properties are not shared (see add_shape_property). */
 #define JS_SHAPE_DICT_THRESHOLD 32
 
+static int js_shape_streak_limit(void);
 static int add_shape_property(JSContextHandle ctx, GCHandle *psh_handle,
                               JSObjectHandle p, JSAtom atom, int prop_flags)
 {
@@ -6344,9 +6371,15 @@ static int add_shape_property(JSContextHandle ctx, GCHandle *psh_handle,
     /* Hashed shapes are shared and must stay immutable.  Clone before
        mutating so only this object (or shape builder) sees the change. */
     if (SAFE_GET_OR(sh, JSShapeHandle, is_hashed, 0)) {
+        JSShape *os_ = GC_DEREF_H(sh, JSShapeHandle);
+        unsigned st_ = !os_ ? 1 : os_->reused ? 1 : os_->streak < 254 ? os_->streak + 1u : 255u;
         JSShapeHandle new_sh = js_clone_shape(ctx, sh);
         if (!SAFE_VALID(new_sh))
             return -1;
+        {
+            JSShape *cs_ = GC_DEREF_H(new_sh, JSShapeHandle);
+            if (cs_) { cs_->streak = (uint8_t)st_; cs_->reused = 0; }
+        }
         GC_SET(*psh_handle, SAFE_HANDLE(new_sh));
         if (SAFE_VALID(p))
             js_obj_set_shape_handle(p, SAFE_HANDLE(new_sh));
@@ -6407,6 +6440,11 @@ static int add_shape_property(JSContextHandle ctx, GCHandle *psh_handle,
      * from reference counts. */
     if (prop_idx + 1 >= JS_SHAPE_DICT_THRESHOLD && SAFE_VALID(p))
         return 0;
+    /* (an object on a path of its own: QJS_SHAPE_STREAK) */
+    if (SAFE_VALID(p) && js_shape_streak_limit()) {
+        JSShape *ss_ = GC_DEREF_H(sh, JSShapeHandle);
+        if (ss_ && ss_->streak > js_shape_streak_limit()) return 0;
+    }
     /* The new shape is now suitable for sharing. */
     SAFE_SET(sh, JSShapeHandle, own_query, 0);
     SAFE_SET(sh, JSShapeHandle, is_hashed, TRUE);
@@ -7473,6 +7511,8 @@ static void js_bytecode_function_mark(JSRuntimeHandle rt, GCValue val,
     if (SAFE_GET_OR(p, JSObjectHandle, u.func.parent_frame_handle, GC_HANDLE_NULL) != GC_HANDLE_NULL) {
         mark_func(rt, SAFE_GET_OR(p, JSObjectHandle, u.func.parent_frame_handle, GC_HANDLE_NULL));
     }
+    if (SAFE_GET_OR(p, JSObjectHandle, u.func.realm_handle, GC_HANDLE_NULL) != GC_HANDLE_NULL)
+        mark_func(rt, SAFE_GET_OR(p, JSObjectHandle, u.func.realm_handle, GC_HANDLE_NULL));
     if (SAFE_VALID(b)) {
         /* Mark the var_refs array itself (contains GCHandles) */
         if (SAFE_GET_OR(p, JSObjectHandle, u.func.var_refs_handle, GC_HANDLE_NULL) != GC_HANDLE_NULL) {
@@ -11184,11 +11224,68 @@ static void js_shape_note_transition(JSShapeHandle sh, JSAtom prop, int prop_fla
     GC_SET(s->trans_child, SAFE_HANDLE(new_sh));
 }
 
+/* QJS_SHAPE_STREAK: a private shape kept, grown in place, by an object past this many transitions cloned in a row
+ * for it alone (each property added to such an object cloned its hashed shape and put the clone in the shape table,
+ * found by no other object: Google Docs made 188k of them before its load event, objects used as maps). 0: off. */
+static int js_shape_streak_limit(void)
+{
+    static int lim = -1;
+    if (unlikely(lim < 0)) { const char *e = getenv("QJS_SHAPE_STREAK"); lim = e ? atoi(e) : 4; if (lim < 0) lim = 0; if (lim > 250) lim = 250; }
+    return lim;
+}
+
 static int js_props_ahead_on(void)
 {
     static int on = -1;
     if (unlikely(on < 0)) { const char *e = getenv("QJS_PROPS_AHEAD"); on = !(e && e[0] == '0'); }
     return on;
+}
+
+/* QJS_SHAPE_NEW_LOG=1: new shapes counted by the property added, whether the shape it grew was hashed, and its
+ * property count -- printed by JS_ShapeNewLogDump (at the load event, cyber_sampler.c) */
+static struct { JSAtom a; uint32_t hashed, priv, n, maxpc; } g_snl[4096];
+static int g_snl_on = -1;
+static int g_fnr_on = -1;
+static struct { GCHandle h; uint32_t bytes; } *g_fnr;
+static uint32_t g_fnr_n, g_fnr_cap;
+static uint64_t g_snl_kind[8];   /* (0 plain object, 1 prototype, 2 function, 3 other class) x (hashed: +4) */
+static JSRuntimeHandle g_snl_rt;
+static void js_shape_new_note(JSRuntimeHandle rt, JSAtom a, BOOL hashed, int pc)
+{
+    uint32_t h = (a * 2654435761u) >> 20;
+    for (int k = 0; k < 4096; k++, h = (h + 1) & 4095) {
+        if (g_snl[h].n && g_snl[h].a != a) continue;
+        g_snl[h].a = a; g_snl[h].n++;
+        if (hashed) g_snl[h].hashed++; else g_snl[h].priv++;
+        if ((uint32_t)pc > g_snl[h].maxpc) g_snl[h].maxpc = (uint32_t)pc;
+        g_snl_rt = rt;
+        return;
+    }
+}
+void JS_ShapeNewLogDump(JSContextHandle ctx)
+{
+    if (g_fnr_on > 0) {   /* (QJS_FN_RUN_LOG: functions read from cached bytecode that have run) */
+        uint64_t ran = 0, rb = 0, tb = 0, gone = 0;
+        for (uint32_t i = 0; i < g_fnr_n; i++) {
+            JSFunctionBytecode *bp = gc_handle_live(g_fnr[i].h) ? (JSFunctionBytecode *)gc_deref(g_fnr[i].h) : NULL;
+            tb += g_fnr[i].bytes;
+            if (!bp) { gone++; continue; }
+            if (bp->frame_where) { ran++; rb += g_fnr[i].bytes; }
+        }
+        fprintf(stderr, "[fn-run] %u functions read (%.1f MB), %llu ran (%.1f MB), %llu gone\n", g_fnr_n, tb / 1048576.0,
+                (unsigned long long)ran, rb / 1048576.0, (unsigned long long)gone);
+    }
+    if (g_snl_on <= 0) return;
+    fprintf(stderr, "[shape-new] by kind (private/hashed): plain %llu/%llu prototype %llu/%llu function %llu/%llu other %llu/%llu\n",
+            (unsigned long long)g_snl_kind[0], (unsigned long long)g_snl_kind[4], (unsigned long long)g_snl_kind[1], (unsigned long long)g_snl_kind[5],
+            (unsigned long long)g_snl_kind[2], (unsigned long long)g_snl_kind[6], (unsigned long long)g_snl_kind[3], (unsigned long long)g_snl_kind[7]);
+    int idx[4096], n = 0;
+    for (int i = 0; i < 4096; i++) if (g_snl[i].n) idx[n++] = i;
+    for (int i = 0; i < n; i++) for (int j = i + 1; j < n; j++) if (g_snl[idx[j]].n > g_snl[idx[i]].n) { int t = idx[i]; idx[i] = idx[j]; idx[j] = t; }
+    for (int i = 0; i < n && i < 40; i++) {
+        const char *s = JS_AtomToCString(ctx, g_snl[idx[i]].a);
+        fprintf(stderr, "[shape-new] %8u  hashed %8u private %8u maxpc %5u  %.60s\n", g_snl[idx[i]].n, g_snl[idx[i]].hashed, g_snl[idx[i]].priv, g_snl[idx[i]].maxpc, s ? s : "?");
+    }
 }
 
 static JSProperty *add_property(JSContextHandle ctx,
@@ -11234,15 +11331,30 @@ static JSProperty *add_property(JSContextHandle ctx,
     {
         JSShape *s = GC_DEREF_H(sh, JSShapeHandle);
         CC_INC(add_property);
+        int lim_ = js_shape_streak_limit();
         if (s && s->trans_child != GC_HANDLE_NULL && s->trans_atom == prop && s->trans_flags == (uint32_t)prop_flags) {
             new_sh = (JSShapeHandle)s->trans_child;
             CC_INC(shape_transition_cached);
+        } else if (lim_ && s && !s->is_hashed && s->streak > lim_) {
+            /* (an object on a path of its own: its shape private, no other one to find) */
+            new_sh = GC_HANDLE_NULL;
+            CC_INC(shape_transition_new);
         } else {
             new_sh = find_hashed_shape_prop(ctx_rt, sh, prop, prop_flags);
             if (SAFE_VALID(new_sh))
                 CC_INC(shape_transition_hashed);
-            else
+            else {
                 CC_INC(shape_transition_new);
+                if (unlikely(g_snl_on)) {
+                    if (g_snl_on < 0) g_snl_on = getenv("QJS_SHAPE_NEW_LOG") != NULL;
+                    if (g_snl_on) {
+                        js_shape_new_note(ctx_rt, prop, s ? s->is_hashed : 0, s ? s->prop_count : 0);
+                        JSObject *o_ = GC_DEREF_H(p, JSObjectHandle);
+                        int k_ = !o_ ? 3 : o_->is_prototype ? 1 : (o_->class_id == JS_CLASS_BYTECODE_FUNCTION || o_->class_id == JS_CLASS_C_FUNCTION) ? 2 : o_->class_id == JS_CLASS_OBJECT ? 0 : 3;
+                        g_snl_kind[k_ + (s && s->is_hashed ? 4 : 0)]++;
+                    }
+                }
+            }
         }
     }
     bool df_pd = CYBER_ENV(CYBER_T_DF) && prop > 1000;
@@ -11284,6 +11396,10 @@ static JSProperty *add_property(JSContextHandle ctx,
         }
         js_obj_set_shape_handle(p, SAFE_GET_OR(new_sh, JSShapeHandle, handle, GC_HANDLE_NULL));
         js_shape_note_transition(sh, prop, prop_flags, new_sh);
+        {   /* (taken by a transition: a shared path) */
+            JSShape *ns_ = GC_DEREF_H(new_sh, JSShapeHandle);
+            if (ns_ && !ns_->reused) ns_->reused = 1;
+        }
         /* The old shape may still be referenced by other objects; leave it
            in the shared hash table and let GC cleanup remove it if dead. */
         return &p_prop[SAFE_GET_OR(new_sh, JSShapeHandle, prop_count, 0) - 1];
@@ -18758,7 +18874,15 @@ JSClassExoticMethods js_arguments_exotic_methods = {
     .define_own_property = js_arguments_define_own_property,
 };
 
+/* (callee: a sloppy function with no parameters -- nothing of its arguments object is mapped to a variable, so its
+ * values sit in a plain array, with callee the function as a mapped one has it; J2CL's trampolines,
+ * function(){return f.apply(this,arguments)}, built a variable reference per argument: ~150 ns a call) */
+static GCValue js_build_arguments_ex(JSContextHandle ctx, int argc, GCValue *argv, const GCValue *callee);
 static GCValue js_build_arguments(JSContextHandle ctx, int argc, GCValue *argv)
+{
+    return js_build_arguments_ex(ctx, argc, argv, NULL);
+}
+static GCValue js_build_arguments_ex(JSContextHandle ctx, int argc, GCValue *argv, const GCValue *callee)
 {
     GCValue val = GC_UNDEFINED, *tab;
     JSProperty props[3] = { [0 ... 2] = { .u.value = GC_UNDEFINED_INIT } };
@@ -18767,10 +18891,15 @@ static GCValue js_build_arguments(JSContextHandle ctx, int argc, GCValue *argv)
 
     props[0].u.value = JS_NewInt32(ctx, argc); /* length */
     props[1].u.value = SAFE_GET_OR(ctx, JSContextHandle, array_proto_values, GC_UNDEFINED); /* Symbol.iterator */
+    if (callee) {
+        props[2].u.value = *callee;
+    } else {
     props[2].u.getset.getter_handle = GC_VALUE_GET_HANDLE(SAFE_GET_OR(ctx, JSContextHandle, throw_type_error, GC_UNDEFINED)); /* callee */
     props[2].u.getset.setter_handle = GC_VALUE_GET_HANDLE(SAFE_GET_OR(ctx, JSContextHandle, throw_type_error, GC_UNDEFINED)); /* callee */
+    }
     
-    val = JS_NewObjectFromShape(ctx, GC_SHAPE_DEREF(SAFE_GET_OR(ctx, JSContextHandle, arguments_shape_handle, GC_HANDLE_NULL)),
+    val = JS_NewObjectFromShape(ctx, GC_SHAPE_DEREF(callee ? SAFE_GET_OR(ctx, JSContextHandle, mapped_arguments_shape_handle, GC_HANDLE_NULL)
+                                       : SAFE_GET_OR(ctx, JSContextHandle, arguments_shape_handle, GC_HANDLE_NULL)),
                                 JS_CLASS_ARGUMENTS, props);
     if (JS_IsException(val))
         return val;
@@ -19988,6 +20117,13 @@ static JSVarRefHandle js_closure_define_global_var(JSContextHandle ctx, JSClosur
                 /* AUTOINIT disabled - should never happen with eager initialization */
                 fprintf(stderr, "ERROR: JS_PROP_AUTOINIT encountered in js_global_object_get_var_ref - this should not happen!\n");
                 return GC_HANDLE_NULL;
+            } else if ((prs->flags & JS_PROP_TMASK) != JS_PROP_VARREF &&
+                       (prs->flags & JS_PROP_TMASK) != JS_PROP_NORMAL &&
+                       cv->var_kind != JS_VAR_GLOBAL_FUNCTION_DECL) {
+                /* (an accessor -- a window getter/setter -- stays one: `var X;` leaves the existing property as it
+                   is, and every access goes through the global object, js_closure_global_var's way.  Turned into a
+                   slot, pr->u.value read the getter/setter pair as a value and the setter was never called again) */
+                return js_global_object_get_uninitialized_var(ctx, p, cv->var_name);
             } else if ((prs->flags & JS_PROP_TMASK) != JS_PROP_VARREF) {
                 /* 
                  * Property exists but is not a VARREF (e.g., set via JS_SetPropertyStr).
@@ -20175,6 +20311,14 @@ static JSVarRefHandle get_var_ref_from_array_safe(GCHandle array_handle, size_t 
     return js_varref_from_array(array_handle, index);
 }
 
+/* (the realm a bytecode function's calls run in: its closure's, else its bytecode's) */
+static inline __attribute__((always_inline)) JSContextHandle js_func_realm(JSObjectHandle p, JSFunctionBytecodeHandle b)
+{
+    GCHandle r = SAFE_GET_OR(p, JSObjectHandle, u.func.realm_handle, GC_HANDLE_NULL);
+    return r != GC_HANDLE_NULL ? (JSContextHandle)r : (JSContextHandle)SAFE_GET_OR(b, JSFunctionBytecodeHandle, realm_handle, GC_HANDLE_NULL);
+}
+_Static_assert(sizeof(((JSObject *)0)->u.func) <= sizeof(((JSObject *)0)->u.cfunc), "a closure's realm handle grows no object");
+
 static GCValue js_closure2(JSContextHandle ctx, GCValue func_obj,
                            JSFunctionBytecodeHandle b,
                            GCHandle cur_var_refs_handle,
@@ -20191,6 +20335,11 @@ static GCValue js_closure2(JSContextHandle ctx, GCValue func_obj,
     SAFE_SET_HANDLE(p, JSObjectHandle, u.func.home_object_handle, GC_HANDLE_NULL);
     SAFE_SET_HANDLE(p, JSObjectHandle, u.func.var_refs_handle, GC_HANDLE_NULL);
     SAFE_SET_HANDLE(p, JSObjectHandle, u.func.parent_frame_handle, GC_HANDLE_NULL);
+    {   /* (QJS_CLOSURE_REALM=0: none kept, the bytecode's used) */
+        static int cr_ = -1;
+        if (cr_ < 0) { const char *e_ = getenv("QJS_CLOSURE_REALM"); cr_ = !(e_ && e_[0] == '0'); }
+        SAFE_SET_HANDLE(p, JSObjectHandle, u.func.realm_handle, cr_ ? SAFE_HANDLE(ctx) : GC_HANDLE_NULL);
+    }
     
     /* Store parent frame handle in the closure object for lazy functions
      * so that js_resume_lazy_parse can resolve closures against the correct scope.
@@ -20917,7 +21066,7 @@ JSStackFrame *js_bc_frame_enter(JSContextHandle caller_ctx, JSRuntimeHandle rt, 
         return NULL;
     }
 
-    ctx = (JSContextHandle)(SAFE_GET_OR(b, JSFunctionBytecodeHandle, realm_handle, GC_HANDLE_NULL));
+    ctx = js_func_realm(JS_VALUE_GET_OBJ(func_obj), b);
     sf->js_mode = SAFE_GET_OR(b, JSFunctionBytecodeHandle, js_mode, 0);
     gc_set_heap_value(&sf->cur_func, (GCValue)func_obj);
 
@@ -21152,7 +21301,7 @@ JSStackFrame *js_stack_frame_enter(JSRuntimeHandle rt, JSObjectHandle p, JSFunct
 {
     return js_stack_frame_enter_core(rt, SAFE_GET_OR(p, JSObjectHandle, u.func.var_refs_handle, GC_HANDLE_NULL), b,
                                      bp->arg_count, bp->var_count, bp->stack_size, bp->js_mode,
-                                     bp->realm_handle, func_obj, argc, argv, F);
+                                     js_func_realm(p, b), func_obj, argc, argv, F);
 }
 
 /* js_bc_frame_enter for a frame that goes on the JS stack, or fits the
@@ -21242,7 +21391,7 @@ JSStackFrame *js_bc_frame_enter_pooled(JSRuntimeHandle rt, JSObjectHandle p, JSF
         var_buf[i] = JS_UNDEFINED;
 
     F->sf = sf;
-    F->ctx = (JSContextHandle)bp->realm_handle;
+    F->ctx = js_func_realm(p, b);
     F->arg_buf = arg_buf;
     F->var_buf = var_buf;
     F->stack_buf = stack_buf;
@@ -21915,8 +22064,11 @@ static void js_t2_exit_stats(void)
 static int js_t2_mode_init(void)
 {
     const char *e = getenv("QJS_T2"), *t = getenv("QJS_T2_THRESHOLD");
-    int mode = JS_T2_OFF;
-    if (e && strcmp(e, "1") == 0) mode = JS_T2_ON;
+    /* (on by default since 2026-12-18: Google Docs' load, median of 8, 820 -> 766 ms; test262 unchanged with it on and
+       in stress; QJS_T2=0 interprets) */
+    int mode = JS_T2_ON;
+    if (e && strcmp(e, "0") == 0) mode = JS_T2_OFF;
+    else if (e && strcmp(e, "1") == 0) mode = JS_T2_ON;
     else if (e && strcmp(e, "stress") == 0) mode = JS_T2_STRESS;
     if (mode != JS_T2_OFF && !t2_available()) {
         fprintf(stderr, "[t2] unavailable here: interpreting\n");
@@ -21952,7 +22104,7 @@ int t2_callee(GCHandle h, JSContextHandle ctx, T2Callee *c)
     b = o->u.func.function_bytecode_handle;
     bp = (JSFunctionBytecode *)gc_deref(b);
     if (!bp || bp->func_parse_state != JS_FUNC_PARSED || bp->func_kind != JS_FUNC_NORMAL ||
-        bp->byte_code_len <= 0 || (GCHandle)bp->realm_handle != (GCHandle)ctx)
+        bp->byte_code_len <= 0 || (GCHandle)js_func_realm((JSObjectHandle)h, b) != (GCHandle)ctx)
         return 0;
     c->bc = js_bc_byte_code_buf(b);
     bp = (JSFunctionBytecode *)gc_deref(b);
@@ -22580,6 +22732,24 @@ static __attribute__((noinline)) void callprof_hit(JSContextHandle ctx, JSFuncti
     }
 }
 
+static GCValue js_function_call(JSContextHandle ctx, GCValue this_val,
+                                int argc, GCValue *argv);
+static GCValue js_function_apply(JSContextHandle ctx, GCValue this_val,
+                                 int argc, GCValue *argv, int magic);
+static void free_arg_list(JSContextHandle ctx, GCValue *tab, uint32_t len);
+static int g_call_fast = -1;
+static BOOL js_apply_args_direct(JSContextHandle ctx, GCValue arr, uint32_t *plen, GCValue **ptab);
+static int g_args_plain = -1;
+static inline BOOL js_args_plain_on(void)
+{
+    if (unlikely(g_args_plain < 0)) { const char *e = getenv("QJS_ARGS_PLAIN"); g_args_plain = !(e && e[0] == '0'); }
+    return g_args_plain;
+}
+static inline BOOL js_call_fast_on(void)
+{
+    if (unlikely(g_call_fast < 0)) { const char *e = getenv("QJS_CALL_FAST"); g_call_fast = !(e && e[0] == '0'); }
+    return g_call_fast;
+}
 static GCValue JS_CallInternal(JSContextHandle caller_ctx, GCValue func_obj,
                                GCValue this_obj, GCValue new_target,
                                int argc, GCValue *argv, int flags)
@@ -22671,7 +22841,7 @@ static GCValue JS_CallInternal(JSContextHandle caller_ctx, GCValue func_obj,
             }
             p = JS_VALUE_GET_OBJ(sf->cur_func);
             b = (JSFunctionBytecodeHandle)(SAFE_GET_OR(p, JSObjectHandle, u.func.function_bytecode_handle, GC_HANDLE_NULL));
-            ctx = (JSContextHandle)(SAFE_GET_OR(b, JSFunctionBytecodeHandle, realm_handle, GC_HANDLE_NULL));
+            ctx = js_func_realm(p, b);
             sf_var_refs = JS_SF_VAR_REFS(sf);
             arg_buf = JS_SF_ARG_BUF(sf);
             var_buf = JS_SF_VAR_BUF(sf);
@@ -23065,6 +23235,13 @@ static GCValue JS_CallInternal(JSContextHandle caller_ctx, GCValue func_obj,
                         goto exception;
                     break;
                 case OP_SPECIAL_OBJECT_MAPPED_ARGUMENTS:
+                    if (SAFE_GET_OR(b, JSFunctionBytecodeHandle, arg_count, 0) == 0 && likely(js_args_plain_on())) {
+                        GCValue callee_ = sf->cur_func;
+                        *sp++ = js_build_arguments_ex(ctx, argc, (GCValue *)argv, &callee_);
+                        if (unlikely(JS_IsException(sp[-1])))
+                            goto exception;
+                        break;
+                    }
                     *sp++ = js_build_mapped_arguments(ctx, argc, (GCValue *)argv,
                                                       sf, min_int(argc, SAFE_GET_OR(b, JSFunctionBytecodeHandle, arg_count, 0)));
                     if (unlikely(JS_IsException(sp[-1])))
@@ -23354,8 +23531,48 @@ static GCValue JS_CallInternal(JSContextHandle caller_ctx, GCValue func_obj,
                     if (cic)
                         js_feedback_note_call(cic, call_argv[-1]);
                 }
+                /* (f.call(t, ...args): f called with t straight from here, not through the native call() and a
+                   second JS_Call -- Closure-compiled code (Google Docs) makes most of its calls this way;
+                   ~50 -> ~30 ns a call.  QJS_CALL_FAST=0: off) */
+                if (JS_VALUE_GET_TAG(call_argv[-1]) == JS_TAG_OBJECT && likely(js_call_fast_on())) {
+                    JSObject *fo_ = GC_DEREF_H(JS_VALUE_GET_OBJ(call_argv[-1]), JSObjectHandle);
+                    if (fo_ && fo_->class_id == JS_CLASS_C_FUNCTION &&
+                        fo_->u.cfunc.c_function.generic == js_function_call) {
+                        if (call_argc > 0)
+                            ret_val = JS_CallInternal(ctx, call_argv[-2], call_argv[0], JS_UNDEFINED,
+                                                      call_argc - 1, call_argv + 1, 0);
+                        else
+                            ret_val = JS_CallInternal(ctx, call_argv[-2], JS_UNDEFINED, JS_UNDEFINED,
+                                                      0, call_argv, 0);
+                        goto call_method_ret;
+                    }
+                    /* (f.apply(t, array): the same, the list built from the array as apply does) */
+                    if (fo_ && fo_->class_id == JS_CLASS_C_FUNCTION && call_argc >= 2 &&
+                        fo_->u.cfunc.c_function.generic_magic == js_function_apply && fo_->u.cfunc.magic == 0 &&
+                        (JS_VALUE_GET_TAG(call_argv[1]) == JS_TAG_OBJECT || JS_VALUE_GET_TAG(call_argv[1]) == JS_TAG_UNDEFINED ||
+                         JS_VALUE_GET_TAG(call_argv[1]) == JS_TAG_NULL)) {   /* (an error: thrown by apply, in its realm) */
+                        int at_ = JS_VALUE_GET_TAG(call_argv[1]);
+                        uint32_t alen_d_; GCValue *tab_d_;
+                        if (at_ == JS_TAG_UNDEFINED || at_ == JS_TAG_NULL) {
+                            ret_val = JS_CallInternal(ctx, call_argv[-2], call_argv[0], JS_UNDEFINED, 0, call_argv, 0);
+                        } else if (js_apply_args_direct(ctx, call_argv[1], &alen_d_, &tab_d_)) {
+                            /* (a plain arguments object of the length it was made with: its values as they are, the
+                               callee's frame copies what it keeps -- J2CL's wrb[a].apply(this, arguments)) */
+                            ret_val = JS_CallInternal(ctx, call_argv[-2], call_argv[0], JS_UNDEFINED, alen_d_, tab_d_, 0);
+                        } else {
+                            uint32_t alen_;
+                            GCValue *tab_ = build_arg_list(ctx, &alen_, call_argv[1]);
+                            if (!tab_)
+                                goto exception;
+                            ret_val = JS_CallInternal(ctx, call_argv[-2], call_argv[0], JS_UNDEFINED, alen_, tab_, 0);
+                            free_arg_list(ctx, tab_, alen_);
+                        }
+                        goto call_method_ret;
+                    }
+                }
                 ret_val = JS_CallInternal(ctx, call_argv[-1], call_argv[-2],
                                           JS_UNDEFINED, call_argc, call_argv, 0);
+            call_method_ret:
                 if (unlikely(JS_IsException(ret_val)))
                     goto exception;
                 if (opcode == OP_tail_call_method)
@@ -23705,18 +23922,7 @@ static GCValue JS_CallInternal(JSContextHandle caller_ctx, GCValue func_obj,
                         }
                         ret = JS_SetPropertyInternal(ctx, SAFE_GET_OR(ctx, JSContextHandle, global_obj, GC_UNDEFINED), js_bc_closure_var_var_name(b, idx), sp[-1],
                                                      SAFE_GET_OR(ctx, JSContextHandle, global_obj, GC_UNDEFINED), JS_PROP_THROW_STRICT);
-                        if (ret >= 0) {
-                            /* Also set on window object to match browser behavior */
-                            GCValue window_obj = JS_GetPropertyStr(ctx, SAFE_GET_OR(ctx, JSContextHandle, global_obj, GC_UNDEFINED), "window");
-                            if (!JS_IsUndefined(window_obj) && !JS_IsNull(window_obj)) {
-                                JS_SetPropertyInternal(ctx, window_obj, js_bc_closure_var_var_name(b, idx), 
-                                                       sp[-1],
-                                                       window_obj, 0);
-                                
-                            } else {
-                                
-                            }
-                        }
+                        /* (window is the global object: one set -- a second one called a window accessor's setter twice) */
                         sp--;
                         if (ret < 0)
                             goto exception;
@@ -27319,7 +27525,7 @@ static __attribute__((noinline)) int t2cc_fill(T2CallEnt *e, GCHandle h)
         return 0;
     e->b = b;
     e->var_refs = o->u.func.var_refs_handle;
-    e->realm = bp->realm_handle;
+    e->realm = o->u.func.realm_handle != GC_HANDLE_NULL ? o->u.func.realm_handle : bp->realm_handle;
     e->bc_handle = bp->byte_code_handle;
     e->bc_offset = bp->byte_code_handle == b ? bp->byte_code_offset : 0;
     e->arg_count = bp->arg_count;
@@ -27775,7 +27981,7 @@ static JSContextHandle JS_GetFunctionRealm(JSContextHandle ctx, GCValue func_obj
         {
             JSFunctionBytecodeHandle b = GC_HANDLE_NULL;
             b = (JSFunctionBytecodeHandle)(SAFE_GET_OR(p, JSObjectHandle, u.func.function_bytecode_handle, GC_HANDLE_NULL));
-            realm = (JSContextHandle)(SAFE_GET_OR(b, JSFunctionBytecodeHandle, realm_handle, GC_HANDLE_NULL));
+            realm = js_func_realm(p, b);
         }
         break;
     case JS_CLASS_PROXY:
@@ -41682,7 +41888,7 @@ JSContextHandle JS_GetScriptFrameRealm(JSContextHandle ctx, int level)
         if (level-- > 0)
             continue;
         JSFunctionBytecodeHandle b = (JSFunctionBytecodeHandle)(SAFE_GET_OR(p, JSObjectHandle, u.func.function_bytecode_handle, GC_HANDLE_NULL));
-        return (JSContextHandle)(SAFE_GET_OR(b, JSFunctionBytecodeHandle, realm_handle, GC_HANDLE_NULL));
+        return js_func_realm(p, b);
     }
     return GC_HANDLE_NULL;
 }
@@ -49784,7 +49990,7 @@ static int js_lazy_ensure_compiled(JSObjectHandle p)
 {
     JSFunctionBytecodeHandle lazy_b = (JSFunctionBytecodeHandle)
         SAFE_GET_OR(p, JSObjectHandle, u.func.function_bytecode_handle, GC_HANDLE_NULL);
-    JSContextHandle ctx = (JSContextHandle)SAFE_GET_OR(lazy_b, JSFunctionBytecodeHandle, realm_handle, GC_HANDLE_NULL);
+    JSContextHandle ctx = js_func_realm(p, lazy_b);
     JSLazyParseState *state;
     GCHandle compiled;
 
@@ -51085,6 +51291,7 @@ void JS_WorkerThreadEnd(void)
     t_bc_frame_pool = g_bc_frame_pool_main; t_bc_frame_pool_size = g_bc_frame_pool_size_main;
     js_plain_free(t_nac_slot);
     t_nac_slot = NULL;
+    js_rxm_free_all();
     js_plain_free(g_js_stack);
     g_js_stack = g_js_stack_top = g_js_stack_end = NULL;
     js_plain_free(g_ic_keep);
@@ -51181,6 +51388,7 @@ static GCHandle lazy_unit_take(JSContextHandle ctx, LazyUnit *u, JSFunctionBytec
  * (lazy_unit_take).  A precompiled unit whose stub is not made yet (its
  * script has not run) is kept.  Returns the units dropped. */
 static void ss_reap(void);
+static void ss_free_discarded(void);
 static int ss_drop_stale(uint64_t age_ns);
 int js_lazy_units_trim(void)
 {
@@ -51189,6 +51397,7 @@ int js_lazy_units_trim(void)
     int n, total = 0, i;
     lazy_units_reap();
     ss_reap();
+    ss_free_discarded();
     ss_drop_stale(2000000000ull);
     lazy_units_reap();
     uint64_t now = gc_os_now_ns();
@@ -51591,6 +51800,11 @@ static ScriptStencil *ss_claim(const char *data, size_t len, int flags)
         while ((st = atomic_load_explicit(&ss->state, memory_order_acquire)) == LU_RUNNING)
             gc_os_wait((volatile uint32_t *)&ss->state, LU_RUNNING, 10);
         g_ss_stats.wait_ms += (gc_os_now_ns() - t0) / 1e6;
+        {   /* CYBER_SS_LOG: each wait for a script's compile at fetch time */
+            static int lg = -1;
+            if (lg < 0) lg = getenv("CYBER_SS_LOG") != NULL;
+            if (lg) fprintf(stderr, "[ss] waited %.1f ms for the compile of a %zu KB script\n", (gc_os_now_ns() - t0) / 1e6, len >> 10);
+        }
     }
     if (st != LU_DONE || flags != SS_FLAGS) {
         if (st != LU_DONE)
@@ -51665,10 +51879,46 @@ static void ss_report(void)
             (unsigned long long)g_ss_stats.instantiated, g_ss_stats.instantiate_ms, g_ss_stats.compile_ms);
 }
 
+/* Stencils of scripts whose bytecode came from the code cache, freed at the next trim (JS thread): freeing
+ * one mid-load was ~90 ms of the main thread for Docs' second load (its 3.5 MB script's function
+ * definitions, compiled ahead on a worker).  CYBER_SS_DEFER_FREE=0: freed when discarded. */
+static ScriptStencil **g_ss_discarded;
+static size_t g_ss_discarded_n, g_ss_discarded_cap;
+static void ss_free_discarded(void)
+{
+    size_t i, n = g_ss_discarded_n;
+    ScriptStencil **v = g_ss_discarded;
+    g_ss_discarded = NULL;
+    g_ss_discarded_n = g_ss_discarded_cap = 0;
+    for (i = 0; i < n; i++)
+        ss_unref(v[i], TRUE);
+    js_plain_free(v);
+}
+static BOOL ss_defer_free(ScriptStencil *ss)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("CYBER_SS_DEFER_FREE"); on = !(e && e[0] == 0x30); }
+    if (!on)
+        return FALSE;
+    if (g_ss_discarded_n == g_ss_discarded_cap) {
+        size_t c = g_ss_discarded_cap ? g_ss_discarded_cap * 2 : 16;
+        ScriptStencil **v = (ScriptStencil **)js_plain_realloc(g_ss_discarded, c * sizeof *v);
+        if (!v)
+            return FALSE;
+        g_ss_discarded = v;
+        g_ss_discarded_cap = c;
+    }
+    g_ss_discarded[g_ss_discarded_n++] = ss;
+    return TRUE;
+}
+
 /* The runtime is going (the workers are idle): no more script stencils. */
 static void g_ss_quiesce(void)
 {
     g_ss_ctx = GC_HANDLE_NULL;
+    js_plain_free(g_ss_discarded);
+    g_ss_discarded = NULL;
+    g_ss_discarded_n = g_ss_discarded_cap = 0;
     pthread_mutex_lock(&g_ss_mu);
     g_ss_list = NULL;
     g_ss_jobs = NULL;
@@ -51733,7 +51983,8 @@ void JS_DiscardScriptStencil(const char *data, size_t len)
     if (st == LU_IDLE || st == LU_QUEUED)
         atomic_compare_exchange_strong_explicit(&ss->state, &st, LU_TAKEN,
                                                 memory_order_acq_rel, memory_order_acquire);
-    ss_unref(ss, TRUE);
+    if (!ss_defer_free(ss))
+        ss_unref(ss, TRUE);
 }
 
 static int lazy_stencil_enabled(void)
@@ -52272,7 +52523,7 @@ typedef enum BCTagEnum {
     BC_TAG_OBJECT_REFERENCE,
 } BCTagEnum;
 
-#define BC_VERSION 6
+#define BC_VERSION 7   /* 7: each function's bytecode followed by its atom operands' positions */
 
 typedef struct BCWriterState {
     JSContextHandle ctx;
@@ -52542,6 +52793,9 @@ static int JS_WriteFunctionBytecode(BCWriterState *s,
         return -1;
     memcpy(bc_buf, bc_buf1, bc_len);
 
+    /* (the atom operands' positions, written after the bytecode: the reader patches them without decoding each
+     * instruction) */
+    uint32_t apos_n = 0, apos_cap = 0, *apos = NULL;
     pos = 0;
     while (pos < bc_len) {
         op = bc_buf[pos];
@@ -52553,9 +52807,18 @@ static int JS_WriteFunctionBytecode(BCWriterState *s,
         case OP_FMT_atom_label_u8:
         case OP_FMT_atom_label_u16:
             atom = get_u32(bc_buf + pos + 1);
-            if (bc_atom_to_idx(s, &val, atom))
+            if (bc_atom_to_idx(s, &val, atom)) {
+                js_plain_free(apos);
                 goto fail;
+            }
             put_u32(bc_buf + pos + 1, val);
+            if (apos_n == apos_cap) {
+                uint32_t nc_ = apos_cap ? apos_cap * 2 : 64;
+                uint32_t *na_ = (uint32_t *)js_plain_realloc(apos, nc_ * sizeof(uint32_t));
+                if (!na_) { js_plain_free(apos); goto fail; }
+                apos = na_; apos_cap = nc_;
+            }
+            apos[apos_n++] = (uint32_t)pos + 1;
             break;
         default:
             break;
@@ -52567,6 +52830,12 @@ static int JS_WriteFunctionBytecode(BCWriterState *s,
         bc_byte_swap(bc_buf, bc_len);
 
     dbuf_put(&s->dbuf, bc_buf, bc_len);
+    bc_put_leb128(s, apos_n);
+    {
+        uint32_t prev_ = 0;
+        for (uint32_t i_ = 0; i_ < apos_n; i_++) { bc_put_leb128(s, apos[i_] - prev_); prev_ = apos[i_]; }
+    }
+    js_plain_free(apos);
 
     /* GC frees */;
     return 0;
@@ -53487,6 +53756,31 @@ static int JS_ReadFunctionBytecode(BCReaderState *s, JSFunctionBytecodeHandle b,
     if (is_be())
         bc_byte_swap(bc_buf, bc_len);
 
+    {   /* (the atom operands' positions, from the writer) */
+        uint32_t n_, d_, at_ = 0;
+        if (bc_get_leb128(s, &n_))
+            return -1;
+        for (uint32_t i_ = 0; i_ < n_; i_++) {
+            if (bc_get_leb128(s, &d_))
+                return -1;
+            at_ += d_;
+            if (unlikely(at_ < 1 || at_ + 4 > bc_len)) {
+                SAFE_SET(b, JSFunctionBytecodeHandle, byte_code_len, 0);
+                return bc_read_error_end(s);
+            }
+            if (s->is_rom_data)
+                continue;
+            idx = get_u32(bc_buf + at_);
+            if (bc_idx_to_atom(s, &atom, idx)) {
+                SAFE_SET(b, JSFunctionBytecodeHandle, byte_code_len, at_ - 1);
+                return -1;
+            }
+            put_u32(bc_buf + at_, atom);
+        }
+        (void)pos; (void)len; (void)op;
+        return 0;
+    }
+
     pos = 0;
     while (pos < bc_len) {
         op = bc_buf[pos];
@@ -53674,6 +53968,13 @@ static GCValue JS_ReadFunctionTag(BCReaderState *s)
     }
     js_bc_memset_zero(b, function_size);
     js_bc_memcpy_from(b, &bc, offsetof(JSFunctionBytecode, debug));
+    if (unlikely(g_fnr_on)) {
+        if (g_fnr_on < 0) g_fnr_on = getenv("QJS_FN_RUN_LOG") != NULL;
+        if (g_fnr_on && g_fnr_n < (1u << 22)) {
+            if (g_fnr_n == g_fnr_cap) { g_fnr_cap = g_fnr_cap ? g_fnr_cap * 2 : 4096; g_fnr = js_plain_realloc(g_fnr, g_fnr_cap * sizeof *g_fnr); }
+            if (g_fnr) { g_fnr[g_fnr_n].h = (GCHandle)b; g_fnr[g_fnr_n].bytes = (uint32_t)function_size; g_fnr_n++; }
+        }
+    }
     
     if (local_count != 0) {
         SAFE_SET(b, JSFunctionBytecodeHandle, vardefs_offset, vardefs_offset);
@@ -54340,7 +54641,35 @@ static int JS_ReadObjectAtoms(BCReaderState *s)
         if (!s->idx_to_atom)
             return s->error_state = -1;
     }
+    static int alog_ = -1;
+    if (alog_ < 0) alog_ = getenv("QJS_ATOM_READ_LOG") != NULL;
+    uint64_t at0_ = alog_ ? gc_os_now_ns() : 0;
+    uint32_t hs0_ = alog_ ? (uint32_t)js_rt_atom_hash_count(JS_GetRuntime(s->ctx)) : 0;
+    /* (an ASCII name already in the table, not starting with a digit -- nearly all of a cached script's: found from
+     * the bytes, no string made for it first.  QJS_ATOM_READ_FIND=0: each read as a string, then looked up) */
+    static int afind_ = -1;
+    if (afind_ < 0) { const char *e_ = getenv("QJS_ATOM_READ_FIND"); afind_ = !(e_ && e_[0] == '0'); }
+    JSRuntimeHandle art_ = JS_GetRuntime(s->ctx);
     for(i = 0; i < s->idx_to_atom_count; i++) {
+        if (afind_) {
+            const uint8_t *sv_ = s->ptr;
+            uint32_t l2_;
+            if (bc_get_leb128(s, &l2_))
+                return -1;
+            uint32_t ln_ = l2_ >> 1;
+            if (!(l2_ & 1) && ln_ > 0 && ln_ <= JS_STRING_LEN_MAX && (size_t)(s->buf_end - s->ptr) >= ln_ &&
+                !is_digit(s->ptr[0]) && count_ascii(s->ptr, ln_) == ln_) {
+                JSAtom fa_ = __JS_FindAtom(art_, (const char *)s->ptr, ln_, JS_ATOM_TYPE_STRING);
+                if (fa_ != JS_ATOM_NULL) {
+                    s->ptr += ln_;
+                    s->idx_to_atom[i] = fa_;
+                    if (s->is_rom_data && (fa_ != (i + s->first_atom)))
+                        s->is_rom_data = FALSE;
+                    continue;
+                }
+            }
+            s->ptr = sv_;
+        }
         p = JS_ReadString(s);
         if (!SAFE_VALID(p))
             return -1;
@@ -54350,6 +54679,12 @@ static int JS_ReadObjectAtoms(BCReaderState *s)
         s->idx_to_atom[i] = atom;
         if (s->is_rom_data && (atom != (i + s->first_atom)))
             s->is_rom_data = FALSE; /* atoms must be relocated */
+    }
+    if (alog_ && s->idx_to_atom_count > 1000) {
+        LFHashTable *t_ = js_rt_atom_hash(JS_GetRuntime(s->ctx));
+        fprintf(stderr, "[atoms] %d read, %u new, %.2f ms (table %u of %u buckets)\n", s->idx_to_atom_count,
+                (uint32_t)js_rt_atom_hash_count(JS_GetRuntime(s->ctx)) - hs0_, (gc_os_now_ns() - at0_) / 1e6,
+                (uint32_t)js_rt_atom_hash_count(JS_GetRuntime(s->ctx)), t_ ? t_->bucket_count : 0);
     }
     bc_read_trace(s, "}\n");
     return 0;
@@ -56312,6 +56647,35 @@ static GCValue *build_arg_list(JSContextHandle ctx, uint32_t *plen,
     }
     *plen = len;
     return tab;
+}
+
+static BOOL js_apply_args_direct(JSContextHandle ctx, GCValue arr, uint32_t *plen, GCValue **ptab)
+{
+    JSObjectHandle p;
+    JSObject *po;
+    GCValue lv;
+    uint32_t n;
+    if (JS_VALUE_GET_TAG(arr) != JS_TAG_OBJECT)
+        return FALSE;
+    p = JS_VALUE_GET_OBJ(arr);
+    po = GC_DEREF_H(p, JSObjectHandle);
+    if (!po || po->class_id != JS_CLASS_ARGUMENTS || !po->fast_array)
+        return FALSE;
+    n = po->u.array.count;
+    {
+        /* (its own length as a plain value -- no getter called here, the slow path reads it as apply does) */
+        JSProperty *pr;
+        JSShapeProperty *prs = find_own_property(&pr, p, JS_ATOM_length);
+        if (!prs || (prs->flags & JS_PROP_TMASK) != JS_PROP_NORMAL)
+            return FALSE;
+        lv = pr->u.value;
+        if (JS_VALUE_GET_TAG(lv) != JS_TAG_INT || (uint32_t)JS_VALUE_GET_INT(lv) != n)
+            return FALSE;
+    }
+    (void)ctx;
+    *plen = n;
+    *ptab = n ? (GCValue *)gc_deref(po->u.array.u.values_handle) : (GCValue *)&arr;   /* (any pointer when none) */
+    return *ptab != NULL;
 }
 
 /* magic value: 0 = normal apply, 1 = apply for constructor, 2 =
@@ -62862,6 +63226,26 @@ static GCValue js_compile_regexp(JSContextHandle ctx, GCValue pattern,
     str = JS_ToCStringLen2(ctx, &len, pattern, !(re_flags & (LRE_FLAG_UNICODE | LRE_FLAG_UNICODE_SETS)));
     if (!str)
         return JS_EXCEPTION;
+    /* (a pattern this thread compiled before, with these flags: its bytecode copied.  The bytecode depends only on
+     * the pattern's bytes and the flags.  Google Docs compiled the same ones over and over as it loaded: new
+     * RegExp(...) in functions run for each item.  QJS_RE_MEMO=0: off) */
+    enum { RXM_N = 512, RXM_MAX = 4096 };
+    typedef struct { uint64_t h; int flags; uint32_t plen; int bclen; char *pat; uint8_t *bc; } RxmEnt;
+    static int rxm_on = -1;
+    if (unlikely(rxm_on < 0)) { const char *e_ = getenv("QJS_RE_MEMO"); rxm_on = !(e_ && e_[0] == '0'); }
+    RxmEnt *rxm = NULL, *re_ = NULL;
+    uint64_t rh_ = 0;
+    if (rxm_on && len <= RXM_MAX) {
+        rxm = (RxmEnt *)tls_lazy_alloc(&t_rxm_slot, sizeof(RxmEnt) * RXM_N);
+        if (rxm) {
+            rh_ = 1469598103934665603ull ^ (uint64_t)re_flags;
+            for (size_t k_ = 0; k_ < len; k_++) rh_ = (rh_ ^ (uint8_t)str[k_]) * 1099511628211ull;
+            rh_ ^= rh_ >> 29;
+            re_ = &rxm[rh_ & (RXM_N - 1)];
+            if (re_->bc && re_->h == rh_ && re_->flags == re_flags && re_->plen == (uint32_t)len && !memcmp(re_->pat, str, len))
+                return js_new_string8_len(ctx, (const char *)re_->bc, re_->bclen);
+        }
+    }
     re_bytecode_buf = lre_compile(&re_bytecode_len, error_msg,
                                   sizeof(error_msg), str, len, re_flags, (void*)(uintptr_t)(uint32_t)SAFE_HANDLE(ctx));  /* Just for regexp context, never dereferenced */
     if (!re_bytecode_buf) {
@@ -62869,9 +63253,28 @@ static GCValue js_compile_regexp(JSContextHandle ctx, GCValue pattern,
         return JS_EXCEPTION;
     }
 
+    if (re_ && re_bytecode_len > 0) {
+        char *pc_ = (char *)js_plain_realloc(NULL, len + 1);
+        uint8_t *bc_ = (uint8_t *)js_plain_realloc(NULL, (size_t)re_bytecode_len);
+        if (pc_ && bc_) {
+            js_plain_free(re_->pat); js_plain_free(re_->bc);
+            memcpy(pc_, str, len); pc_[len] = 0; memcpy(bc_, re_bytecode_buf, (size_t)re_bytecode_len);
+            re_->h = rh_; re_->flags = re_flags; re_->plen = (uint32_t)len; re_->pat = pc_; re_->bc = bc_; re_->bclen = re_bytecode_len;
+        } else { js_plain_free(pc_); js_plain_free(bc_); }
+    }
     ret = js_new_string8_len(ctx, (const char *)re_bytecode_buf, re_bytecode_len);
     /* GC frees automatically */;
     return ret;
+}
+
+static void js_rxm_free_all(void)
+{
+    typedef struct { uint64_t h; int flags; uint32_t plen; int bclen; char *pat; uint8_t *bc; } RxmEnt;
+    RxmEnt *t = (RxmEnt *)t_rxm_slot;
+    if (!t) return;
+    for (int i = 0; i < 512; i++) { js_plain_free(t[i].pat); js_plain_free(t[i].bc); }
+    js_plain_free(t);
+    t_rxm_slot = NULL;
 }
 
 /* fast regexp creation */
@@ -63454,6 +63857,43 @@ static void re_oom_note(JSContextHandle ctx, GCValue re_obj, int text_len)
     if (JS_IsException(src)) (void)JS_GetException(ctx);
 }
 
+/* CYBER_RE_SLOW=<ms>: time spent matching, totalled by pattern (bytecode identity); every pattern that has
+ * taken more than that in all is printed once per doubling, with its calls and the text length of its slowest
+ * call. */
+static double re_slow_ms(void)
+{
+    static double v = -1;
+    if (v < 0) { const char *e_ = getenv("CYBER_RE_SLOW"); v = e_ && atof(e_) > 0 ? atof(e_) : 0; }
+    return v;
+}
+typedef struct ReSlow { uint64_t bc; uint32_t bcl; double ms, next, worst; int calls, worst_len; } ReSlow;
+static __thread ReSlow t_re_slow[256];
+static void re_slow_note(JSContextHandle ctx, GCValue re_obj, const uint8_t *bc, uint32_t bcl, double ms, int len, uint32_t last_index)
+{
+    uint64_t hb = 1469598103934665603ull;
+    for (uint32_t i = 0; i < bcl; i++) hb = (hb ^ bc[i]) * 1099511628211ull;
+    hb |= 1;
+    uint32_t h = (uint32_t)(hb >> 56);
+    ReSlow *e = NULL;
+    for (int k = 0; k < 64; k++) {
+        ReSlow *c = &t_re_slow[(h + k) & 255];
+        if (c->bc == hb && c->bcl == bcl) { e = c; break; }
+        if (!c->bc) { c->bc = hb; c->bcl = bcl; c->next = re_slow_ms(); e = c; break; }
+    }
+    if (!e) { static int full_; if (!full_++) fprintf(stderr, "[regexp slow] table full\n"); return; }
+    e->ms += ms; e->calls++;
+    if (ms > e->worst) { e->worst = ms; e->worst_len = len; }
+    if (e->ms < e->next) return;
+    e->next = e->ms * 2;
+    GCValue src = JS_GetPropertyStr(ctx, re_obj, "source");
+    GCValue fl = JS_GetPropertyStr(ctx, re_obj, "flags");
+    const char *cs = JS_IsException(src) ? NULL : JS_ToCString(ctx, src);
+    const char *cf = JS_IsException(fl) ? NULL : JS_ToCString(ctx, fl);
+    fprintf(stderr, "[regexp slow] %.1f ms in %d calls (worst %.2f ms on %d chars, lastIndex %u): /%.400s/%s\n",
+            e->ms, e->calls, e->worst, e->worst_len, last_index, cs ? cs : "?", cf ? cf : "");
+    if (JS_IsException(src) || JS_IsException(fl)) (void)JS_GetException(ctx);
+}
+
 /* A memo of non-global, non-sticky matches (lastIndex not read): the same bytecode on the same text matches
  * at the same places, so the capture offsets are kept and the result built from them as from a match. Keyed by
  * the whole bytecode and text, compared byte for byte. YouTube's URL helpers split the same ~80 URLs with
@@ -63575,9 +64015,12 @@ static GCValue js_regexp_exec(JSContextHandle ctx, GCValue this_val,
                 for (int k_ = 0; k_ < 2 * capture_count; k_++)
                     capture[k_] = hit_->off[k_] < 0 ? NULL : str_buf + ((size_t)hit_->off[k_] << shift);
         } else {
+            double rs0_ = re_slow_ms() > 0 ? (double)gc_os_now_ns() : 0;
             rc = lre_exec(capture, re_bytecode,
                           str_buf, last_index, slen_,
                           shift, (void*)(uintptr_t)(uint32_t)SAFE_HANDLE(ctx));  /* Just for regexp context, never dereferenced */
+            if (rs0_ > 0)
+                re_slow_note(ctx, this_val, re_bytecode, bcl_, ((double)gc_os_now_ns() - rs0_) / 1e6, slen_, (uint32_t)last_index);
             if (memo_ && (rc == 0 || rc == 1)) {
                 ReMemo *m_ = &t_re_memo[t_re_memo_next++ % RE_MEMO_N];
                 {

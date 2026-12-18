@@ -404,8 +404,23 @@ static void queue_out(Client *c, Out *o) {
     bool full = (counted && c->out_n >= CLIENT_OUT_MAX) || c->out_bytes + size > CLIENT_OUT_BYTES_MAX;
     bool queued = !c->dead && !full;
     if (queued) {
-        if (c->out_tail) c->out_tail->next = o; else c->out_head = o;
-        c->out_tail = o;
+        /* (a document's piece goes ahead of the whole replies queued, after the pieces already queued: Docs' last
+         *  pieces waited ~40 ms behind its multi-MB scripts' replies.  A request's own reply is queued after all its
+         *  pieces, so each request's order holds.  CYBER_NET_PARTS_FIRST=0: in order) */
+        static int parts_first = -1;
+        if (parts_first < 0) { const char *e = getenv("CYBER_NET_PARTS_FIRST"); parts_first = !(e && e[0] == 0x30); }
+        Out **at = NULL;
+        if (parts_first && o->type == NT_PART && c->out_head && c->out_tail->type != NT_PART) {
+            at = &c->out_head;
+            while (*at && (*at)->type == NT_PART) at = &(*at)->next;
+        }
+        if (at && *at) {
+            o->next = *at;
+            *at = o;
+        } else {
+            if (c->out_tail) c->out_tail->next = o; else c->out_head = o;
+            c->out_tail = o;
+        }
         if (counted) c->out_n++;
         c->out_bytes += size;
         WakeAllConditionVariable(&c->out_cv);

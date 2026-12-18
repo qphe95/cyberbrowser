@@ -121,6 +121,17 @@ void text_shaper_set_autospace_prev(uint32_t cp);
 
 /* utf8's glyph outlines at px pixels, its pen starting at (x, y) on the baseline, as SVG path
  * data appended to *out (malloc'd, *len its length, *cap its room); the advance it took. */
+/* (set, on this thread: text_shaper_outline_path hands the outline to these, each number as its "%.2f" text read back
+ * by plutovg_path_parse would be, instead of printing it -- the same path, without the text) */
+typedef struct TsPathSink {
+    void *ctx;
+    void (*move)(void *ctx, float x, float y);
+    void (*line)(void *ctx, float x, float y);
+    void (*quad)(void *ctx, float x1, float y1, float x2, float y2);
+    void (*cubic)(void *ctx, float x1, float y1, float x2, float y2, float x3, float y3);
+    void (*close)(void *ctx);
+} TsPathSink;
+extern _Thread_local const TsPathSink *text_shaper_outline_sink;
 double text_shaper_outline_path(const TextShaper *s, const char *utf8, size_t n, double px, double x, double y,
                                 char **out, size_t *len, size_t *cap);
 /* (glyphs whose pen is at or past this x left out of the outlines; < 0 none) */

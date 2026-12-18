@@ -536,6 +536,7 @@ static struct {
     NodeId doc, index_root, main_doc;
     int needs_layout;
     GCValue shared;             /* (platform_api.c: the realms' shared store) */
+    GCHandle bi[48];            /* (platform_api.c: the engine scripts' bytecode, read once a heap) */
 } g_esnap;
 
 static bool snap_enabled(void) {
@@ -574,6 +575,7 @@ static void engine_snap_take(void) {
     g_esnap.main_doc = frame_api_main_doc();
     g_esnap.needs_layout = g_dom_needs_layout;
     { extern GCValue platform_api_shared_get(void); g_esnap.shared = platform_api_shared_get(); }
+    { extern void platform_api_bi_get(GCHandle *out, int n, JSRuntimeHandle *rt); JSRuntimeHandle bi_rt_; platform_api_bi_get(g_esnap.bi, 48, &bi_rt_); }
     snprintf(g_snap_origin, sizeof g_snap_origin, "%s", g_next_origin);
     g_esnap.have = true;
     if (getenv("CYBER_TAB_CPU")) fprintf(stderr, "[engine] snapshot kept for %s\n", g_snap_origin);
@@ -598,6 +600,7 @@ static void engine_snap_restored(JSRuntimeHandle rt, JSContextHandle ctx) {
     frame_api_set_main_doc(g_esnap.main_doc);
     g_dom_needs_layout = g_esnap.needs_layout;
     { extern void platform_api_shared_set(GCValue v); platform_api_shared_set(g_esnap.shared); }
+    { extern void platform_api_bi_set(const GCHandle *in, int n, JSRuntimeHandle rt); platform_api_bi_set(g_esnap.bi, 48, rt); }
     g_dom_layout_requests++;
     display_list_highlights_set(NULL, NULL, 0, NULL, 0);
     html_mirror_forget();   /* (its root's id may be the last document's) */
@@ -780,8 +783,19 @@ void page_rendering_opportunity(void) {
     load_point();
 }
 
+/* The page document's response: when its first bytes and its last came, ms since the Unix epoch (0: not known) --
+ * Navigation Timing's responseStart and responseEnd (platform_api.js, __cyberDocResponse) */
+static double g_doc_resp_start, g_doc_resp_end;
+static double doc_epoch_ms(void) {
+    FILETIME ft;
+    GetSystemTimePreciseAsFileTime(&ft);
+    uint64_t t = ((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+    return (double)t / 10000.0 - 11644473600000.0;
+}
+void page_doc_response_times(double *start, double *end) { *start = g_doc_resp_start; *end = g_doc_resp_end; }
 static void page_observe(void *user, const char *data, size_t len) {
     PageObserver *o = (PageObserver *)user;
+    if (!g_doc_resp_start && len) g_doc_resp_start = doc_epoch_ms();   /* (a request not made early: as its bytes come) */
     if (!o->url_set) {
         /* (Before its scripts make requests of their own on this thread.) */
         o->url_set = true;
@@ -833,6 +847,8 @@ void page_set_builtin_page(const char *html) { g_builtin_page = html; }
 typedef struct { uint32_t url_len, type_len, origin_len, ref_len, body_len; } NavPostHdr;   /* (proto.h's TuNavPost) */
 static uint8_t *g_nav_post;
 static uint32_t g_nav_post_len;
+/* (whether a POST waits for the next start page: then nothing is fetched for it early) */
+bool page_has_navigation_post(void) { return g_nav_post != NULL; }
 void page_set_navigation_post(const uint8_t *msg, uint32_t len) {
     free(g_nav_post);
     g_nav_post = NULL;
@@ -846,6 +862,177 @@ void page_set_navigation_post(const uint8_t *msg, uint32_t len) {
     if (!g_nav_post) return;
     memcpy(g_nav_post, msg, len);
     g_nav_post_len = len;
+}
+
+#include <windows.h>   /* (the early request's thread and lock, below) */
+/* A navigation's request headers (a GET's): into headers, their count. */
+static int nav_headers(const char **headers) {
+    int n = 0;
+    /* (an error status's page shown, as browsers do: a 404's, a 400 answering a form) */
+    headers[n++] = "X-Cyber-Flags: keep-errors";
+    headers[n++] = cyber_user_agent_header();
+    headers[n++] = "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8";
+    headers[n++] = "Accept-Language: en-US,en;q=0.9";
+    headers[n++] = cyber_sec_ch_ua_header();
+    headers[n++] = CYBER_UA_MOBILE[0] ? "sec-ch-ua-mobile: ?1" : "sec-ch-ua-mobile: ?0";
+    headers[n++] = "sec-ch-ua-platform: \"" CYBER_CH_PLATFORM "\"";
+    headers[n++] = "sec-fetch-dest: document";
+    headers[n++] = "sec-fetch-mode: navigate";
+    headers[n++] = "sec-fetch-site: none";
+    headers[n++] = "sec-fetch-user: ?1";
+    headers[n++] = "upgrade-insecure-requests: 1";
+    return n;
+}
+
+/* The document requested as the tab's process starts (page_prefetch_document), on a thread of its own, while
+ * the engine is set up: its pieces kept as they come, then handed to the page's observer as if they came then
+ * (Chrome's browser process fetches the navigation before the renderer has it; ours waited ~60 ms for the
+ * engine first).  A GET only: a form's POST goes to a spare process, which fetches nothing early. */
+typedef struct {
+    char *url;
+    CRITICAL_SECTION cs;
+    CONDITION_VARIABLE cv;
+    char *data;
+    size_t n, cap;
+    bool seen;                  /* (the response's first piece came: what follows set) */
+    char *last_url, *type, *hdrs;
+    size_t hdrs_n;
+    bool done, ok;
+    HttpBuffer buf;
+    char err[512];
+    double t_first, t_end;      /* (wall-clock ms: its first bytes in, its last) */
+} EarlyDoc;
+static EarlyDoc *g_early;
+
+static char *early_dup(const char *s, size_t n) {
+    char *d = (char *)malloc(n + 1);
+    if (d) { memcpy(d, s, n); d[n] = 0; }
+    return d;
+}
+/* (this thread's response: its URL, type (type, language and charset, as http_set_last_content_type takes
+ * them) and headers, noted) */
+static void early_note(EarlyDoc *e) {
+    if (e->seen) return;
+    e->seen = true;
+    const char *u = http_last_url();
+    e->last_url = early_dup(u, strlen(u));
+    char t[512];
+    snprintf(t, sizeof t, "%s\t%s\t%s", http_last_content_type(), http_last_content_language(), http_last_content_charset());
+    e->type = early_dup(t, strlen(t));
+    extern const char *http_last_headers(size_t *n);
+    size_t hn = 0;
+    const char *h = http_last_headers(&hn);
+    e->hdrs = early_dup(h ? h : "", h ? hn : 0);
+    e->hdrs_n = h ? hn : 0;
+}
+static void early_observe(void *user, const char *data, size_t len) {
+    EarlyDoc *e = (EarlyDoc *)user;
+    EnterCriticalSection(&e->cs);
+    early_note(e);
+    if (e->n + len > e->cap) {
+        size_t c = e->cap ? e->cap : 65536;
+        while (c < e->n + len) c *= 2;
+        char *d = (char *)realloc(e->data, c);
+        if (!d) { LeaveCriticalSection(&e->cs); return; }
+        e->data = d;
+        e->cap = c;
+    }
+    memcpy(e->data + e->n, data, len);
+    if (!e->n) e->t_first = doc_epoch_ms();
+    if (!e->n) { double t_ = page_load_trace_clock(); if (t_ > 0.0) fprintf(stderr, "[load-trace] %.1f early document: first %zu bytes in\n", t_, len); }
+    e->n += len;
+    { extern void code_cache_inline_warm_feed(const char *buf, size_t n); code_cache_inline_warm_feed(e->data, e->n); }
+    WakeAllConditionVariable(&e->cv);
+    LeaveCriticalSection(&e->cs);
+}
+static DWORD WINAPI early_thread(void *arg) {
+    EarlyDoc *e = (EarlyDoc *)arg;
+    const char *headers[20];
+    int nh = nav_headers(headers);
+    http_request_context_set(HTTP_MODE_NAVIGATE, "");
+    { extern void http_set_last_headers(const char *h, size_t n); http_set_last_headers("", 0); }
+    HttpBuffer b = {0};
+    char err[512] = {0};
+    { extern void code_cache_inline_warm_reset(void); code_cache_inline_warm_reset(); }
+    bool ok = http_get_to_memory_observed(e->url, headers, (size_t)nh, &b, err, sizeof err, early_observe, e);
+    EnterCriticalSection(&e->cs);
+    if (ok) early_note(e);   /* (no piece observed: noted from the response) */
+    e->ok = ok;
+    e->t_end = doc_epoch_ms();
+    e->buf = b;
+    snprintf(e->err, sizeof e->err, "%s", err);
+    e->done = true;
+    WakeAllConditionVariable(&e->cv);
+    LeaveCriticalSection(&e->cs);
+    return 0;
+}
+void page_prefetch_document(const char *url) {
+    const char *ev = getenv("CYBER_EARLY_DOC");
+    if ((ev && ev[0] == '0') || g_early || !url || (strncmp(url, "https://", 8) && strncmp(url, "http://", 7))) return;
+    EarlyDoc *e = (EarlyDoc *)calloc(1, sizeof(*e));
+    if (!e) return;
+    e->url = early_dup(url, strlen(url));
+    if (!e->url) { free(e); return; }
+    InitializeCriticalSection(&e->cs);
+    InitializeConditionVariable(&e->cv);
+    HANDLE h = CreateThread(NULL, 0, early_thread, e, 0, NULL);
+    if (!h) { free(e->url); free(e); return; }
+    CloseHandle(h);
+    g_early = e;
+}
+/* The early request's answer for url, if it was url's: its pieces to observe as they come (on this thread),
+ * then its buffer.  -1: none for url. */
+/* What the main thread does while the early request keeps it waiting (tab_main.c: the work its own network
+ * waits do -- the document's sheets readied, spare frame realms made), with how long this wait has been. */
+void (*page_early_idle)(unsigned waited_ms);
+
+static int early_take(const char *url, HttpBuffer *out, char *error, size_t elen, HttpBodyObserver observe, void *user) {
+    EarlyDoc *e = g_early;
+    if (!e || strcmp(e->url, url)) return -1;
+    g_early = NULL;
+    size_t at = 0;
+    bool told = false;
+    char *piece = NULL;
+    for (;;) {
+        EnterCriticalSection(&e->cs);
+        ULONGLONG w0 = GetTickCount64();
+        while (at == e->n && !e->done) {
+            if (!page_early_idle) { SleepConditionVariableCS(&e->cv, &e->cs, INFINITE); continue; }
+            if (SleepConditionVariableCS(&e->cv, &e->cs, 10) || at != e->n || e->done) continue;
+            LeaveCriticalSection(&e->cs);
+            page_early_idle((unsigned)(GetTickCount64() - w0));
+            EnterCriticalSection(&e->cs);
+        }
+        size_t n = e->n - at;
+        bool done = e->done;
+        if (n) {
+            free(piece);
+            piece = (char *)malloc(n);
+            if (piece) memcpy(piece, e->data + at, n);
+        }
+        if (!told && e->seen) {
+            /* (this thread's response noted as the early one's: page_observe and what follows read them) */
+            http_set_last_url(e->last_url);
+            http_set_last_content_type(e->type);
+            extern void http_set_last_headers(const char *h, size_t n);
+            http_set_last_headers(e->hdrs ? e->hdrs : "", e->hdrs ? e->hdrs_n : 0);
+            told = true;
+        }
+        LeaveCriticalSection(&e->cs);
+        if (n && piece && observe) observe(user, piece, n);
+        at += n;
+        if (done && at == e->n) break;
+    }
+    free(piece);
+    bool ok = e->ok;
+    g_doc_resp_start = e->t_first ? e->t_first : e->t_end;
+    g_doc_resp_end = e->t_end;
+    *out = e->buf;
+    snprintf(error, elen, "%s", e->err);
+    free(e->data); free(e->last_url); free(e->type); free(e->hdrs); free(e->url);
+    DeleteCriticalSection(&e->cs);
+    free(e);
+    return ok ? 1 : 0;
 }
 
 static char *fetch_start_page(const char *url, size_t *out_size, HtmlPageStream *page) {
@@ -867,20 +1054,7 @@ static char *fetch_start_page(const char *url, size_t *out_size, HtmlPageStream 
     HttpBuffer buffer = {0};
     char error[512] = {0};
     const char *headers[20];
-    int nheaders = 0;
-    /* (an error status's page shown, as browsers do: a 404's, a 400 answering a form) */
-    headers[nheaders++] = "X-Cyber-Flags: keep-errors";
-    headers[nheaders++] = cyber_user_agent_header();
-    headers[nheaders++] = "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8";
-    headers[nheaders++] = "Accept-Language: en-US,en;q=0.9";
-    headers[nheaders++] = cyber_sec_ch_ua_header();
-    headers[nheaders++] = CYBER_UA_MOBILE[0] ? "sec-ch-ua-mobile: ?1" : "sec-ch-ua-mobile: ?0";
-    headers[nheaders++] = "sec-ch-ua-platform: \"" CYBER_CH_PLATFORM "\"";
-    headers[nheaders++] = "sec-fetch-dest: document";
-    headers[nheaders++] = "sec-fetch-mode: navigate";
-    headers[nheaders++] = "sec-fetch-site: none";
-    headers[nheaders++] = "sec-fetch-user: ?1";
-    headers[nheaders++] = "upgrade-insecure-requests: 1";
+    int nheaders = nav_headers(headers);
     /* (a form's POST to it: its body, Content-Type, Origin and Referer) */
     char post_type[300], post_origin[1100], post_ref[16400];
     const uint8_t *post_body = NULL;
@@ -928,12 +1102,20 @@ static char *fetch_start_page(const char *url, size_t *out_size, HtmlPageStream 
     http_request_context_set(HTTP_MODE_NAVIGATE, "");
     /* (the headers page_observe reads are this response's, not a previous one's) */
     { extern void http_set_last_headers(const char *h, size_t n); http_set_last_headers("", 0); }
-    bool ok = post ? http_post_to_memory_observed(url, (const char *)post_body, post_len, headers, nheaders, &buffer, error, sizeof(error),
+    g_doc_resp_start = g_doc_resp_end = 0;
+    int early = post ? -1 : early_take(url, &buffer, error, sizeof(error), obs.scan || obs.page ? page_observe : NULL, &obs);
+    if (early < 0 && g_early) {
+        /* (another page than the one requested early: that one's answer let go) */
+        if (!page_quiet()) fprintf(stderr, "[page] the early request was for %s, not %s\n", g_early->url, url);
+        g_early = NULL;
+    }
+    bool ok = early >= 0 ? early == 1 : post ? http_post_to_memory_observed(url, (const char *)post_body, post_len, headers, nheaders, &buffer, error, sizeof(error),
                                                   obs.scan || obs.page ? page_observe : NULL, &obs)
             : obs.scan || obs.page
         ? http_get_to_memory_observed(url, headers, nheaders, &buffer, error, sizeof(error), page_observe, &obs)
         : http_get_to_memory_with_headers(url, headers, nheaders, &buffer, error, sizeof(error));
     http_request_context_set(was.mode, was.initiator);
+    if (early < 0) { if (!g_doc_resp_start) g_doc_resp_start = doc_epoch_ms(); g_doc_resp_end = doc_epoch_ms(); }
     if (ok && !obs.url_set) set_document_url(http_last_url());     /* (nothing observed: no script ran) */
     /* (its Cross-Origin-Opener-Policy, for the popups it opens: frame_api.c) */
     {
@@ -2451,7 +2633,7 @@ void gc_cleanup(void);
  * reach, as roots): a new runtime holds nothing the last page made. */
 #ifdef _WIN32
 #include <windows.h>
-static unsigned long long page_tick_now(void) { return GetTickCount64(); }
+static unsigned long long page_tick_now(void) { static LARGE_INTEGER f_; LARGE_INTEGER c_; if (!f_.QuadPart) QueryPerformanceFrequency(&f_); QueryPerformanceCounter(&c_); return (unsigned long long)(c_.QuadPart * 1000 / f_.QuadPart); }   /* (the tab's load_ms clock: the load event to the millisecond, not the 15.6 ms tick) */
 static double load_trace_now(void) {
     FILETIME ft;
     GetSystemTimePreciseAsFileTime(&ft);

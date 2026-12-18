@@ -70,7 +70,9 @@ int coverage(vec2 px) {
     if (gn <= 0) return cov_of(I(O_SEG), I(O_SEGN), px, eo);
     int a = 0;
     for (int g = 0; g < gn; g++) {
-        int gb = I(O_GRP) + g * 2;
+        int gb = I(O_GRP) + g * 6;
+        // (past the glyph's box: it covers nothing there)
+        if (px.x >= tab.t[gb + 4] || px.x + 1.0 <= tab.t[gb + 2] || px.y >= tab.t[gb + 5] || px.y + 1.0 <= tab.t[gb + 3]) continue;
         // (a glyph's segments: kept inside the op's own)
         int s0 = I(O_SEG), s1 = s0 + I(O_SEGN) * 4;
         int so = clamp(int(tab.t[gb]), s0, s1);

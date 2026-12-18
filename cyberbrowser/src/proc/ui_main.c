@@ -571,7 +571,14 @@ static bool send_navigate(Tab *t, const char *url, size_t n) {
         t->nav_post = NULL;
         t->nav_post_len = 0;
     }
-    return chan_send(&t->chan, UT_NAVIGATE, url, (uint32_t)n, 1000);
+    /* (with when it was asked for, after a NUL: the page's time origin, performance.timeOrigin, tab_main.c) */
+    char buf[PROTO_URL_MAX + 1 + sizeof(double)];
+    if (n > PROTO_URL_MAX) return false;
+    double at = ui_now_ms();
+    memcpy(buf, url, n);
+    buf[n] = 0;
+    memcpy(buf + n + 1, &at, sizeof at);
+    return chan_send(&t->chan, UT_NAVIGATE, buf, (uint32_t)(n + 1 + sizeof at), 1000);
 }
 
 /* t's next page, url, in the spare's process if that is url's site's and
@@ -718,12 +725,24 @@ static void remove_tab(int ti) {
     if (w->active < 0 && w->n) w->active = 0;
 }
 
+static bool spare_take(Tab *t, const char *url);
+/* (a new tab's page in the spare process if it is that site's -- as Chrome's new tabs take its spare renderer: a Google
+ * Docs document opened in a new tab waited ~70 ms for a process to start before its request went out.
+ * CYBER_SPARE_NEW_TABS=0: a new process for each new tab, as before) */
+static void start_new_tab(Tab *t, const char *url) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("CYBER_SPARE_NEW_TABS"); on = !(e && e[0] == 0x30); }
+    char u[PROTO_URL_MAX + 1];   /* (spare_take writes t->url, which url may be) */
+    snprintf(u, sizeof u, "%s", url);
+    if (on && spare_take(t, u)) { update_tab(t); return; }
+    start_process(t);
+}
 static void open_tab_in(int wi, const char *url) {
     int ti = new_tab();
     if (ti < 0 || !g_wins[wi].used) return;
     snprintf(g_tabs[ti].url, sizeof(g_tabs[ti].url), "%s", url);
     insert_tab(wi, ti, g_wins[wi].n);
-    start_process(&g_tabs[ti]);
+    start_new_tab(&g_tabs[ti], g_tabs[ti].url);
     update_chrome(&g_wins[wi]);
 }
 
@@ -736,7 +755,7 @@ static void open_tab_behind(int wi, const char *url) {
     snprintf(g_tabs[ti].url, sizeof(g_tabs[ti].url), "%s", url);
     insert_tab(wi, ti, was + 1);
     w->active = was;
-    start_process(&g_tabs[ti]);
+    start_new_tab(&g_tabs[ti], g_tabs[ti].url);
     update_chrome(w);
 }
 
@@ -1258,6 +1277,7 @@ static void from_tab(Tab *t, const ChanMsg *m) {
         if (!t->frame_ms) t->frame_ms = t->last_frame_ms;
         if (!t->has_frame) {
             t->has_frame = true;
+            { FILETIME ft_; GetSystemTimePreciseAsFileTime(&ft_); ULARGE_INTEGER q_ = { .LowPart = ft_.dwLowDateTime, .HighPart = ft_.dwHighDateTime }; LARGE_INTEGER p_; QueryPerformanceCounter(&p_); ui_log("[ui] %.1f tab %u first frame (qpc %.1f)", (double)(q_.QuadPart % 1000000000ull) / 1e4, t->id, (double)p_.QuadPart / 1e4); }
             show_content(&g_wins[t->win]);
         }
         return;
@@ -1330,6 +1350,7 @@ static void from_gpu(void) {
         }
         /* Shown in the window it is in now (not one it was dragged out of). */
         if (t && g_wins[t->win].content == (HWND)(uintptr_t)x.hwnd) {
+            if (!t->shown) { FILETIME ft_; GetSystemTimePreciseAsFileTime(&ft_); ULARGE_INTEGER q_ = { .LowPart = ft_.dwLowDateTime, .HighPart = ft_.dwHighDateTime }; LARGE_INTEGER p_; QueryPerformanceCounter(&p_); ui_log("[ui] %.1f tab %u shown (qpc %.1f)", (double)(q_.QuadPart % 1000000000ull) / 1e4, t->id, (double)p_.QuadPart / 1e4); }
             t->shown = true;
             hold_drop(t);       /* (paint holding: the new page is up) */
             update_chrome(&g_wins[t->win]);   /* (the UI page told: its screen gives way to the page) */

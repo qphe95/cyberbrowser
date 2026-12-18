@@ -60,6 +60,7 @@ static bool tab_read_image(int handle, int *w, int *h, uint8_t **rgba) { return 
 #include "image_cache.h"
 #include "browser/layout_api.h"   /* layout_render_tick_pending */
 #include "browser/storage_api.h"
+#include "url_whatwg.h"
 #include "browser/webgpu_bridge.h"
 
 unsigned long long timer_next_due_ms(void);
@@ -72,6 +73,7 @@ static uint32_t g_tab, g_width, g_height;
 static uint32_t g_scroll, g_content_height;
 static uint32_t g_scroll_seq;           /* the UI's last scroll (UtScroll.seq) */
 static uint32_t g_frame_no;
+static ULONGLONG g_in_flight_at;   /* (when the frame in flight was sent: CYBER_LOAD_PAINT_LOG says how long one held a load frame) */
 static bool g_in_flight, g_need_paint;
 /* Not shown (UT_VISIBLE): scripts and timers run, nothing is laid out or painted. */
 static bool g_hidden;
@@ -851,6 +853,7 @@ static void paint(void) {
     TuFrame fr = { g_frame_no, keys_scroll_viewport() ? TU_FRAME_KEYS_SCROLL : 0u, g_width, g_height, g_scroll, g_content_height, g_scroll_seq };
     chan_send(&g_chan, TU_FRAME, &fr, sizeof(fr), 1000);
     g_in_flight = true;
+    g_in_flight_at = GetTickCount64();
     g_need_paint = false;
 }
 
@@ -1969,7 +1972,7 @@ static void load_progress(void) {
     if (why_log < 0) why_log = getenv("CYBER_LOAD_PAINT_LOG") != NULL;
     if (why_log) {
         static ULONGLONG wl;
-        ULONGLONG t = GetTickCount64();
+        ULONGLONG t = load_ms();
         if (t - wl >= 100) {
             wl = t;
             fprintf(stderr, "[load-paint] %llu: loading %d busy %d ready %d in_flight %d hidden %d version %llu\n",
@@ -1990,19 +1993,42 @@ static void load_progress(void) {
     }
     ULONGLONG now = load_ms();
     if (g_hidden) return;
-    if (more_wait && g_doc_more && !(input && g_need_paint)) { g_load_held = true; return; }
+    /* (held at most CYBER_LOAD_HOLD_MAX_MS, 250: a document whose parts are all here while its scripts run for
+     * seconds -- Google Docs' model chunks, drawn 0.8 s in and on the screen at 2 s -- gets frames between them) */
+    static ULONGLONG held_from;
+    /* (and after the first frame CYBER_LOAD_HOLD_NEXT_MS, 50: the cost the hold saves is the first frame's, whole;
+     * later ones are spaced by what they cost anyway) */
+    static long hold_max = -1, hold_next = -1;
+    if (hold_max < 0) { const char *e = getenv("CYBER_LOAD_HOLD_MAX_MS"); hold_max = e ? atol(e) : 250; if (hold_max < 0) hold_max = 0; }
+    if (hold_next < 0) { const char *e = getenv("CYBER_LOAD_HOLD_NEXT_MS"); hold_next = e ? atol(e) : 50; if (hold_next < 0) hold_next = 0; }
+    if (more_wait && g_doc_more && !(input && g_need_paint)) {
+        if (!held_from) held_from = now;
+        if (now - held_from < (ULONGLONG)(any ? hold_next : hold_max)) { g_load_held = true; return; }
+    }
     g_load_held = false;
-    uint64_t version = page_dom_version();
+    /* (what canvases drew counts as a change: Google Docs draws its text into canvases already laid out) */
+    extern uint64_t canvas2d_changes(void);
+    uint64_t version = page_dom_version() + canvas2d_changes();
     bool changed = !any || version != painted;
     /* (what the input moved, at once; what the page parsed, spaced) */
     if (!(input && g_need_paint) && !(changed && now - last >= gap)) return;
     busy = true;
     uint32_t done;
     int g;
-    while ((g = gpu_client_poll(&done)) > 0)
+    static uint32_t last_done;
+    while ((g = gpu_client_poll(&done)) > 0) {
         if (done == g_frame_no) g_in_flight = false;
+        if (done > last_done) last_done = done;
+    }
     if (g < 0) g_in_flight = false;
-    if (!g_in_flight) {
+    if (g_in_flight && why_log) fprintf(stderr, "[load-paint] frame %u in flight %llu ms\n", g_frame_no, GetTickCount64() - g_in_flight_at);
+    /* While loading, a second frame may follow one the GPU process is still on (its images ahead of it in
+     * the queue held Google Docs' first text ~300 ms behind a script): frames are copied messages, taken in
+     * order.  Two outstanding at most.  CYBER_LOAD_PIPE=0: one. */
+    static int pipe_on = -1;
+    if (pipe_on < 0) { const char *e = getenv("CYBER_LOAD_PIPE"); pipe_on = !(e && e[0] == '0'); }
+    bool pipe_ok = pipe_on && g_in_flight && g_frame_no == last_done + 2 - 1 && changed;
+    if (!g_in_flight || pipe_ok) {
         if (changed) page_request_layout();
         PageTurn t;
         extern double page_load_trace_clock(void);
@@ -2017,6 +2043,7 @@ static void load_progress(void) {
         } else if (g_need_paint) {
             paint();
         }
+        held_from = now;   /* (the next hold counted from this frame: from the next check, the text Docs drew right after waited out a 190 ms script) */
         if (lf0 > 0.0) fprintf(stderr, "[load-trace] %.1f load frame: turn %.1f ms, paint %.1f ms (new %d)\n", lf0, lf1 - lf0, page_load_trace_clock() - lf1, (int)t.new_frame);
         if (changed) {
             ULONGLONG end = load_ms();
@@ -2841,6 +2868,19 @@ static DWORD WINAPI net_receiver(void *arg) {
  * (What holds it up might be waiting on this very page's script.) */
 static unsigned g_net_main_limit;
 
+/* (the early document request kept the main thread waiting: the work its network waits do, as below) */
+static void early_idle(unsigned waited_ms)
+{
+    extern void css_layout_warm_sheets(void);
+    extern void css_layout_warm_viewport(double vw, double vh);
+    css_layout_warm_viewport((double)g_width, (double)g_height);
+    css_layout_warm_sheets();
+    if (waited_ms >= 30) {
+        extern void frame_spare_realms_warm(void);
+        frame_spare_realms_warm();
+    }
+}
+
 static unsigned net_main_limit(void)
 {
     static int v = -1;
@@ -3031,14 +3071,14 @@ static bool net_request(const char *url, const char *method, const char *body, s
     NetRequest q = { (uint32_t)InterlockedIncrement(&g_net_id), (uint32_t)mlen, (uint32_t)ulen, (uint32_t)hlen,
                      (uint32_t)nheaders, (uint32_t)body_len, (uint32_t)rc.mode, (uint32_t)ilen };
     uint32_t len = 0;
-    ULONGLONG t0 = GetTickCount64();
+    ULONGLONG t0 = load_ms();
     g_net_main_limit = rc.mode == HTTP_MODE_NAVIGATE ? 0 : net_main_limit();
     uint8_t *m = net_call(TN_REQUEST, q.id, &q, sizeof(q), strs, (uint32_t)o, body, (uint32_t)body_len, &len);
     g_net_main_limit = 0;
     free(strs);
     trace(method[0] == 'P' ? "response POST" : "response", len);
     if (net_log())
-        fprintf(stderr, "[net] %llu ms +%llu ms %s %u bytes %s %.120s\n", t0 - g_start_tick, GetTickCount64() - t0,
+        fprintf(stderr, "[net] %llu ms +%llu ms %s %u bytes %s %.120s\n", t0 - g_start_tick, load_ms() - t0,
                 GetCurrentThreadId() == g_main_thread ? "main" : "pool", len, method, url);
     NetResponse r;
     if (!m || len < sizeof(r)) {
@@ -3098,9 +3138,9 @@ static bool net_request(const char *url, const char *method, const char *body, s
 static char *net_cookie_get(const char *url) {
     NetCookieGet g = { (uint32_t)InterlockedIncrement(&g_net_id) };
     uint32_t len = 0;
-    ULONGLONG ck_t0 = GetTickCount64();
+    ULONGLONG ck_t0 = load_ms();
     uint8_t *m = net_call(TN_COOKIE_GET, g.id, &g, sizeof(g), url, (uint32_t)strlen(url), NULL, 0, &len);
-    if (getenv("CYBER_COOKIE_LOG")) fprintf(stderr, "[cookie] get %llu ms +%llu ms %.80s\n", ck_t0 - g_start_tick, GetTickCount64() - ck_t0, url);
+    if (getenv("CYBER_COOKIE_LOG")) fprintf(stderr, "[cookie] get %llu ms +%llu ms %.80s\n", ck_t0 - g_start_tick, load_ms() - ck_t0, url);
     NetResponse r;
     char *s = NULL;
     if (m && len >= sizeof(r)) {
@@ -3136,8 +3176,33 @@ static char g_site[SITE_MAX];            /* the page's site: its frames from oth
 
 /* UT_NAVIGATE: a page of this process's site, loaded here next; another
  * site's is refused (this process is its site's alone: SANDBOX_DESIGN.md). */
+/* The page's time origin (performance.timeOrigin) and the load's start: when the UI asked for it (at, performance-counter
+ * ms), else, for the process's first page, when the process was made (the UI made it for that page). */
+static void nav_origin(double at) {
+    extern void performance_set_time_origin(double qpc_ms);
+    if (!(at > 0.0)) {
+        FILETIME c, e, k, u, now;
+        if (!GetProcessTimes(GetCurrentProcess(), &c, &e, &k, &u)) return;
+        GetSystemTimePreciseAsFileTime(&now);
+        ULARGE_INTEGER ci = { .LowPart = c.dwLowDateTime, .HighPart = c.dwHighDateTime }, ni = { .LowPart = now.dwLowDateTime, .HighPart = now.dwHighDateTime };
+        LARGE_INTEGER f, q;
+        QueryPerformanceFrequency(&f);
+        QueryPerformanceCounter(&q);
+        double since = ni.QuadPart > ci.QuadPart ? (double)(ni.QuadPart - ci.QuadPart) / 1e4 : 0.0;
+        if (since > 5000.0) return;   /* (a process long made: its first page not what it was made for) */
+        at = (double)q.QuadPart * 1000.0 / (double)f.QuadPart - since;
+    }
+    performance_set_time_origin(at);
+    ULONGLONG now_ = load_ms();
+    if (at < (double)now_) g_start_tick = (ULONGLONG)at;
+}
+static double g_next_nav_ms;   /* (when the UI asked for g_next_url, performance counter ms; 0: not said) */
 static void navigate_request(const uint8_t *url, uint32_t len) {
     char scheme[8], host[SITE_HOST_MAX + 1], site[SITE_MAX];
+    uint32_t ulen = (uint32_t)strnlen((const char *)url, len);
+    double at = 0.0;
+    if (len >= ulen + 1 + sizeof(double)) memcpy(&at, url + ulen + 1, sizeof at);
+    len = ulen;
     if (len == 0 || len > PROTO_URL_MAX || !g_site[0] ||
         !site_url_host(url, len, scheme, sizeof(scheme), host, sizeof(host)) || !site_of(scheme, host, site) ||
         strcmp(site, g_site) != 0) {
@@ -3146,11 +3211,22 @@ static void navigate_request(const uint8_t *url, uint32_t len) {
     }
     memcpy(g_next_url, url, len);
     g_next_url[len] = 0;
+    g_next_nav_ms = at;
     trace("navigate", len);
 }
 
+/* (one call at a time: the fetch workers read code cache entries ahead, code_cache.c) */
+static SRWLOCK g_store_call_lock = SRWLOCK_INIT;
+static bool store_call_(uint16_t type, const char *path, const void *data, uint32_t dlen, char **out, size_t *out_len);
 static bool store_call(uint16_t type, const char *path, const void *data, uint32_t dlen,
                        char **out, size_t *out_len) {
+    AcquireSRWLockExclusive(&g_store_call_lock);
+    bool r = store_call_(type, path, data, dlen, out, out_len);
+    ReleaseSRWLockExclusive(&g_store_call_lock);
+    return r;
+}
+static bool store_call_(uint16_t type, const char *path, const void *data, uint32_t dlen,
+                        char **out, size_t *out_len) {
     if (!g_have_store) return false;
     /* The service would refuse it (its quota), and a message past the quota
      * is past its channel's limit: it would drop the channel instead. */
@@ -3230,9 +3306,47 @@ static bool local_storage_path(const char *origin, char *out, size_t cap) {
     return true;
 }
 
-static bool local_storage_load(const char *origin, char **data, size_t *len) {
+static bool local_storage_load_(const char *origin, char **data, size_t *len) {
     char path[256];
     return local_storage_path(origin, path, sizeof(path)) && store_call(TS_READ, path, NULL, 0, data, len);
+}
+
+/* The page origin's localStorage read as its navigation starts, on a thread of its own: the page's first use
+ * waited on the storage service for it (Google Docs: 237 KB, ~9 ms of its load).  Taken once, by the first load of
+ * that origin; CYBER_LS_PREFETCH=0: read when first used. */
+static struct { char *origin; char *data; size_t len; bool ok; HANDLE th; } g_lsp;
+static DWORD WINAPI ls_prefetch_thread(LPVOID arg) {
+    (void)arg;
+    g_lsp.ok = local_storage_load_(g_lsp.origin, &g_lsp.data, &g_lsp.len);
+    return 0;
+}
+static void local_storage_prefetch(const char *url) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("CYBER_LS_PREFETCH"); on = !(e && e[0] == 0x30); }
+    if (!on || !g_have_store || !g_site[0] || g_lsp.th || g_lsp.origin) return;
+    WUrl u;
+    if (wurl_parse(url, strlen(url), NULL, &u) != 0) return;
+    char *o = wurl_origin(&u);
+    wurl_free(&u);
+    if (!o || !strcmp(o, "null") || strncmp(o, "http", 4)) { free(o); return; }
+    g_lsp.origin = o;
+    g_lsp.th = CreateThread(NULL, 0, ls_prefetch_thread, NULL, 0, NULL);
+    if (!g_lsp.th) { free(g_lsp.origin); g_lsp.origin = NULL; }
+}
+static bool local_storage_load(const char *origin, char **data, size_t *len) {
+    if (g_lsp.th && g_lsp.origin && !strcmp(origin, g_lsp.origin)) {
+        WaitForSingleObject(g_lsp.th, INFINITE);
+        CloseHandle(g_lsp.th);
+        g_lsp.th = NULL;
+        bool ok = g_lsp.ok;
+        *data = g_lsp.data;
+        *len = g_lsp.len;
+        g_lsp.data = NULL;
+        if (ok) return true;
+        free(*data);
+        *data = NULL;
+    }
+    return local_storage_load_(origin, data, len);
 }
 
 static const StorageBackend g_storage = { local_storage_load };
@@ -3369,7 +3483,7 @@ int cb_tab_main(int argc, char **argv) {
     AddVectoredExceptionHandler(0, tab_heap_veh);
     /* (stderr buffered: unbuffered, each piece of a formatted line was its own write; flushed at each wait for input and on a crash) */
     setvbuf(stderr, NULL, _IOFBF, 1 << 16);
-    g_start_tick = GetTickCount64();
+    g_start_tick = load_ms();
     fine_timer();
     det_clock_set_js_thread();
     HANDLE sec = NULL, e0 = NULL, e1 = NULL;
@@ -3425,6 +3539,8 @@ int cb_tab_main(int argc, char **argv) {
             g_site[0] = 0;
     }
     if (g_have_store && g_site[0]) storage_set_backend(&g_storage);
+    if (!spare) local_storage_prefetch(url);
+    if (!spare) nav_origin(0.0);
     if (g_have_store && g_site[0]) code_cache_set_store(&g_code_cache);
     if (g_have_ctl && g_site[0]) webgpu_bridge_set(&g_webgpu_bridge);
     fprintf(stderr, "[tab %u] %s (%ux%u)\n", g_tab, url, g_width, g_height);
@@ -3448,6 +3564,8 @@ int cb_tab_main(int argc, char **argv) {
         HANDLE ih = CreateThread(NULL, 0, font_index_thread, (void *)icu_prewarm, 0, NULL);
         if (ih) CloseHandle(ih);
     }
+    /* (the document itself requested now, its answer kept for the load: page_engine.c) */
+    if (!spare) { page_early_idle = early_idle; page_prefetch_document(url); }
     send_state(TAB_LOADING);
     /* (CYBER_SAMPLE: this load's main thread; needs CYBER_NO_SANDBOX to write it) */
     cyber_sampler_start();
@@ -3482,6 +3600,15 @@ int cb_tab_main(int argc, char **argv) {
          * only names the site).  That page is this engine's first: no
          * reset, nothing to tear down. */
         trace("spare ready", 0);
+        /* (the realms of the frames its page will make, made now, while nothing waits on it: Google Docs makes five,
+         * ~27 ms each, one before its load event.  CYBER_SPARE_IDLE_REALMS=0: made while the page loads, as before) */
+        {
+            const char *e_ = getenv("CYBER_SPARE_IDLE_REALMS");
+            if (!(e_ && e_[0] == 0x30)) {
+                extern void frame_spare_realms_warm(void);
+                for (int i = 0; i < 8; i++) { drain(); if (g_next_url[0]) break; frame_spare_realms_warm(); }
+            }
+        }
         for (;;) {
             drain();
             if (g_next_url[0]) break;
@@ -3491,7 +3618,16 @@ int cb_tab_main(int argc, char **argv) {
         memcpy(first_url, g_next_url, sizeof(first_url));
         g_next_url[0] = 0;
         url = first_url;
-        g_start_tick = GetTickCount64();
+        g_start_tick = load_ms();
+        nav_origin(g_next_nav_ms);
+        /* (its document fetched on a thread of its own, as a new process's is: its bytes read as they come while
+         * scripts run, and Navigation Timing's response times its own.  CYBER_SPARE_EARLY_DOC=0: on the main thread) */
+        {
+            extern bool page_has_navigation_post(void);
+            const char *e_ = getenv("CYBER_SPARE_EARLY_DOC");
+            if (!(e_ && e_[0] == 0x30) && !page_has_navigation_post()) { page_early_idle = early_idle; page_prefetch_document(url); }
+        }
+        local_storage_prefetch(url);
         fprintf(stderr, "[tab %u] %s, in a spare process\n", g_tab, url);
         /* (the connections opened as it started may have closed while it waited) */
         if (!strncmp(url, "https://", 8) && strlen(url) < PROTO_URL_MAX) {
@@ -3564,7 +3700,7 @@ load:
     send_state(TAB_LOADED);
 
     bool reported = false, settled = false;
-    unsigned long long loaded_at = GetTickCount64();
+    unsigned long long loaded_at = load_ms();
     /* (the load event's end, as performance.timing's loadEventEnd: not the due work page_load ran after it) */
     { extern unsigned long long page_load_end_tick(void); unsigned long long le = page_load_end_tick();
       if (!blank && le && le >= g_start_tick && le <= loaded_at) loaded_at = le; }
@@ -3588,6 +3724,9 @@ load:
     fprintf(stderr, "[tab %u] load event at %llu ms (cpu: main thread %.0f ms, process %.0f ms; "
             "%u frames built, %.0f ms, %.0f ms cpu)\n",
             g_tab, loaded_at - g_start_tick, cpu_t, cpu_p, frames, frames_wall, frames_cpu);
+    { extern double page_load_trace_clock(void); double c_ = page_load_trace_clock();
+      if (c_ > 0.0) fprintf(stderr, "[load-trace] %.1f load event (navigation at %.1f)\n", c_, c_ - (double)(loaded_at - g_start_tick)); }
+    { extern void cyber_pgo_dump_load(void); cyber_pgo_dump_load(); }
     memory_report("at the load event");
     {
         DomFetchStats fs;
@@ -3615,7 +3754,7 @@ load:
         page_turn(true, false, (int)g_width, (int)g_height, &t);
         if (t.new_frame) trace("turn built", 0);
         if (t.new_frame) {
-            content_at = GetTickCount64();
+            content_at = load_ms();
             cpu_ms(&content_cpu, &cpu_p);
             rebuilds++;
             g_content_height = frame_extent(&page_frame()->dl);
@@ -3640,7 +3779,7 @@ load:
         if (video && !video_started) {
             cpu_ms(&cpu_t, &cpu_p);
             fprintf(stderr, "[tab %u] video playing at %llu ms (cpu: main thread %.0f ms, process %.0f ms)\n",
-                    g_tab, GetTickCount64() - g_start_tick, cpu_t, cpu_p);
+                    g_tab, load_ms() - g_start_tick, cpu_t, cpu_p);
             video_started = true;
         }
         bool virtual_time = page_clock_virtual();
@@ -3658,7 +3797,7 @@ load:
             }
         }
         if (g_need_paint && !g_in_flight && !g_hidden) paint();
-        if (!settled && GetTickCount64() - content_at > 3000) {
+        if (!settled && load_ms() - content_at > 3000) {
             page_frame_stats(&frames, &frames_wall, &frames_cpu);
             fprintf(stderr, "[tab %u] content settled at %llu ms (%u rebuilt frames after the load event; "
                     "%u frames built in all, %.0f ms, %.0f ms cpu; main thread cpu by then %.0f ms)\n",
@@ -3787,7 +3926,8 @@ next:
     g_elsewhere[0] = 0;
     g_title[0] = 0;
     g_url_sent[0] = 0;
-    g_start_tick = GetTickCount64();
+    g_start_tick = load_ms();
+    nav_origin(g_next_nav_ms);
     reused = true;
     send_state(TAB_LOADING);
     goto load;

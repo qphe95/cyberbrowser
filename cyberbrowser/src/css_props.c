@@ -11125,17 +11125,26 @@ bool css_syntax_component(const char *syntax, const char *value, char *type, siz
 }
 
 /* The @property rules of a sheet's text: those with all they need are registered. */
+extern int css_at_offsets(const char *css, size_t len, const char *at, uint32_t **offs);
 void css_reg_scan_css(const char *css, size_t len) {
     const char *end = css + len, *p = css;
+    /* (the @property rules' places, memoed per sheet text: css_at_offsets) */
+    uint32_t *ao_ = NULL;
+    int an_ = css_at_offsets(css, len, "property", &ao_), ai_ = 0;
+    if (an_ == 0) return;
     while (p < end) {
         const char *at = NULL;
+        if (an_ > 0) {
+            while (ai_ < an_ && css + ao_[ai_] < p) ai_++;
+            if (ai_ < an_ && css + ao_[ai_] + 9 <= end) at = css + ao_[ai_];
+        } else
         /* (every forced layout scans each sheet with an @property again: memchr to each '@') */
         for (const char *q = p; q + 9 <= end; q++) {
             q = memchr(q, '@', (size_t)(end - q));
             if (!q || q + 9 > end) break;
             if (!strncasecmp(q + 1, "property", 8)) { at = q; break; }
         }
-        if (!at) return;
+        if (!at) break;
         const char *q = at + 9;
         while (q < end && isspace((unsigned char)*q)) q++;
         const char *ns = q;
@@ -11143,7 +11152,7 @@ void css_reg_scan_css(const char *css, size_t len) {
         char name[128] = "";
         if ((size_t)(q - ns) < sizeof name) { memcpy(name, ns, (size_t)(q - ns)); name[q - ns] = 0; }
         while (q < end && *q != '{') q++;
-        if (q >= end) return;
+        if (q >= end) break;
         const char *body = ++q;
         int depth = 1;
         while (q < end && depth) { if (*q == '{') depth++; else if (*q == '}') depth--; q++; }
@@ -11199,6 +11208,7 @@ void css_reg_scan_css(const char *css, size_t len) {
         free(syntax);
         free(initial);
     }
+    free(ao_);
 }
 
 /* A syntax string's own grammar (css-properties-values-api 5.3). */

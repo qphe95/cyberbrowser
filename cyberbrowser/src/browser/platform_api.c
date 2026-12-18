@@ -5,6 +5,7 @@
  * (browser/canvas_api.js), then its WebGL and WebGPU contexts
  * (browser/webgpu_api.c); XPath (browser/xpath.js); execCommand
  * (browser/editing.js); Streams (browser/streams.js); WebAssembly (browser/wasm.js, made from browser/wasm/). */
+#include <windows.h>
 #include <string.h>
 #include <quickjs.h>
 #include <quickjs_gc_unified.h>
@@ -259,16 +260,45 @@ static void platform_api_report(JSContextHandle ctx, const char *name)
  * the first time in this process, its bytecode kept and read into every
  * runtime after that (a same-site navigation makes a new one,
  * page_engine_reset) rather than parsed again. */
+/* (each script's bytecode as read into the page's heap, kept and run again in every realm made in it: an
+ * iframe's realm read them all anew, ~10 ms of its ~40 ms; a closure runs in the realm it was made in, not
+ * its bytecode's.  Read in the page's main realm only (a frame's would be kept alive by it), gone with the
+ * heap (platform_api_reset_shared), saved and put back with the engine snapshot.  CYBER_BUILTIN_SHARE=0: off) */
+#define BI_MAX 48
+static GCHandle g_bi_bc[BI_MAX];
+static JSRuntimeHandle g_bi_rt;
+static bool bi_share_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("CYBER_BUILTIN_SHARE"); on = !(e && e[0] == '0') && !getenv("QJS_CLOSURE_REALM"); }
+    return on;
+}
+void platform_api_bi_get(GCHandle *out, int n, JSRuntimeHandle *rt) { memcpy(out, g_bi_bc, sizeof(GCHandle) * (size_t)(n < BI_MAX ? n : BI_MAX)); *rt = g_bi_rt; }
+void platform_api_bi_set(const GCHandle *in, int n, JSRuntimeHandle rt) { memcpy(g_bi_bc, in, sizeof(GCHandle) * (size_t)(n < BI_MAX ? n : BI_MAX)); g_bi_rt = rt; }
+static void bi_reset(void) { memset(g_bi_bc, 0, sizeof g_bi_bc); g_bi_rt = GC_HANDLE_NULL; }
+static void bi_keep(bool share, JSContextHandle ctx, int i, GCValue fn) {
+    extern JSContextHandle g_js_context;
+    if (!share || ctx != g_js_context || i < 0 || i >= BI_MAX || g_bi_bc[i] != GC_HANDLE_NULL || JS_VALUE_GET_TAG(fn) != JS_TAG_FUNCTION_BYTECODE) return;
+    g_bi_bc[i] = GC_VALUE_GET_HANDLE(fn);
+    gc_add_root(g_bi_bc[i]);
+}
+
 GCValue builtin_eval(JSContextHandle ctx, const char *src, const char *name)
 {
     JS_MarkBuiltinScript(name);
-    static struct { const char *src; uint8_t *bc; size_t len; } cache[48];
+    static struct { const char *src; uint8_t *bc; size_t len; } cache[BI_MAX];
     static int n;
     size_t slen = strlen(src);
+    extern JSContextHandle g_js_context;
+    JSRuntimeHandle rt_ = JS_GetRuntime(ctx);
+    bool share = bi_share_on() && SAFE_VALID(g_js_context) && JS_GetRuntime(g_js_context) == rt_;
+    if (share && g_bi_rt != rt_) { bi_reset(); g_bi_rt = rt_; }
     for (int i = 0; i < n; i++) {
         if (cache[i].src != src) continue;
+        if (share && g_bi_bc[i] != GC_HANDLE_NULL)
+            return JS_EvalFunction(ctx, GC_MKHANDLE(JS_TAG_FUNCTION_BYTECODE, g_bi_bc[i]));
         GCValue fn = JS_ReadObjectWithSource(ctx, cache[i].bc, cache[i].len, JS_READ_OBJ_BYTECODE, src, slen);
         if (JS_IsException(fn)) break;
+        bi_keep(share, ctx, i, fn);
         return JS_EvalFunction(ctx, fn);
     }
     /* (and the first time in this process: what an earlier one saved, the
@@ -286,6 +316,7 @@ GCValue builtin_eval(JSContextHandle ctx, const char *src, const char *name)
                 cache[n].src = src;
                 cache[n].bc = dbc;
                 cache[n].len = dlen;
+                bi_keep(share, ctx, n, dfn);
                 n++;
             } else {
                 free(dbc);
@@ -304,6 +335,7 @@ GCValue builtin_eval(JSContextHandle ctx, const char *src, const char *name)
             cache[n].src = src;
             cache[n].bc = bc;
             cache[n].len = len;
+            bi_keep(share, ctx, n, fn);
             n++;
             if (disk) code_cache_note_builtin(src, slen, name, bc, len);
         } else if (JS_HasException(ctx)) {
@@ -324,11 +356,23 @@ static GCValue js_fn_scripted(JSContextHandle ctx, GCValue this_val, int argc, G
 static void platform_api_run(JSContextHandle ctx, const char *src, const char *name,
                              GCValue global, GCValue window)
 {
+    /* (CYBER_SHIM_TIME=1: each script's read and run, per realm) */
+    static int tm_ = -1;
+    if (tm_ < 0) tm_ = getenv("CYBER_SHIM_TIME") != NULL;
+    LARGE_INTEGER q0, q1, q2, qf;
+    if (tm_) QueryPerformanceCounter(&q0);
     GCValue fn = builtin_eval(ctx, src, name);
+    if (tm_) QueryPerformanceCounter(&q1);
     if (JS_IsException(fn)) { platform_api_report(ctx, name); return; }
     if (!JS_IsFunction(ctx, fn)) return;    /* (a bundle that runs itself: nothing to call) */
     GCValue args[2] = { global, window };
     if (JS_IsException(JS_Call(ctx, fn, JS_UNDEFINED, 2, args))) platform_api_report(ctx, name);
+    if (tm_) {
+        QueryPerformanceCounter(&q2);
+        QueryPerformanceFrequency(&qf);
+        fprintf(stderr, "[shim] %s read %.3f run %.3f ms\n", name, (q1.QuadPart - q0.QuadPart) * 1e3 / qf.QuadPart,
+                (q2.QuadPart - q1.QuadPart) * 1e3 / qf.QuadPart);
+    }
 }
 
 /* (eval and new Function under a Content Security Policy: csp.js __cyberCspEval, which throws the EvalError) */
@@ -367,7 +411,7 @@ static GCValue tt_code_like(JSContextHandle ctx, GCValue obj)
 /* (what the realms of this heap share: the origin private file systems, fs.js; gone with the heap) */
 static GCValue g_shared_store;
 static bool g_shared_made;
-void platform_api_reset_shared(void) { g_shared_made = false; }
+void platform_api_reset_shared(void) { g_shared_made = false; bi_reset(); }
 /* (the engine snapshot's: the store its realms hold, back with it on a restore, page_engine.c) */
 GCValue platform_api_shared_get(void) { return g_shared_made ? g_shared_store : JS_UNDEFINED; }
 void platform_api_shared_set(GCValue v) { if (GC_IS_REFERENCE(v)) { g_shared_store = v; g_shared_made = true; } }

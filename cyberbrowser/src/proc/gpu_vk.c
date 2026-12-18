@@ -174,14 +174,114 @@ typedef struct Img {
     VkFormat fmt;                   /* (canvas scratch images: theirs; else 0) */
     VkDeviceSize alloc;             /* (what its memory took: CYBER_GPU_MEM_LOG) */
     int32_t ox, oy;                 /* (a target's mask copy: where in the target its pixel 0, 0 is) */
+    int32_t pool;                   /* (its memory a piece of a pool block's, img_pool: the block + 1; 0 its own) */
+    VkDeviceSize off;
 } Img;
 
+/* Small images' memory, pieces of IMG_POOL_BLOCK blocks: a vkAllocateMemory and vkFreeMemory each cost Google Docs'
+ * first frame ~1 ms an icon (~200 of them).  Only optimal-tiled images are put there, so they may sit side by side.
+ * CYBER_GPU_IMG_POOL=0: each its own, as before. */
+#define IMG_POOL_BLOCK ((VkDeviceSize)32 << 20)
+#define IMG_POOL_MAX_PIECE ((VkDeviceSize)1 << 20)
+#define IMG_POOL_BLOCKS 64
+#define IMG_POOL_FREE 4096
+typedef struct PoolBlock {
+    VkDeviceMemory mem;
+    uint32_t type;
+    struct { VkDeviceSize off, size; } *fr;   /* (its free ranges, by offset) */
+    int nfr, used;
+} PoolBlock;
+static PoolBlock g_ipool[IMG_POOL_BLOCKS];
+static int pool_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("CYBER_GPU_IMG_POOL"); on = !(e && e[0] == '0'); }
+    return on;
+}
+/* (a piece of size, aligned, of a block of memory type t: the block + 1, its offset; 0 none) */
+static int pool_take(uint32_t t, VkDeviceSize size, VkDeviceSize align, VkDeviceSize *off);
+static void pool_give(int pool, VkDeviceSize off, VkDeviceSize size);
+
+static void fence_settle(void);
 static void img_free(Img *i) {
+    if (i->img) fence_settle();   /* (an async submit may still read or write it) */
     if (i->mem) { g_mem_dev -= i->alloc < g_mem_dev ? i->alloc : g_mem_dev; g_mem_dev_n--; }
     if (i->view) vkDestroyImageView(g_dev, i->view, NULL);
     if (i->img) vkDestroyImage(g_dev, i->img, NULL);
-    if (i->mem) vkFreeMemory(g_dev, i->mem, NULL);
+    if (i->mem && i->pool) pool_give(i->pool, i->off, i->alloc);
+    else if (i->mem) vkFreeMemory(g_dev, i->mem, NULL);
     memset(i, 0, sizeof(*i));
+}
+
+static int pool_take(uint32_t t, VkDeviceSize size, VkDeviceSize align, VkDeviceSize *off) {
+    if (align == 0) align = 1;
+    for (int pass = 0; pass < 2; pass++) {
+        for (int b = 0; b < IMG_POOL_BLOCKS; b++) {
+            PoolBlock *p = &g_ipool[b];
+            if (!p->mem) {
+                if (pass == 0) continue;
+                VkMemoryAllocateInfo ai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+                ai.allocationSize = IMG_POOL_BLOCK;
+                ai.memoryTypeIndex = t;
+                p->fr = calloc(IMG_POOL_FREE, sizeof(*p->fr));
+                if (!p->fr || vkAllocateMemory(g_dev, &ai, NULL, &p->mem) != VK_SUCCESS) { free(p->fr); p->fr = NULL; p->mem = VK_NULL_HANDLE; return 0; }
+                p->type = t;
+                p->fr[0].off = 0;
+                p->fr[0].size = IMG_POOL_BLOCK;
+                p->nfr = 1;
+                p->used = 0;
+            }
+            if (p->type != t) continue;
+            for (int k = 0; k < p->nfr; k++) {
+                VkDeviceSize o = (p->fr[k].off + align - 1) / align * align, end = p->fr[k].off + p->fr[k].size;
+                if (o + size > end) continue;
+                VkDeviceSize lead = o - p->fr[k].off, tail = end - (o + size);
+                if (lead && tail) {   /* (split in two: one more range) */
+                    if (p->nfr >= IMG_POOL_FREE) continue;
+                    memmove(&p->fr[k + 2], &p->fr[k + 1], (size_t)(p->nfr - k - 1) * sizeof(*p->fr));
+                    p->nfr++;
+                    p->fr[k].size = lead;
+                    p->fr[k + 1].off = o + size;
+                    p->fr[k + 1].size = tail;
+                } else if (lead) {
+                    p->fr[k].size = lead;
+                } else if (tail) {
+                    p->fr[k].off = o + size;
+                    p->fr[k].size = tail;
+                } else {
+                    memmove(&p->fr[k], &p->fr[k + 1], (size_t)(p->nfr - k - 1) * sizeof(*p->fr));
+                    p->nfr--;
+                }
+                p->used++;
+                *off = o;
+                return b + 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static void pool_give(int pool, VkDeviceSize off, VkDeviceSize size) {
+    PoolBlock *p = &g_ipool[pool - 1];
+    int k = 0;
+    while (k < p->nfr && p->fr[k].off < off) k++;
+    bool prev = k > 0 && p->fr[k - 1].off + p->fr[k - 1].size == off;
+    bool next = k < p->nfr && off + size == p->fr[k].off;
+    if (prev && next) {
+        p->fr[k - 1].size += size + p->fr[k].size;
+        memmove(&p->fr[k], &p->fr[k + 1], (size_t)(p->nfr - k - 1) * sizeof(*p->fr));
+        p->nfr--;
+    } else if (prev) {
+        p->fr[k - 1].size += size;
+    } else if (next) {
+        p->fr[k].off = off;
+        p->fr[k].size += size;
+    } else if (p->nfr < IMG_POOL_FREE) {
+        memmove(&p->fr[k + 1], &p->fr[k], (size_t)(p->nfr - k) * sizeof(*p->fr));
+        p->fr[k].off = off;
+        p->fr[k].size = size;
+        p->nfr++;
+    }   /* (else lost until the block is: its free list full) */
+    p->used--;
 }
 
 static bool img_new_levels(Img *i, VkFormat fmt, uint32_t w, uint32_t h, VkImageUsageFlags usage, uint32_t levels);
@@ -206,6 +306,20 @@ static bool img_new_levels(Img *i, VkFormat fmt, uint32_t w, uint32_t h, VkImage
     VkMemoryRequirements mr;
     vkGetImageMemoryRequirements(g_dev, i->img, &mr);
     int32_t t = memory_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (t >= 0 && mr.size <= IMG_POOL_MAX_PIECE && pool_on()) {
+        VkDeviceSize off = 0;
+        int pb = pool_take((uint32_t)t, mr.size, mr.alignment, &off);
+        if (pb) {
+            if (vkBindImageMemory(g_dev, i->img, g_ipool[pb - 1].mem, off) != VK_SUCCESS) {
+                pool_give(pb, off, mr.size);
+            } else {
+                i->mem = g_ipool[pb - 1].mem;
+                i->pool = pb;
+                i->off = off;
+                goto bound;
+            }
+        }
+    }
     VkMemoryAllocateInfo ai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
     ai.allocationSize = mr.size;
     ai.memoryTypeIndex = (uint32_t)t;
@@ -215,6 +329,7 @@ static bool img_new_levels(Img *i, VkFormat fmt, uint32_t w, uint32_t h, VkImage
         img_free(i);
         return false;
     }
+bound:
     i->alloc = mr.size;
     g_mem_dev += mr.size;
     g_mem_dev_n++;
@@ -265,14 +380,40 @@ static void barrier(VkCommandBuffer cb, VkImage img, VkImageLayout *layout, VkIm
 
 /* (a submit of g_cb not waited for: a vector image made, which the queue's later work sees in order) */
 static bool g_fence_pending;
+/* Image work batched (CYBER_GPU_BATCH=0: each submitted and waited for at its next begin): what TG_IMAGE_FX,
+ * _VEC, uploads and canvases record stays in the main command buffer, open, until something else is submitted
+ * or waited for -- one submit for a tab's images instead of one each (Google Docs' first frame waited behind
+ * 209 submits and waits, ~105 ms).  Buffers they write are bump-allocated (batch_alloc), pools filled before
+ * reset, so nothing recorded is overwritten. */
+static VkCommandBuffer g_main_cb;
+static bool g_open;
+static int batch_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("CYBER_GPU_BATCH"); on = !(e && e[0] == '0'); } return on; }
+static void batch_flush(void);
+/* (time waited for g_fence and submits, and how many: CYBER_TRACE_STEPS says, per tab's messages taken) */
+double g_vk_wait_ms; unsigned g_vk_waits;
+static double vk_qpc_ms(void) { static LARGE_INTEGER f_; LARGE_INTEGER c_; if (!f_.QuadPart) QueryPerformanceFrequency(&f_); QueryPerformanceCounter(&c_); return c_.QuadPart * 1000.0 / f_.QuadPart; }
+/* Scratch images given up while the batch may still use them (a filter's or a vector image's of another size):
+ * freed once it has run, not after a wait for the device each (Google Docs' filters, of many sizes, waited ~70 ms
+ * that way before its first frame). */
+typedef struct { Img img; VkFramebuffer fb; } Retired;
+static Retired g_retired[512];
+static int g_nretired;
+static bool g_freeing;
+static void retired_free(void);
 static void fence_settle(void) {
-    if (!g_fence_pending) return;
+    if (g_freeing) return;
+    batch_flush();
+    if (!g_fence_pending) { if (g_nretired) retired_free(); return; }
     g_fence_pending = false;
+    double w0_ = vk_qpc_ms();
     vkWaitForFences(g_dev, 1, &g_fence, VK_TRUE, 10000000000ull);
+    g_vk_wait_ms += vk_qpc_ms() - w0_; g_vk_waits++;
     vkResetFences(g_dev, 1, &g_fence);
+    if (g_nretired) retired_free();
 }
 
 static bool begin(void) {
+    if (g_open && g_cb == g_main_cb) return true;   /* (the batch open: recorded on) */
     fence_settle();
     vkResetCommandBuffer(g_cb, 0);
     VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
@@ -282,6 +423,7 @@ static bool begin(void) {
 
 /* End and submit g_cb, not waiting: the next begin() (or fence_settle()) does. */
 static bool submit_async(void) {
+    if (batch_on() && g_cb == g_main_cb && g_main_cb) { g_open = true; return true; }   /* (submitted with what follows) */
     if (!ok(vkEndCommandBuffer(g_cb), "vkEndCommandBuffer")) return false;
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
     si.commandBufferCount = 1;
@@ -293,6 +435,7 @@ static bool submit_async(void) {
 
 /* End, submit (after `wait`, if any) and wait for it. */
 static bool submit(VkSemaphore wait) {
+    if (g_cb == g_main_cb) g_open = false;   /* (the batch, if open, in this one) */
     if (!ok(vkEndCommandBuffer(g_cb), "vkEndCommandBuffer")) return false;
     VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
@@ -304,9 +447,56 @@ static bool submit(VkSemaphore wait) {
         si.pWaitDstStageMask = &stage;
     }
     if (!ok(vkQueueSubmit(g_queue, 1, &si, g_fence), "vkQueueSubmit")) return false;
+    double w0_ = vk_qpc_ms();
     bool done = ok(vkWaitForFences(g_dev, 1, &g_fence, VK_TRUE, 10000000000ull), "vkWaitForFences");
+    g_vk_wait_ms += vk_qpc_ms() - w0_; g_vk_waits++;
     vkResetFences(g_dev, 1, &g_fence);
     return done;
+}
+static void img_free(Img *i);
+/* (the main command buffer's work all run, as fence_settle leaves it; the render slots don't read these) */
+static void retired_free(void) {
+    g_freeing = true;
+    for (int k = 0; k < g_nretired; k++) {
+        if (g_retired[k].fb) vkDestroyFramebuffer(g_dev, g_retired[k].fb, NULL);
+        img_free(&g_retired[k].img);
+    }
+    g_nretired = 0;
+    g_freeing = false;
+}
+static void retire(Img *img, VkFramebuffer fb) {
+    if (g_nretired == (int)(sizeof g_retired / sizeof g_retired[0])) fence_settle();
+    g_retired[g_nretired].img = *img;
+    g_retired[g_nretired].fb = fb;
+    g_nretired++;
+}
+/* The open batch submitted, not waited for (fence_settle waits). */
+static void batch_flush(void) {
+    if (!g_open) return;
+    g_open = false;
+    if (!ok(vkEndCommandBuffer(g_main_cb), "vkEndCommandBuffer (batch)")) return;
+    VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &g_main_cb;
+    if (ok(vkQueueSubmit(g_queue, 1, &si, g_fence), "vkQueueSubmit (batch)")) g_fence_pending = true;
+}
+/* A part of b for n bytes, past what the open batch's work uses (*cur): the buffer's start, after all of it has run,
+ * when it doesn't fit.  Several for one op: batch_room first, so the second doesn't move the first's. */
+static VkDeviceSize g_ssbo_align;
+static bool batch_room(const Buf *b, VkDeviceSize cur, VkDeviceSize n) {
+    VkDeviceSize a = g_ssbo_align ? g_ssbo_align : 256, o = (cur + a - 1) / a * a;
+    return b->buf && o + n <= b->size;
+}
+static bool batch_alloc(Buf *b, VkDeviceSize *cur, VkDeviceSize n, VkBufferUsageFlags usage, VkDeviceSize *off) {
+    VkDeviceSize a = g_ssbo_align ? g_ssbo_align : 256, o = (*cur + a - 1) / a * a;
+    if (!b->buf || o + n > b->size) {
+        fence_settle();
+        o = 0;
+        if (!buf_need(b, n < (16u << 20) ? (16u << 20) : n, usage)) return false;   /* (16 MB: Docs' 2 MB icon sprite fit past the batch's others) */
+    }
+    *cur = o + n;
+    *off = o;
+    return true;
 }
 
 /* ---- textures --------------------------------------------------------------------------- */
@@ -374,8 +564,24 @@ static void vk_texture_update(GpuTexture *t, uint32_t y0, uint32_t rows, const u
     if (!t || rows == 0 || y0 >= t->img.h) return;
     if (rows > t->img.h - y0) rows = t->img.h - y0;
     VkDeviceSize bytes = (VkDeviceSize)t->img.w * rows * (t->rgba ? 4 : 1);
-    if (!buf_need(&g_staging, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT) || !begin()) return;
-    memcpy(g_staging.map, pixels, (size_t)bytes);
+    /* One submit, not waited for (CYBER_UPLOAD_SYNC=1: two, each waited): the pixels, then the premultiplied
+     * ones the mipmaps start from, side by side in the staging buffer (Google Docs' 840 KB image took 28 ms
+     * of the GPU process ahead of its first frame) */
+    static int sync_env = -1;
+    if (sync_env < 0) { const char *e_ = getenv("CYBER_UPLOAD_SYNC"); sync_env = e_ && e_[0] == '1'; }
+    VkDeviceSize moff = sync_env || !t->levels ? 0 : (bytes + 255) & ~(VkDeviceSize)255;
+    static int ut_ = -1; if (ut_ < 0) ut_ = getenv("CYBER_UPLOAD_TIME") != NULL;
+    LARGE_INTEGER uq_[6], uf_; if (ut_) { QueryPerformanceFrequency(&uf_); QueryPerformanceCounter(&uq_[0]); }
+    /* (a part of the staging buffer the open batch doesn't read) */
+    static VkDeviceSize st_cur;
+    VkDeviceSize so = 0;
+    if (!batch_on() || sync_env) { fence_settle(); st_cur = 0; }
+    if (!batch_room(&g_staging, st_cur, moff + bytes)) { fence_settle(); st_cur = 0; }
+    if (ut_) QueryPerformanceCounter(&uq_[1]);
+    if (!batch_alloc(&g_staging, &st_cur, moff + bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &so) || !begin()) return;
+    if (ut_) QueryPerformanceCounter(&uq_[2]);
+    memcpy((uint8_t *)g_staging.map + so, pixels, (size_t)bytes);
+    if (ut_) QueryPerformanceCounter(&uq_[3]);
     barrier(g_cb, t->img.img, &t->img.layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     VkBufferImageCopy c;
     memset(&c, 0, sizeof(c));
@@ -385,17 +591,22 @@ static void vk_texture_update(GpuTexture *t, uint32_t y0, uint32_t rows, const u
     c.imageExtent.width = t->img.w;
     c.imageExtent.height = rows;
     c.imageExtent.depth = 1;
+    c.bufferOffset = so;
     vkCmdCopyBufferToImage(g_cb, g_staging.buf, t->img.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
     barrier(g_cb, t->img.img, &t->img.layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    if (!submit(VK_NULL_HANDLE) || !t->levels) return;
+    if (!t->levels) { if (sync_env) submit(VK_NULL_HANDLE); else submit_async(); return; }
+    if (sync_env) {
+        if (!submit(VK_NULL_HANDLE)) return;
     /* The mipmaps: the rows premultiplied into level 0, each level after
      * halved from the one before (a whole image comes at once; a part, the
      * levels from all of level 0 as it is). */
-    if (!begin()) return;
+        if (!begin()) return;
+    }
+    c.bufferOffset = so + moff;
     /* (read from the caller's pixels, written to the staging buffer only: it
      * is mapped write-combined, where reading back each byte to premultiply it
      * in place took ~300 ms for a 1600x1000 image) */
-    uint8_t *px = (uint8_t *)g_staging.map;
+    uint8_t *px = (uint8_t *)g_staging.map + so + moff;
     for (VkDeviceSize i = 0; i < bytes; i += 4) {
         uint32_t v;
         memcpy(&v, pixels + i, 4);
@@ -427,7 +638,9 @@ static void vk_texture_update(GpuTexture *t, uint32_t y0, uint32_t rows, const u
     level_barrier(t->mips.img, 0, t->levels - 1, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     level_barrier(t->mips.img, t->levels - 1, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     t->mips.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    submit(VK_NULL_HANDLE);
+    if (ut_) QueryPerformanceCounter(&uq_[4]);
+    if (sync_env) submit(VK_NULL_HANDLE); else submit_async();
+    if (ut_ && bytes > 100000) { QueryPerformanceCounter(&uq_[5]); double k_ = 1000.0 / uf_.QuadPart; fprintf(stderr, "[gpu] upload %ux%u: settle %.1f, staging %.1f, copy %.1f, premul+record %.1f, submit %.1f ms\n", t->img.w, rows, (uq_[1].QuadPart - uq_[0].QuadPart) * k_, (uq_[2].QuadPart - uq_[1].QuadPart) * k_, (uq_[3].QuadPart - uq_[2].QuadPart) * k_, (uq_[4].QuadPart - uq_[3].QuadPart) * k_, (uq_[5].QuadPart - uq_[4].QuadPart) * k_); }
 }
 
 /* ---- a tab's arena, imported (VK_EXT_external_memory_host) ---- */
@@ -495,6 +708,7 @@ static void *vk_host_import(const void *ptr, size_t bytes) {
 static void vk_host_free(void *hv) {
     HostBuf *h = (HostBuf *)hv;
     if (!h) return;
+    fence_settle();
     vkDeviceWaitIdle(g_dev);
     vkDestroyBuffer(g_dev, h->buf, NULL);
     vkFreeMemory(g_dev, h->mem, NULL);
@@ -940,6 +1154,7 @@ static bool vk_texture_yuv(GpuTexture **tp, uint32_t w, uint32_t h, void *hv, si
 static void vk_target_free(GpuTarget *t);
 static void vk_texture_free(GpuTexture *t) {
     if (!t) return;
+    fence_settle();
     vkDeviceWaitIdle(g_dev);
     if (t->yview) vkDestroyImageView(g_dev, t->yview, NULL);
     img_free(&t->img);
@@ -984,6 +1199,7 @@ static void target_trim(GpuTarget *t) {
 
 static void vk_target_free(GpuTarget *t) {
     if (!t) return;
+    fence_settle();
     vkDeviceWaitIdle(g_dev);
     if (t->fb) vkDestroyFramebuffer(g_dev, t->fb, NULL);
     img_free(&t->img);
@@ -1784,6 +2000,7 @@ static PFN_vkWaitForPresentKHR p_vkWaitForPresentKHR;
 static Chain g_chains[MAX_CHAINS];
 
 static void chain_free(Chain *c) {
+    fence_settle();
     vkDeviceWaitIdle(g_dev);
     fence_settle();
     if (c->chain) vkDestroySwapchainKHR(g_dev, c->chain, NULL);
@@ -1861,6 +2078,7 @@ static Chain *chain_make(HWND hwnd) {
     }
     ci.clipped = VK_TRUE;
     ci.oldSwapchain = old;
+    fence_settle();
     vkDeviceWaitIdle(g_dev);
     VkResult r = vkCreateSwapchainKHR(g_dev, &ci, NULL, &c->chain);
     if (r != VK_SUCCESS && ci.presentMode != VK_PRESENT_MODE_FIFO_KHR) {
@@ -1959,9 +2177,34 @@ static VkRenderPass g_rp_fx;
 static VkPipelineLayout g_fx_layout;
 static VkPipeline g_fx_pipe, g_fx_pipe8;   /* (8: into an RGBA8 image, the last op's: its colors rounded as a render pass rounds them) */
 static VkDescriptorPool g_fx_dpool;
+#define FX_POOL_MUL 32   /* (images whose sets the pool holds before a reset: a batch's) */
 static Buf g_fx_ops, g_fx_tab;
 typedef struct FxImg { Img img; VkFramebuffer fb; } FxImg;
-static FxImg g_fx_img[TG_FX_MAX_OPS + 3];   /* (each op's result, a two-pass op's middle, the image's) */
+/* A filter's scratch images (each op's result, a two-pass op's middle, the image's; out8 the image made, RGBA8), kept
+ * per size: one set, remade at each new size after vkDeviceWaitIdle, cost Google Docs' icons -- 76 filters of a few
+ * sizes before its first frame -- ~3.3 ms each, the stall and the allocations.  Small sizes (each side <= FX_BANK_SIDE)
+ * have FX_BANKS sets, the least used remade; larger ones bank 0, as before. */
+#define FX_BANKS 16
+#define FX_BANK_SIDE 256
+typedef struct FxBank { uint32_t w, h; uint64_t used; FxImg img[TG_FX_MAX_OPS + 3]; FxImg out8; } FxBank;
+static FxBank g_fx_banks[FX_BANKS + 1];
+static FxBank *g_fx_cur = &g_fx_banks[0];
+static uint64_t g_fx_tick;
+#define g_fx_img (g_fx_cur->img)
+#define g_fx_out8 (g_fx_cur->out8)
+static void fx_bank_pick(uint32_t w, uint32_t h) {
+    if (w > FX_BANK_SIDE || h > FX_BANK_SIDE || getenv("CYBER_FX_ONE_BANK")) { g_fx_cur = &g_fx_banks[0]; return; }
+    FxBank *best = NULL;
+    for (int i = 1; i <= FX_BANKS; i++) {
+        FxBank *b = &g_fx_banks[i];
+        if (b->w == w && b->h == h) { best = b; break; }
+        if (!best || b->used < best->used) best = b;
+    }
+    best->w = w;
+    best->h = h;
+    best->used = ++g_fx_tick;
+    g_fx_cur = best;
+}
 typedef struct FxPush { int32_t op, pass, k1, k2, s1, s2, a1, a2; } FxPush;
 
 static bool fx_setup(void) {
@@ -1998,10 +2241,10 @@ static bool fx_setup(void) {
     VkShaderModule vs = shader(g_fxv_spv, sizeof(g_fxv_spv)), fs = shader(g_fxf_spv, sizeof(g_fxf_spv));
     if (!vs || !fs) return false;
     g_fx_pipe = pipeline_in(g_fx_layout, vs, fs, false, g_rp_fx);
-    VkDescriptorPoolSize sizes[2] = { { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8 },
-                                      { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 * (2 * TG_FX_MAX_OPS + 4) } };
+    VkDescriptorPoolSize sizes[2] = { { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8 * FX_POOL_MUL },
+                                      { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 * (2 * TG_FX_MAX_OPS + 4) * FX_POOL_MUL } };
     VkDescriptorPoolCreateInfo dp = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
-    dp.maxSets = 2 * TG_FX_MAX_OPS + 8;
+    dp.maxSets = (2 * TG_FX_MAX_OPS + 8) * FX_POOL_MUL;
     dp.poolSizeCount = 2;
     dp.pPoolSizes = sizes;
     return g_fx_pipe && ok(vkCreateDescriptorPool(g_dev, &dp, NULL, &g_fx_dpool), "descriptor pool (fx)");
@@ -2012,9 +2255,13 @@ static FxImg *fx_img(int k, uint32_t w, uint32_t h) {
     FxImg *f = &g_fx_img[k];
     if (f->img.img && f->img.w == w && f->img.h == h) return f;
     if (f->img.img) {
-        vkDeviceWaitIdle(g_dev);
-        if (f->fb) vkDestroyFramebuffer(g_dev, f->fb, NULL);
-        img_free(&f->img);
+        if (batch_on()) retire(&f->img, f->fb);
+        else {
+            fence_settle();
+            vkDeviceWaitIdle(g_dev);
+            if (f->fb) vkDestroyFramebuffer(g_dev, f->fb, NULL);
+            img_free(&f->img);
+        }
         memset(f, 0, sizeof(*f));
     }
     if (!img_new(&f->img, FX_FMT, w, h, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT))
@@ -2088,7 +2335,6 @@ static void fx_sanitize(TgFxOp *o, uint32_t ntab) {
 }
 
 static VkRenderPass g_rp_vec8;
-static FxImg g_fx_out8;
 static FxImg *vec_img(FxImg *f, uint32_t w, uint32_t h, bool eight);
 static bool vk_texture_fx(GpuTexture **tp, uint32_t w, uint32_t h, const TgFxOp *ops_in, uint32_t nops, const float *tab, uint32_t ntab,
                           GpuTexture *source, GpuTexture *const *images, uint32_t flags) {
@@ -2109,11 +2355,25 @@ static bool vk_texture_fx(GpuTexture **tp, uint32_t w, uint32_t h, const TgFxOp 
     if (straight && (flags & TG_FX_TIES_UP)) last->p[1] = 1.0f;
     uint32_t n = nops + 1;
     VkDeviceSize ob = (VkDeviceSize)n * sizeof(TgFxOp), tb = (VkDeviceSize)(ntab ? ntab : 1) * sizeof(float);
-    if (!buf_need(&g_fx_ops, ob, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) || !buf_need(&g_fx_tab, tb, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT))
+    /* (the ops and table in parts of their buffers the batch's earlier work doesn't read; the pool's sets
+     * likewise, reset only once that work has run) */
+    static VkDeviceSize cur_o, cur_t;
+    static uint32_t pool_used;
+    if (!batch_on()) { fence_settle(); cur_o = cur_t = 0; pool_used = FX_POOL_MUL; }
+    if (!batch_room(&g_fx_ops, cur_o, ob) || !batch_room(&g_fx_tab, cur_t, tb) || pool_used >= FX_POOL_MUL) {
+        fence_settle();
+        cur_o = cur_t = 0;
+        vkResetDescriptorPool(g_dev, g_fx_dpool, 0);
+        pool_used = 0;
+    }
+    VkDeviceSize oo, to;
+    if (!batch_alloc(&g_fx_ops, &cur_o, ob, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &oo) ||
+        !batch_alloc(&g_fx_tab, &cur_t, tb, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &to))
         return false;
-    memcpy(g_fx_ops.map, ops, (size_t)ob);
-    if (ntab) memcpy(g_fx_tab.map, tab, (size_t)ntab * sizeof(float));
-    else memset(g_fx_tab.map, 0, sizeof(float));
+    pool_used++;
+    memcpy((uint8_t *)g_fx_ops.map + oo, ops, (size_t)ob);
+    if (ntab) memcpy((uint8_t *)g_fx_tab.map + to, tab, (size_t)ntab * sizeof(float));
+    else memset((uint8_t *)g_fx_tab.map + to, 0, sizeof(float));
     /* (each op's result's space) */
     static uint8_t space[TG_FX_MAX_OPS + 1];
     for (uint32_t k = 0; k < n; k++) space[k] = ops[k].lin ? 1 : 0;
@@ -2125,11 +2385,11 @@ static bool vk_texture_fx(GpuTexture **tp, uint32_t w, uint32_t h, const TgFxOp 
         t->premul = !straight;
         *tp = t;
     }
+    fx_bank_pick(w, h);
     for (uint32_t k = 0; k < n; k++) if (!fx_img((int)k, w, h)) return false;
     if (!vec_img(&g_fx_out8, w, h, true)) return false;
     FxImg *mid = fx_img(TG_FX_MAX_OPS + 1, w, h);
     if (!mid) return false;
-    vkResetDescriptorPool(g_dev, g_fx_dpool, 0);
     VkDescriptorSetAllocateInfo ai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
     ai.descriptorPool = g_fx_dpool;
     ai.descriptorSetCount = 1;
@@ -2137,7 +2397,7 @@ static bool vk_texture_fx(GpuTexture **tp, uint32_t w, uint32_t h, const TgFxOp 
     VkDescriptorSet s0;
     if (vkAllocateDescriptorSets(g_dev, &ai, &s0) != VK_SUCCESS) return false;
     {
-        VkDescriptorBufferInfo bi[2] = { { g_fx_ops.buf, 0, ob }, { g_fx_tab.buf, 0, tb } };
+        VkDescriptorBufferInfo bi[2] = { { g_fx_ops.buf, oo, ob }, { g_fx_tab.buf, to, tb } };
         VkWriteDescriptorSet wr = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
         wr.dstSet = s0;
         wr.descriptorCount = 2;
@@ -2264,23 +2524,28 @@ static bool vk_texture_fx(GpuTexture **tp, uint32_t w, uint32_t h, const TgFxOp 
     }
     barrier(g_cb, src->img, &src->layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     if (msrc != src) barrier(g_cb, msrc->img, &msrc->layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    return submit(VK_NULL_HANDLE);
+    /* not waited for, as vector images: the queue's later work sees it in order (CYBER_FX_SYNC=1: waited) */
+    static int sync_env = -1;
+    if (sync_env < 0) { const char *e_ = getenv("CYBER_FX_SYNC"); sync_env = e_ && e_[0] == '1'; }
+    return sync_env ? submit(VK_NULL_HANDLE) : submit_async();
 }
 
 /* ---- vector drawing (TG_IMAGE_VEC) ------------------------------------------------------- */
 
 #define VEC_FMT VK_FORMAT_R16G16B16A16_SFLOAT   /* (layers and clips: an edge's colors kept, unpremultiplied exactly at the end) */
 #define VEC_FMT8 VK_FORMAT_R8G8B8A8_UNORM
-#define VEC_CHUNK 256   /* (ops a submit: the descriptor sets one pool holds) */
+#define VEC_CHUNK 4096  /* (ops a submit: the descriptor sets one pool holds; at 256 Google Docs' icon sprite waited on ~20 submits) */
 static VkRenderPass g_rp_vec, g_rp_vec8;
 static VkPipelineLayout g_vec_layout;
 static VkPipeline g_vec_fill_pipe, g_vec_clip_pipe, g_vec_out_pipe;
 static VkDescriptorPool g_vec_dpool;
 static Buf g_vec_ops, g_vec_tab;
+static VkDeviceSize g_vec_cur_o, g_vec_cur_t, g_vec_oo, g_vec_to;   /* (the batch's ends; this image's parts) */
+static uint32_t g_vec_sets;
+static double g_vec_t0, g_vec_w0;   /* (the pool's sets the open batch uses) */
 static FxImg g_vec_lay[TG_VEC_MAX_LAYERS];
 static FxImg *g_vec_clip;   /* (TG_VEC_MAX_CLIPS of them, made as they are used) */
 static FxImg g_vec_out;     /* (the image made, its colors unpremultiplied) */
-static FxImg g_fx_out8;     /* (a filter's image made, RGBA8) */
 typedef struct VecPush { int32_t op, tex, clip, mode; } VecPush;
 
 static bool vec_rp(VkFormat fmt, VkRenderPass *rp) {
@@ -2341,9 +2606,13 @@ static bool vec_setup(void) {
 static FxImg *vec_img(FxImg *f, uint32_t w, uint32_t h, bool eight) {
     if (f->img.img && f->img.w == w && f->img.h == h) return f;
     if (f->img.img) {
-        vkDeviceWaitIdle(g_dev);
-        if (f->fb) vkDestroyFramebuffer(g_dev, f->fb, NULL);
-        img_free(&f->img);
+        if (batch_on()) retire(&f->img, f->fb);
+        else {
+            fence_settle();
+            vkDeviceWaitIdle(g_dev);
+            if (f->fb) vkDestroyFramebuffer(g_dev, f->fb, NULL);
+            img_free(&f->img);
+        }
         memset(f, 0, sizeof(*f));
     }
     if (!img_new(&f->img, eight ? VEC_FMT8 : VEC_FMT, w, h, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
@@ -2385,7 +2654,7 @@ static VkDescriptorSet vec_set0(VkDeviceSize ob, VkDeviceSize tb) {
     ai.pSetLayouts = &g_l0;
     VkDescriptorSet s0 = VK_NULL_HANDLE;
     if (vkAllocateDescriptorSets(g_dev, &ai, &s0) != VK_SUCCESS) return VK_NULL_HANDLE;
-    VkDescriptorBufferInfo bi[2] = { { g_vec_ops.buf, 0, ob }, { g_vec_tab.buf, 0, tb } };
+    VkDescriptorBufferInfo bi[2] = { { g_vec_ops.buf, g_vec_oo, ob }, { g_vec_tab.buf, g_vec_to, tb } };
     VkWriteDescriptorSet wr = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
     wr.dstSet = s0;
     wr.descriptorCount = 2;
@@ -2443,14 +2712,28 @@ static bool vk_texture_vec(GpuTexture **tp, uint32_t w, uint32_t h, const uint32
     if (nops == 0 || nops > TG_VEC_MAX_OPS || nlayers == 0 || nlayers > TG_VEC_MAX_LAYERS || nclips > TG_VEC_MAX_CLIPS ||
         layers[0][0] != w || layers[0][1] != h)
         return false;
-    fence_settle();   /* (the last one's ops, table, pool and images free to be written) */
+    g_vec_t0 = vk_qpc_ms();
+    g_vec_w0 = g_vk_wait_ms;
     VkDeviceSize ob = (VkDeviceSize)nops * sizeof(TgVecOp), tb = (VkDeviceSize)(ntab ? ntab : 1) * sizeof(float);
-    if (!buf_need(&g_vec_ops, ob, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) || !buf_need(&g_vec_tab, tb, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT))
+    /* (as TG_IMAGE_FX's: parts of the buffers the open batch doesn't read, the pool's sets past its) */
+    if (!batch_on()) { fence_settle(); g_vec_cur_o = g_vec_cur_t = 0; g_vec_sets = VEC_CHUNK + 2; }
+    if (!batch_room(&g_vec_ops, g_vec_cur_o, ob) || !batch_room(&g_vec_tab, g_vec_cur_t, tb) ||
+        g_vec_sets + (nops < VEC_CHUNK ? nops : VEC_CHUNK) + 2 > VEC_CHUNK + 2) {
+        fence_settle();
+        g_vec_cur_o = g_vec_cur_t = 0;
+        vkResetDescriptorPool(g_dev, g_vec_dpool, 0);
+        g_vec_sets = 0;
+    }
+    VkDeviceSize vo, vt;
+    if (!batch_alloc(&g_vec_ops, &g_vec_cur_o, ob, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &vo) ||
+        !batch_alloc(&g_vec_tab, &g_vec_cur_t, tb, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &vt))
         return false;
-    TgVecOp *ops = (TgVecOp *)g_vec_ops.map;
+    g_vec_oo = vo;
+    g_vec_to = vt;
+    TgVecOp *ops = (TgVecOp *)((uint8_t *)g_vec_ops.map + vo);
     memcpy(ops, ops_in, (size_t)ob);
-    if (ntab) memcpy(g_vec_tab.map, tab, (size_t)ntab * sizeof(float));
-    else memset(g_vec_tab.map, 0, sizeof(float));
+    if (ntab) memcpy((uint8_t *)g_vec_tab.map + vt, tab, (size_t)ntab * sizeof(float));
+    else memset((uint8_t *)g_vec_tab.map + vt, 0, sizeof(float));
     /* (numbers in range, boxes in their layers) */
     for (uint32_t k = 0; k < nops; k++) {
         TgVecOp *o = &ops[k];
@@ -2467,12 +2750,22 @@ static bool vk_texture_vec(GpuTexture **tp, uint32_t w, uint32_t h, const uint32
     if (t && (t->img.w != w || t->img.h != h || t->premul)) { vk_texture_free(t); t = *tp = NULL; }
     /* (the part drawn again: R, x0 y0 x1 y1; all of it unless the texture is kept and one layer drawn) */
     int32_t R[4] = { 0, 0, (int32_t)w, (int32_t)h };
+    /* (a part asked for of one not made yet: made empty first, the part drawn into it -- gpu_main.c's
+     * vector images drawn where frames use them) */
+    bool fresh = false;
+    if (rect && !t && nlayers == 1) {
+        t = vk_texture_new(true, w, h);
+        if (!t) return false;
+        t->premul = false;
+        *tp = t;
+        fresh = true;
+    }
     if (rect && t && nlayers == 1) {
         R[0] = rect[0] < 0 ? 0 : rect[0];
         R[1] = rect[1] < 0 ? 0 : rect[1];
         R[2] = rect[2] > (int32_t)w ? (int32_t)w : rect[2];
         R[3] = rect[3] > (int32_t)h ? (int32_t)h : rect[3];
-        if (R[2] <= R[0] || R[3] <= R[1]) return true;
+        if (R[2] <= R[0] || R[3] <= R[1]) { if (!fresh) return true; R[0] = R[1] = 0; R[2] = R[3] = 1; }
     }
     if (!t) {
         t = vk_texture_new(true, w, h);
@@ -2483,8 +2776,10 @@ static bool vk_texture_vec(GpuTexture **tp, uint32_t w, uint32_t h, const uint32
     /* (one layer: none read as another's paint, every read at its own pixel, so the pool's images may be larger:
      * kept as they are for images of other sizes, not made again at each, a wait for the device and an allocation) */
     bool fit = nlayers == 1;
+    double vf0_ = vk_qpc_ms();
     for (uint32_t k = 0; k < nlayers; k++) if (!vec_img_fit(&g_vec_lay[k], layers[k][0], layers[k][1], false, fit)) return false;
     if (!vec_img_fit(&g_vec_out, w, h, true, fit)) return false;
+    if (getenv("CYBER_VEC_TIME") && nops > 1000) fprintf(stderr, "[gpu] vector image %ux%u: checks %.1f ms (waited %.1f), layers made %.1f ms\n", w, h, vf0_ - g_vec_t0, g_vk_wait_ms - g_vec_w0, vk_qpc_ms() - vf0_);
     static uint8_t made[TG_VEC_MAX_CLIPS];
     static uint16_t clip_layer[TG_VEC_MAX_CLIPS];
     memset(made, 0, nclips ? nclips : 1);
@@ -2493,15 +2788,33 @@ static bool vk_texture_vec(GpuTexture **tp, uint32_t w, uint32_t h, const uint32
         const TgVecOp *o = &ops[k];
         if (o->op == TG_VEC_CLIP && o->out < nclips && !vec_img_fit(&g_vec_clip[o->out], layers[o->layer][0], layers[o->layer][1], false, fit)) return false;
     }
+    double vb0_ = vk_qpc_ms();
     if (!begin()) return false;
+    if (fresh) {
+        VkClearColorValue z_;
+        memset(&z_, 0, sizeof(z_));
+        VkImageSubresourceRange all_ = { VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, 1 };
+        barrier(g_cb, t->img.img, &t->img.layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        vkCmdClearColorImage(g_cb, t->img.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &z_, 1, &all_);
+        if (t->levels) {
+            barrier(g_cb, t->mips.img, &t->mips.layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            vkCmdClearColorImage(g_cb, t->mips.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &z_, 1, &all_);
+        }
+    }
+    if (getenv("CYBER_VEC_TIME") && nops > 1000) fprintf(stderr, "[gpu] vector image %ux%u: before recording %.1f ms (begin %.1f)\n", w, h, vk_qpc_ms() - g_vec_t0, vk_qpc_ms() - vb0_);
     for (uint32_t k = 0; k < nlayers; k++) {
         vec_clear(&g_vec_lay[k]);
         barrier(g_cb, g_vec_lay[k].img.img, &g_vec_lay[k].img.layout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     }
-    vkResetDescriptorPool(g_dev, g_vec_dpool, 0);
     VkDescriptorSet s0 = vec_set0(ob, tb);
     if (!s0) { submit(VK_NULL_HANDLE); return false; }
-    uint32_t in_chunk = 0;
+    uint32_t in_chunk = g_vec_sets + 1;
+    /* Plain fills (no clip read, no texture) one after another into the same layer: drawn in one render pass,
+     * blended in their order, without a pass and a barrier each (Google Docs' 10000x338 icon sprite, 2319 fills,
+     * took ~67 ms of the GPU that way).  CYBER_VEC_MERGE=0: a pass each. */
+    static int merge_on = -1;
+    if (merge_on < 0) { const char *e_ = getenv("CYBER_VEC_MERGE"); merge_on = !(e_ && e_[0] == '0'); }
+    FxImg *open_t = NULL;
     for (uint32_t k = 0; k < nops; k++) {
         const TgVecOp *o = &ops[k];
         FxImg *target;
@@ -2509,6 +2822,8 @@ static bool vk_texture_vec(GpuTexture **tp, uint32_t w, uint32_t h, const uint32
         VkImageView v[2] = { g_dummy_view, g_dummy_view };
         uint32_t L = o->layer;
         uint32_t lw = layers[L][0], lh = layers[L][1];
+        bool plain = merge_on && o->op == TG_VEC_FILL && o->clip == TG_VEC_NO_CLIP && o->paint != TG_VEC_TEXTURE && L < nlayers;
+        if (open_t && !(plain && open_t == &g_vec_lay[L])) { vkCmdEndRenderPass(g_cb); open_t = NULL; }
         /* (the clip read: one made before, over a layer of this size) */
         if (o->clip != TG_VEC_NO_CLIP && o->clip < nclips && made[o->clip] && layers[clip_layer[o->clip]][0] == lw &&
             layers[clip_layer[o->clip]][1] == lh) {
@@ -2546,13 +2861,63 @@ static bool vk_texture_vec(GpuTexture **tp, uint32_t w, uint32_t h, const uint32
                 v[0] = si->view;
             }
         }
-        if (in_chunk == VEC_CHUNK) {
+        if (in_chunk >= VEC_CHUNK) {
             /* (the pool's sets used: what is recorded so far run, a new pool's worth) */
+            if (open_t) { vkCmdEndRenderPass(g_cb); open_t = NULL; }
             if (!submit(VK_NULL_HANDLE) || !begin()) return false;
             vkResetDescriptorPool(g_dev, g_vec_dpool, 0);
             s0 = vec_set0(ob, tb);
             if (!s0) { submit(VK_NULL_HANDLE); return false; }
             in_chunk = 0;
+        }
+        if (plain) {
+            int32_t a0 = (int32_t)o->box[0], a1 = (int32_t)o->box[1], a2 = (int32_t)o->box[2], a3 = (int32_t)o->box[3];
+            if (L == 0) {
+                if (a0 < R[0]) a0 = R[0];
+                if (a1 < R[1]) a1 = R[1];
+                if (a2 > R[2]) a2 = R[2];
+                if (a3 > R[3]) a3 = R[3];
+            }
+            if (a0 < 0) a0 = 0;
+            if (a1 < 0) a1 = 0;
+            if (a2 > (int32_t)lw) a2 = (int32_t)lw;
+            if (a3 > (int32_t)lh) a3 = (int32_t)lh;
+            if (a2 <= a0 || a3 <= a1) continue;
+            if (!open_t) {
+                in_chunk++;
+                VkDescriptorSetAllocateInfo pai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+                pai.descriptorPool = g_vec_dpool;
+                pai.descriptorSetCount = 1;
+                pai.pSetLayouts = &g_l2;
+                VkDescriptorSet ps1;
+                if (vkAllocateDescriptorSets(g_dev, &pai, &ps1) != VK_SUCCESS) { submit(VK_NULL_HANDLE); return false; }
+                VkDescriptorImageInfo pii[2] = { { g_sampler, g_dummy_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+                                                 { g_sampler, g_dummy_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } };
+                VkWriteDescriptorSet pwr = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+                pwr.dstSet = ps1;
+                pwr.descriptorCount = 2;
+                pwr.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                pwr.pImageInfo = pii;
+                vkUpdateDescriptorSets(g_dev, 1, &pwr, 0, NULL);
+                barrier(g_cb, target->img.img, &target->img.layout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+                VkRenderPassBeginInfo prb = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
+                prb.renderPass = g_rp_vec;
+                prb.framebuffer = target->fb;
+                prb.renderArea.extent.width = lw;
+                prb.renderArea.extent.height = lh;
+                vkCmdBeginRenderPass(g_cb, &prb, VK_SUBPASS_CONTENTS_INLINE);
+                vkCmdBindPipeline(g_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_vec_fill_pipe);
+                VkDescriptorSet psets[2] = { s0, ps1 };
+                vkCmdBindDescriptorSets(g_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_vec_layout, 0, 2, psets, 0, NULL);
+                VkViewport pvp = { 0, 0, (float)lw, (float)lh, 0, 1 };
+                vkCmdSetViewport(g_cb, 0, 1, &pvp);
+                open_t = target;
+            }
+            vkCmdPushConstants(g_cb, g_vec_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pu), &pu);
+            VkRect2D psc = { { a0, a1 }, { (uint32_t)(a2 - a0), (uint32_t)(a3 - a1) } };
+            vkCmdSetScissor(g_cb, 0, 1, &psc);
+            vkCmdDraw(g_cb, 3, 1, 0, 0);
+            continue;
         }
         in_chunk++;
         VkDescriptorSetAllocateInfo ai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
@@ -2575,6 +2940,29 @@ static bool vk_texture_vec(GpuTexture **tp, uint32_t w, uint32_t h, const uint32
         rb.framebuffer = target->fb;
         rb.renderArea.extent.width = lw;
         rb.renderArea.extent.height = lh;
+        /* (the pass over the op's box only, CYBER_VEC_FULL_AREA=1 the layer's: Google Docs' 10000x338 icon
+         * sprite, 2319 ops, took ~95 ms of the GPU with a pass over the whole layer each) */
+        static int full_area = -1;
+        if (full_area < 0) { const char *e_ = getenv("CYBER_VEC_FULL_AREA"); full_area = e_ && e_[0] == '1'; }
+        if (!full_area && o->op == TG_VEC_FILL) {
+            int32_t a0 = (int32_t)o->box[0], a1 = (int32_t)o->box[1], a2 = (int32_t)o->box[2], a3 = (int32_t)o->box[3];
+            if (L == 0) {
+                if (a0 < R[0]) a0 = R[0];
+                if (a1 < R[1]) a1 = R[1];
+                if (a2 > R[2]) a2 = R[2];
+                if (a3 > R[3]) a3 = R[3];
+            }
+            if (a0 < 0) a0 = 0;
+            if (a1 < 0) a1 = 0;
+            if (a2 > (int32_t)lw) a2 = (int32_t)lw;
+            if (a3 > (int32_t)lh) a3 = (int32_t)lh;
+            if (a2 > a0 && a3 > a1) {
+                rb.renderArea.offset.x = a0;
+                rb.renderArea.offset.y = a1;
+                rb.renderArea.extent.width = (uint32_t)(a2 - a0);
+                rb.renderArea.extent.height = (uint32_t)(a3 - a1);
+            }
+        }
         vkCmdBeginRenderPass(g_cb, &rb, VK_SUBPASS_CONTENTS_INLINE);
         vkCmdBindPipeline(g_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, o->op == TG_VEC_CLIP ? g_vec_clip_pipe : g_vec_fill_pipe);
         VkDescriptorSet sets[2] = { s0, s1 };
@@ -2603,13 +2991,16 @@ static bool vk_texture_vec(GpuTexture **tp, uint32_t w, uint32_t h, const uint32
         vkCmdDraw(g_cb, 3, 1, 0, 0);
         vkCmdEndRenderPass(g_cb);
     }
+    if (open_t) { vkCmdEndRenderPass(g_cb); open_t = NULL; }
     /* (layer 0 unpremultiplied into the image made) */
-    if (in_chunk == VEC_CHUNK) {
+    if (in_chunk >= VEC_CHUNK) {
         if (!submit(VK_NULL_HANDLE) || !begin()) return false;
         vkResetDescriptorPool(g_dev, g_vec_dpool, 0);
         s0 = vec_set0(ob, tb);
         if (!s0) { submit(VK_NULL_HANDLE); return false; }
+        in_chunk = 1;
     }
+    g_vec_sets = in_chunk + 1;   /* (and the pass below's) */
     {
         Img *l0 = &g_vec_lay[0].img;
         barrier(g_cb, l0->img, &l0->layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -2652,6 +3043,7 @@ static bool vk_texture_vec(GpuTexture **tp, uint32_t w, uint32_t h, const uint32
     /* (not waited for: what draws it is submitted after it, to the same queue, past its barriers) */
     static int sync_env = -1;
     if (sync_env < 0) { const char *e_ = getenv("CYBER_VEC_SYNC"); sync_env = e_ && e_[0] == '1'; }
+    if (sync_env && getenv("CYBER_VEC_TIME")) { LARGE_INTEGER q0_, q1_, fq_; QueryPerformanceFrequency(&fq_); QueryPerformanceCounter(&q0_); bool r_ = submit(VK_NULL_HANDLE); QueryPerformanceCounter(&q1_); fprintf(stderr, "[gpu] vector image %ux%u, %u ops: GPU wait %.1f ms\n", w, h, nops, (q1_.QuadPart - q0_.QuadPart) * 1000.0 / fq_.QuadPart); return r_; }
     return sync_env ? submit(VK_NULL_HANDLE) : submit_async();
 }
 
@@ -2740,6 +3132,7 @@ static FxImg *can_img(FxImg *f, bool eight, uint32_t w, uint32_t h) {
 }
 static FxImg *can_img_make(FxImg *f, VkFormat fmt, bool eight, uint32_t w, uint32_t h) {
     if (f->img.img) {
+        fence_settle();
         vkDeviceWaitIdle(g_dev);
         if (f->fb) vkDestroyFramebuffer(g_dev, f->fb, NULL);
         img_free(&f->img);
@@ -2821,6 +3214,7 @@ static bool can_chunk(bool first) {
 /* One pass: mode over op k, into out (its framebuffer fb, RGBA8 or float), inside scissor sc; its
  * region (packed), in0's origin, numbers; inputs in[0..3] (NULL: the stand-in). */
 /* (the table past the op's own: scratch matrices and kernels a run adds, from g_can_tab0 on) */
+static unsigned g_can_remakes;
 static float *g_can_scr;
 static uint32_t g_can_nscr, g_can_tab0;
 static uint32_t can_scratch(const float *v, int n);
@@ -3100,6 +3494,7 @@ static GpuTexture *can_get(GpuTexture **targets, uint32_t id) { return id < TG_C
 static bool vk_canvas_run(const TgCanOp *ops_in, uint32_t nops, const float *tab, uint32_t ntab, const uint8_t *bytes, uint32_t nbytes,
                           GpuTexture **targets, GpuTexture *const *images) {
     if (!nops || nops > TG_CAN_MAX_OPS || ntab > TG_CAN_MAX_TAB) return true;
+    fence_settle();   /* (the ops and table buffers: the last run, not waited for, may still read them) */
     g_can_rec = false;
     g_can_ob = (VkDeviceSize)nops * sizeof(TgCanOp);
     g_can_tab0 = ntab;
@@ -3122,8 +3517,14 @@ static bool vk_canvas_run(const TgCanOp *ops_in, uint32_t nops, const float *tab
     }
     if (!can_begin()) return false;
     if (!can_chunk(true)) { can_submit(); return false; }
+    static int can_log = -1;
+    if (can_log < 0) can_log = getenv("CYBER_CAN_LOG") ? atoi(getenv("CYBER_CAN_LOG")) : 0;
+    uint32_t nfill_ = 0;
+    g_can_remakes = 0;
+    double ct0_ = vk_qpc_ms(), cw0_ = g_vk_wait_ms;
     for (uint32_t k = 0; k < nops; k++) {
         TgCanOp *o = &ops[k];
+        if (o->op == TG_CAN_FILL) { nfill_++; if (can_log > 1) fprintf(stderr, "[gpu]   fill %u: box %dx%d, %u segs, %u glyphs, paint %u, op %u, filt %u, sh %.0f, clip %d, alpha %.2f\n", k, o->box[2]-o->box[0], o->box[3]-o->box[1], o->seg_n, o->grp_n, o->paint, o->op_, o->filt_n, o->sh[3], o->clip != TG_CAN_NONE, o->alpha); }
         GpuTexture *t = can_get(targets, o->target);
         GpuTexture *clip = o->clip != TG_CAN_NONE ? can_get(targets, o->clip) : NULL;
         if (o->op == TG_CAN_RESET) {
@@ -3158,6 +3559,7 @@ static bool vk_canvas_run(const TgCanOp *ops_in, uint32_t nops, const float *tab
         bool need = !CS->img.img || CS->img.w != W || CS->img.h != H || !CT->img.img || CT->img.w != W || CT->img.h != H ||
                     !CDST->img.img || CDST->img.w != W || CDST->img.h != H;
         if (need) {
+            g_can_remakes++;
             if (!can_submit()) return false;
             if (!can_img(CS, false, W, H) || !can_img(CT, false, W, H) || !can_img(CDST, true, W, H)) return false;
             if (!can_begin() || !can_chunk(true)) return false;
@@ -3189,7 +3591,12 @@ static bool vk_canvas_run(const TgCanOp *ops_in, uint32_t nops, const float *tab
                 pimg = &pt->img;
             }
             Img *in[4] = { NULL, pimg, NULL, NULL };
-            if (!can_pass(k, CM_SRC, all, 0, 0, 0, 0, 0, 0, in, &CS->img, CS->fb, false, all)) return false;
+            /* (with no filter or shadow only the box is read from CS (composite reads it inside sb): drawn there,
+             * not over the whole target -- a line of Docs' text drew its 816x1056 canvas each) */
+            static int full_src = -1;
+            if (full_src < 0) full_src = getenv("CYBER_CAN_FULL_SRC") != NULL;
+            bool plain = !full_src && !o->filt_n && o->sh[3] <= 0 && !(o->flags & (TG_CAN_PART_SHADOW | TG_CAN_PART_SHAPE));
+            if (!can_pass(k, CM_SRC, all, 0, 0, 0, 0, 0, 0, in, &CS->img, CS->fb, false, plain ? sb : all)) return false;
             if (!can_finish(k, o, t, clip, b, sb, tab, (o->flags & TG_CAN_PART_SHADOW) != 0, (o->flags & TG_CAN_PART_SHAPE) != 0, true)) return false;
         } else if (o->op == TG_CAN_CLIP) {
             GpuTexture *in_clip = clip;
@@ -3290,13 +3697,21 @@ static bool vk_canvas_run(const TgCanOp *ops_in, uint32_t nops, const float *tab
             if (!can_pass(k, CM_SCALE, all, -(int)o->dx, -(int)o->dy, 1.0f, 0, 0, 0, ib, &CS->img, CS->fb, false, all)) return false;
             if (!can_finish(k, o, t, clip, all, all, tab, false, false, false)) return false;
             if (!can_submit()) return false;
+            fence_settle();
             vkDeviceWaitIdle(g_dev);
             if (big.fb) vkDestroyFramebuffer(g_dev, big.fb, NULL);
             img_free(&big.img);
             if (!can_begin() || !can_chunk(true)) return false;
         }
     }
-    return can_submit();
+    /* not waited for (CYBER_CAN_SYNC=1: waited): the frames after draw the canvases in the queue order (Google
+     * Docs' text canvas held the GPU process 28 ms ahead of its first frame) */
+    static int sync_env = -1;
+    if (sync_env < 0) { const char *e_ = getenv("CYBER_CAN_SYNC"); sync_env = e_ && e_[0] == '1'; }
+    if (can_log) fprintf(stderr, "[gpu] canvas run: %u ops (%u fills), %u scratch remakes, %.1f ms, %.1f of it waiting\n", nops, nfill_, g_can_remakes, vk_qpc_ms() - ct0_, g_vk_wait_ms - cw0_);
+    if (sync_env) return can_submit();
+    g_can_rec = false;
+    return submit_async();
 }
 
 #define VK_OVERLAYS_MAX 8
@@ -3482,6 +3897,7 @@ static bool vk_present(HWND hwnd, uint32_t w, uint32_t h, GpuTarget *t, int32_t 
             done = c->done[idx];
         }
         if (done) {
+            if (g_cb == g_main_cb) g_open = false;   /* (the batch, if open, submitted with it) */
             if (!ok(vkEndCommandBuffer(g_cb), "vkEndCommandBuffer")) return false;
             VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
             VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
@@ -3858,7 +4274,7 @@ static bool device(void) {
     VkSemaphoreCreateInfo si = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
     if (!ok(vkCreateCommandPool(g_dev, &pi, NULL, &g_pool), "vkCreateCommandPool")) return false;
     ai.commandPool = g_pool;
-    return ok(vkAllocateCommandBuffers(g_dev, &ai, &g_cb), "vkAllocateCommandBuffers") &&
+    return ok(vkAllocateCommandBuffers(g_dev, &ai, &g_cb), "vkAllocateCommandBuffers") && (g_main_cb = g_cb) &&
            ok(vkCreateFence(g_dev, &fi, NULL, &g_fence), "vkCreateFence") &&
            ok(vkCreateSemaphore(g_dev, &si, NULL, &g_acquired), "vkCreateSemaphore");
 }

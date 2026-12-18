@@ -1906,10 +1906,44 @@ float text_shaper_normal_line_height(const TextShaper *s, float font_size)
     return roundf(a * font_size) + roundf(d * font_size) + roundf(g * font_size);
 }
 
+/* v as "%.2f" prints it, without the C library's (slow) double formatting: the canvas text of Google Docs' load spent
+ * ~270 ms printing its glyph outlines.  NaN and values past 1e15 are clamped. */
+static int ts_fmt2(char *t, double v)
+{
+    if (!(v > -1e15 && v < 1e15)) v = v != v ? 0.0 : v < 0 ? -1e15 : 1e15;   /* (NaN and the far off: clamped, the line kept short) */
+    int n = 0;
+    /* (|v| * 100 exactly: 53 bits times 7 fit a long double's 64, so ties round to even as printf rounds them) */
+    if (signbit(v)) t[n++] = '-';
+    long double r = fabsl((long double)v) * 100.0L, fl = floorl(r), fr = r - fl;
+    long long q = (long long)fl;
+    if (fr > 0.5L || (fr == 0.5L && (q & 1))) q++;
+    long long ip = q / 100;
+    int fp = (int)(q % 100);
+    char d[24];
+    int k = 0;
+    do { d[k++] = (char)('0' + ip % 10); ip /= 10; } while (ip);
+    while (k) t[n++] = d[--k];
+    t[n++] = '.';
+    t[n++] = (char)('0' + fp / 10);
+    t[n++] = (char)('0' + fp % 10);
+    t[n] = 0;
+    return n;
+}
+
 static void ts_path_put(char **out, size_t *len, size_t *cap, const char *fmt, double a, double b, double c, double d, double e, double f, int nv)
 {
     char t[160];
-    int w = nv == 2 ? snprintf(t, sizeof t, fmt, a, b) : nv == 4 ? snprintf(t, sizeof t, fmt, a, b, c, d) : nv == 6 ? snprintf(t, sizeof t, fmt, a, b, c, d, e, f) : snprintf(t, sizeof t, "%s", fmt);
+    int w = 0;
+    if (nv == 2 || nv == 4 || nv == 6) {
+        /* (fmt is "<letter>%.2f %.2f ...": the letter, then nv numbers apart by spaces) */
+        double vs[6] = { a, b, c, d, e, f };
+        t[w++] = fmt[0];
+        for (int i = 0; i < nv; i++) {
+            if (i) t[w++] = ' ';
+            w += ts_fmt2(t + w, vs[i]);
+        }
+        t[w] = 0;
+    } else w = snprintf(t, sizeof t, "%s", fmt);
     if (w <= 0) return;
     if (*len + (size_t)w + 1 > *cap) {
         size_t nc = *cap ? *cap * 2 : 1024;
@@ -1969,7 +2003,28 @@ static void ts_bb_cubic(double *b, double x0, double y0, double x1, double y1, d
     }
 }
 
+_Thread_local const TsPathSink *text_shaper_outline_sink = NULL;
+/* (v as plutovg_parse_number reads ts_fmt2's text of it: the hundredths rounded as printf does, the integer digits
+ * accumulated in float one by one, the two fraction digits over 100.f) */
+static float ts_q2f(double v)
+{
+    if (!(v > -1e15 && v < 1e15)) v = v != v ? 0.0 : v < 0 ? -1e15 : 1e15;
+    int neg = signbit(v) ? 1 : 0;
+    long double r = fabsl((long double)v) * 100.0L, fl = floorl(r), fr = r - fl;
+    long long q = (long long)fl;
+    if (fr > 0.5L || (fr == 0.5L && (q & 1))) q++;
+    long long ip = q / 100;
+    int fp = (int)(q % 100);
+    char d[24];
+    int k = 0;
+    do { d[k++] = (char)(ip % 10); ip /= 10; } while (ip);
+    float integer = 0.f;
+    while (k) integer = 10.f * integer + (float)d[--k];
+    float fraction = (10.f * (float)(fp / 10) + (float)(fp % 10)) / 100.f;
+    return (neg ? -1 : 1) * (integer + fraction);
+}
 _Thread_local double text_shaper_outline_cull = -1.0;
+_Thread_local bool text_shaper_outline_skip = false;   /* (no outline at all: the advance only) */
 _Thread_local bool text_shaper_outline_glyph_sep = false;
 _Thread_local bool text_shaper_outline_no_kern = false;   /* (font-kerning: none, a canvas's) */   /* (a '|' after each glyph's outline: drawn one by one) */
 static float ts_trim_of(const TextShaper *s, uint32_t cp, const char *at, const char *after, float xa, bool *shift);
@@ -2001,7 +2056,7 @@ double text_shaper_outline_path(const TextShaper *s, const char *utf8, size_t n,
         prev = owner == 0 ? gi : -1;
         double k = (double)gs->scale * px / (double)(gs->size_pixels > 0.0f ? gs->size_pixels : s->size_pixels);
         stbtt_vertex *v = NULL;
-        int nv = gi > 0 && !(text_shaper_outline_cull >= 0.0 && pen >= text_shaper_outline_cull) ? stbtt_GetGlyphShape(&gs->font, gi, &v) : 0;
+        int nv = gi > 0 && !text_shaper_outline_skip && !(text_shaper_outline_cull >= 0.0 && pen >= text_shaper_outline_cull) ? stbtt_GetGlyphShape(&gs->font, gi, &v) : 0;
         int nv_ = nv;
         bool open = false;
         double *bb_ = text_shaper_outline_bbox;
@@ -2014,6 +2069,19 @@ double text_shaper_outline_path(const TextShaper *s, const char *utf8, size_t n,
             lx_ = vx; ly_ = vy;
         }
         if (bb_) nv_ = 0;
+        const TsPathSink *sk_ = text_shaper_outline_sink;
+        if (sk_ && !text_shaper_outline_glyph_sep) {
+            for (int q = 0; q < nv_; q++) {
+                double vx = pen + v[q].x * k, vy = y - v[q].y * k;
+                if (v[q].type == STBTT_vmove) { if (open) sk_->close(sk_->ctx); sk_->move(sk_->ctx, ts_q2f(vx), ts_q2f(vy)); open = true; }
+                else if (v[q].type == STBTT_vline) sk_->line(sk_->ctx, ts_q2f(vx), ts_q2f(vy));
+                else if (v[q].type == STBTT_vcurve) sk_->quad(sk_->ctx, ts_q2f(pen + v[q].cx * k), ts_q2f(y - v[q].cy * k), ts_q2f(vx), ts_q2f(vy));
+                else if (v[q].type == STBTT_vcubic) sk_->cubic(sk_->ctx, ts_q2f(pen + v[q].cx * k), ts_q2f(y - v[q].cy * k), ts_q2f(pen + v[q].cx1 * k), ts_q2f(y - v[q].cy1 * k), ts_q2f(vx), ts_q2f(vy));
+            }
+            if (open) sk_->close(sk_->ctx);
+            nv_ = 0;
+            open = false;
+        }
         for (int q = 0; q < nv_; q++) {
             double vx = pen + v[q].x * k, vy = y - v[q].y * k;
             if (v[q].type == STBTT_vmove) { if (open) ts_path_put(out, len, cap, "Z", 0, 0, 0, 0, 0, 0, 0); ts_path_put(out, len, cap, "M%.2f %.2f", vx, vy, 0, 0, 0, 0, 2); open = true; }

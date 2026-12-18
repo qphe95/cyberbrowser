@@ -928,7 +928,18 @@
         var keep = toks.filter(function (t) { return t.toLowerCase() !== 'normal'; }).map(function (t) { return t.toLowerCase(); });
         return (keep.length ? keep.join(' ') + ' ' : '') + (Math.round(size * 1000) / 1000) + 'px ' + fam;
     }
+    /* (memoed by the font and stretch strings: each fillText and measureText parsed them -- Google Docs measures
+     * every run of its document with a handful of fonts) */
+    var FPMEMO = new Map();
     function fontParts(c) {
+        var key = c._s.font + '|' + c._s.fontStretch, hit = FPMEMO.get(key);
+        if (hit) return hit;
+        if (FPMEMO.size > 256) FPMEMO.clear();
+        hit = fontParts1(c);
+        FPMEMO.set(key, hit);
+        return hit;
+    }
+    function fontParts1(c) {
         var f = c._s.font, m = /(?:^|\s)(\d*\.?\d+(?:e[+-]?\d+)?)px\s+(.+)$/.exec(f);
         var size = m ? Number(m[1]) : 10, fam = m ? m[2] : 'sans-serif', pre = m ? f.slice(0, m.index) : '';
         var weight = 400, italic = 0, stretch = STRETCH[c._s.fontStretch] || 100;
@@ -1265,18 +1276,38 @@
 
     /* ---- text ---- */
     var OFFDIR = Symbol('offscreenDir');
+    var DIRMEMO = new WeakMap();
     function textDir(c) {
         var d = c._s.direction;
         if (d !== 'inherit') return d;
         var cv = c._canvas;
         /* (an OffscreenCanvas a canvas handed its control to: that canvas's direction, as it was then) */
         if (cv && cv[OFFDIR]) return cv[OFFDIR];
-        try { if (cv && cv.nodeType === 1 && cv.isConnected) return global.getComputedStyle(cv).direction === 'rtl' ? 'rtl' : 'ltr'; } catch (e) { }
+        /* (memoed per canvas while the document's change stamp holds -- a computed-style query for each
+         * fillText/measureText was ~1.4% of Google Docs' load.  The stamp moves when a canvas is connected or
+         * removed, so whether it is connected is known from the memo too, without the nodeType and isConnected
+         * getters each call (~3 ms of Docs' model chunk); a detached one's dir attribute is read each time, as
+         * its changes do not move the stamp) */
+        var ds = global.__cyberDomStamp, st = typeof ds === 'function' ? ds() : NaN;
+        var m = cv ? DIRMEMO.get(cv) : undefined;
+        if (m !== undefined && m.s === st) {
+            if (m.c) return m.d;
+            try { if (cv.dir) return cv.dir === 'rtl' ? 'rtl' : 'ltr'; } catch (e) { }
+            return 'ltr';
+        }
+        try {
+            if (cv && cv.nodeType === 1 && cv.isConnected) {
+                var d = global.getComputedStyle(cv).direction === 'rtl' ? 'rtl' : 'ltr';
+                if (st === st) DIRMEMO.set(cv, { s: st, c: true, d: d });
+                return d;
+            }
+            if (cv && cv.nodeType === 1 && st === st) DIRMEMO.set(cv, { s: st, c: false, d: '' });
+        } catch (e) { }
         try { if (cv && cv.nodeType === 1 && cv.dir) return cv.dir === 'rtl' ? 'rtl' : 'ltr'; } catch (e) { }
         return 'ltr';
     }
-    function alignOf(c) {
-        var a = c._s.textAlign, rtl = textDir(c) === 'rtl';
+    function alignOf(c, dir) {
+        var a = c._s.textAlign, rtl = (dir || textDir(c)) === 'rtl';
         if (a === 'start') a = rtl ? 'right' : 'left';
         else if (a === 'end') a = rtl ? 'left' : 'right';
         return a === 'right' ? 1 : a === 'center' ? 2 : 0;
@@ -1309,9 +1340,11 @@
     function TextMetrics() { illegal(); }
     var TMV = Symbol('textMetrics');
     both('measureText', function measureText(text) {
-        text = String(text).replace(/[\t\n\f\r]/g, ' ');
-        kernOff(this._s.fontKerning === 'none');
-        var f = fontParts(this), size = f.size, w = 0, r = HAVE ? N.measure(text, f.family, f.weight, f.italic, size, textDir(this) === 'rtl' ? 1 : 0) : null;
+        text = String(text);
+        if (/[\t\n\f\r]/.test(text)) text = text.replace(/[\t\n\f\r]/g, ' ');
+        var dir = textDir(this), nokern = this._s.fontKerning === 'none';
+        kernOff(nokern);
+        var f = fontParts(this), size = f.size, w = 0, r = HAVE ? N.measure(text, f.family, f.weight, f.italic, size, dir === 'rtl' ? 1 : 0) : null;
         kernOff(false);
         var asc = size * 0.8, desc = size * 0.2, bx0 = 0, by0 = -size * 0.72, bx1 = 0, by1 = size * 0.2;
         if (r) { w = r[0]; asc = r[1]; desc = r[2]; bx0 = r[3]; by0 = r[4]; bx1 = r[5]; by1 = r[6]; }
@@ -1322,7 +1355,7 @@
             }
             w *= size; bx1 = w;
         }
-        var al = alignOf(this), left = al === 2 ? w / 2 : al === 1 ? w : 0;
+        var al = alignOf(this, dir), left = al === 2 ? w / 2 : al === 1 ? w : 0;
         var tot = asc + desc, na = tot > 0 ? asc / tot * size : asc, nd = tot > 0 ? desc / tot * size : desc;
         var bl = this._s.textBaseline;
         var oy = bl === 'top' ? na : bl === 'hanging' ? asc * 0.8 : bl === 'middle' ? (na - nd) / 2 : bl === 'ideographic' ? -desc : bl === 'bottom' ? -nd : 0;
@@ -1332,8 +1365,10 @@
             fontBoundingBoxAscent: asc - oy, fontBoundingBoxDescent: desc + oy,
             emHeightAscent: na - oy, emHeightDescent: nd + oy,
             hangingBaseline: asc * 0.8 - oy, alphabeticBaseline: -oy, ideographicBaseline: -desc - oy };
-        define(m, TMV, vals);
-        define(m, '_tc', { text: text, font: this._s.font, align: al, w: w, baseline: bl, direction: textDir(this), ctx: this, nokern: this._s.fontKerning === 'none' });
+        /* (the measure and what the cluster methods need, in one symbol slot: two defineProperty calls apiece were
+         * most of what a measure cost) */
+        vals._tc = { text: text, font: this._s.font, align: al, w: w, baseline: bl, direction: dir, ctx: this, nokern: nokern };
+        m[TMV] = vals;
         return m;
     });
     /* (TextMetrics' attributes: getters on its prototype, the measure in a slot of each) */
@@ -1365,7 +1400,7 @@
     }
     function TextCluster() { illegal(); }
     define(TextMetrics.prototype, 'getTextClusters', function getTextClusters(a, b, opts) {
-        var tc = this._tc;
+        var tc = this && this[TMV] && this[TMV]._tc;
         if (!tc) return [];
         if (a !== null && typeof a === 'object') { opts = a; a = undefined; }
         var start = 0, end = tc.text.length;
@@ -1471,7 +1506,7 @@
         return [a, b];
     }
     define(TextMetrics.prototype, 'getIndexFromOffset', function getIndexFromOffset(offset) {
-        var tc = this._tc;
+        var tc = this && this[TMV] && this[TMV]._tc;
         if (!tc) return 0;
         offset = Number(offset);
         var vis = visualClusters(tc), n = tc.text.length, rtl = tc.direction === 'rtl';
@@ -1489,7 +1524,7 @@
         return rtl ? 0 : n;
     });
     define(TextMetrics.prototype, 'getSelectionRects', function getSelectionRects(start, end) {
-        var tc = this._tc;
+        var tc = this && this[TMV] && this[TMV]._tc;
         if (!tc) return [];
         var r = indexArgs(tc, start, end, 'getSelectionRects');
         /* (an offset inside a surrogate pair: past it, as a DOM range's ends are taken) */
@@ -1523,7 +1558,7 @@
         return out.map(function (p) { return new global.DOMRect(p.x0, top, p.x1 - p.x0, ht); });
     });
     define(TextMetrics.prototype, 'getActualBoundingBox', function getActualBoundingBox(start, end) {
-        var tc = this._tc;
+        var tc = this && this[TMV] && this[TMV]._tc;
         if (!tc) return new global.DOMRect(0, 0, 0, 0);
         var r = indexArgs(tc, start, end, 'getActualBoundingBox');
         var t = '';

@@ -51,6 +51,14 @@ void code_cache_note_builtin(const char *src, size_t len, const char *name, cons
 /* Compile and save up to max noted scripts; true if some are left. */
 bool code_cache_flush(JSContextHandle ctx, int max);
 
+/* A classic script's entry read ahead (any thread, code_cache.c): begin with its fetched source (hashed; -1 when not
+ * read ahead), finish once the source is handed on (the store read). */
+int code_cache_warm_begin(const char *src, size_t len);
+void code_cache_warm_finish(int slot);
+/* (the document's bytes so far, from its fetch thread: its inline scripts' entries read ahead; reset per document) */
+void code_cache_inline_warm_feed(const char *buf, size_t n);
+void code_cache_inline_warm_reset(void);
+
 typedef struct CodeCacheStats {
     int hits, misses, saved, rejected;
     double read_ms, hash_ms;

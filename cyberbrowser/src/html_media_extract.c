@@ -1561,7 +1561,18 @@ static void run_script(HtmlPageStream *ps, GCValue script, bool nonblocking_exte
     }
     double lt0_ = page_load_trace_clock();
     if (nonblocking_external) ps->nonblocking_external++;
+    /* (the page's parser: the pump after its script holds the page's delayed timeouts until the parser waits for
+     * bytes or is done, as Chrome fires no timer while it has HTML to parse (timer_api.c timer_held: which ones);
+     * the browser's own tasks (port messages, import()), network completions, fetched scripts and rendering still
+     * run.  Google Docs: its timer chain ran between its document's model chunks, loading kix_app, docos and
+     * tertiary before DOMContentLoaded and holding the load event ~1.6 s.  CYBER_PARSER_HOLD=0: off) */
+    static int phold_ = -1;
+    if (phold_ < 0) { const char *e_ = getenv("CYBER_PARSER_HOLD"); phold_ = !(e_ && e_[0] == '0'); }
+    extern int g_timer_parser_hold;
+    int hold_was_ = g_timer_parser_hold;
+    if (phold_ && !ps->frame) g_timer_parser_hold = 1;
     if (js_quickjs_exec_script(ctx, src, len, ps->run, 0, ps->blocking_depth <= 1, module ? module_url : NULL)) ps->ok++;
+    g_timer_parser_hold = hold_was_;
     if (nonblocking_external) ps->nonblocking_external--;
     if (lt0_ > 0.0) {   /* (CYBER_LOAD_TRACE) */
         const char *ssrc_ = dom_get_attr_str(node, "src");

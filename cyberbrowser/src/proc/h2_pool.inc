@@ -23,7 +23,9 @@ typedef struct H2Strm {
     uint8_t *buf; size_t n, off, cap;       /* (the response as HTTP/1.1 bytes, not yet read) */
     char *hdr; size_t hdr_n, hdr_cap;       /* (the response's fields, as lines) */
     int64_t send_win;
-    bool head_done, ended, failed, released, counted;
+    bool head_done, ended, failed, released, counted, ended_logged_;
+    double t_open, t_sent, t_head, t_data, t_lock; /* (CYBER_H2_LOG: QPC ms) */
+    char path[96];
     CONDITION_VARIABLE cv;
     struct H2Strm *next;
 } H2Strm;
@@ -53,7 +55,9 @@ static void h2_pool_init(void) { InitOnceExecuteOnce(&g_h2_once, h2_once_init, N
 
 static int h2_web_on(void) {
     static int on = -1;
-    if (on < 0) { const char *e = getenv("CYBER_H2"); on = e && e[0] == '1'; }
+    /* (on by default since 2026-12-18: Google Docs' document came ~40 ms later than Chrome's over HTTP/1.1 -- its first
+     * text ~50 ms later.  CYBER_H2=0: HTTP/1.1 to the web) */
+    if (on < 0) { const char *e = getenv("CYBER_H2"); on = !(e && e[0] == '0'); }
     return on;
 }
 static int h2_log_on(void) {
@@ -106,7 +110,20 @@ static H2Strm *h2s_find(H2Sess *s, uint32_t id) {
     return NULL;
 }
 /* (a stream over, ended or failed: no longer counted against the peer's limit; mu held) */
+static double h2_qpc_ms(void) {
+    static LARGE_INTEGER f;
+    if (!f.QuadPart) QueryPerformanceFrequency(&f);
+    LARGE_INTEGER q;
+    QueryPerformanceCounter(&q);
+    return (double)q.QuadPart * 1000.0 / (double)f.QuadPart;
+}
+static int h2_log_on(void);
 static void h2s_done(H2Sess *s, H2Strm *t) {
+    if (h2_log_on() && t->t_open && !t->ended_logged_) {
+        t->ended_logged_ = true;
+        double e = h2_qpc_ms();
+        fprintf(stderr, "[h2] %s stream %u at %.1f: io lock %.1f, sent %.1f, head %.1f, data %.1f, end %.1f ms%s %s\n", s->key, t->id, t->t_open, t->t_lock - t->t_open, t->t_sent - t->t_open, t->t_head ? t->t_head - t->t_open : -1, t->t_data ? t->t_data - t->t_open : -1, e - t->t_open, t->failed ? " failed" : "", t->path);
+    }
     if (t->counted) { t->counted = false; s->active--; }
     s->last_used = GetTickCount64();
     WakeAllConditionVariable(&t->cv);
@@ -139,6 +156,7 @@ static bool h2s_handle(H2Sess *s, int type, int flags, uint32_t sid, const uint8
         if (flags & 8) { if (!len) return false; pad = p[0]; p++; len--; if (pad > len) return false; }
         size_t dl = len - pad;
         H2Strm *t = h2s_find(s, sid);
+        if (t && !t->t_data && h2_log_on()) t->t_data = h2_qpc_ms();
         if (t && !t->released && !t->failed && dl) { h2s_put(t, p, dl); WakeAllConditionVariable(&t->cv); }
         s->recv_unacked += whole;
         if (s->recv_unacked >= (1u << 20)) { h2s_queue_window(s, 0, (uint32_t)s->recv_unacked); s->recv_unacked = 0; }
@@ -177,6 +195,7 @@ static bool h2s_handle(H2Sess *s, int type, int flags, uint32_t sid, const uint8
                     if (t->hdr_n) h2s_put(t, t->hdr, t->hdr_n);
                     h2s_put(t, "\r\n", 2);
                     t->head_done = true;
+                    if (h2_log_on()) t->t_head = h2_qpc_ms();
                     WakeAllConditionVariable(&t->cv);
                 } else t->hdr_n = 0;    /* (an interim response's fields: not the response's) */
             }
@@ -413,7 +432,13 @@ static TlsClient *h2s_open(H2Sess *s, const char *req, const uint8_t *body, size
     if (!t || !v) { free(t); free(v); free(hb); return NULL; }
     InitializeConditionVariable(&t->cv);
     t->s = s;
+    if (h2_log_on()) {
+        t->t_open = h2_qpc_ms();
+        const char *pp = strstr(req, " ");
+        if (pp) { size_t k = strcspn(pp + 1, " \r\n"); if (k > sizeof t->path - 1) k = sizeof t->path - 1; memcpy(t->path, pp + 1, k); t->path[k] = 0; }
+    }
     EnterCriticalSection(&s->io);
+    if (t->t_open) t->t_lock = h2_qpc_ms();
     EnterCriticalSection(&s->mu);
     if (s->dead || s->goaway || !s->tc || s->active >= s->max_streams || s->next_id > 0x7ffffff0u) {
         LeaveCriticalSection(&s->mu);
@@ -441,6 +466,7 @@ static TlsClient *h2s_open(H2Sess *s, const char *req, const uint8_t *body, size
         if (!h2s_raw_frame(s, off == 0 ? 1 : 9, flags, t->id, hb + off, k)) { ok = false; break; }
         off += k;
     } while (off < hn);
+    if (t->t_open) t->t_sent = h2_qpc_ms();
     LeaveCriticalSection(&s->io);
     free(hb);
     /* (the body, as the peer's windows allow) */

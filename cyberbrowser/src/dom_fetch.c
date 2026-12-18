@@ -66,16 +66,41 @@ static void fetch_publish(void *arg) {
     pthread_mutex_unlock(&g_mu);
 }
 
+extern int code_cache_warm_begin(const char *src, size_t len);
+extern void code_cache_warm_finish(int slot);
+
+/* (a JavaScript response's code cache entry: hashed before it is handed out, read after, code_cache.h) */
+static int warm_begin(const HttpBuffer *b) {
+    if (!b->data || b->size < 4096 || !b->headers) return -1;
+    char ct[96] = "";
+    for (const char *p = b->headers, *end = b->headers + b->headers_size; p < end; ) {
+        const char *nl = memchr(p, '\n', (size_t)(end - p));
+        size_t n = nl ? (size_t)(nl - p) : (size_t)(end - p);
+        if (n > 13 && !strncasecmp(p, "content-type:", 13)) {
+            size_t k = n - 13 < sizeof ct - 1 ? n - 13 : sizeof ct - 1;
+            memcpy(ct, p + 13, k);
+            ct[k] = 0;
+            break;
+        }
+        p += n + 1;
+    }
+    for (char *c = ct; *c; c++) if (*c >= 'A' && *c <= 'Z') *c += 32;
+    if (!strstr(ct, "javascript") && !strstr(ct, "ecmascript")) return -1;
+    return code_cache_warm_begin(b->data, b->size);
+}
+
 /* (one entry's fetch, as a worker does it: e->state 1, g_mu not held) */
 static void fetch_run(FetchEntry *e, DomFetchFn fn) {
     HttpBuffer b = { 0 };
     char err[256] = { 0 };
     bool ok = fn(e->url, &b, err, sizeof(err));
     FetchDone d = { e, &b, ok, err };
+    int warm = ok ? warm_begin(&b) : -1;
     if (ok && b.data && b.size)
         js_struct_index_scan_fetched(e->url, b.data, b.size, fetch_publish, &d);
     else
         fetch_publish(&d);
+    code_cache_warm_finish(warm);
 }
 static void *fetch_one(void *arg) {
     FetchEntry *e = (FetchEntry *)arg;
@@ -107,10 +132,12 @@ static void *fetch_worker(void *arg) {
         FetchDone d = { e, &b, ok, err };
         /* A script is scanned for its structure index here, on a copy, after
          * the result is handed out (js_struct_index.h). */
+        int warm = ok ? warm_begin(&b) : -1;
         if (ok && b.data && b.size)
             js_struct_index_scan_fetched(e->url, b.data, b.size, fetch_publish, &d);
         else
             fetch_publish(&d);
+        code_cache_warm_finish(warm);
         pthread_mutex_lock(&g_mu);
     }
     return NULL;

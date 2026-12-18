@@ -326,11 +326,16 @@ static plutovg_canvas_t *c2d_cpu_canvas(C2dSurf *s)
     return g_cpu_cv;
 }
 
+/* (a <canvas>'s bitmap drawn on: counted, for the frames of a page still loading, canvas2d_changes) */
+static uint64_t g_changes;
+uint64_t canvas2d_changes(void) { return g_changes; }
+
 static void c2d_changed(C2dSurf *s)
 {
     if (!g_cpu_keep) s->cpu_ok = false;
     s->dirty = true;
     if (s->id < C2D_OFF_BASE && s->id) {
+        g_changes++;
         dom_mark_dirty((NodeId)s->id, DOMF_DIRTY_ATTR);
         dom_request_layout();
     }
@@ -1429,7 +1434,14 @@ static GCValue js_c2d_nokern(JSContextHandle ctx, GCValue this_val, int argc, GC
     return JS_UNDEFINED;
 }
 static __thread char *t_text_raw;   /* (set: the outline's SVG data kept here, glyphs apart, as well) */
+static __thread int t_text_slot = -1;   /* (>= 0: the face already resolved, c2d_text_path's to use) */
+extern _Thread_local bool text_shaper_outline_skip;
 static __thread bool t_text_want_raw;
+static void c2d_sk_move(void *c, float x, float y) { plutovg_path_move_to((plutovg_path_t *)c, x, y); }
+static void c2d_sk_line(void *c, float x, float y) { plutovg_path_line_to((plutovg_path_t *)c, x, y); }
+static void c2d_sk_quad(void *c, float x1, float y1, float x2, float y2) { plutovg_path_quad_to((plutovg_path_t *)c, x1, y1, x2, y2); }
+static void c2d_sk_cubic(void *c, float x1, float y1, float x2, float y2, float x3, float y3) { plutovg_path_cubic_to((plutovg_path_t *)c, x1, y1, x2, y2, x3, y3); }
+static void c2d_sk_close(void *c) { plutovg_path_close((plutovg_path_t *)c); }
 static bool c2d_text_path(JSContextHandle ctx, GCValue *argv, plutovg_path_t *p, double *adv_out, double *asc, double *desc, int rtl)
 {
     const char *txt = JS_ToCString(ctx, argv[0]);
@@ -1438,7 +1450,7 @@ static bool c2d_text_path(JSContextHandle ctx, GCValue *argv, plutovg_path_t *p,
     JS_ToInt32(ctx, &weight, argv[2]);
     JS_ToInt32(ctx, &italic, argv[3]);
     JS_ToFloat64(ctx, &size, argv[4]);
-    int slot = c2d_font(ctx, argv[1], weight, italic);
+    int slot = t_text_slot >= 0 ? t_text_slot : c2d_font(ctx, argv[1], weight, italic);
     TextShaper *sh = slot >= 0 ? font_registry_slot(slot) : NULL;
     if (!txt || !sh || !(size > 0)) return false;
     float a = 0.8f, d = 0.2f, g = 0;
@@ -1455,7 +1467,30 @@ static bool c2d_text_path(JSContextHandle ctx, GCValue *argv, plutovg_path_t *p,
     char *out = NULL;
     size_t len = 0, cap = 0;
     text_shaper_outline_glyph_sep = t_text_want_raw;
+    /* (the outline put in p as it is made: it was printed as SVG path text and parsed back, ~half of Docs canvas
+     * text cost.  CYBER_C2D_TEXT_SINK=0: as before) */
+    static int sink_on = -1;
+    if (sink_on < 0) { const char *e_ = getenv("CYBER_C2D_TEXT_SINK"); sink_on = !(e_ && e_[0] == 0x30); }
+    TsPathSink sk = { p, c2d_sk_move, c2d_sk_line, c2d_sk_quad, c2d_sk_cubic, c2d_sk_close };
+    if (sink_on && !t_text_want_raw) text_shaper_outline_sink = &sk;
     double adv = text_shaper_outline_path(sh, t, n, size, t_text_x, t_text_y, &out, &len, &cap) - t_text_x;
+    text_shaper_outline_sink = NULL;
+    /* (CYBER_C2D_SINK_CHECK=1: the old way too, into another path, and the two compared point by point) */
+    static int chk_ = -1;
+    if (chk_ < 0) chk_ = getenv("CYBER_C2D_SINK_CHECK") != NULL;
+    if (chk_ && sink_on && !t_text_want_raw) {
+        char *o2 = NULL; size_t l2 = 0, c2 = 0;
+        text_shaper_outline_path(sh, t, n, size, t_text_x, t_text_y, &o2, &l2, &c2);
+        plutovg_path_t *q = plutovg_path_create();
+        if (o2 && l2) plutovg_path_parse(q, o2, (int)l2);
+        const plutovg_path_element_t *e1, *e2;
+        int n1 = plutovg_path_get_elements(p, &e1), n2 = plutovg_path_get_elements(q, &e2);
+        static long chk_n, chk_bad;
+        chk_n++;
+        if (n1 != n2 || memcmp(e1, e2, (size_t)n1 * sizeof(*e1))) { if (++chk_bad < 10) fprintf(stderr, "[c2d-sink] MISMATCH %d vs %d elements: %s\n", n1, n2, t); }
+        if ((chk_n & 1023) == 0) fprintf(stderr, "[c2d-sink] %ld checked, %ld differ\n", chk_n, chk_bad);
+        plutovg_path_destroy(q); free(o2);
+    }
     text_shaper_outline_glyph_sep = false;
     free(t);
     *adv_out = adv;
@@ -1480,10 +1515,42 @@ static GCValue js_c2d_measure(JSContextHandle ctx, GCValue this_val, int argc, G
 {
     (void)this_val;
     if (argc < 5) return JS_NULL;
-    plutovg_path_t *p = plutovg_path_create();
-    double adv = 0, asc = 0, desc = 0;
     int32_t rtl = 0;
     if (argc > 5) JS_ToInt32(ctx, &rtl, argv[5]);
+    /* (the answers kept by text and resolved face: Google Docs measures the same words over and over, each a walk of
+     * every glyph's outline for its ink bounds.  CYBER_C2D_MEASURE_MEMO=0: each measured anew) */
+    static int memo_on = -1;
+    if (memo_on < 0) { const char *e_ = getenv("CYBER_C2D_MEASURE_MEMO"); memo_on = !(e_ && e_[0] == '0'); }
+    enum { MM_N = 4096 };
+    typedef struct { uint64_t h; char *txt; size_t n; double v[7]; } C2dMemo;
+    static __thread C2dMemo *t_mm;
+    size_t tn_ = 0;
+    const char *tx_ = memo_on ? JS_ToCStringLen(ctx, &tn_, argv[0]) : NULL;
+    uint64_t mh = 0;
+    C2dMemo *me = NULL;
+    if (tx_ && (t_mm || (t_mm = (C2dMemo *)calloc(MM_N, sizeof(C2dMemo))))) {
+        int32_t w_ = 400, it_ = 0;
+        double sz_ = 10;
+        JS_ToInt32(ctx, &w_, argv[2]); JS_ToInt32(ctx, &it_, argv[3]); JS_ToFloat64(ctx, &sz_, argv[4]);
+        int slot_ = c2d_font(ctx, argv[1], w_, it_);
+        uint64_t sb_;
+        memcpy(&sb_, &sz_, 8);
+        mh = 1469598103934665603ull;
+        for (size_t i = 0; i < tn_; i++) mh = (mh ^ (unsigned char)tx_[i]) * 1099511628211ull;
+        uint64_t parts[6] = { (uint64_t)(uint32_t)slot_, sb_, (uint64_t)(uint32_t)w_ << 8 | (uint32_t)(it_ & 255),
+                              (uint64_t)rtl << 1 | (text_shaper_outline_no_kern ? 1 : 0), font_registry_face_generation(), tn_ };
+        for (int i = 0; i < 6; i++) { mh ^= parts[i] + 0x9e3779b97f4a7c15ull + (mh << 6) + (mh >> 2); mh *= 0xff51afd7ed558ccdull; }
+        mh |= 1;
+        me = &t_mm[(mh >> 17) & (MM_N - 1)];
+        if (me->h == mh && me->n == tn_ && me->txt && !memcmp(me->txt, tx_, tn_)) {
+            GCValue r = JS_NewArray(ctx);
+            for (int i = 0; i < 7; i++) JS_SetPropertyUint32(ctx, r, (uint32_t)i, JS_NewFloat64(ctx, me->v[i]));
+            return r;
+        }
+        t_text_slot = slot_;
+    }
+    plutovg_path_t *p = plutovg_path_create();
+    double adv = 0, asc = 0, desc = 0;
     /* (the ink's bounds grown as the outline is walked: no path text printed and parsed back) */
     extern _Thread_local double *text_shaper_outline_bbox;
     double bb[4] = { 1e300, 1e300, -1e300, -1e300 };
@@ -1493,6 +1560,7 @@ static GCValue js_c2d_measure(JSContextHandle ctx, GCValue this_val, int argc, G
     bool ok = c2d_text_path(ctx, argv, p, &adv, &asc, &desc, rtl);
     text_shaper_outline_bbox = NULL;
     t_text_want_raw = raw_;
+    t_text_slot = -1;
     plutovg_rect_t ext = { 0, 0, 0, 0 };
     if (ok && bb[0] <= bb[2]) { ext.x = (float)bb[0]; ext.y = (float)bb[1]; ext.w = (float)(bb[2] - bb[0]); ext.h = (float)(bb[3] - bb[1]); }
     plutovg_path_destroy(p);
@@ -1500,6 +1568,15 @@ static GCValue js_c2d_measure(JSContextHandle ctx, GCValue this_val, int argc, G
     GCValue r = JS_NewArray(ctx);
     double v[7] = { adv, asc, desc, ext.x, ext.y, ext.x + ext.w, ext.y + ext.h };
     for (int i = 0; i < 7; i++) JS_SetPropertyUint32(ctx, r, (uint32_t)i, JS_NewFloat64(ctx, v[i]));
+    if (me && tn_ < 4096) {
+        char *c_ = (char *)malloc(tn_ + 1);
+        if (c_) {
+            memcpy(c_, tx_, tn_); c_[tn_] = 0;
+            free(me->txt);
+            me->txt = c_; me->n = tn_; me->h = mh;
+            memcpy(me->v, v, sizeof v);
+        }
+    }
     return r;
 }
 
@@ -1532,7 +1609,15 @@ static GCValue js_c2d_text0(JSContextHandle ctx, GCValue this_val, int argc, GCV
     double adv = 0, asc = 0, desc = 0;
     int32_t rtl = 0;
     if (argc > 17) JS_ToInt32(ctx, &rtl, argv[17]);
-    if (!c2d_text_path(ctx, argv + 3, p, &adv, &asc, &desc, rtl)) { plutovg_path_destroy(p); return JS_UNDEFINED; }
+    /* (the advance alone first: the outline is made once, at its place, unless the text is squeezed.  Both were
+     * made at each fillText, Google Docs' canvas text.  CYBER_C2D_ONE_OUTLINE=0: made twice) */
+    static int one_on = -1;
+    if (one_on < 0) { const char *e_ = getenv("CYBER_C2D_ONE_OUTLINE"); one_on = !(e_ && e_[0] == '0'); }
+    text_shaper_outline_skip = one_on != 0;
+    bool ok0 = c2d_text_path(ctx, argv + 3, p, &adv, &asc, &desc, rtl);
+    text_shaper_outline_skip = false;
+    if (!ok0) { plutovg_path_destroy(p); return JS_UNDEFINED; }
+    bool p_empty = one_on != 0;   /* (p has no outline yet) */
     double x = 0, y = 0, maxw = -1;
     int32_t align = 0, base = 0, stroke = 0;
     JS_ToFloat64(ctx, &x, argv[8]); JS_ToFloat64(ctx, &y, argv[9]);
@@ -1567,12 +1652,16 @@ static GCValue js_c2d_text0(JSContextHandle ctx, GCValue this_val, int argc, GCV
         bool ok2 = p2 && c2d_text_path(ctx, argv + 3, p2, &a2, &s2, &d2, rtl);
         t_text_want_raw = false;
         t_text_x = t_text_y = 0;
-        if (ok2) { plutovg_path_destroy(p); p = p2; t[4] = 0; t[5] = 0; }
+        if (ok2) { plutovg_path_destroy(p); p = p2; t[4] = 0; t[5] = 0; p_empty = false; }
         else if (p2) plutovg_path_destroy(p2);
         char *raw = t_text_raw;
         t_text_raw = NULL;
         if (ok2 && raw && strchr(raw, '|')) { if (stroke) sraw = raw; else fraw = raw; }
         else free(raw);
+    }
+    if (p_empty) {   /* (squeezed, or the placed outline failed: the outline at the origin, as before) */
+        double a3 = 0, s3 = 0, d3 = 0;
+        c2d_text_path(ctx, argv + 3, p, &a3, &s3, &d3, rtl);
     }
     /* (the paint: fetching an image can run script, so before the surface is used) */
     TgCanOp pt;
@@ -1652,8 +1741,11 @@ static GCValue js_c2d_text0(JSContextHandle ctx, GCValue this_val, int argc, GCV
                     if (ccv) plutovg_canvas_fill_path(ccv, gp);
                     int gn = c2d_outline(gp, &m, false, &st, s->w, s->h, &gb);
                     if (gn > 0) {
-                        float g2[2] = { (float)g_ngseg, (float)gn };   /* (its first segment, by its place among the floats) */
-                        if (c2d_push(&g_gseg, &g_ngseg, &g_capgseg, g_seg, (size_t)gn * 4) && c2d_push(&g_grp, &g_ngrp, &g_capgrp, g2, 2)) {
+                        /* (its first segment, by its place among the floats, its count, and its box in the target:
+                         * outside it the glyph covers nothing, so the GPU skips it there -- a line of Docs' text
+                         * had each pixel go through every glyph's outline) */
+                        float g2[6] = { (float)g_ngseg, (float)gn, (float)gb.x0, (float)gb.y0, (float)gb.x1, (float)gb.y1 };
+                        if (c2d_push(&g_gseg, &g_ngseg, &g_capgseg, g_seg, (size_t)gn * 4) && c2d_push(&g_grp, &g_ngrp, &g_capgrp, g2, 6)) {
                             if (!have) b = gb;
                             else { if (gb.x0 < b.x0) b.x0 = gb.x0; if (gb.y0 < b.y0) b.y0 = gb.y0; if (gb.x1 > b.x1) b.x1 = gb.x1; if (gb.y1 > b.y1) b.y1 = gb.y1; }
                             have = true;
@@ -1672,10 +1764,10 @@ static GCValue js_c2d_text0(JSContextHandle ctx, GCValue this_val, int argc, GCV
             TgCanOp *o = g_nq ? &g_q[g_nq - 1] : NULL;
             if (o && o->op == TG_CAN_FILL) {
                 uint32_t so = c2d_tab(g_gseg, g_ngseg);
-                for (size_t i = 0; i < g_ngrp; i += 2) g_grp[i] += (float)so;
+                for (size_t i = 0; i < g_ngrp; i += 6) g_grp[i] += (float)so;
                 o = &g_q[g_nq - 1];
                 o->seg_off = so; o->seg_n = (uint32_t)(g_ngseg / 4);
-                o->grp_off = c2d_tab(g_grp, g_ngrp); o->grp_n = (uint32_t)(g_ngrp / 2);
+                o->grp_off = c2d_tab(g_grp, g_ngrp); o->grp_n = (uint32_t)(g_ngrp / 6);
             }
         }
         g_cpu_keep = ccv != NULL;

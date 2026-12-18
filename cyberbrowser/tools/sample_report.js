@@ -119,6 +119,26 @@ for (const s of samples) {
     for (const fn of seen) add(incl, fn);
 }
 
+// SR_FOCUS=<function>: what the samples inside it spend their time on (the frames below its innermost copy,
+// up to SR_FOCUS_DEPTH, default 3; SR_CALLERS=1: the frames above its outermost copy instead)
+const focus = process.env.SR_FOCUS, focusTally = new Map();
+let focusN = 0;
+if (focus) for (const s of samples) {
+    const fns = [];
+    s.forEach((rva, d) => { for (const f of frames(rva, d)) fns.push(f.fn); });
+    const i = fns.indexOf(focus);
+    if (i < 0) continue;
+    focusN++;
+    const dd = +process.env.SR_FOCUS_DEPTH || 3;
+    if (process.env.SR_CALLERS) { const j = fns.lastIndexOf(focus); add(focusTally, fns.slice(j + 1, j + 1 + dd).join(" < ") || "(root)"); }
+    else add(focusTally, fns.slice(Math.max(0, i - dd), i).reverse().join(" > ") || "(self)");
+}
+if (focus) {
+    console.log("== inside " + focus + ": " + focusN + " samples");
+    [...focusTally].sort((a, b) => b[1] - a[1]).slice(0, TOP).forEach(([k, v]) => console.log(String(v).padStart(7) + "  " + k));
+    process.exit(0);
+}
+
 // Subsystem of a sample: the first matching rule over its frames, leaf to
 // root (so "GC inside a DOM call" counts as GC).
 const rules = [

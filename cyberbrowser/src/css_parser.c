@@ -437,6 +437,7 @@ static bool css_declaration_add(CssRule *rule, const char *prop, size_t prop_len
     rule->declarations[rule->declaration_count].important = is_important;
     rule->declarations[rule->declaration_count].feature = css_note_property(p);
     rule->declarations[rule->declaration_count].invalid = 0;
+    rule->declarations[rule->declaration_count].paint = 0;
     rule->declaration_count++;
     return true;
 }
@@ -998,6 +999,7 @@ static void sink_rule(void *ctx, char *prop, char *value, bool important)
     d->important = important;
     d->feature = css_note_property(prop);
     d->invalid = 0;
+    d->paint = 0;
 }
 
 volatile int g_css_render_features;

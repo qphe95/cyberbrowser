@@ -888,7 +888,14 @@ static JSContextHandle realm_make(JSRuntimeHandle rt, NodeId *doc) {
  * ones, ~40 ms each to set up, in the middle of its scripts).  Only for the
  * page realm they were made beside; gone with it (frame_api_reset).
  * CYBER_SPARE_REALMS=0: none. */
-#define SPARE_REALMS 2
+#define SPARE_REALMS 8
+/* (how many: CYBER_SPARE_REALMS_N, default 6 -- Google Docs makes 7 frames before its load event, the document's
+ * ~280 ms wait fits about that many) */
+static int spare_cap(void) {
+    static int n = -1;
+    if (n < 0) { const char *e = getenv("CYBER_SPARE_REALMS_N"); n = e ? atoi(e) : 6; if (n < 0) n = 0; if (n > SPARE_REALMS) n = SPARE_REALMS; }
+    return n;
+}
 static struct { JSContextHandle ctx; NodeId doc; JSRuntimeHandle rt; uint32_t serial; } g_spare[SPARE_REALMS];
 static int g_spare_n, g_spare_made;
 static bool spare_fits(int i) {
@@ -900,7 +907,7 @@ void frame_spare_realms_warm(void) {
     if (on < 0) { const char *e = getenv("CYBER_SPARE_REALMS"); on = !(e && e[0] == '0'); }
     extern bool page_clock_virtual(void);
     extern bool det_clock_on(void);
-    if (!on || g_spare_n >= SPARE_REALMS || g_spare_made >= SPARE_REALMS || !SAFE_VALID(g_js_context)) return;
+    if (!on || g_spare_n >= spare_cap() || g_spare_made >= spare_cap() || !SAFE_VALID(g_js_context)) return;
     if (page_clock_virtual() || det_clock_on()) return;
     NodeId doc = DOM_NULL;
     extern double page_load_trace_clock(void);
@@ -922,7 +929,7 @@ void frame_spare_realms_warm(void) {
 bool frame_spare_realms_refill(void) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("CYBER_SPARE_REFILL"); on = !(e && e[0] == '0'); }
-    if (!on || g_spare_n >= SPARE_REALMS || g_spare_made < SPARE_REALMS || g_spare_made >= 16) return false;
+    if (!on || g_spare_n >= 2 || g_spare_made < spare_cap() || g_spare_made >= 16) return false;
     int made = g_spare_made;
     g_spare_made = 0;
     int n0 = g_spare_n;
@@ -931,6 +938,7 @@ bool frame_spare_realms_refill(void) {
     return g_spare_n > n0;
 }
 
+extern bool g_frame_blank_sync;
 static JSContextHandle frame_new_realm(Frame *f) {
     JSRuntimeHandle rt = JS_GetRuntime(f->parent);
     JSContextHandle ctx = GC_HANDLE_NULL;
@@ -944,7 +952,8 @@ static JSContextHandle frame_new_realm(Frame *f) {
     double t0 = page_load_trace_clock();
     bool spare = SAFE_VALID(ctx);
     if (!spare) ctx = realm_make(rt, &doc);
-    if (t0 > 0.0) fprintf(stderr, "[load-trace] %.1f frame realm %s: %.1f ms\n", t0, spare ? "a spare" : "made", page_load_trace_clock() - t0);
+    if (t0 > 0.0) fprintf(stderr, "[load-trace] %.1f frame realm %s: %.1f ms (%.80s, %s)\n", t0, spare ? "a spare" : "made", page_load_trace_clock() - t0,
+                          f->url, g_frame_blank_sync ? "inserted" : g_processing ? "on access or task" : "other");
     if (!SAFE_VALID(ctx)) return GC_HANDLE_NULL;
     f->doc = doc;
     f->ctx = ctx;
@@ -1360,7 +1369,13 @@ static const char frame_window_js[] =
     "    Object.defineProperty(w, 'close', { value: function close() { w.__cyberFrameClose(); }, configurable: true, writable: true });"
     "  }"
     "  function px(v) { var n = parseFloat(v); return isFinite(n) ? n : NaN; }"
-    "  var hidden = !!frameElement && !!frameElement.ownerDocument && frameElement.getClientRects && !frameElement.getClientRects().length;"
+    /* (whether its element is rendered, and its box below: looked at when first asked, not here -- each look a layout
+     *  of the parent, and Google Docs makes ~7 frames in the middle of its scripts) */
+    "  var hidden;"
+    "  function isHidden() {"
+    "    if (hidden === undefined) hidden = !!frameElement && !!frameElement.ownerDocument && !!frameElement.getClientRects && !frameElement.getClientRects().length;"
+    "    return hidden;"
+    "  }"
     "  var forced = {};"
     /* (window.open's features: its size, its place, and whether it is a popup, its bars hidden) */
     "  if (typeof features === 'string') {"
@@ -1403,15 +1418,18 @@ static const char frame_window_js[] =
     "  }"
     /* (its element's content box, as of the parent's last look: a style sheet
      * may size it.  What is on the element itself counts at once) */
-    "  var box = {};"
-    "  if (frameElement && !hidden) { box.width = frameElement.clientWidth; box.height = frameElement.clientHeight; }"
+    "  var box;"
+    "  function theBox() {"
+    "    if (!box) { box = {}; if (frameElement && !isHidden()) { box.width = frameElement.clientWidth; box.height = frameElement.clientHeight; } }"
+    "    return box;"
+    "  }"
     "  function size(dim, attr, dflt) {"
     "    var f = frameElement, n = NaN;"
-    "    if (hidden) return 0;"
+    "    if (isHidden()) return 0;"
     "    if (forced[dim] !== undefined) return forced[dim];"
     "    if (f) { n = px(f.style && f.style[dim]); if (isNaN(n)) n = px(f.getAttribute(attr)); }"
     "    if (!isNaN(n)) return Math.round(n);"
-    "    if (box[dim] > 0) return box[dim];"
+    "    if (theBox()[dim] > 0) return box[dim];"
     "    return opener ? (dim === 'width' ? opener.innerWidth : opener.innerHeight) : dflt;"
     "  }"
     "  Object.defineProperty(w, 'innerWidth', { get: function () { return size('width', 'width', 300); }, configurable: true });"
@@ -1419,17 +1437,20 @@ static const char frame_window_js[] =
     "  Object.defineProperty(w, 'outerWidth', { get: function () { return w.innerWidth; }, configurable: true });"
     "  Object.defineProperty(w, 'outerHeight', { get: function () { return w.innerHeight; }, configurable: true });"
     /* (its element's size changed: a resize at it, frame_api_resize_tick) */
-    "  var lastW = w.innerWidth, lastH = w.innerHeight;"
+    /* (the size a resize is told from: the first one asked or reported) */
+    "  var lastW, lastH;"
     "  var zoom = 1, lastZ = 1, parentRatio = (parent && (function () { try { return parent.devicePixelRatio; } catch (e) { return 0; } })()) || 1;"
     "  Object.defineProperty(w, 'devicePixelRatio', { configurable: true, enumerable: true, get: function () { return parentRatio * zoom; } });"
     "  Object.defineProperty(w, '__cyberFrameResized', { configurable: true, value: function (nowHidden, boxW, boxH, z, quiet) {"
     "    if (nowHidden !== undefined) hidden = nowHidden;"
     "    if (z > 0) zoom = z;"
+    "    if (!box && (boxW > 0 || boxH > 0)) box = {};"
     "    if (boxW > 0) box.width = boxW / zoom;"
     "    if (boxH > 0) box.height = boxH / zoom;"
     /* (only its size, for a style asked after now: the resize comes in its turn) */
     "    if (quiet) return;"
     "    var a = w.innerWidth, b = w.innerHeight;"
+    "    if (lastW === undefined) { lastW = a; lastH = b; lastZ = zoom; return; }"
     "    if (a === lastW && b === lastH && zoom === lastZ) return;"
     "    lastW = a; lastH = b; lastZ = zoom;"
     /* (CSS View Transitions: a new size ends the one running) */
@@ -1895,7 +1916,7 @@ static const char k_window_moved[] =
     "  } catch (e) { /* (its prototype is fixed) */ }"
     "})";
 
-static bool g_frame_blank_sync;    /* frame_load: an inserted iframe's initial about:blank: its load event at once (HTML 4.8.5 "process the iframe attributes") */
+bool g_frame_blank_sync;    /* frame_load: an inserted iframe's initial about:blank: its load event at once (HTML 4.8.5 "process the iframe attributes") */
 static bool g_frame_initial_only;   /* frame_load: the initial about:blank, no navigation's load */
 
 /* pagehide and pageshow, with whether the page is kept. */
@@ -1953,7 +1974,10 @@ static void *frame_fetch_thread(void *arg) {
     http_next_destination(j->dest);
     HttpBuffer b = {0};
     char err[256] = {0};
+    extern double page_load_trace_clock(void);
+    double t0_ = page_load_trace_clock();
     bool ok = http_get_to_memory(j->url, &b, err, sizeof err);
+    if (t0_ > 0.0) fprintf(stderr, "[load-trace] %.1f frame fetch: %.1f ms (%.90s)\n", t0_, page_load_trace_clock() - t0_, j->url);
     pthread_mutex_lock(&j->mu);
     bool gone = j->abandoned;
     j->buf = b;

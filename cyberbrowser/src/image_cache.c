@@ -43,6 +43,7 @@
 #include "stb_image.h"
 
 #include "svg_render.h"
+#include "html_dom.h"
 bool dom_store_on_owner_thread(void);   /* (dom_store.c) */
 
 #include "turbojpeg.h"
@@ -151,7 +152,8 @@ typedef struct ImageEntry {
     bool loaded_once;                   /* (its first fetch and decode done, or failed: image_cache_has_pending_load) */
     bool queued;                        /* in the work queue */
     bool working;                       /* (taken from it by a worker, not done yet) */
-    bool main_decode;                   /* (waiting for the main thread to decode it: mq) */
+    bool main_decode;                   /* (waiting for the main thread to parse its filters: mq) */
+    void *fdoc;                         /* (an SVG's filter document, parsed on the DOM's thread: HtmlDocument) */
     struct ImageEntry *qnext;
 } ImageEntry;
 
@@ -964,8 +966,13 @@ static ImagePixels *decode_bytes(ImageEntry *e, int ww, int wh)
     case FMT_SVG:
         /* (pixels here when they'll be changed here: a p3 one, an orientation, a filter() of it) */
         t_svg_p3 = e->p3;
-        px = decode_svg(e->bytes, e->nbytes, atomic_load(&e->nat_w),
-                        atomic_load(&e->nat_h), ww, wh, atomic_load(&e->dims));
+        {
+            extern __thread void *svg_render_given_fdoc;
+            svg_render_given_fdoc = e->fdoc;
+            px = decode_svg(e->bytes, e->nbytes, atomic_load(&e->nat_w),
+                            atomic_load(&e->nat_h), ww, wh, atomic_load(&e->dims));
+            svg_render_given_fdoc = NULL;
+        }
         t_svg_p3 = false;
         break;
     default: break;
@@ -1342,7 +1349,7 @@ static void work_entry(ImageCache *c, ImageEntry *e)
     /* (an SVG with filters of its own: parsed into the DOM for them, which only the DOM's thread
      * may touch -- a worker's parse grew the node store under the page's script and style jobs,
      * Google Docs' heap corruption: handed to the main thread, image_cache_process_pending) */
-    if (e->fmt == FMT_SVG && !dom_store_on_owner_thread() && svg_render_needs_dom((const char *)e->bytes, e->nbytes)) {
+    if (e->fmt == FMT_SVG && !e->fdoc && !dom_store_on_owner_thread() && svg_render_needs_dom((const char *)e->bytes, e->nbytes)) {
         pthread_mutex_lock(&c->mu);
         if (!e->main_decode) {
             if (c->nmq == c->capmq) {
@@ -1602,6 +1609,7 @@ void image_cache_destroy(ImageCache *c)
     for (int k = 0; k < c->count; k++) {
         ImageEntry *e = c->entries[k];
         pixels_free(atomic_load(&e->pixels));
+        if (e->fdoc) html_document_free((HtmlDocument *)e->fdoc);
         free(e->bytes);
         free(e->acao);
         free(e->source);
@@ -1888,7 +1896,20 @@ bool image_cache_process_pending(ImageCache *c)
         c->nmq = c->capmq = 0;
         for (int i = 0; i < nmq; i++) mq[i]->main_decode = false;
         pthread_mutex_unlock(&c->mu);
-        for (int i = 0; i < nmq; i++) work_entry(c, mq[i]);
+        /* (only the parse of its filters here, ~5 ms for Google Docs' icon sheet; a worker draws it, ~20 ms that
+         * sat in the frames between the document's parser scripts.  CYBER_SVG_MAIN_DRAW=1: drawn here too) */
+        static int main_draw = -1;
+        if (main_draw < 0) { const char *ev = getenv("CYBER_SVG_MAIN_DRAW"); main_draw = ev && ev[0] == '1'; }
+        for (int i = 0; i < nmq; i++) {
+            ImageEntry *e = mq[i];
+            if (main_draw || c->nthreads <= 0) { work_entry(c, e); continue; }
+            HtmlDocument *fd = html_parse((const char *)e->bytes, e->nbytes);
+            if (!fd) { work_entry(c, e); continue; }
+            pthread_mutex_lock(&c->mu);
+            e->fdoc = fd;
+            enqueue_locked(c, e);
+            pthread_mutex_unlock(&c->mu);
+        }
         free(mq);
     }
     /* Collect notifications under the lock, run callbacks outside it. */

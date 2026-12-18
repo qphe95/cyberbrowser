@@ -439,6 +439,9 @@ static bool root_viewbox_empty(const char *data, size_t len)
 
 /* ---- filters in an SVG image: its own document's <filter>s, attributes only ---- */
 static __thread HtmlDocument *t_img_doc;
+/* (a filter document parsed ahead on the DOM's thread, image_cache.c: a worker draws with it; not freed here) */
+__thread void *svg_render_given_fdoc;
+static __thread bool t_fdoc_given;
 static __thread char t_img_cif[16];   /* (the root <svg>'s color-interpolation-filters: inherited) */
 static bool svg_has(const char *d, size_t n, const char *needle)
 {
@@ -485,8 +488,11 @@ bool svg_render_needs_dom(const char *data, size_t len)
 static void flt_begin(const char *data, size_t len, HtmlDocument **fdoc_out)
 {
     HtmlDocument *fdoc = NULL;
-    if (!svg_vec_filter_hook && len < (4u << 20) && svg_has(data, len, "<filter") && dom_store_on_owner_thread())
-        fdoc = html_parse(data, len);
+    t_fdoc_given = false;
+    if (!svg_vec_filter_hook && len < (4u << 20) && svg_has(data, len, "<filter")) {
+        if (svg_render_given_fdoc) { fdoc = (HtmlDocument *)svg_render_given_fdoc; t_fdoc_given = true; }
+        else if (dom_store_on_owner_thread()) fdoc = html_parse(data, len);
+    }
     if (fdoc) {
         t_img_doc = fdoc;
         plutosvg_filter_margin = 128;   /* (an image: what is drawn past its edges can blur in, as browsers draw it) */
@@ -508,7 +514,8 @@ static void flt_begin(const char *data, size_t len, HtmlDocument **fdoc_out)
 }
 static void flt_end(HtmlDocument *fdoc)
 {
-    if (fdoc) { plutosvg_filter_margin = 0; t_img_doc = NULL; html_document_free(fdoc); }
+    if (fdoc) { plutosvg_filter_margin = 0; t_img_doc = NULL; if (!t_fdoc_given) html_document_free(fdoc); }
+    t_fdoc_given = false;
 }
 
 /* ---- the drawing recorded for the GPU (TG_IMAGE_VEC) ---- */

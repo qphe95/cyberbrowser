@@ -25,6 +25,10 @@ typedef struct PageHooks {
 } PageHooks;
 
 /* The JS runtime and context and the browser APIs (hooks may be NULL). */
+/* The first document's GET started now, on a thread, while the engine is set up (tab_main.c); the load takes
+ * its answer if it is for the same URL.  CYBER_EARLY_DOC=0: none. */
+extern void (*page_early_idle)(unsigned waited_ms);
+void page_prefetch_document(const char *url);
 bool page_engine_init(const PageHooks *hooks);
 /* Index the system fonts: before any script runs, since layout queries
  * from scripts measure text. */

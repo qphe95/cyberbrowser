@@ -22,6 +22,8 @@ void canvas2d_reset_all(void);
 /* Where what canvases draw goes (a TG_CANVAS message): the GPU process's
  * (tab_main.c), or the harness's own GPU (page_gpu.c). */
 void canvas2d_set_flusher(bool (*fn)(const uint8_t *msg, size_t n));
+/* (a number that changes when a <canvas>'s bitmap is drawn on) */
+uint64_t canvas2d_changes(void);
 /* What is recorded, sent there now. */
 void canvas2d_flush(void);
 

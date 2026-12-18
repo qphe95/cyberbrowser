@@ -3044,6 +3044,11 @@ void init_browser_api_impl(JSContextHandle ctx, GCValue global) {
         JS_NewCFunction(ctx, js_set_timeout, "setTimeout", 2));
     JS_SetPropertyStr(ctx, window, "clearTimeout",
         JS_NewCFunction(ctx, js_clear_timeout, "clearTimeout", 1));
+    {
+        extern GCValue js_cyber_queue_task(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv);
+        JS_DefinePropertyValueStr(ctx, global, "__cyberQueueTask", JS_NewCFunction(ctx, js_cyber_queue_task, "__cyberQueueTask", 1),
+                                  JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+    }
     
     // setInterval / clearInterval
     JS_SetPropertyStr(ctx, global, "setInterval",
@@ -3884,6 +3889,7 @@ void init_browser_api_impl(JSContextHandle ctx, GCValue global) {
     JS_SetPropertyStr(ctx, timing_obj, "loadEventStart", JS_NewFloat64(ctx, 0.0));
     JS_SetPropertyStr(ctx, timing_obj, "loadEventEnd", JS_NewFloat64(ctx, 0.0));
     JS_SetPropertyStr(ctx, performance_obj, "timing", timing_obj);
+    { extern GCValue js_doc_response(JSContextHandle, GCValue, int, GCValue *); JS_DefinePropertyValueStr(ctx, global, "__cyberDocResponse", JS_NewCFunction(ctx, js_doc_response, "__cyberDocResponse", 0), JS_PROP_CONFIGURABLE | JS_PROP_WRITABLE); }
     
     GCValue performance_ctor = JS_NewCFunction2(ctx, js_dummy_function, "Performance",
         0, JS_CFUNC_constructor, 0);

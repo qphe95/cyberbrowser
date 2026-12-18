@@ -1888,6 +1888,12 @@ struct JSShape {
     /* JS_ObjectHasOwnAtomOf's answer for this hashed shape (which never changes): the asking set's tag << 1 |
      * the answer; 0 unknown.  Cleared whenever a shape becomes hashed. */
     uint8_t own_query;
+    /* Transitions cloned one after another for one object, ending at this shape (add_shape_property): past
+     * QJS_SHAPE_STREAK the object keeps a private shape, grown in place.  reused: another object took this shape
+     * by a transition, so the path is shared (a clone from it starts the count again). */
+    uint8_t streak;
+    uint8_t reused;
+    uint16_t _pad_streak;
     uint32_t hash; /* current hash value */
     uint32_t prop_hash_mask;
     int prop_size; /* allocated properties */
@@ -1978,6 +1984,9 @@ struct JSObject {
             GCHandle var_refs_handle; /* handle to array of JSVarRef handles */
             GCHandle home_object_handle; /* for 'super' access (GC_HANDLE_NULL if none) */
             GCHandle parent_frame_handle; /* parent stack frame at closure creation time (for lazy functions) */
+            /* the realm the closure was made in, which its calls run in (0: its bytecode's): a bytecode object can
+             * serve several realms (the engine's own scripts, read once a heap, browser/platform_api.c) */
+            GCHandle realm_handle;
         } func;
         struct { /* JS_CLASS_C_FUNCTION: 12/20 bytes */
             GCHandle realm_handle; /* handle to JSContext realm */

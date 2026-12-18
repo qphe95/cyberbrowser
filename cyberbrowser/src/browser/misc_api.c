@@ -2447,6 +2447,17 @@ GCValue js_font_face_set_check(JSContextHandle ctx, GCValue this_val, int argc, 
 }
 
 /* (web faces still to load) */
+/* __cyberDocResponse(): [responseStart, responseEnd] of the page document, ms since the epoch (0: not known) */
+GCValue js_doc_response(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
+    extern void page_doc_response_times(double *start, double *end);
+    (void)this_val; (void)argc; (void)argv;
+    double a = 0, b = 0;
+    page_doc_response_times(&a, &b);
+    GCValue r = JS_NewArray(ctx);
+    JS_SetPropertyUint32(ctx, r, 0, JS_NewFloat64(ctx, a));
+    JS_SetPropertyUint32(ctx, r, 1, JS_NewFloat64(ctx, b));
+    return r;
+}
 static GCValue js_fonts_queued(JSContextHandle ctx, GCValue this_val, int argc, GCValue *argv) {
     extern int font_registry_queued_count(void);
     (void)this_val; (void)argc; (void)argv;
@@ -2456,19 +2467,38 @@ static GCValue js_fonts_queued(JSContextHandle ctx, GCValue this_val, int argc, 
 // FontFaceSet.ready getter: settled once no web face asked for is still loading (at most 3 s)
 GCValue js_font_face_set_get_ready(JSContextHandle ctx, GCValue this_val) {
     extern int font_registry_queued_count(void);
-    /* (style up to date first: a <style> just inserted has its @font-face faces, and the loads their text asks for, queued) */
-    {
+    if (getenv("CYBER_FONT_LOG")) fprintf(stderr, "[fonts] ready asked at %lu: %d queued\n", (unsigned long)GetTickCount(), font_registry_queued_count());
+    GCValue global = JS_GetGlobalObject(ctx);
+    JS_SetPropertyStr(ctx, global, "__cyberFontsQueued", JS_NewCFunction(ctx, js_fonts_queued, "__cyberFontsQueued", 0));
+    /* (style and layout up to date first -- a <style> just inserted has its @font-face faces, and the loads its text
+     * asks for, queued -- but in a timer turn, not inside the read: Google Docs reads ready in the middle of its
+     * DOM work, each read a whole forced layout, ~50 ms of its load.  CYBER_FONTS_READY_SYNC=1: inside the read) */
+    static int sync_ = -1;
+    if (sync_ < 0) { const char *e_ = getenv("CYBER_FONTS_READY_SYNC"); sync_ = e_ && e_[0] == '1'; }
+    if (sync_) {
         static const char flush[] = "void (globalThis.document && document.documentElement && document.documentElement.offsetWidth)";
         GCValue fr = JS_Eval(ctx, flush, sizeof flush - 1, "<fonts.ready flush>", JS_EVAL_TYPE_GLOBAL);
         if (JS_IsException(fr)) JS_GetException(ctx);
+        if (font_registry_queued_count() <= 0) return js_create_empty_resolved_promise(ctx);
     }
-    if (getenv("CYBER_FONT_LOG")) fprintf(stderr, "[fonts] ready asked at %lu: %d queued\n", (unsigned long)GetTickCount(), font_registry_queued_count());
-    if (font_registry_queued_count() <= 0) return js_create_empty_resolved_promise(ctx);
-    GCValue global = JS_GetGlobalObject(ctx);
-    JS_SetPropertyStr(ctx, global, "__cyberFontsQueued", JS_NewCFunction(ctx, js_fonts_queued, "__cyberFontsQueued", 0));
-    static const char src[] = "new Promise(function (r) { var t0 = Date.now(); (function p() { "
-                              "if (!globalThis.__cyberFontsQueued() || Date.now() - t0 > 3000) r(); else setTimeout(p, 16); })(); })";
-    GCValue p = JS_Eval(ctx, src, sizeof src - 1, "<fonts.ready>", JS_EVAL_TYPE_GLOBAL);
+    static const char src[] = "new Promise(function (r) { var t0 = Date.now(); (function p(first) { "
+                              "if (first) void (globalThis.document && document.documentElement && document.documentElement.offsetWidth); "
+                              "if (!globalThis.__cyberFontsQueued() || Date.now() - t0 > 3000) r(); else setTimeout(p, 16); })(false); })";
+    static const char src_late[] = "new Promise(function (r) { var t0 = Date.now(); function p(first) { "
+                              "if (first) void (globalThis.document && document.documentElement && document.documentElement.offsetWidth); "
+                              "if (!globalThis.__cyberFontsQueued() || Date.now() - t0 > 3000) r(); else setTimeout(p, 16); } setTimeout(function () { p(true); }, FIRST_DELAY); })";
+    /* (its first look, the layout it forces, 1 ms out: a timer the parser holds (timer_api.c), so a read from a
+     * document still being parsed lays out the parsed document, once -- Google Docs reads ready from its first
+     * scripts, and the forced layout of the half-built page was ~40 ms of its parse.  CYBER_FONTS_READY_DELAY=<ms>) */
+    static char late_[sizeof src_late + 16];
+    if (!late_[0]) {
+        const char *e_ = getenv("CYBER_FONTS_READY_DELAY");
+        int d_ = e_ ? atoi(e_) : 1;
+        const char *at_ = strstr(src_late, "FIRST_DELAY");
+        snprintf(late_, sizeof late_, "%.*s%d%s", (int)(at_ - src_late), src_late, d_ < 0 ? 0 : d_, at_ + 11);
+    }
+    GCValue p = sync_ ? JS_Eval(ctx, src, sizeof src - 1, "<fonts.ready>", JS_EVAL_TYPE_GLOBAL)
+                      : JS_Eval(ctx, late_, strlen(late_), "<fonts.ready>", JS_EVAL_TYPE_GLOBAL);
     if (JS_IsException(p)) { JS_GetException(ctx); return js_create_empty_resolved_promise(ctx); }
     return p;
 }
@@ -4341,6 +4371,19 @@ double g_performance_time_origin = 0.0;
  * ms since 1970, as timeOrigin + now() is Date.now() (High Resolution Time); resource entries' times, epoch ms,
  * came out as ~1.8e12 past the origin) */
 double g_performance_epoch_delta = 0.0;
+/* The page's time origin set to when its navigation began (qpc_ms, this machine's performance counter in ms, as
+ * performance_get_time_ms reads it): the UI's request for it, or the process's start -- it was the engine's first setup,
+ * so a page in a spare or reused process counted from long before its navigation, and a new process's ~60 ms start
+ * was not counted at all.  Not on a deterministic or virtual clock. */
+extern bool det_clock_on(void);
+extern bool page_clock_virtual(void);
+void performance_set_time_origin(double qpc_ms) {
+    if (det_clock_on() || page_clock_virtual() || !(qpc_ms > 0.0)) return;
+    double now = performance_get_time_ms();
+    if (qpc_ms > now) qpc_ms = now;
+    g_performance_time_origin = qpc_ms;
+    g_performance_epoch_delta = page_clock_epoch_ms() - now;
+}
 
 /* The page clock at high resolution; CYBER_DET_TIME: deterministic
  * (det_clock.h). */
